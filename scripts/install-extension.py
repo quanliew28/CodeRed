@@ -63,7 +63,7 @@ def download(identifier, version):
     return blob, meta["version"]
 
 
-def stage(archive, folder, identifier, version):
+def stage(archive, folder, identifier, version, keybindings=False):
     remaining = 16_000_000
 
     def read(name):
@@ -110,8 +110,21 @@ def stage(archive, folder, identifier, version):
             and isinstance(entry.get("extensions"), list)
             and all(isinstance(ext, str) for ext in entry["extensions"])
         ]
+    if keybindings:
+        keys = manifest.get("contributes", {}).get("keybindings", [])
+        if isinstance(keys, dict):
+            keys = [keys]
+        accepted = []
+        for entry in keys:
+            if not isinstance(entry, dict) or "args" in entry or "command" not in entry:
+                continue
+            accepted.append({k: entry[k] for k in ("key", "mac", "win", "linux", "command", "when")
+                             if isinstance(entry.get(k), str)})
+        if accepted:
+            result["contributes"]["keybindings"] = accepted
+            count += len(accepted)
     if not count:
-        raise ValueError("No supported JSON themes, grammars or snippets")
+        raise ValueError("No supported contributions selected. Keymaps require --keybindings.")
     for name in archive.namelist():
         if re.fullmatch(r"extension/(license|notice|copying)(\.(md|txt))?", name, re.I):
             leaf = name.split("/")[1]
@@ -120,7 +133,7 @@ def stage(archive, folder, identifier, version):
     return count
 
 
-def install(identifier, version, home):
+def install(identifier, version, home, keybindings=False):
     packages = home / "extensions"
     target = packages / identifier.lower()
     if target.exists() or target.is_symlink():
@@ -130,7 +143,7 @@ def install(identifier, version, home):
     temp = Path(tempfile.mkdtemp(prefix=".install-", dir=packages))
     try:
         with zipfile.ZipFile(io.BytesIO(blob)) as archive:
-            count = stage(archive, temp, identifier, resolved)
+            count = stage(archive, temp, identifier, resolved, keybindings)
         temp.rename(target)
     except BaseException:
         shutil.rmtree(temp, ignore_errors=True)
@@ -143,9 +156,11 @@ if __name__ == "__main__":
     parser.add_argument("extension", help="Open VSX publisher.name")
     parser.add_argument("--version", default="latest")
     parser.add_argument("--profile")
+    parser.add_argument("--keybindings", action="store_true",
+                        help="Include shortcuts that can trigger built-in editor commands")
     args = parser.parse_args()
     try:
-        install(args.extension, args.version, profile_home(args.profile))
+        install(args.extension, args.version, profile_home(args.profile), args.keybindings)
     except (ValueError, OSError, KeyError, TypeError, AttributeError, zipfile.BadZipFile, RuntimeError) as error:
         parser.error(str(error))
 

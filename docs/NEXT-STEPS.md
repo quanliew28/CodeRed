@@ -1,6 +1,6 @@
 # Next steps
 
-For 0.5, start with settings and profiles. Track themes, snippets, grammars and Open VSX in the roadmap.
+For 0.5, expand profile management beyond the command line, add file icon themes and close the remaining settings gaps. Snippets need linked editing and variables. TextMate rules need multiline contexts and captures.
 
 1. **By hand, in the window:** Cmd+O, Cmd+Shift+O and Cmd+Shift+S panels, a Japanese or Chinese input method, selecting by dragging, trackpad scrolling, full screen, rust-analyzer.
 2. **Accessibility.** Use it with VoiceOver on. What it's told is in `app/src/speech.blood`; look there first if something is silent or said twice.

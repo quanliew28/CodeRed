@@ -198,9 +198,9 @@ PY
 | `extensions.host.process` | P2 | RESEARCHED | Isolated extension host with RPC |  |
 | `extensions.host.activation` | P3 | NOT STARTED | Activation events |  |
 | `extensions.api.vscode-js` | P3 | NOT STARTED | Run VS Code JavaScript extensions |  |
-| `extensions.api.declarative` | P2 | PARTIAL | Declarative contributions: themes, grammars, snippets, keymaps | Profile-installed themes, snippets and simple grammar rules; No extension keymaps yet |
+| `extensions.api.declarative` | P2 | PARTIAL | Declarative contributions: themes, grammars, snippets, keymaps | Partial theme, snippet and grammar support; Shortcuts for built-in commands without arguments only |
 | `extensions.api.native-plugins` | P3 | NOT STARTED | Sandboxed WebAssembly or process plugins |  |
-| `extensions.marketplace.openvsx` | P3 | PARTIAL | Install from Open VSX | Separate Python 3.9+ CLI; JSON themes, snippets and grammars only; No update or uninstall UI |
+| `extensions.marketplace.openvsx` | P3 | PARTIAL | Install from Open VSX | Separate Python 3.9+ CLI; JSON themes, snippets, grammars and opt-in keymaps; No update or uninstall UI |
 
 ## platform
 

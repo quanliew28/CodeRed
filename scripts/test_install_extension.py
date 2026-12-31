@@ -21,7 +21,9 @@ def archive(path="./theme.json"):
             "name": "test", "publisher": "local", "version": "1",
             "main": "run.js", "activationEvents": ["*"],
             "contributes": {"themes": [{"label": "Test", "uiTheme": "vs", "path": path}],
-                            "commands": [{"command": "run"}]}
+                            "commands": [{"command": "run"}],
+                            "keybindings": [{"command": "undo", "key": "ctrl+1"},
+                                            {"command": "redo", "key": "ctrl+2", "args": {}}]}
         }))
         z.writestr("extension/theme.json", "{}")
         z.writestr("extension/run.js", "throw Error()")
@@ -51,6 +53,12 @@ class InstallTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 client.install("local.test", "1", self.home)
         self.assertEqual(list((self.home / "extensions").iterdir()), [])
+
+    def test_shortcuts_require_opt_in_and_ignore_arguments(self):
+        with patch.object(client, "download", return_value=(archive(), "1")):
+            client.install("local.test", "1", self.home, keybindings=True)
+        data = json.loads((self.home / "extensions/local.test/package.json").read_text())
+        self.assertEqual(data["contributes"]["keybindings"], [{"command": "undo", "key": "ctrl+1"}])
 
     def test_checksum(self):
         meta = b'{"version":"1","files":{"download":"test","sha256":"checksum"}}'

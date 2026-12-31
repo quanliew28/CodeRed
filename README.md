@@ -83,6 +83,8 @@ To install from [Open VSX](https://open-vsx.org/), run the optional command belo
 python3 scripts/install-extension.py enkia.tokyo-night --version 1.1.2
 ```
 
+Add `--keybindings` only for a keymap you trust. Manually installed manifests can also supply shortcuts. They can invoke built-in commands without arguments, and your own `keybindings.json` takes precedence.
+
 ## What's missing
 
 | | |
