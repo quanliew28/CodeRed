@@ -1,0 +1,137 @@
+/// Replacing across files: what it changes, what it leaves alone, and that it asks.
+namespace codered
+
+priv fn App.sought(mut a: App, what: str, with: str) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    a.run(.ReplaceInFiles)
+    a.look.what = field(what)
+    a.look.with = field(with)
+    a.look_again(false)
+    a.worked()
+}
+
+/// Turns the window's loop until there's nothing left to do.
+priv fn App.worked(mut a: App) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    a.now += 400 * MS
+    let n: u64 = 0
+    while (a.look.busy() || a.look.due > 0) && n < 100_000 { a.seek(); n += 1 }
+}
+
+priv fn raw(path: str) -> str needs { std.sys.Fs } { std.text.from_utf8_lossy((try std.sys.Fs.read(path)).ok() ?? Vec.new<u8>()) }
+
+test "replacing everywhere asks first, then writes files as they were but for the matches" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.txt", "cat\r\ncat cat\r\n")).is_ok()
+            assert (try write("$dir/bom.txt", "\u{FEFF}cat  \n\n")).is_ok()
+            assert (try write("$dir/sub/none.txt", "dog\n")).is_ok()
+            a.sought("cat", "$$1 cow")
+            assert a.look.total == 4
+            a.paint()
+            assert a.press_on(.LookAll)
+            assert a.question is .Some(q) && q.title == "Replace 4 occurrences across 2 files with '$$1 cow'?"
+            a.keys("escape")
+            a.worked()
+            assert raw("$dir/a.txt") == "cat\r\ncat cat\r\n" && a.look.total == 4
+            a.keys("cmd+alt+enter enter")
+            a.worked()
+            assert raw("$dir/a.txt") == "$$1 cow\r\n$$1 cow $$1 cow\r\n"
+            assert raw("$dir/bom.txt") == "\u{FEFF}$$1 cow  \n\n"
+            assert a.look.found.is_empty() && a.look.total == 0
+            assert a.look.said == "Replaced 4 occurrences across 2 files with '$$1 cow'."
+            // Nothing was opened for it.
+            assert a.files.len() == 1 || a.files.is_empty()
+        }?
+    }
+}
+
+test "open files are changed in the editor: saved if they were, and left unsaved if they weren't" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            for n in ["a", "b"] { assert (try write("$dir/$n.txt", "one two\n")).is_ok(); assert a.open("$dir/$n.txt") }
+            a.keys("cmd+down")
+            a.put("two")
+            a.sought("two", "2")
+            assert a.look.total == 3
+            a.ask_swap()
+            a.answer(0)
+            a.worked()
+            assert a.files[0].doc.buf.all() == "one 2\n" && !a.files[0].doc.dirty() && raw("$dir/a.txt") == "one 2\n"
+            assert a.files[1].doc.buf.all() == "one 2\n2" && a.files[1].doc.dirty() && raw("$dir/b.txt") == "one two\n"
+            assert a.files[0].doc.undo() && a.files[0].doc.buf.all() == "one two\n"
+        }?
+    }
+}
+
+test "what changed since the search is left alone, and so is what can't be saved" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.txt", "x\nx\nx\n")).is_ok()
+            assert (try std.sys.Fs.write("$dir/b.txt", [120u8, 255u8, 10u8])).is_ok()
+            assert (try write("$dir/c.txt", "x\n")).is_ok()
+            a.sought("x", "y")
+            assert a.look.total == 5
+            assert (try write("$dir/a.txt", "x\nnew\nx\nx\n")).is_ok()
+            assert (try std.sys.Fs.remove("$dir/c.txt")).is_ok()
+            a.ask_swap()
+            a.answer(0)
+            a.worked()
+            // The first and third lines still had one where it was found.
+            assert raw("$dir/a.txt") == "y\nnew\ny\nx\n"
+            assert (try std.sys.Fs.read("$dir/b.txt")).ok() == .Some([120u8, 255u8, 10u8])
+            assert (try std.sys.Fs.stat("$dir/c.txt")).is_err()
+            assert a.look.said.contains("Replaced 2 occurrences across 1 file") && a.look.said.contains("1 match had changed") && a.look.said.contains("b.txt is read-only") && a.look.said.contains("And 1 more")
+        }?
+    }
+}
+
+test "one match is replaced at a time, and the others follow their text" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.txt", "  f(1) f(2)\nf(3)\n")).is_ok()
+            a.look.regex = true
+            a.sought("f\\((\\d)\\)", "g[$$1]\\nf(0)")
+            assert a.look.total == 3
+            a.look.at = .Some(1)
+            a.paint()
+            let words = a.canvas.words()
+            assert words.contains("g[1]\u{21B5}f(0)")
+            a.keys("cmd+shift+1")
+            assert raw("$dir/a.txt") == "  g[1]\nf(0) f(2)\nf(3)\n"
+            // The one put in isn't on the list.
+            assert a.look.total == 2 && a.look.found[0].hits[0].line == 1 && a.look.found[0].hits[0].col == 5 && a.look.found[0].hits[1].line == 2
+            assert a.press_on(.LookDrop { at: 1 })
+            assert a.look.total == 1
+            a.paint()
+            assert a.press_on(.LookSwap { at: 1 })
+            assert raw("$dir/a.txt") == "  g[1]\nf(0) f(2)\ng[3]\nf(0)\n" && a.look.found.is_empty()
+        }?
+    }
+}
+
+test "only the files asked for are searched" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try std.sys.Fs.make_dir_all("$dir/src/sub")).is_ok()
+            for n in ["a.ts", "b.js", "src/c.ts", "src/sub/d.js", "sub/e.ts", "sub/f.test.ts"] { assert (try write("$dir/$n", "x\n")).is_ok() }
+            a.look.details = true
+            for (only, but, want) in [
+                ("", "", "a.ts b.js src/c.ts src/sub/d.js sub/e.ts sub/f.test.ts"), ("*.ts", "", "a.ts src/c.ts sub/e.ts sub/f.test.ts"), (".js", "", "b.js src/sub/d.js")
+                ("sub", "", "src/sub/d.js sub/e.ts sub/f.test.ts"), ("./sub", "", "sub/e.ts sub/f.test.ts"), ("*.{js,ts}, ", "sub/", "a.ts b.js src/c.ts"), ("src, ./sub", "*.test.ts", "src/c.ts src/sub/d.js sub/e.ts"), ("./", "./src/**", "a.ts b.js sub/e.ts sub/f.test.ts")
+            ] {
+                a.look.only = field(only)
+                a.look.but = field(but)
+                a.sought("x", "")
+                let got = [a.inside(f.path) for f in a.look.found]
+                got.sort()
+                assert "$only|$but: ${std.text.join(got, " ")}" == "$only|$but: $want"
+            }
+            a.look.details = false
+            a.sought("x", "")
+            assert a.look.total == 6
+            a.keys("cmd+shift+j")
+            assert a.focus == (Focus.In { field: .LookOnly })
+            a.keys("tab tab tab")
+            assert a.focus == (Focus.In { field: .LookWith })
+        }?
+    }
+}

@@ -1,0 +1,204 @@
+/// Replacing what a search through the folder found: one match, a file's, or all of them.
+namespace codered
+
+/// A replacing under way. It goes file by file between frames, by the query it was started with.
+pub struct Swapping {
+    todo: Vec<LookFile>
+    query: codered.core.Query
+    with: codered.core.Swap
+    text: str
+    done: u64 = 0
+    files: u64 = 0
+    /// Matches that weren't there any more.
+    gone: u64 = 0
+    /// Files that couldn't be written, and why.
+    failed: Vec<str> = []
+}
+
+/// How it went in one file. `rest` are the matches that were left alone, at their new places.
+priv struct Swapped { done: u64 = 0, gone: u64 = 0, rest: Vec<LookHit> = [], why: str = "" }
+
+priv fn times(n: u64, what: str) -> str { if n == 1 { "1 $what" } else { "$n ${what}s" } }
+priv fn with_words(text: str) -> str { if text.is_empty() { "" } else { " with '$text'" } }
+
+/// Asks before replacing everything that's listed.
+pub fn App.ask_swap(mut a: App) {
+    a.stale = true
+    if a.look.total == 0 || !a.look.replacing || a.look.swapping is .Some(_) { return }
+    if a.look.running || a.look.due > 0 { a.say("The search isn't finished yet."); return }
+    a.question = .Some(Question { file: 0, title: "Replace ${times(a.look.total, "occurrence")} across ${times(a.look.found.len(), "file")}${with_words(a.look.with.buf.all())}?", detail: "Files that aren't open are changed on disk, and can't be undone from here.", answers: [("Replace", .LookSwap), ("Cancel", .Cancel)] })
+}
+
+pub fn App.start_swap(mut a: App) {
+    let text = a.look.with.buf.all()
+    let found = std.mem.take(mut a.look.found)
+    a.look.total = 0
+    a.look.cut = false
+    a.look.at = .None
+    a.look.top = 0.0
+    found.reverse()
+    a.look.swapping = .Some(Swapping { todo: move found, query: a.look.query(), with: codered.core.Swap.of(text, a.look.regex, a.look.keep), text })
+    a.stale = true
+}
+
+/// Replaces in the next file. Says how it all went after the last.
+pub fn App.swap_next(mut a: App) needs { std.sys.Fs, std.os.Libc } {
+    let held = std.mem.take(mut a.look.swapping)
+    let .Some(kept) = move held else { return }
+    let j = move kept
+    let next = try j.todo.pop()
+    if move next is .Ok(f) {
+        let r = a.swap_file(f.path, f.hits, [], j.query, j.with)
+        j.done += r.done
+        j.gone += r.gone
+        if r.done > 0 { j.files += 1 }
+        if !r.why.is_empty() { j.failed.push(r.why.clone()) }
+        a.look.swapping = .Some(move j)
+        return
+    }
+    a.stale = true
+    a.git_soon()
+    let said = "Replaced ${times(j.done, "occurrence")} across ${times(j.files, "file")}${with_words(j.text)}."
+    if j.gone > 0 { said.push(" ${times(j.gone, "match").replace("matchs", "matches")} had changed since the search and ${if j.gone == 1 { "was" } else { "were" }} left alone.") }
+    if !j.failed.is_empty() { said.push(" ${j.failed[0]}${if j.failed.len() > 1 { " And ${j.failed.len() - 1} more." } else { "" }}") }
+    a.look.said = said.clone()
+    a.say(said)
+}
+
+/// Replaces line `n` of the list: a match, or all of a file's.
+pub fn App.swap_line(mut a: App, n: u64) needs { std.sys.Fs, std.os.Libc } {
+    if !a.look.replacing || a.look.busy() { return }
+    let .Some((k, m)) = a.look.line(n) else { return }
+    let path = a.look.found[k].path.clone()
+    let all = a.look.found[k].hits.clone()
+    let some: Vec<LookHit> = []
+    let rest: Vec<LookHit> = []
+    for i in 0..all.len() { if m is .None || m == Option<u64>.Some(i) { some.push(all[i].clone()) } else { rest.push(all[i].clone()) } }
+    let q = a.look.query()
+    let with = codered.core.Swap.of(a.look.with.buf.all(), a.look.regex, a.look.keep)
+    let r = a.swap_file(path, some, rest, q, with)
+    a.stale = true
+    a.git_soon()
+    if r.done == 0 && !r.why.is_empty() { a.say(r.why); return }
+    if !r.why.is_empty() { a.say(r.why) } else if r.gone > 0 { a.say("The file has changed since the search. What's no longer there was left alone.") }
+    a.keep_hits(k, r.rest.clone())
+}
+
+/// Takes line `n` off the list, so that it isn't replaced.
+pub fn App.drop_line(mut a: App, n: u64) {
+    if a.look.swapping is .Some(_) { return }
+    let .Some((k, m)) = a.look.line(n) else { return }
+    let rest: Vec<LookHit> = []
+    if m is .Some(j) { for i in 0..a.look.found[k].hits.len() { if i != j { rest.push(a.look.found[k].hits[i].clone()) } } }
+    a.keep_hits(k, rest)
+}
+
+priv fn App.keep_hits(mut a: App, k: u64, rest: Vec<LookHit>) {
+    a.look.total = a.look.total - a.look.found[k].hits.len() + rest.len()
+    if rest.is_empty() { let _ = try a.look.found.remove(k) } else { a.look.found[k].hits = rest.clone() }
+    let n = a.look.lines()
+    if a.look.at is .Some(at) { a.look.at = if n == 0 { .None } else { .Some(std.num.min(at, n - 1)) } }
+    a.stale = true
+}
+
+/// Replaces `some` in one file: in the editor if it's open there, else on disk.
+priv fn App.swap_file(mut a: App, path: str, some: Vec<LookHit>, rest: Vec<LookHit>, q: codered.core.Query, with: codered.core.Swap) -> Swapped needs { std.sys.Fs, std.os.Libc } {
+    let name = base_name(path)
+    let s = q.compile()
+    for i in 0..a.files.len() {
+        if a.files[i].path != path { continue }
+        if a.files[i].doc.read_only || a.files[i].damaged { return Swapped { why: "$name is read-only.", rest: rest.clone() } }
+        let clean_one = !a.files[i].doc.dirty() && !a.files[i].conflict
+        a.files[i].doc.seal()
+        let r = swap_text(mut a.files[i].doc, s, some, rest, with)
+        a.files[i].doc.seal()
+        if r.done == 0 { return r }
+        a.edited(i)
+        // What wasn't saved before is the user's to save.
+        if clean_one {
+            let asked = a.question is .Some(_)
+            if a.save(i, false) { a.after_save(i) } else if !asked && a.question is .Some(_) { a.question = .None; r.why = "$name has changed on disk, so it's open and unsaved." }
+        }
+        return r
+    }
+    let l = try { load(path)? } catch { e => { return Swapped { why: "Can't read $name. ${explain(e)}", rest: rest.clone() } } }
+    if l.read_only { return Swapped { why: "$name is read-only.", rest: rest.clone() } }
+    let bom = l.bom
+    let stamp = l.stamp
+    let doc = codered.core.Doc.new(move l.text)
+    let r = swap_text(mut doc, s, some, rest, with)
+    if r.done == 0 { return r }
+    let done = try save(path, doc.buf.read(0, doc.buf.len()), bom, .Some(stamp))
+    if done is .Err(e) {
+        let why = match e { .Changed => "It has changed on disk.", .ReadOnly => "It's read-only.", .Failed { why: w } => w.clone() }
+        let all = some.clone()
+        for h in rest { all.push(h.clone()) }
+        all.sort_by({ (x: LookHit, y: LookHit) -> Ordering => if x.line != y.line { x.line.cmp(y.line) } else { x.col.cmp(y.col) } })
+        return Swapped { why: "Couldn't save $name. $why", rest: move all }
+    }
+    r
+}
+
+/// Replaces those of `some` that are still where they were, and finds the `rest` again after it.
+/// Both are in the order of the text.
+priv fn swap_text(mut doc: codered.core.Doc, s: codered.core.Searcher, some: Vec<LookHit>, rest: Vec<LookHit>, with: codered.core.Swap) -> Swapped {
+    let picks: Vec<codered.core.Found> = []
+    // Where the rest will be, and what they had.
+    let left: Vec<(u64, u64, u64)> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    let longer: u64 = 0
+    let shorter: u64 = 0
+    for f in s.matches(doc.buf.read(0, doc.buf.len()), std.u64.MAX) {
+        let line = doc.buf.line_of(f.hit.from)
+        let col = f.hit.from - doc.buf.line_start(line)
+        while i < some.len() && some[i].before(line, col) { i += 1 }
+        while j < rest.len() && rest[j].before(line, col) { j += 1 }
+        let text = doc.buf.text(f.hit.from, f.hit.to)
+        if i < some.len() && some[i].line == line && some[i].col == col && some[i].text == text {
+            shorter += f.hit.to - f.hit.from
+            longer += doc.with_eol(std.bytes.of_str(with.fill(f.groups))).len()
+            picks.push(f.clone())
+            i += 1
+        } else if j < rest.len() && rest[j].line == line && rest[j].col == col && rest[j].text == text {
+            left.push((f.hit.from + longer - shorter, f.hit.to + longer - shorter, j))
+            j += 1
+        }
+    }
+    let out = Swapped { done: picks.len(), gone: some.len() - picks.len() }
+    if !picks.is_empty() && !doc.replace_found(picks, with) { out.done = 0 }
+    let d = doc.buf.read(0, doc.buf.len())
+    for (from, to, k) in left {
+        let line = doc.buf.line_of(from)
+        out.rest.push(look_hit(d, line, doc.buf.line_start(line), codered.core.Hit { from, to }, rest[k].groups))
+    }
+    out
+}
+
+priv fn LookHit.before(h: LookHit, line: u64, col: u64) -> bool { h.line < line || (h.line == line && h.col < col) }
+
+/// The boxes for which files to look in: "src, *.ts, ./docs". By upstream's `parseSearchPaths`.
+pub fn look_rules(text: str) -> Vec<Rule> {
+    let parts: Vec<str> = []
+    let from: u64 = 0
+    let deep: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == '{' { deep += 1 }
+        if b == '}' && deep > 0 { deep -= 1 }
+        if b == ',' && deep == 0 { parts.push(text[from..i].clone()); from = i + 1 }
+    }
+    parts.push(text[from..].clone())
+    let out: Vec<Rule> = []
+    for raw in parts {
+        let p = raw.trim().replace("\\", "/")
+        while p.len() > 1 && p.ends_with("/") { p = p[..p.len() - 1].clone() }
+        if p.is_empty() { continue }
+        if p == "." || p == "./" { out.append_move(rules("**", "")); continue }
+        // From the folder itself, or at any depth.
+        let tied = p.starts_with("./")
+        if tied { p = p[2..].clone() } else if p.starts_with(".") { p = "*$p" }
+        for one in [p.clone(), "$p/**"] { out.append_move(rules(if tied { one.clone() } else { "**/$one" }, "")) }
+    }
+    out
+}

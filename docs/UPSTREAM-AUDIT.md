@@ -262,7 +262,7 @@ Blood replacements are namespace directories as planned (the buffer currently li
 | `contrib/multicursor/*` | Cmd+D etc. | `src/model/selection`, `src/model/search` | not started | none | |
 | `contrib/linesOperations/*` | whole lines, letter case, transposing | `core/src/doc/{lines,shape}.blood` | works | `doc_tests.blood`, `shape_tests.blood` | no language indent rules at first |
 | `model/indentationGuesser.ts` | indent detection | `src/model/document` | not started | none | |
-| `model/textModelSearch.ts`, `contrib/find/*` | find/replace | `src/model/search` | not started | none | regex dialect is Blood `pkg/regex`, not JS |
+| `model/textModelSearch.ts`, `contrib/find/*` | find/replace | `core/src/doc/{search,replace}.blood`, `app/src/{finder,look,swap}.blood` | ported | `search_tests`, `finder_tests`, `swap_tests` | regex runs on `pkg/regex`'s PCRE engine |
 | `model/intervalTree.ts` | decorations | `src/model` | not started | none | |
 | `languages/*`, TextMate | tokenisation | `app/src/highlight.blood`, `app/src/textmate.blood` | works | `textmate_tests.blood` | Blood `pkg/syntax` first; TextMate grammars from extensions for other languages |
 | `platform/files/*`, `workbench/services/textfile/*` | save, conflicts, backup | `src/workspace` | not started | none | |

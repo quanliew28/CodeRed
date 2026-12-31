@@ -40,7 +40,7 @@ pub struct Tab { pub file: u64, pub top: f64 = 0.0, pub left: f32 = 0.0, pub dif
 pub struct Group { pub tabs: Vec<Tab> = [], pub at: u64 = 0, pub laid: Vec<Laid> = [] }
 
 @derive(Copy, Eq, Show)
-pub enum Field { Palette, Find, Replace, Name, Look, Symbol, Message, Console }
+pub enum Field { Palette, Find, Replace, Name, Look, LookWith, LookOnly, LookBut, Symbol, Message, Console }
 @derive(Copy, Eq)
 pub enum Focus { Editor, Tree, Dock, Scm, Debug, Term, In { field: Field } }
 
@@ -65,7 +65,7 @@ pub enum Then { Close, Quit, Folder { path: str } }
 pub struct Leaving { pub files: Vec<u64>, pub dropped: Vec<u64> = [], pub then: Then }
 
 @derive(Copy, Eq)
-pub enum Answer { Save, Discard, Cancel, Overwrite, Reload, Import, Trash, Replace, Trust, Distrust, GitDiscard, GitSaveAll, GitCommit, GitCommitAll, GitPublish, TermPaste, TermLine, TaskRestart, TaskEnd, TaskSave, TaskSkip }
+pub enum Answer { Save, Discard, Cancel, Overwrite, Reload, Import, Trash, Replace, Trust, Distrust, GitDiscard, GitSaveAll, GitCommit, GitCommitAll, GitPublish, TermPaste, TermLine, TaskRestart, TaskEnd, TaskSave, TaskSkip, LookSwap }
 pub struct Question { pub file: u64, pub title: str, pub detail: str, pub answers: Vec<(str, Answer)> }
 
 /// What only the window can do.
@@ -196,7 +196,7 @@ pub fn field(text: str) -> codered.core.Doc { let d = codered.core.Doc.from_str(
 pub fn App.new(home: str) -> App {
     let all = commands()
     let keys = bindings(all, "")
-    App { home: home.clone(), opened: Set.new(), git: Git.new(), debug: Debug.new(), finder: Finder { what: field(""), with: field("") }, look: Look { what: field("") }, theme: Theme.night(), commands: move all, keys: move keys }
+    App { home: home.clone(), opened: Set.new(), git: Git.new(), debug: Debug.new(), finder: Finder { what: field(""), with: field("") }, look: Look { what: field(""), with: field(""), only: field(""), but: field("") }, theme: Theme.night(), commands: move all, keys: move keys }
 }
 
 pub fn App.line_h(a: App) -> f32 {
@@ -519,6 +519,7 @@ pub fn App.answer(mut a: App, n: u64) needs { std.sys.Fs, std.os.Libc } {
     if q.answers[n].1 is .Trash { let path = a.going.clone(); a.wants.push(.Trash { path }); return }
     match q.answers[n].1 {
         .Trust | .Distrust => { a.set_trust(q.answers[n].1 is .Trust); return }
+        .LookSwap => { a.start_swap(); return }
         .GitDiscard => { a.discard_now(); return }
         .GitCommit | .GitCommitAll => { a.commit(q.answers[n].1 is .GitCommitAll, true); return }
         .GitSaveAll => { a.save_and_commit(); return }
@@ -536,7 +537,7 @@ pub fn App.answer(mut a: App, n: u64) needs { std.sys.Fs, std.os.Libc } {
     let .Some(i) = a.index(q.file) else { return }
     match q.answers[n].1 {
         .Replace => { let path = a.going.clone(); a.save_to(q.file, .Some(path)) }
-        .Cancel | .Import | .Trash | .Trust | .Distrust | .GitDiscard | .GitCommit | .GitCommitAll | .GitSaveAll | .GitPublish | .TermPaste | .TermLine | .TaskRestart | .TaskEnd | .TaskSave | .TaskSkip => a.leaving = .None
+        .Cancel | .Import | .Trash | .Trust | .Distrust | .GitDiscard | .GitCommit | .GitCommitAll | .GitSaveAll | .GitPublish | .TermPaste | .TermLine | .TaskRestart | .TaskEnd | .TaskSave | .TaskSkip | .LookSwap => a.leaving = .None
         // Only an untitled file, or one with a new question, still has a way on from here. Anything
         // else that couldn't be saved calls the leaving off, or it would happen much later.
         .Save => if a.save(i, false) { a.go_on() } else if !a.files[i].path.is_empty() && a.question is .None { a.leaving = .None }
@@ -844,11 +845,11 @@ pub fn App.context(a: App) -> Context {
     on(mut facts, "suggestWidgetVisible", a.list is .Some(_))
     on(mut facts, "inQuickOpen", a.picker is .Some(_))
     on(mut facts, "sideBarVisible", a.side_open)
-    on(mut facts, "sideBarFocus", a.focus is .Tree || a.focus == (Focus.In { field: .Look }))
+    on(mut facts, "sideBarFocus", a.focus is .Tree || a.in_look())
     on(mut facts, "filesExplorerFocus", a.focus is .Tree)
     on(mut facts, "explorerViewletVisible", a.side_open && a.panel is .Files)
     on(mut facts, "searchViewletVisible", a.side_open && a.panel is .Search)
-    on(mut facts, "searchViewletFocus", a.focus == (Focus.In { field: .Look }))
+    on(mut facts, "searchViewletFocus", a.in_look())
     on(mut facts, "searchInputBoxFocus", a.focus == (Focus.In { field: .Look }))
     on(mut facts, "scmRepository", !a.git.root.is_empty())
     facts.push(("gitOpenRepositoryCount", if a.git.root.is_empty() { "0" } else { "1" }))
@@ -901,6 +902,9 @@ pub fn App.with_doc(mut a: App, f: (mut codered.core.Doc) -> ()) {
                 .Find => { let v = a.finder.what.version; f(mut a.finder.what); if a.finder.what.version != v { a.find_typed() } }
                 .Replace => f(mut a.finder.with)
                 .Look => { let v = a.look.what.version; f(mut a.look.what); if a.look.what.version != v { a.look_again(true) } }
+                .LookWith => f(mut a.look.with)
+                .LookOnly => { let v = a.look.only.version; f(mut a.look.only); if a.look.only.version != v { a.look_again(true) } }
+                .LookBut => { let v = a.look.but.version; f(mut a.look.but); if a.look.but.version != v { a.look_again(true) } }
                 .Message => f(mut a.git.message)
                 .Console => f(mut a.debug.typed)
                 .Name => {
@@ -1099,8 +1103,10 @@ pub fn App.run(mut a: App, cmd: Cmd) needs { std.sys.Fs, std.os.Libc } {
         .QuickOpen => a.open_picker("")
         .Palette => a.open_picker(">")
         .GoToLine => a.open_picker(":")
-        .Sidebar => { a.side_open = !a.side_open; if a.focus is .Tree | .Scm | .Debug || a.focus == (Focus.In { field: .Look }) || a.focus == (Focus.In { field: .Message }) { a.focus = .Editor } }
-        .FindInFiles => a.open_look()
+        .Sidebar => { a.side_open = !a.side_open; if a.focus is .Tree | .Scm | .Debug || a.in_look() || a.focus == (Focus.In { field: .Message }) { a.focus = .Editor } }
+        .FindInFiles => a.open_look(false)
+        .ReplaceInFiles => a.open_look(true)
+        .LookDetails => a.show_details()
         .NextResult => a.step_look(false)
         .PrevResult => a.step_look(true)
         .Explorer => { a.side_open = true; a.panel = .Files; a.focus = .Tree; if a.row is .None && a.rows.len() > 0 { a.row = .Some(0) } }
@@ -1242,7 +1248,7 @@ pub fn App.caret_on(a: App) -> bool {
 
 /// How many milliseconds nothing will happen by itself.
 pub fn App.nap(a: App) -> u64 {
-    if a.behind() || a.look.running { return 1 }
+    if a.behind() || a.look.busy() { return 1 }
     if a.running { return 8 }
     if !a.debug.talk.is_empty() { return if a.debug.stopped { 20 } else { 8 } }
     // A shell is listened to closely while there's something to hear.

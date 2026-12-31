@@ -10,18 +10,26 @@ priv const LOOK_FILE_MAX: u64 = 16 * 1024 * 1024
 priv const LOOK_WAIT: u64 = 300 * MS
 priv const LOOK_SLICE: u64 = 5 * MS
 
-/// The panel's head: its title, the box and the line below it.
-pub const LOOK_HEAD: f32 = 96.0
+/// The panel's head: its title, the boxes and the line below them.
+pub fn Look.head(l: Look) -> f32 { 96.0 + if l.replacing { 30.0 } else { 0.0 } + if l.details { 60.0 } else { 0.0 } }
 
 @derive(Copy, Eq)
 pub enum Panel { Files, Search, Scm, Debug }
 
 /// A match: its line, the byte in that line, the text itself, and the line as it's shown.
-pub struct LookHit { pub line: u64, pub col: u64, pub text: str, pub shown: str, pub lead: u64 }
+/// `groups` is what each group of an expression took, the whole first.
+pub struct LookHit { pub line: u64, pub col: u64, pub text: str, pub shown: str, pub lead: u64, pub groups: Vec<str> }
 pub struct LookFile { pub path: str, pub hits: Vec<LookHit>, pub open: bool = true }
 
 pub struct Look {
     pub what: codered.core.Doc
+    pub with: codered.core.Doc
+    /// Which files to look in, and which to leave out.
+    pub only: codered.core.Doc
+    pub but: codered.core.Doc
+    pub replacing: bool = false
+    pub details: bool = false
+    pub keep: bool = false
     pub case: bool = false
     pub word: bool = false
     pub regex: bool = false
@@ -32,6 +40,9 @@ pub struct Look {
     pub skipped: u64 = 0
     pub problem: str = ""
     pub running: bool = false
+    pub swapping: Option<Swapping> = .None
+    /// How the last replacing went, until the next search.
+    pub said: str = ""
     /// When the search for what's typed starts; 0 when nothing is due.
     pub due: u64 = 0
     /// The chosen line of the list, counting files and the matches that show.
@@ -40,12 +51,19 @@ pub struct Look {
     /// Still to visit, the next one last.
     priv todo: Vec<(str, bool, Option<u64>)> = []
     priv ignores: Ignores = Ignores {}
+    priv only_rules: Vec<Rule> = []
+    priv but_rules: Vec<Rule> = []
 }
 
 pub fn Look.query(l: Look) -> codered.core.Query { codered.core.Query { text: l.what.buf.all(), match_case: l.case, whole_word: l.word, regex: l.regex } }
 
+/// Whether there's work left to do between frames.
+pub fn Look.busy(l: Look) -> bool { l.running || l.swapping is .Some(_) }
+
+pub fn App.in_look(a: App) -> bool { a.focus is .In { field: .Look | .LookWith | .LookOnly | .LookBut } }
+
 /// Another folder: what was found is about the old one.
-pub fn App.drop_look(mut a: App) { a.look.found.clear(); a.look.todo.clear(); a.look.total = 0; a.look.cut = false; a.look.skipped = 0; a.look.running = false; a.look.at = .None; a.look.top = 0.0 }
+pub fn App.drop_look(mut a: App) { a.look.swapping = .None; a.look.said = ""; a.look.found.clear(); a.look.todo.clear(); a.look.total = 0; a.look.cut = false; a.look.skipped = 0; a.look.running = false; a.look.at = .None; a.look.top = 0.0 }
 
 /// How many lines the list has.
 pub fn Look.lines(l: Look) -> u64 { let n: u64 = 0; for f in l.found { n += 1 + if f.open { f.hits.len() } else { 0 } }; n }
@@ -63,7 +81,7 @@ pub fn Look.line(l: Look, n: u64) -> Option<(u64, Option<u64>)> {
     .None
 }
 
-pub fn App.open_look(mut a: App) {
+pub fn App.open_look(mut a: App, replacing: bool) {
     if a.focus is .Editor && a.here() is .Some(i) {
         let s = a.files[i].doc.cursor()
         let b = a.files[i].doc.buf
@@ -72,8 +90,24 @@ pub fn App.open_look(mut a: App) {
     a.look.what.select_all()
     a.side_open = true
     a.panel = .Search
+    if replacing { a.look.replacing = true }
     a.focus = .In { field: .Look }
     a.stale = true
+}
+
+/// Shows or hides the boxes for which files to look in. Hidden ones don't count.
+pub fn App.show_details(mut a: App) {
+    a.look.details = !a.look.details
+    a.focus = .In { field: if a.look.details { .LookOnly } else { .Look } }
+    if a.look.only.buf.len() > 0 || a.look.but.buf.len() > 0 { a.look_again(false) }
+    a.stale = true
+}
+
+/// The panel's switches, numbered as the find box's are.
+pub fn App.flip_look(mut a: App, n: u64) {
+    a.stale = true
+    match n { 0 => a.look.case = !a.look.case, 1 => a.look.word = !a.look.word, 2 => a.look.regex = !a.look.regex, 3 => { a.look.keep = !a.look.keep; return }, _ => return }
+    a.look_again(false)
 }
 
 /// The query changed: what's found goes when the new search starts.
@@ -81,6 +115,7 @@ pub fn App.look_again(mut a: App, wait: bool) { a.look.due = std.num.max(a.now +
 
 priv fn App.start_look(mut a: App) {
     a.look.due = 0
+    a.look.said = ""
     a.look.found.clear()
     a.look.total = 0
     a.look.cut = false
@@ -91,12 +126,17 @@ priv fn App.start_look(mut a: App) {
     let s = a.look.query().compile()
     a.look.problem = match s { .Bad { why } => why.clone(), _ => "" }
     a.look.running = !a.root.is_empty() && !(s is .Empty | .Bad { .. })
-    if a.look.running { a.look.ignores = Ignores {}; a.look.todo.push((a.root.clone(), true, .None)) }
+    if a.look.running { a.look.ignores = Ignores {}; a.look.only_rules = if a.look.details { look_rules(a.look.only.buf.all()) } else { [] }; a.look.but_rules = if a.look.details { look_rules(a.look.but.buf.all()) } else { [] }; a.look.todo.push((a.root.clone(), true, .None)) }
     a.stale = true
 }
 
 /// Goes on searching for a few milliseconds.
-pub fn App.seek(mut a: App) needs { std.sys.Fs, std.sys.Clock } {
+pub fn App.seek(mut a: App) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    if a.look.swapping is .Some(_) {
+        let end = std.sys.Clock.now() + LOOK_SLICE
+        while a.look.swapping is .Some(_) && std.sys.Clock.now() < end { a.swap_next() }
+        return
+    }
     if a.look.due > 0 && a.now >= a.look.due { a.start_look() }
     if !a.look.running { return }
     let s = a.look.query().compile()
@@ -119,7 +159,8 @@ priv fn App.look_in(mut a: App, dir: str, up: Option<u64>) needs { std.sys.Fs } 
     for e in items {
         let path = join(dir, e.name)
         let below = a.inside(path)
-        if g.has(layer, below, e.kind is .Dir) || hidden(a.settings.exclude, below, names) || hidden(a.settings.search_exclude, below, names) { continue }
+        if g.has(layer, below, e.kind is .Dir) || hidden(a.settings.exclude, below, names) || hidden(a.settings.search_exclude, below, names) || hidden(a.look.but_rules, below, names) { continue }
+        if e.kind is .File && !a.look.only_rules.is_empty() && !hidden(a.look.only_rules, below, names) { continue }
         // Links aren't followed, so this ends.
         match e.kind { .Dir => some.push((path, true, layer)), .File => some.push((path, false, layer)), _ => () }
     }
@@ -141,7 +182,7 @@ priv fn App.look_at(mut a: App, path: str, s: codered.core.Searcher) needs { std
         // Like Git: a zero near the start means it isn't text.
         for k in 0..std.num.min(d.len(), 8000) { if d[k] == 0 { return } }
     }
-    let got = s.find_all(d, LOOK_MAX - a.look.total + 1)
+    let got = s.matches(d, LOOK_MAX - a.look.total + 1)
     if got.is_empty() { return }
     let room = LOOK_MAX - a.look.total
     if got.len() > room { a.look.cut = true }
@@ -149,10 +190,11 @@ priv fn App.look_at(mut a: App, path: str, s: codered.core.Searcher) needs { std
     let line: u64 = 0
     let start: u64 = 0
     let k: u64 = 0
-    for h in got {
+    for f in got {
+        let h = f.hit
         if hits.len() >= room { break }
         while k < h.from { if d[k] == '\n' { line += 1; start = k + 1 }; k += 1 }
-        hits.push(look_hit(d, line, start, h))
+        hits.push(look_hit(d, line, start, h, f.groups))
     }
     a.look.total += hits.len()
     if !hits.is_empty() { a.look.found.push(LookFile { path: path.clone(), hits: move hits }) }
@@ -160,7 +202,7 @@ priv fn App.look_at(mut a: App, path: str, s: codered.core.Searcher) needs { std
 }
 
 /// The line around a match, without its indentation, and from near the match when it's long.
-priv fn look_hit(d: [u8], line: u64, start: u64, h: codered.core.Hit) -> LookHit {
+pub fn look_hit(d: [u8], line: u64, start: u64, h: codered.core.Hit, groups: Vec<str>) -> LookHit {
     let end = h.from
     while end < d.len() && end - h.from < 200 && d[end] != '\n' && d[end] != '\r' { end += 1 }
     let from = start
@@ -168,7 +210,7 @@ priv fn look_hit(d: [u8], line: u64, start: u64, h: codered.core.Hit) -> LookHit
     if h.from - from > 40 { from = h.from - 30; while from < h.from && d[from] >= 0x80 && d[from] < 0xC0 { from += 1 } }
     let lead = std.text.from_utf8_lossy(d[from..h.from])
     let rest = std.text.from_utf8_lossy(d[h.from..end])
-    LookHit { line, col: h.from - start, text: std.text.from_utf8_lossy(d[h.from..h.to]), lead: lead.len(), shown: "$lead$rest" }
+    LookHit { line, col: h.from - start, text: std.text.from_utf8_lossy(d[h.from..h.to]), lead: lead.len(), shown: "$lead$rest", groups: groups.clone() }
 }
 
 /// Opens line `n` of the list at its match, or folds the file there.
@@ -209,14 +251,27 @@ pub fn App.step_look(mut a: App, back: bool) needs { std.sys.Fs } {
 
 pub fn App.show_look(mut a: App, n: u64) {
     let y = n.to_f32() * ROW_H
-    let h = std.f32.max(a.frame().side.h - LOOK_HEAD, ROW_H)
+    let h = std.f32.max(a.frame().side.h - a.look.head(), ROW_H)
     if y < a.look.top { a.look.top = y } else if y + ROW_H > a.look.top + h { a.look.top = y + ROW_H - h }
 }
 
 /// The search box's keys. The arrows walk through the list below it.
-pub fn App.look_key(mut a: App, c: str) -> bool needs { std.sys.Fs } {
+pub fn App.look_key(mut a: App, c: str) -> bool needs { std.sys.Fs, std.os.Libc } {
     let n = a.look.lines()
+    let mac = std.os.target() is .MacOs
+    if c == (if mac { "alt+cmd+enter" } else { "ctrl+alt+enter" }) { a.ask_swap(); return true }
+    if a.look.at is .Some(k) && c == (if mac { "shift+cmd+1" } else { "ctrl+shift+1" }) { a.swap_line(k); return true }
+    if a.look.at is .Some(k) && c == (if mac { "cmd+backspace" } else { "delete" }) { a.drop_line(k); return true }
     match c {
+        "tab" | "shift+tab" => {
+            let all: Vec<Field> = [.Look]
+            if a.look.replacing { all.push(.LookWith) }
+            if a.look.details { all.push(.LookOnly); all.push(.LookBut) }
+            let at: u64 = 0
+            for i in 0..all.len() { if a.focus == (Focus.In { field: all[i] }) { at = i } }
+            a.focus = .In { field: all[(at + if c == "tab" { 1 } else { all.len() - 1 }) % all.len()] }
+            true
+        }
         "enter" => { if a.look.at is .Some(k) { a.take_look(k) } else { a.look_again(false) }; true }
         "escape" => { a.focus = .Editor; true }
         "down" | "up" => {
@@ -233,6 +288,8 @@ pub fn App.look_key(mut a: App, c: str) -> bool needs { std.sys.Fs } {
 pub fn Look.summary(l: Look, folder: bool) -> str {
     if !folder { return "Open a folder to search in it." }
     if !l.problem.is_empty() { return l.problem.clone() }
+    if l.swapping is .Some(_) { return "Replacing..." }
+    if !l.said.is_empty() && l.due == 0 { return l.said.clone() }
     if l.what.buf.len() == 0 { return "" }
     if l.running && l.total == 0 { return "Searching..." }
     if l.total == 0 { return if l.due > 0 { "" } else if l.skipped > 0 { "No results. Too big to search: ${l.skipped}" } else { "No results" } }
