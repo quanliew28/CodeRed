@@ -1,0 +1,94 @@
+/// Programs that run to their end while the window goes on: Git, so far. The workbench asks for one
+/// and gets its output later; only the window's loop has the processes.
+namespace codered
+
+/// Output beyond this ends the program.
+priv const OUT_MAX: u64 = 256_000_000
+
+/// Errands of one lane run one after the other. `env` goes over the environment; an empty value
+/// takes a variable away.
+pub struct Errand { pub id: u64, pub lane: str, pub argv: Vec<str>, pub dir: str, pub env: Vec<(str, str)> = [], pub input: Vec<u8> = [] }
+
+/// `code` is 0 for success, and 255 when it didn't start or was ended by a signal.
+pub struct Done { pub id: u64, pub code: u8, pub out: Vec<u8>, pub err: str }
+
+pub struct Running { id: u64, lane: str, child: std.sys.IoChild, input: Vec<u8>, sent: u64 = 0, fed: bool = false, out: Vec<u8> = [], err: Vec<u8> = [], quiet_out: bool = false, quiet_err: bool = false }
+
+priv fn environment(more: Vec<(str, str)>) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for (k, v) in std.sys.Env.vars() { let over = false; for (n, _) in more { if n == k { over = true } }; if !over && !k.is_empty() { out.push("$k=$v") } }
+    for (k, v) in more { if !v.is_empty() { out.push("$k=$v") } }
+    out
+}
+
+/// Starts what's waiting, moves bytes both ways, and hands over what has ended.
+pub fn App.run_errands(mut a: App, mut live: Vec<Running>) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.os.Libc } {
+    let waiting: Vec<Errand> = []
+    for e in std.mem.take(mut a.errands) {
+        let busy = false
+        for r in live { if r.lane == e.lane { busy = true } }
+        for w in waiting { if w.lane == e.lane { busy = true } }
+        if busy { waiting.push(e.clone()); continue }
+        let c = std.sys.argv_command(e.argv.clone())
+        c.cwd = e.dir.clone()
+        c.env = .Some(environment(e.env))
+        match try std.sys.spawn_io(c, std.sys.SpawnOptions.piped()) {
+            .Ok(child) => live.push(Running { id: e.id, lane: e.lane.clone(), child: move child, input: e.input.clone() })
+            .Err(why) => a.errand_done(Done { id: e.id, code: 255, out: [], err: "Couldn't start ${e.argv[0]}. ${explain(why)}" })
+        }
+    }
+    a.errands = move waiting
+    let ended: Vec<u64> = []
+    for i in 0..live.len() { if live[i].step() { ended.push(live[i].id) } }
+    a.running = live.len() > ended.len() || !a.errands.is_empty()
+    if ended.is_empty() { return }
+    let done: Vec<Done> = []
+    let i: u64 = 0
+    while i < live.len() {
+        if !ended.contains(live[i].id) { i += 1; continue }
+        let got = try live.remove(i)
+        let .Ok(r) = move got else { break }
+        let Running { child, id, out, err, .. } = move r
+        let code: u8 = match try std.sys.IoChild.close_exit(move child) { .Ok(.Code { code }) => code, _ => 255 }
+        done.push(Done { id, code, out: move out, err: std.text.from_utf8_lossy(err) })
+    }
+    for d in done { a.errand_done(d) }
+}
+
+/// True once it has ended and everything it wrote is here.
+priv fn Running.step(mut r: Running) -> bool needs { std.sys.Process } {
+    while r.sent < r.input.len() {
+        let n = try { r.child.write_some(r.input.view_of()[r.sent..])? } catch { e => { if !(e.kind is .WouldBlock) { r.sent = r.input.len() }; break } }
+        if n == 0 { break }
+        r.sent += n
+    }
+    if !r.fed && r.sent >= r.input.len() { r.fed = true; r.child.close_stdin() }
+    // Bounded, so that no program can hold up a frame.
+    for _ in 0..64 {
+        if r.quiet_out { break }
+        let got = std.bytes.Bytes.new()
+        let n = try { r.child.read_stdout_within(mut got, 0)? } catch { e => { if !(e.kind is .TimedOut | .WouldBlock) { r.quiet_out = true }; break } }
+        if n == 0 { r.quiet_out = true } else { r.out.push_bytes(got) }
+    }
+    for _ in 0..16 {
+        if r.quiet_err { break }
+        let got = std.bytes.Bytes.new()
+        let n = try { r.child.read_stderr_within(mut got, 0)? } catch { e => { if !(e.kind is .TimedOut | .WouldBlock) { r.quiet_err = true }; break } }
+        if n == 0 { r.quiet_err = true } else if r.err.len() < 1_000_000 { r.err.push_bytes(got) }
+    }
+    if r.out.len() > OUT_MAX { return true }
+    r.quiet_out && r.quiet_err && (try r.child.try_wait()).ok() is .Some(.Some(_))
+}
+
+/// At the end: gives each a moment to finish, so a commit isn't cut in half, then stops it.
+pub fn end_errands(move live: Vec<Running>) needs { std.sys.Process } {
+    match std.Vec.into_empty(move live) {
+        .Ok(_) => ()
+        .Err(some) => {
+            let rest = move some
+            let got = try rest.pop()
+            match move got { .Ok(r) => { let Running { child, .. } = move r; let _ = try child.wait_within(2_000 * MS); std.sys.IoChild.abort(move child) }, .Err(_) => () }
+            end_errands(move rest)
+        }
+    }
+}

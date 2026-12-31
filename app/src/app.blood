@@ -22,6 +22,8 @@ pub struct File {
     pub folds: codered.core.Folds = codered.core.Folds.new()
     /// Wrapping switched here, over what the settings say.
     pub wrap: Option<bool> = .None
+    /// What Git has of it, for the marks beside the lines.
+    pub base: Base = Base {}
     /// For auto save: the version last seen and since when, and the one it last tried to write.
     priv seen: u64 = 0
     pub since: u64 = 0
@@ -33,9 +35,9 @@ pub struct Tab { pub file: u64, pub top: f64 = 0.0, pub left: f32 = 0.0 }
 pub struct Group { pub tabs: Vec<Tab> = [], pub at: u64 = 0, pub laid: Vec<Laid> = [] }
 
 @derive(Copy, Eq, Show)
-pub enum Field { Palette, Find, Replace, Name, Look, Symbol }
+pub enum Field { Palette, Find, Replace, Name, Look, Symbol, Message }
 @derive(Copy, Eq)
-pub enum Focus { Editor, Tree, Dock, In { field: Field } }
+pub enum Focus { Editor, Tree, Dock, Scm, In { field: Field } }
 
 pub struct Row { pub path: str, pub name: str, pub depth: u64, pub dir: bool, pub open: bool }
 
@@ -56,9 +58,14 @@ pub struct Finder {
     priv seen: Seen = Seen {}
 }
 
-pub enum Choice { File { path: str }, Into { path: str }, Chosen { path: str }, Do { cmd: Cmd }, Line { line: u64, col: u64 } }
+pub enum Choice { File { path: str }, Into { path: str }, Chosen { path: str }, Do { cmd: Cmd }, Line { line: u64, col: u64 }, Branch { name: str, remote: bool }, NewBranch { name: str } }
 pub struct Pick { pub label: str, pub detail: str, pub key: str = "", pub choice: Choice }
-pub struct Picker { pub field: codered.core.Doc, pub browse: Option<Browse> = .None, pub picks: Vec<Pick> = [], pub at: u64 = 0, pub top: u64 = 0 }
+pub struct Picker { pub field: codered.core.Doc, pub browse: Option<Browse> = .None, pub picks: Vec<Pick> = [], pub at: u64 = 0, pub top: u64 = 0
+    /// What's chosen from when it isn't files or commands.
+    pub given: Vec<Pick> = [], pub fixed: bool = false
+    /// What's typed can become a branch.
+    pub new_branch: bool = false
+    pub hint: str = "" }
 
 /// Things that wait until unsaved files are dealt with.
 @derive(Eq)
@@ -68,7 +75,7 @@ pub enum Then { Close, Quit, Folder { path: str } }
 pub struct Leaving { pub files: Vec<u64>, pub dropped: Vec<u64> = [], pub then: Then }
 
 @derive(Copy, Eq)
-pub enum Answer { Save, Discard, Cancel, Overwrite, Reload, Import, Trash, Replace }
+pub enum Answer { Save, Discard, Cancel, Overwrite, Reload, Import, Trash, Replace, Trust, Distrust, GitDiscard, GitSaveAll, GitCommit, GitCommitAll, GitPublish }
 pub struct Question { pub file: u64, pub title: str, pub detail: str, pub answers: Vec<(str, Answer)> }
 
 /// What only the window can do.
@@ -152,6 +159,15 @@ pub struct App {
     /// Where VS Code keeps the user's settings.
     pub code_home: str = ""
     pub kept: Kept = Kept {}
+    pub trust: Trust = Trust {}
+    pub git: Git
+    /// Programs to run, for the window's loop, and whether any is on its way.
+    pub errands: Vec<Errand> = []
+    pub errand_ids: u64 = 0
+    pub running: bool = false
+    /// What a question about discarding is about: files Git has, and new ones.
+    pub discard_kept: Vec<str> = []
+    pub discard_new: Vec<str> = []
 }
 
 pub fn field(text: str) -> codered.core.Doc { let d = codered.core.Doc.from_str(text); d.select_all(); d }
@@ -159,7 +175,7 @@ pub fn field(text: str) -> codered.core.Doc { let d = codered.core.Doc.from_str(
 pub fn App.new(home: str) -> App {
     let all = commands()
     let keys = bindings(all, "")
-    App { home: home.clone(), opened: Set.new(), finder: Finder { what: field(""), with: field("") }, look: Look { what: field("") }, theme: Theme.night(), commands: move all, keys: move keys }
+    App { home: home.clone(), opened: Set.new(), git: Git.new(), finder: Finder { what: field(""), with: field("") }, look: Look { what: field("") }, theme: Theme.night(), commands: move all, keys: move keys }
 }
 
 pub fn App.line_h(a: App) -> f32 {
@@ -316,10 +332,11 @@ priv fn App.put_away(mut a: App, i: u64, force: bool, spare: bool) -> bool needs
             a.files[i].conflict = false
             a.files[i].doc.mark_saved()
             a.tell_saved(i)
+            a.git_soon()
             true
         }
         .Err(.Changed) => {
-            a.question = .Some(Question { file: a.files[i].id, title: "$name has changed on disk", detail: "Saving now replaces what was written there since you opened it.", answers: [("Overwrite", .Overwrite), ("Use Version on Disk", .Reload), ("Cancel", .Cancel)] })
+            a.question = .Some(Question { file: a.files[i].id, title: "$name has changed on disk.", detail: "Saving now replaces what was written there since you opened it.", answers: [("Overwrite", .Overwrite), ("Use Version on Disk", .Reload), ("Cancel", .Cancel)] })
             false
         }
         .Err(.ReadOnly) => { a.say("$name is read-only."); false }
@@ -476,10 +493,18 @@ pub fn App.answer(mut a: App, n: u64) needs { std.sys.Fs, std.os.Libc } {
     if n >= q.answers.len() { return }
     if q.answers[n].1 is .Import { a.import(); return }
     if q.answers[n].1 is .Trash { let path = a.going.clone(); a.wants.push(.Trash { path }); return }
+    match q.answers[n].1 {
+        .Trust | .Distrust => { a.set_trust(q.answers[n].1 is .Trust); return }
+        .GitDiscard => { a.discard_now(); return }
+        .GitCommit | .GitCommitAll => { a.commit(q.answers[n].1 is .GitCommitAll, true); return }
+        .GitSaveAll => { a.save_and_commit(); return }
+        .GitPublish => { a.git_publish(); return }
+        _ => ()
+    }
     let .Some(i) = a.index(q.file) else { return }
     match q.answers[n].1 {
         .Replace => { let path = a.going.clone(); a.save_to(q.file, .Some(path)) }
-        .Cancel | .Import | .Trash => a.leaving = .None
+        .Cancel | .Import | .Trash | .Trust | .Distrust | .GitDiscard | .GitCommit | .GitCommitAll | .GitSaveAll | .GitPublish => a.leaving = .None
         // Only an untitled file, or one with a new question, still has a way on from here. Anything
         // else that couldn't be saved calls the leaving off, or it would happen much later.
         .Save => if a.save(i, false) { a.go_on() } else if !a.files[i].path.is_empty() && a.question is .None { a.leaving = .None }
@@ -497,6 +522,8 @@ pub fn App.answer(mut a: App, n: u64) needs { std.sys.Fs, std.os.Libc } {
 
 pub fn App.set_root(mut a: App, path: str) needs { std.sys.Fs } {
     a.drop_look()
+    a.stop_git()
+    a.git.message = field("")
     a.root = real_path(path)
     a.opened = Set.new()
     a.listing.clear()
@@ -505,6 +532,7 @@ pub fn App.set_root(mut a: App, path: str) needs { std.sys.Fs } {
     a.load_config()
     let r = a.root.clone()
     a.remember(r)
+    a.start_git()
 }
 
 /// Below the folder that's open, with "/" between the parts.
@@ -610,6 +638,21 @@ pub fn App.close_picker(mut a: App) { a.picker = .None; a.focus = .Editor; a.sta
 pub fn App.refill(mut a: App) {
     let .Some(p) = a.picker else { return }
     if p.browse is .Some(_) { a.browse_due = true; return }
+    if p.fixed {
+        let want = p.field.buf.all().trim()
+        let picks: Vec<Pick> = []
+        if want.is_empty() { picks = p.given.clone() } else {
+            let names = [x.label.clone() for x in p.given]
+            let seeker = fuzzy.Matcher.new(.Smart)
+            for r in seeker.rank_lines(want, names, 200, .Fuzzy) { picks.push(p.given[r.index].clone()) }
+        }
+        let name = branch_name(want)
+        let there = false
+        for x in p.given { if x.label == name { there = true } }
+        if p.new_branch && !name.is_empty() && !there { picks.push(Pick { label: "Create new branch \"$name\"", detail: "", choice: .NewBranch { name } }) }
+        a.set_picks(move picks)
+        return
+    }
     let typed = p.field.buf.all()
     let picks: Vec<Pick> = []
     let m = fuzzy.Matcher.new(.Smart)
@@ -670,6 +713,8 @@ pub fn App.take_pick(mut a: App, n: u64) needs { std.sys.Fs, std.os.Libc } {
         .Chosen { path } => if p.browse is .Some(how) { a.browse_done(how, path) }
         .Do { cmd } => a.run(cmd)
         .Line { line, col } => if line > 0 { a.go_to(line - 1, col) }
+        .Branch { name, remote } => a.checkout(name, remote)
+        .NewBranch { name } => a.create_branch(name)
     }
 }
 
@@ -822,6 +867,10 @@ pub fn App.context(a: App) -> Context {
     on(mut facts, "searchViewletVisible", a.side_open && a.panel is .Search)
     on(mut facts, "searchViewletFocus", a.focus == (Focus.In { field: .Look }))
     on(mut facts, "searchInputBoxFocus", a.focus == (Focus.In { field: .Look }))
+    on(mut facts, "scmRepository", !a.git.root.is_empty())
+    on(mut facts, "gitOpenRepositoryCount", !a.git.root.is_empty())
+    on(mut facts, "isWorkspaceTrusted", a.trusted())
+    on(mut facts, "scmInputIsInDefaultState", a.git.message.buf.len() == 0)
     on(mut facts, "hasSearchResult", a.look.total > 0)
     on(mut facts, "explorerViewletFocus", a.focus is .Tree)
     on(mut facts, "listFocus", a.focus is .Tree)
@@ -858,6 +907,7 @@ pub fn App.with_doc(mut a: App, f: (mut codered.core.Doc) -> ()) {
                 .Find => { let v = a.finder.what.version; f(mut a.finder.what); if a.finder.what.version != v { a.find_typed() } }
                 .Replace => f(mut a.finder.with)
                 .Look => { let v = a.look.what.version; f(mut a.look.what); if a.look.what.version != v { a.look_again(true) } }
+                .Message => f(mut a.git.message)
                 .Name => {
                     let held = std.mem.take(mut a.naming)
                     let .Some(n) = move held else { return }
@@ -886,7 +936,7 @@ pub fn App.with_doc(mut a: App, f: (mut codered.core.Doc) -> ()) {
             a.typed_at = a.now
             a.stale = true
         }
-        .Tree | .Dock => ()
+        .Tree | .Dock | .Scm => ()
         .Editor => {
             let .Some(i) = a.here() else { return }
             let v = a.files[i].doc.version
@@ -900,7 +950,7 @@ pub fn App.with_doc(mut a: App, f: (mut codered.core.Doc) -> ()) {
 
 pub fn App.pasted(mut a: App, text: str) {
     let mine: Option<codered.core.Clip> = match a.clip { .Some(c) => if c.text == text { .Some(c.clone()) } else { .None }, .None => .None }
-    let single = a.in_field()
+    let single = a.in_field() && a.focus != (Focus.In { field: .Message })
     let clip = mine ?? codered.core.Clip { text: text.clone(), whole_line: false, parts: [] }
     if single { clip = codered.core.Clip { text: text.replace("\r", "").replace("\n", " "), whole_line: false, parts: [] } }
     a.with_doc { mut d => { let _ = d.paste(clip) } }
@@ -911,6 +961,7 @@ priv fn App.config(a: App, name: str) -> str { join(a.home, name) }
 /// Reads the settings, the keys and the files opened lately.
 pub fn App.load_config(mut a: App) needs { std.sys.Fs } {
     let font = (a.settings.font_size, a.settings.font_family.clone())
+    let had_git = a.settings.git
     a.settings = Settings.parse((try std.sys.Fs.read_text(a.config("settings.json"))).ok() ?? "", a.folder_settings())
     a.keys = bindings(a.commands, (try std.sys.Fs.read_text(a.config("keybindings.json"))).ok() ?? "")
     let problem = if a.settings.problem.is_empty() { a.keys.problem.clone() } else { a.settings.problem.clone() }
@@ -919,6 +970,8 @@ pub fn App.load_config(mut a: App) needs { std.sys.Fs } {
     let known = (try std.sys.Fs.read_text(a.config("recent"))).ok() ?? ""
     if a.recent.is_empty() { a.recent = [l.clone() for l in known.lines() if !l.is_empty()] }
     if font.0 != a.settings.font_size || font.1 != a.settings.font_family { a.wants.push(.Font) }
+    a.load_trust()
+    if had_git != a.settings.git { a.start_git() }
     a.load_tree()
 }
 
@@ -1002,7 +1055,7 @@ pub fn App.run(mut a: App, cmd: Cmd) needs { std.sys.Fs, std.os.Libc } {
         .QuickOpen => a.open_picker("")
         .Palette => a.open_picker(">")
         .GoToLine => a.open_picker(":")
-        .Sidebar => { a.side_open = !a.side_open; if a.focus is .Tree || a.focus == (Focus.In { field: .Look }) { a.focus = .Editor } }
+        .Sidebar => { a.side_open = !a.side_open; if a.focus is .Tree | .Scm || a.focus == (Focus.In { field: .Look }) || a.focus == (Focus.In { field: .Message }) { a.focus = .Editor } }
         .FindInFiles => a.open_look()
         .NextResult => a.step_look(false)
         .PrevResult => a.step_look(true)
@@ -1038,6 +1091,21 @@ pub fn App.run(mut a: App, cmd: Cmd) needs { std.sys.Fs, std.os.Libc } {
         .Format => a.format(false)
         .FormatPart => a.format(true)
         .Hover | .Definition | .References => a.ask_server(cmd)
+        .Scm => a.open_scm()
+        .Trust => a.ask_trust(true)
+        .GitInit => a.git_init()
+        .GitRefresh => if a.git_ready() { a.git.due = a.now }
+        .GitCommit => a.commit(false, false)
+        .GitCommitAll => a.commit(true, false)
+        .GitPush | .GitPull | .GitFetch | .GitSync => a.git_net(cmd)
+        .GitPublish => if a.git_ready() { a.git_publish() }
+        .GitCheckout => a.git_branches()
+        .GitBranch => a.new_branch()
+        .GitStage | .GitUnstage | .GitDiscard | .GitOpen => a.scm_do(cmd)
+        .GitStageAll => a.stage(.Changes, .None)
+        .GitUnstageAll => a.unstage(.None)
+        .GitDiscardAll => a.ask_discard(.None)
+        .NextChange | .PrevChange => a.go_change(cmd is .PrevChange)
         .IndentTabs => a.edit { mut d => d.indent.tabs = true }
     }
 }
@@ -1106,6 +1174,9 @@ pub fn App.tick(mut a: App, now: u64) needs { std.sys.Fs, std.os.Libc } {
     a.listen()
     a.check_work()
     a.talk()
+    a.ask_trust(false)
+    a.git_tick()
+    a.compare()
     if a.toast_until > 0 && now >= a.toast_until { a.toast = ""; a.toast_until = 0; a.stale = true }
     if now >= a.check_at { a.check_at = now + 2000 * MS; if a.focused { a.check_disk() } }
 }
@@ -1134,10 +1205,12 @@ pub fn App.caret_on(a: App) -> bool {
 /// How many milliseconds nothing will happen by itself.
 pub fn App.nap(a: App) -> u64 {
     if a.behind() || a.look.running { return 1 }
+    if a.running { return 8 }
     let since = (a.now - std.num.min(a.typed_at, a.now)) / MS
     let wait = std.num.min(if a.focused && since <= 20_000 { 530 - since % 530 + 1 } else { 2000 }, a.listen_wait() ?? 2000)
     for i in 0..a.files.len() { wait = std.num.min(wait, (a.rest(i) ?? 2000) + 1) }
     wait = std.num.min(wait, std.num.max(a.keep_wait(), 50))
+    if a.git.due > 0 { wait = std.num.min(wait, (a.git.due - std.num.min(a.git.due, a.now)) / MS + 1) }
     if a.look.due > 0 { wait = std.num.min(wait, (a.look.due - std.num.min(a.look.due, a.now)) / MS + 1) }
     wait
 }

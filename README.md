@@ -35,14 +35,17 @@ No Electron, no browser engine, no JavaScript. The program is 2.6 MB.
 - Find and replace with case, whole word and regular expressions, and a search through every file in the folder
 - Colours for Blood, Rust, C, C++, Python, JavaScript, TypeScript, JSON, Markdown, Shell, HTML, CSS and others
 - Suggestions while you type, problems, hover, definitions, references, renaming and formatting (also on save) from language servers you choose
+- Git: what changed, staging, commits, branches, push and pull, and marks beside changed lines
 - Saving that replaces a file only once the new contents are safely written, notices when another program changed it, and asks before anything is lost
 - VS Code's names and default keys for the commands it has, and its `keybindings.json`, with two-step keys and `when`
 - Unsaved text and open tabs that come back at the next start, after a crash too
 - A Mac menu bar, and names for screen readers
-- Twenty-nine of VS Code's settings, for all files, one folder or one language, among them auto save, clean-up on save and hidden files
+- Thirty-one of VS Code's settings, for all files, one folder or one language, among them auto save, clean-up on save and hidden files
 - **Import Settings and Shortcuts from VS Code** in the command palette, which also lists what CodeRed can't use yet
 
-It has no network code, and the compiler would refuse any: the app's package doesn't have that permission.
+CodeRed has no network code of its own, and the compiler would refuse any: the app's package doesn't have that permission. Git reaches a server only when you push, pull, fetch or sync.
+
+The first time you open a folder, CodeRed asks whether you trust it. Until you say yes, Git and language servers stay off there, because a folder's own files can make them run programs.
 
 ## Screenshots
 
@@ -55,6 +58,10 @@ It has no network code, and the compiler would refuse any: the app's package doe
 **Every problem in one list**
 
 ![The problems panel, with errors from clangd](docs/images/problems.png)
+
+**Git: what changed, and where**
+
+![The Source Control panel, with marks beside changed lines](docs/images/git.png)
 
 ## Build and run
 

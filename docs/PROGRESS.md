@@ -13,8 +13,9 @@
 | 10 Colours | 12 languages asked for, and more; no custom colours |
 | 11 Measurements | Done for CodeRed; no other editor measured |
 | 12 Language servers | Completion, problems, hover, definition, references, rename and formatting work with clangd; other servers untried |
+| 13 Git | Status, staging, commits, branches, push, pull and change marks work; no diff view yet |
 
-Tests: 46 in `core`, 7 in `lsp`, 63 in `app`. All pass.
+Tests: 46 in `core`, 7 in `lsp`, 74 in `app`. All pass.
 
 Tried in the real window: opening, typing with accents and Japanese, saving, closing a tab with changes, Quick Open, two-step shortcuts, copy, cut, paste, undo, redo. **Not tried there:** the open and save panels, a real input method, dragging, scrolling, full screen. The problems panel was, with clangd.
 

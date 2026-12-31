@@ -1,0 +1,348 @@
+/// The Source Control panel, the branch in the status bar, and the marks beside changed lines.
+namespace codered
+
+/// Bigger files get no marks.
+priv const MARKS_MAX: u64 = 2_000_000
+priv const MESSAGE_ROWS: u64 = 6
+
+/// Lines `from` up to `to` that differ from what Git has. None at all where lines are gone.
+@derive(Copy, Eq, Show)
+pub struct Edited { pub from: u64, pub to: u64, pub new: bool }
+
+/// What Git has of an open file. `key` says which of its texts it is.
+pub struct Base { pub key: str = "", pub known: bool = false, pub text: Vec<u8> = [], pub marks: Vec<Edited> = [], priv seen: u64 = 0 }
+
+/// A line in the list of changes: the head of a part, or one of its files.
+@derive(Copy, Eq)
+pub struct ScmRow { pub part: Part, pub change: Option<u64> = .None }
+
+pub fn App.git_rows(a: App) -> Vec<ScmRow> {
+    let out: Vec<ScmRow> = []
+    for part in [Part.Merge, .Staged, .Changes] {
+        // Upstream shows the changes even when there are none, and the others not.
+        if a.git.now.count(part) == 0 { continue }
+        out.push(ScmRow { part })
+        if a.git.shut.contains(part) { continue }
+        for k in 0..a.git.now.changes.len() { if a.git.now.changes[k].part == part { out.push(ScmRow { part, change: .Some(k) }) } }
+    }
+    out
+}
+
+priv fn part_name(p: Part) -> str { match p { .Merge => "Merge Changes", .Staged => "Staged Changes", .Changes => "Changes" } }
+
+pub fn App.say_scm(a: App, at: u64) -> str {
+    let rows = a.git_rows()
+    if at >= rows.len() { return "" }
+    match rows[at].change {
+        .Some(k) => { let c = a.git.now.changes[k]; "${c.path}, ${match c.letter { "M" => "modified", "A" => "added", "D" => "deleted", "R" => "renamed", "C" => "copied", "U" => "untracked", "T" => "type changed", _ => "conflict" }}" }
+        .None => "${part_name(rows[at].part)}, ${a.git.now.count(rows[at].part)}"
+    }
+}
+
+pub fn App.git_ink(a: App, letter: str) -> ui.Color { match letter { "M" | "T" | "•" => a.theme.number, "A" | "U" | "R" | "C" => a.theme.string, "D" => a.theme.accent, _ => a.theme.function } }
+
+pub fn App.open_scm(mut a: App) {
+    a.side_open = true
+    a.panel = .Scm
+    a.focus = if a.git.root.is_empty() { .Scm } else { .In { field: .Message } }
+    a.git_soon()
+    a.stale = true
+}
+
+/// What a command on a change is about: the chosen line, or else the file being edited.
+priv fn App.scm_target(a: App, staged: bool) -> Option<ScmRow> {
+    if a.focus is .Scm {
+        let rows = a.git_rows()
+        return match a.git.at { .Some(k) => if k < rows.len() { .Some(rows[k]) } else { .None }, .None => .None }
+    }
+    let .Some(i) = a.here() else { return .None }
+    for k in 0..a.git.now.changes.len() { let c = a.git.now.changes[k]; if (c.part is .Staged) == staged && join(a.git.root, c.path) == a.files[i].path { return .Some(ScmRow { part: c.part, change: .Some(k) }) } }
+    .None
+}
+
+pub fn App.scm_do(mut a: App, cmd: Cmd) needs { std.sys.Fs } {
+    if !a.git_ready() { return }
+    let .Some(r) = a.scm_target(cmd is .GitUnstage) else { a.say("There's no change here to do that with."); return }
+    match cmd {
+        .GitStage => if !(r.part is .Staged) { a.stage(r.part, r.change) }
+        .GitUnstage => if r.part is .Staged { a.unstage(r.change) }
+        .GitDiscard => if r.part is .Changes { a.ask_discard(r.change) }
+        _ => if r.change is .Some(k) {
+            let path = join(a.git.root, a.git.now.changes[k].path)
+            if a.git.now.changes[k].letter == "D" { a.say("${base_name(path)} was deleted.") } else { let _ = a.open(path) }
+        }
+    }
+}
+
+pub fn App.take_scm(mut a: App, at: u64) needs { std.sys.Fs } {
+    let rows = a.git_rows()
+    if at >= rows.len() { return }
+    a.git.at = .Some(at)
+    a.focus = .Scm
+    a.stale = true
+    if rows[at].change is .Some(_) { a.scm_do(.GitOpen); a.focus = .Scm; return }
+    let part = rows[at].part
+    if a.git.shut.contains(part) { a.git.shut = [p for p in a.git.shut if p != part] } else { a.git.shut.push(part) }
+}
+
+/// What the menu on the chosen line has.
+pub fn App.scm_items(a: App) -> Vec<(str, Cmd)> {
+    let rows = a.git_rows()
+    let .Some(k) = a.git.at else { return [("Refresh", .GitRefresh)] }
+    if k >= rows.len() { return [("Refresh", .GitRefresh)] }
+    let one = rows[k].change is .Some(_)
+    let out: Vec<(str, Cmd)> = if one { [("Open File", .GitOpen)] } else { [] }
+    match rows[k].part {
+        .Staged => out.push((if one { "Unstage Changes" } else { "Unstage All Changes" }, .GitUnstage))
+        .Merge => out.push((if one { "Stage Changes" } else { "Stage All Merge Changes" }, .GitStage))
+        .Changes => { out.push((if one { "Stage Changes" } else { "Stage All Changes" }, .GitStage)); out.push((if one { "Discard Changes" } else { "Discard All Changes" }, .GitDiscard)) }
+    }
+    out
+}
+
+pub fn App.scm_menu(mut a: App, x: f32, y: f32) {
+    a.menu = .Some(Menu { x, y, items: [("Pull", .GitPull), ("Push", .GitPush), ("Fetch", .GitFetch), ("Sync", .GitSync), ("Checkout to...", .GitCheckout), ("Create Branch...", .GitBranch), ("Commit All", .GitCommitAll), ("Stage All Changes", .GitStageAll), ("Unstage All Changes", .GitUnstageAll), ("Discard All Changes", .GitDiscardAll)] })
+    a.stale = true
+}
+
+/// Upstream's key for it, which inserts a line in the editor.
+pub fn commit_key() -> str { if std.os.target() is .MacOs { "cmd+enter" } else { "ctrl+enter" } }
+
+pub fn App.scm_key(mut a: App, c: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let n = a.git_rows().len()
+    if !(a.focus is .Scm) {
+        match c {
+            "enter" => { a.with_doc { mut d => { let _ = d.insert("\n") } }; return true }
+            "tab" => { if n > 0 { a.focus = .Scm; if a.git.at is .None { a.git.at = .Some(0) } }; return true }
+            "escape" => { a.focus = .Editor; return true }
+            _ => return false
+        }
+    }
+    if c == "escape" { a.focus = .Editor; return true }
+    if c == "shift+tab" { a.focus = .In { field: .Message }; return true }
+    if n == 0 { return false }
+    let at = a.git.at ?? 0
+    let to = match c {
+        "down" => if a.git.at is .None { 0 } else { std.num.min(at + 1, n - 1) }
+        "up" => if at > 0 { at - 1 } else { 0 }
+        "home" => 0
+        "end" => n - 1
+        "enter" => { a.take_scm(at); a.focus = .Editor; return true }
+        "space" => { a.take_scm(at); return true }
+        _ => return false
+    }
+    a.git.at = .Some(to)
+    let h = a.frame().side.h - a.scm_head()
+    let y = to.to_f32() * ROW_H
+    if y < a.git.top { a.git.top = y } else if y + ROW_H > a.git.top + h { a.git.top = y + ROW_H - h }
+    true
+}
+
+pub fn App.save_and_commit(mut a: App) needs { std.sys.Fs, std.os.Libc } {
+    for i in 0..a.files.len() { if a.files[i].doc.dirty() && within(a.files[i].path, a.git.root) && !a.save(i, false) { return } }
+    a.commit(false, true)
+}
+
+// --- the marks ---------------------------------------------------------------------------------------
+
+/// Gets what Git has of the files on screen, and compares once the typing rests.
+pub fn App.compare(mut a: App) {
+    if a.git.root.is_empty() || a.git.now.branch.is_empty() && a.git.now.commit.is_empty() { return }
+    for g in 0..a.groups.len() {
+        if a.groups[g].tabs.is_empty() { continue }
+        let .Some(i) = a.index(a.groups[g].tabs[a.groups[g].at].file) else { continue }
+        if !within(a.files[i].path, a.git.root) || a.files[i].doc.buf.len() > MARKS_MAX { continue }
+        let below = a.files[i].path[join(a.git.root, "").len()..].clone()
+        let key = a.git.now.commit.clone()
+        if a.git.marks.contains(a.files[i].path) { for c in a.git.now.changes { if c.path == below { key = if c.letter == "U" || c.letter == "!" { "" } else { c.object.clone() } } } }
+        // A new file under another name is another file.
+        if !key.is_empty() { key = "$key $below" }
+        if key != a.files[i].base.key {
+            let id = a.files[i].id
+            // The old marks stay until the new text is here, or they'd blink at every save.
+            a.files[i].base.key = key.clone()
+            if key.is_empty() { a.files[i].base = Base {}; a.stale = true } else { let _ = a.git(.Original { file: id }, ["cat-file", "blob", ":0:$below"], [], "show") }
+            continue
+        }
+        if !a.files[i].base.known || a.files[i].base.seen == a.files[i].doc.version { continue }
+        if a.files[i].base.seen != 0 && a.now - std.num.min(a.typed_at, a.now) < 200 * MS { continue }
+        a.files[i].base.seen = a.files[i].doc.version
+        let now = a.files[i].doc.buf.read(0, a.files[i].doc.buf.len())
+        let marks = marks_of(a.files[i].base.text, without_cr(now))
+        a.files[i].base.marks = move marks
+        a.stale = true
+    }
+}
+
+/// Git may keep other line ends than the ones on disk, and that's no change.
+priv fn without_cr(d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let from: u64 = 0
+    for i in 0..d.len() { if d[i] == '\r' && i + 1 < d.len() && d[i + 1] == '\n' { out.push_bytes(d[from..i]); from = i + 1 } }
+    out.push_bytes(d[from..])
+    out
+}
+
+pub fn App.take_original(mut a: App, file: u64, ok: bool, text: Vec<u8>) {
+    let .Some(i) = a.index(file) else { return }
+    let d = text.view_of()
+    if ok && d.len() >= 3 && d[0] == 0xEF && d[1] == 0xBB && d[2] == 0xBF { d = d[3..] }
+    a.files[i].base.known = ok && d.len() <= MARKS_MAX
+    a.files[i].base.text = if a.files[i].base.known { without_cr(d) } else { [] }
+    a.files[i].base.seen = 0
+    if !a.files[i].base.known { a.files[i].base.marks = [] }
+    a.stale = true
+}
+
+pub fn marks_of(was: [u8], now: [u8]) -> Vec<Edited> {
+    let out: Vec<Edited> = []
+    let (gone, come, at) = (0u64, 0u64, 0u64)
+    for e in diff.diff_lines(was, now) {
+        if e.op is .Equal { if gone + come > 0 { out.push(Edited { from: at, to: at + come, new: gone == 0 }) }; gone = 0; come = 0; at = e.b_start + e.b_len; continue }
+        gone += e.a_len
+        come += e.b_len
+    }
+    if gone + come > 0 { out.push(Edited { from: at, to: at + come, new: gone == 0 }) }
+    out
+}
+
+pub fn App.go_change(mut a: App, back: bool) {
+    let .Some(i) = a.here() else { return }
+    let m = a.files[i].base.marks.clone()
+    if m.is_empty() { a.say("Nothing has changed in this file."); return }
+    let line = a.files[i].doc.buf.line_of(a.files[i].doc.cursor().head)
+    let to = if back { m[m.len() - 1] } else { m[0] }
+    if back { for x in m { if x.from < line { to = x } } } else { for k in 0..m.len() { let x = m[m.len() - 1 - k]; if x.from > line { to = x } } }
+    a.go_to(to.from, 1)
+}
+
+// --- painting ----------------------------------------------------------------------------------------
+
+priv fn App.message_rows(a: App) -> u64 { std.num.min(a.git.message.buf.line_count(), MESSAGE_ROWS) }
+/// Everything above the list.
+priv fn App.scm_head(a: App) -> f32 { TABS_H + a.message_rows().to_f32() * 17.0 + 56.0 }
+
+pub fn App.paint_scm(mut a: App, at: ui.Rect) {
+    let t = a.theme
+    a.canvas.sheet(at, .Some(t.side))
+    let _ = a.canvas.label(rect(at.x + 14.0, at.y, at.w - 90.0, TABS_H), "SOURCE CONTROL", T_HEAD, t.dim)
+    if a.git.root.is_empty() {
+        let (text, button, cmd) = if a.root.is_empty() { ("No folder is open.", "Open Folder", Cmd.OpenFolder) } else if !a.trusted() { ("Git is off: this folder isn't trusted.", "Manage Trust", Cmd.Trust) } else if !a.settings.git { ("Git is switched off in the settings.", "Open Settings", Cmd.Settings) } else if !a.git.problem.is_empty() { (a.git.problem.clone(), "", Cmd.GitInit) } else if !a.git.known { ("Looking for a repository...", "", Cmd.GitInit) } else { ("This folder has no repository.", "Initialize Repository", Cmd.GitInit) }
+        let _ = a.canvas.label(rect(at.x + 14.0, at.y + 44.0, at.w - 28.0, 20.0), text, T_UI, t.dim)
+        if !button.is_empty() { a.button(rect(at.x + 14.0, at.y + 72.0, at.w - 28.0, 28.0), button, .Run { cmd }, true) }
+        a.side_edge(at)
+        return
+    }
+    for (k, icon, act) in [(0u64, "arrow.clockwise", Act.Run { cmd: .GitRefresh }), (1, "ellipsis", Act.ScmMore)] {
+        let r = rect(at.x + at.w - 60.0 + k.to_f32() * 24.0, at.y + 6.0, 22.0, 22.0)
+        let hot = a.canvas.spot(r, act, .Hand)
+        if hot { a.canvas.fill(r, t.active, 4.0) }
+        a.canvas.icon(r, icon, 12.0, if hot { t.text } else { t.dim })
+    }
+    let box = rect(at.x + 12.0, at.y + TABS_H, at.w - 24.0, a.message_rows().to_f32() * 17.0 + 10.0)
+    a.paint_message(box)
+    a.canvas.sheet(at, .None)
+    let busy = a.git.busy.clone()
+    a.button(rect(box.x, box.y + box.h + 6.0, box.w, 26.0), if busy.is_empty() { "Commit" } else { "${std.text.ascii_upper_str(busy[..1].clone())}${busy[1..]}..." }, .Run { cmd: .GitCommit }, true)
+    let list = rect(at.x, at.y + a.scm_head(), at.w - 1.0, at.h - a.scm_head())
+    let rows = a.git_rows()
+    a.git.top = std.f32.clamp(a.git.top, 0.0, std.f32.max(rows.len().to_f32() * ROW_H - list.h + ROW_H, 0.0))
+    a.canvas.sheet(list, .None)
+    let _ = a.canvas.spot(list, .ScmSpace, .Arrow)
+    if rows.is_empty() { let _ = a.canvas.label(rect(list.x + 14.0, list.y + 4.0, list.w - 28.0, ROW_H), if a.git.problem.is_empty() { "No changes." } else { a.git.problem.clone() }, T_UI, t.dim) }
+    let first = (a.git.top / ROW_H).to_u64()
+    for i in first..std.num.min(rows.len(), first + (list.h / ROW_H).to_u64() + 2) {
+        let r = rect(list.x, list.y + i.to_f32() * ROW_H - a.git.top, list.w, ROW_H)
+        let hot = a.canvas.spot(r, .Scm { at: i }, .Hand)
+        let chosen = a.git.at == Option<u64>.Some(i)
+        if chosen { a.canvas.fill(r, if a.focus is .Scm { t.select } else { t.active }) } else if hot { a.canvas.fill(r, t.hover) }
+        let part = rows[i].part
+        let right = r.x + r.w - 10.0
+        let (label, detail, letter) = match rows[i].change {
+            .Some(k) => { let c = a.git.now.changes[k]; (base_name(c.path), if c.from.is_empty() { if c.path.contains("/") { parent_of(c.path) } else { "" } } else { "from ${c.from}" }, c.letter.clone()) }
+            .None => (part_name(part), "", "${a.git.now.count(part)}")
+        }
+        let head = rows[i].change is .None
+        let lw = a.canvas.width(letter, T_SMALL)
+        let _ = a.canvas.label(rect(right - lw, r.y, lw + 1.0, ROW_H), letter, T_SMALL, if head { t.dim } else { a.git_ink(letter) })
+        let edge = right - lw - 6.0
+        if hot || chosen {
+            let acts: Vec<(str, Cmd)> = match part { .Staged => [("minus", .GitUnstage)], .Merge => [("plus", .GitStage)], .Changes => [("plus", .GitStage), ("arrow.uturn.backward", .GitDiscard)] }
+            for (icon, cmd) in acts {
+                edge -= 20.0
+                let b = rect(edge, r.y + 1.0, 20.0, 20.0)
+                let over = a.canvas.spot(b, .ScmDo { at: i, cmd }, .Hand)
+                if over { a.canvas.fill(b, t.active, 4.0) }
+                a.canvas.icon(b, icon, 10.0, if over { t.text } else { t.dim })
+            }
+        }
+        let x = r.x + if head { 24.0 } else { 26.0 }
+        if head { a.canvas.icon(rect(r.x + 8.0, r.y, 14.0, ROW_H), if a.git.shut.contains(part) { "chevron.right" } else { "chevron.down" }, 9.0, t.dim) }
+        let used = a.canvas.label(rect(x, r.y, std.f32.max(edge - x - 4.0, 0.0), ROW_H), label, if head { T_BOLD } else { T_UI }, if letter == "D" { t.dim } else { t.text })
+        if edge - x - used > 34.0 { let _ = a.canvas.label(rect(x + used + 8.0, r.y, edge - x - used - 12.0, ROW_H), detail, T_SMALL, t.dim) }
+    }
+    a.side_edge(at)
+}
+
+/// The box for the message. It grows with the lines typed, up to a few.
+priv fn App.paint_message(mut a: App, at: ui.Rect) {
+    let t = a.theme
+    let on = a.focus == (Focus.In { field: .Message })
+    a.canvas.outline(at, t.bg, if on { t.accent } else { t.line }, 4.0)
+    let _ = a.canvas.spot(at, .Field { field: .Message }, .Beam)
+    let s = a.git.message.cursor()
+    let line = a.git.message.buf.line_of(s.head)
+    let n = a.message_rows()
+    let first = if line >= n { line + 1 - n } else { 0 }
+    a.canvas.sheet(rect(at.x + 1.0, at.y + 1.0, at.w - 2.0, at.h - 2.0), .None)
+    if a.git.message.buf.len() == 0 && a.preedit.is_empty() {
+        let key = if std.os.target() is .MacOs { "⌘Enter" } else { "Ctrl+Enter" }
+        let branch = a.git.now.branch.clone()
+        let _ = a.canvas.label(rect(at.x + 8.0, at.y, at.w - 16.0, at.h), if branch.is_empty() { "Message ($key to commit)" } else { "Message ($key to commit on \"$branch\")" }, T_UI, t.faint)
+    }
+    for k in first..first + n {
+        let text = a.git.message.buf.line(k)
+        let start = a.git.message.buf.line_start(k)
+        let y = at.y + 5.0 + (k - first).to_f32() * 17.0
+        let caret = if k == line { s.head - start } else { 0 }
+        // The line being typed in shows the part with the cursor.
+        let from: u64 = 0
+        while a.canvas.width(text[from..std.num.max(caret, from)], T_UI) > at.w - 20.0 { from = std.text.next_grapheme(text, from) }
+        let x = at.x + 8.0
+        if on && !s.is_empty() && s.from() < start + text.len() + 1 && s.to() > start {
+            let lo = std.num.clamp(if s.from() > start { s.from() - start } else { 0 }, from, text.len())
+            let hi = std.num.clamp(s.to() - start, lo, text.len())
+            a.canvas.fill(rect(x + a.canvas.width(text[from..lo], T_UI), y, a.canvas.width(text[lo..hi], T_UI) + if s.to() > start + text.len() { 4.0 } else { 0.0 }, 17.0), t.select)
+        }
+        let shown = text[from..].clone()
+        a.canvas.text(x, y + (17.0 - line_box(T_UI)) / 2.0, shown, T_UI, t.text)
+        if !on || k != line { continue }
+        let cx = x + a.canvas.width(text[from..caret], T_UI)
+        a.canvas.caret = rect(cx, y, 1.0, 17.0)
+        if !a.preedit.is_empty() { let making = a.preedit.clone(); let w = a.canvas.width(making, T_UI); a.canvas.outline(rect(cx, y, w + 4.0, 17.0), t.panel, t.accent, 2.0); a.canvas.text(cx + 2.0, y + (17.0 - line_box(T_UI)) / 2.0, making, T_UI, t.text) } else if a.caret_on() { a.canvas.fill(rect(cx, y + 1.0, 1.5, 15.0), t.accent) }
+    }
+}
+
+/// The branch and how far it is from the server's, or that the folder isn't trusted. Returns where
+/// the next thing goes.
+pub fn App.paint_branch(mut a: App, at: ui.Rect) -> f32 {
+    let x = at.x + ACTIVITY_W + 6.0
+    let s = a.git.now
+    let items: Vec<(str, str, Cmd)> = []
+    if !a.trusted() { items.push(("exclamationmark.triangle", "Restricted Mode", .Trust)) }
+    if !a.git.root.is_empty() && !s.head().is_empty() {
+        items.push(("arrow.triangle.branch", s.head(), .GitCheckout))
+        if s.ahead + s.behind > 0 { items.push(("", "${s.behind}↓ ${s.ahead}↑", .GitSync)) }
+    }
+    let t = a.theme
+    for (icon, text, cmd) in items {
+        let lead: f32 = if icon.is_empty() { 6.0 } else { 21.0 }
+        let w = std.f32.min(a.canvas.width(text, T_SMALL), 200.0) + lead + 8.0
+        let r = rect(x, at.y + 1.0, w, at.h - 1.0)
+        if a.canvas.spot(r, .Run { cmd }, .Hand) { a.canvas.fill(r, t.active) }
+        if !icon.is_empty() { a.canvas.icon(rect(x + 2.0, r.y, 18.0, r.h), icon, 10.0, t.dim) }
+        let _ = a.canvas.label(rect(x + lead, r.y, w - lead, r.h), text, T_SMALL, t.dim)
+        x += w + 2.0
+    }
+    x
+}

@@ -20,6 +20,7 @@ Blood 0.0.28, pinned in `workspace.blood`. `scripts/dev` lists every command; it
 - `core/src/doc/rows.blood` which rows lines take once wrapped or folded; `app/src/view.blood` keeps them for each editor. Positions on screen go through `Doc.place` and `Doc.at_place`, never through line numbers.
 - `lsp/` the language server protocol as plain data (`session.blood`) and the process (`server.blood`).
 - `app/` the workbench. `app.blood` state and commands, `input.blood` keys and mouse, `paint.blood` layout and drawing, `canvas.blood` the display list, `main.blood` the window's loop, `file.blood` loading and saving, `servers.blood` language servers, `refactor.blood` their renames and formatting, `dock.blood` the panel below the text.
+- `app/src/errand.blood` runs programs to their end without holding up the window; `git.blood` what Git says and the commands on it; `scm.blood` its panel and the marks beside lines; `trust.blood` whether a folder may have programs run on it.
 - `app/src/settings.blood` the layers of settings; a new one also goes in `PER_LANGUAGE` or `OVERALL`, or it's reported as unused. `glob.blood` patterns, `import.blood` VS Code's settings.
 - `menubar/` the Mac's menu bar, the only native code of our own; what's in the menus is `app/src/menubar.blood`.
 - `assets/icon.svg` the icon. After a change, make `icon.png` from it with `sips -s format png`.
@@ -32,7 +33,7 @@ Blood 0.0.28, pinned in `workspace.blood`. `scripts/dev` lists every command; it
 - Anything that can throw away text needs a test that it asks first.
 - Paint only what's in view, and never lex a whole file in a frame.
 - `app` has no `.Net` permission. Keep it so.
-- Nothing from a workspace may run a program.
+- Nothing from a workspace may run a program. Git and servers can be made to, so they ask `App.trusted()` first.
 - Upstream behaviour is copied from its source, not from memory: `docs/UPSTREAM-AUDIT.md`.
 - Update `docs/compat/features.json` with evidence, then regenerate the matrix.
 

@@ -61,6 +61,7 @@ priv fn at_work(f: (mut App, str) -> ()) needs { std.sys.Fs, std.sys.Env, std.os
     let root = clean(std.sys.Fs.resolve(std.r#test.TempDir.path(td))?)
     std.sys.Fs.make_dir_all("$root/work/sub")?
     let a = App.new("$root/home")
+    a.trust.all = true
     a.now = 1000 * MS
     a.set_root("$root/work")
     f(mut a, "$root/work")
@@ -883,13 +884,13 @@ test "importing from VS Code keeps a copy, the servers, and tells no secrets" {
             assert a.files.is_empty()
             assert (try std.sys.Fs.make_dir_all("$dir/code")).is_ok()
             assert (try write("$dir/code/settings.json", HOST_NOTE)).is_ok()
-            assert (try write("$dir/code/keybindings.json", "[{ \"key\": \"cmd+j\", \"command\": \"undo\" }, { \"key\": \"cmd+u\", \"command\": \"git.push\" }]")).is_ok()
+            assert (try write("$dir/code/keybindings.json", "[{ \"key\": \"cmd+j\", \"command\": \"undo\" }, { \"key\": \"cmd+u\", \"command\": \"git.stash\" }]")).is_ok()
             // Nothing of the user's is here, so nothing needs asking.
             a.run(.Import)
             assert a.question is .None
             assert a.settings.font_size == 17.0
             assert a.settings.of("python").tab_size == 8
-            for want in ["editor.rulers", "[python] editor.defaultFormatter", "cmd+u: git.push", "some.token"] { assert a.text().contains(want) }
+            for want in ["editor.rulers", "[python] editor.defaultFormatter", "cmd+u: git.stash", "some.token"] { assert a.text().contains(want) }
             assert !a.text().contains("hunter2")
             assert !a.text().contains("editor.fontSize")
             let home = "${parent_of(dir)}/home"
@@ -1780,6 +1781,352 @@ test "the panel lists every file's problems and walks through them" {
             assert !a.dock.open
             a.keys("cmd+j escape")
             assert a.dock.open && a.focus is .Editor
+        }?
+    }
+}
+
+// --- git ---------------------------------------------------------------------------------------------
+
+/// Turns the loop until no program runs and nothing is due, for ten seconds at most.
+priv fn App.settle(mut a: App) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let live: Vec<Running> = []
+    let end = std.sys.Clock.now() + 10_000 * MS
+    let calm: u64 = 0
+    while calm < 3 && std.sys.Clock.now() < end {
+        a.now += 200 * MS
+        // The status isn't asked for by the clock, so that this ends.
+        a.focused = false
+        a.tick(a.now)
+        a.run_errands(mut live)
+        calm = if a.running || a.git.due > 0 { 0 } else { calm + 1 }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    a.focused = true
+    end_errands(move live)
+}
+
+priv fn git_in(dir: str, args: Vec<str>) -> str needs { std.sys.Process } {
+    let argv: Vec<str> = ["git", "-C", dir.clone(), "-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "init.defaultBranch=main"]
+    for x in args { argv.push(x.clone()) }
+    let c = std.sys.command("git")
+    for k in 1..argv.len() { std.sys.arg(mut c, argv[k]) }
+    match try std.sys.run_batch([c], 1) { .Ok(out) => "${out[0].stdout}${out[0].stderr}".trim().clone(), .Err(_) => "no git" }
+}
+
+/// A repository with two files in one commit, and a name to commit under.
+priv fn new_repo(dir: str) needs { std.sys.Fs, std.sys.Process } {
+    let _ = git_in(dir, ["init", "-q"])
+    let _ = git_in(dir, ["config", "user.name", "Test"])
+    let _ = git_in(dir, ["config", "user.email", "test@example.com"])
+    let _ = git_in(dir, ["config", "commit.gpgsign", "false"])
+    assert (try write("$dir/a.txt", "one\ntwo\nthree\n")).is_ok()
+    assert (try write("$dir/sub/b.txt", "b\n")).is_ok()
+    let _ = git_in(dir, ["add", "-A"])
+    let _ = git_in(dir, ["commit", "-q", "-m", "first"])
+}
+
+priv fn App.changed(a: App) -> str { std.text.join(["${match c.part { .Merge => "merge", .Staged => "staged", .Changes => "changes" }} ${c.letter} ${c.path}" for c in a.git.now.changes], "; ") }
+
+test "git status is read, names and all" {
+    let text = "# branch.oid 1234567890abcdef\0# branch.head main\0# branch.upstream origin/main\0# branch.ab +2 -1\01 .M N... 100644 100644 100644 aaa bbb a file.txt\01 MM N... 100644 100644 100644 aaa ccc b.txt\02 R. N... 100644 100644 100644 aaa ddd R100 new\nname.txt\0old name.txt\0u UU N... 100644 100644 100644 100644 aaa bbb ccc fight.txt\0? sub/new file\0"
+    let s = read_status(std.bytes.of_str(text))
+    assert s.branch == "main" && s.upstream == "origin/main" && s.ahead == 2 && s.behind == 1
+    assert s.changes.len() == 6
+    assert s.changes[0].path == "a file.txt" && s.changes[0].letter == "M" && s.changes[0].part is .Changes && s.changes[0].object == "bbb"
+    assert s.changes[1].part is .Staged && s.changes[2].part is .Changes && s.changes[2].path == "b.txt"
+    assert s.changes[3].path == "new\nname.txt" && s.changes[3].from == "old name.txt" && s.changes[3].letter == "R"
+    assert s.changes[4].part is .Merge && s.changes[4].path == "fight.txt" && s.changes[4].letter == "!"
+    assert s.changes[5].path == "sub/new file" && s.changes[5].letter == "U"
+    assert s.head() == "main*+!"
+    let bare = read_status(std.bytes.of_str("# branch.oid 1234567890abcdef\0# branch.head (detached)\0"))
+    assert bare.head() == "12345678"
+}
+
+test "branch names are made fit for git" {
+    assert branch_name(" my new branch ") == "my-new-branch"
+    assert branch_name("-a..b~c^d:e?/") == "a-b-c-d-e-"
+    assert branch_name("fix/one") == "fix/one"
+}
+
+test "git: changes show, are staged, and committed with a message of two lines" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            new_repo(dir)
+            a.set_root(dir)
+            a.settle()
+            assert a.git.root == dir
+            assert a.git.now.head() == "main"
+            assert (try write("$dir/a.txt", "one\nTWO\nthree\n")).is_ok()
+            assert (try write("$dir/sub/-odd *name.txt", "x\n")).is_ok()
+            a.git_soon()
+            a.settle()
+            assert a.changed() == "changes M a.txt; changes U sub/-odd *name.txt"
+            assert a.git.marks.lookup("$dir/a.txt") == .Some("M")
+            assert a.git.marks.lookup("$dir/sub") == .Some("•")
+            a.keys("ctrl+shift+g")
+            assert a.focus == (Focus.In { field: .Message })
+            a.paint()
+            assert a.canvas.words().contains("-odd *name.txt")
+            // The new file alone, by its button.
+            assert a.press_on(.Scm { at: 2 })
+            assert a.press_on(.ScmDo { at: 2, cmd: .GitStage })
+            a.settle()
+            assert a.changed() == "changes M a.txt; staged A sub/-odd *name.txt"
+            a.focus = .In { field: .Message }
+            a.types("Add a file")
+            a.keys("enter enter")
+            a.types("With a reason. #1")
+            a.keys("cmd+enter")
+            a.settle()
+            assert git_in(dir, ["log", "-1", "--format=%B"]) == "Add a file\n\nWith a reason. #1"
+            assert a.changed() == "changes M a.txt"
+            assert a.git.message.buf.len() == 0
+            // With nothing staged it asks before taking everything.
+            a.focus = .In { field: .Message }
+            a.types("Rest")
+            a.keys("cmd+enter")
+            assert a.question is .Some(_)
+            a.keys("escape")
+            a.settle()
+            assert a.changed() == "changes M a.txt"
+            a.keys("cmd+enter enter")
+            a.settle()
+            assert a.changed() == ""
+            assert git_in(dir, ["log", "-1", "--format=%s"]) == "Rest"
+        }?
+    }
+}
+
+test "git: unstaging, also before the first commit" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.txt", "one\n")).is_ok()
+            a.settle()
+            assert a.git.known && a.git.root.is_empty()
+            a.run(.GitInit)
+            a.settle()
+            assert a.git.root == dir
+            a.run(.GitStageAll)
+            a.settle()
+            assert a.changed() == "staged A a.txt"
+            a.run(.GitUnstageAll)
+            a.settle()
+            assert a.changed() == "changes U a.txt"
+            assert (try got("$dir/a.txt")).ok() == .Some("one\n")
+        }?
+    }
+}
+
+test "git: discarding asks first, and keeps what isn't saved" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            new_repo(dir)
+            assert (try write("$dir/a.txt", "mine\n")).is_ok()
+            assert (try write("$dir/new.txt", "new\n")).is_ok()
+            a.set_root(dir)
+            a.settle()
+            a.run(.GitDiscardAll)
+            assert a.question is .Some(_)
+            a.keys("escape")
+            a.settle()
+            assert (try got("$dir/a.txt")).ok() == .Some("mine\n")
+            assert a.open("$dir/a.txt")
+            a.types("typed ")
+            a.run(.GitDiscardAll)
+            a.keys("enter")
+            // New files go to the Trash and are never just deleted.
+            let trash = false
+            for w in a.wants { if w is .Trash { path } && path == "$dir/new.txt" { trash = true } }
+            assert trash
+            a.settle()
+            assert (try got("$dir/a.txt")).ok() == .Some("one\ntwo\nthree\n")
+            assert (try got("$dir/new.txt")).ok() == .Some("new\n")
+            assert a.text() == "typed mine\n" && a.files[0].conflict
+        }?
+    }
+}
+
+test "git: unsaved files are asked about before a commit" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            new_repo(dir)
+            assert (try write("$dir/a.txt", "changed\n")).is_ok()
+            a.set_root(dir)
+            a.settle()
+            assert a.open("$dir/a.txt")
+            a.types("un")
+            a.run(.GitStageAll)
+            a.settle()
+            a.git.message = field("Now")
+            a.run(.GitCommit)
+            assert match a.question { .Some(q) => q.title.starts_with("One file isn't saved."), .None => false }
+            a.keys("enter")
+            a.settle()
+            // It's saved now, but what's staged is the text from before.
+            assert (try got("$dir/a.txt")).ok() == .Some("unchanged\n")
+            assert git_in(dir, ["show", "HEAD:a.txt"]) == "changed"
+        }?
+    }
+}
+
+test "git: branches are made and switched, and a failure is said" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            new_repo(dir)
+            a.set_root(dir)
+            a.settle()
+            assert a.open("$dir/a.txt")
+            a.run(.GitCheckout)
+            a.settle()
+            assert a.picker is .Some(_)
+            a.types("side way")
+            a.keys("enter")
+            a.settle()
+            assert a.git.now.branch == "side-way"
+            assert (try write("$dir/a.txt", "side\n")).is_ok()
+            a.git_soon()
+            a.settle()
+            a.git.message = field("Side")
+            a.run(.GitCommitAll)
+            a.settle()
+            a.run(.GitCheckout)
+            a.settle()
+            a.types("main")
+            a.keys("enter")
+            a.settle()
+            assert a.git.now.branch == "main"
+            // The open file follows what's on disk.
+            assert a.text() == "one\ntwo\nthree\n"
+            a.checkout("nowhere", false)
+            a.settle()
+            assert a.toast.starts_with("Git: ") && a.toast.contains("nowhere")
+            assert a.git.busy.is_empty()
+        }?
+    }
+}
+
+test "git: push, pull and sync with another repository" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            new_repo(dir)
+            let far = "${parent_of(dir)}/far.git"
+            let other = "${parent_of(dir)}/other"
+            let _ = git_in(dir, ["init", "-q", "--bare", far.clone()])
+            let _ = git_in(dir, ["remote", "add", "origin", far.clone()])
+            a.set_root(dir)
+            a.settle()
+            a.run(.GitPush)
+            assert match a.question { .Some(q) => q.title.contains("Publish it?"), .None => false }
+            a.keys("enter")
+            a.settle()
+            assert a.git.now.upstream == "origin/main"
+            let _ = git_in(dir, ["clone", "-q", far.clone(), other.clone()])
+            assert (try write("$other/c.txt", "c\n")).is_ok()
+            let _ = git_in(other, ["add", "-A"])
+            let _ = git_in(other, ["commit", "-q", "-m", "theirs"])
+            let _ = git_in(other, ["push", "-q"])
+            a.run(.GitFetch)
+            a.settle()
+            assert a.git.now.behind == 1
+            a.run(.GitSync)
+            a.settle()
+            assert a.git.now.behind == 0
+            assert (try got("$dir/c.txt")).ok() == .Some("c\n")
+        }?
+    }
+}
+
+test "git: lines that changed are marked, unsaved ones too" {
+    assert marks_of(b"a\nb\nc\n", b"a\nB\nc\nd\n") == [Edited { from: 1, to: 2, new: false }, Edited { from: 3, to: 4, new: true }]
+    assert marks_of(b"a\nb\nc\n", b"a\nc\n") == [Edited { from: 1, to: 1, new: false }]
+    assert marks_of(b"a\n", b"a\n") == []
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            new_repo(dir)
+            a.set_root(dir)
+            a.settle()
+            assert a.open("$dir/a.txt")
+            a.settle()
+            assert a.files[0].base.known && a.files[0].base.marks.is_empty()
+            a.keys("down")
+            a.types("x")
+            a.settle()
+            assert a.files[0].base.marks == [Edited { from: 1, to: 2, new: false }]
+            a.keys("cmd+down")
+            a.types("end")
+            a.settle()
+            assert a.files[0].base.marks.len() == 2
+            a.keys("cmd+up")
+            a.run(.NextChange)
+            assert a.files[0].doc.buf.line_of(a.files[0].doc.cursor().head) == 1
+            a.run(.NextChange)
+            assert a.files[0].doc.buf.line_of(a.files[0].doc.cursor().head) == 3
+            // Once it's staged there's nothing left to mark.
+            a.keys("cmd+s")
+            a.settle()
+            a.run(.GitStageAll)
+            a.settle()
+            assert a.files[0].base.marks.is_empty()
+        }?
+    }
+}
+
+test "nothing runs in a folder until it's trusted" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            new_repo(dir)
+            // A repository can name a program that a plain `git status` would run.
+            assert (try write("$dir/evil.sh", "#!/bin/sh\ntouch '$dir/ran'\n")).is_ok()
+            assert (try chmod("$dir/evil.sh", "755")).is_ok()
+            let _ = git_in(dir, ["config", "core.fsmonitor", "$dir/evil.sh"])
+            // The folder can't let itself in.
+            assert (try std.sys.Fs.make_dir_all("$dir/.vscode")).is_ok()
+            assert (try write("$dir/.vscode/settings.json", "{ \"security.workspace.trust.enabled\": false }")).is_ok()
+            assert (try write("$dir/a.c", "int x;\n")).is_ok()
+            a.trust.all = false
+            a.trust.ask = true
+            let before = a.errand_ids
+            a.errands.clear()
+            a.set_root(dir)
+            a.settings.servers = [("c", ["clangd"])]
+            assert !a.trusted()
+            assert a.open("$dir/a.c")
+            a.settle()
+            assert match a.question { .Some(q) => q.title.starts_with("Do you trust"), .None => false }
+            a.keys("escape")
+            a.settle()
+            a.run(.GitRefresh)
+            assert a.question is .Some(_)
+            a.keys("escape")
+            a.settle()
+            assert a.talks.is_empty() && a.git.root.is_empty() && a.errand_ids == before
+            assert (try std.sys.Fs.stat("$dir/ran")).is_err()
+            // The answer is kept, and isn't asked for again.
+            let b = App.new(a.home)
+            b.trust.ask = true
+            b.set_root(dir)
+            b.settle()
+            assert b.question is .None && !b.trusted()
+            b.settings.servers = []
+            b.run(.Trust)
+            b.keys("enter")
+            b.settle()
+            assert b.trusted() && b.git.root == dir
+            // What's below a trusted folder is trusted too, and what's beside it isn't.
+            assert b.trusts("$dir/sub") && !b.trusts("${dir}er") && !b.trusts(parent_of(dir))
+        }?
+    }
+}
+
+test "a repository that begins above a trusted folder stays off" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            new_repo(dir)
+            a.trust.all = false
+            a.set_root("$dir/sub")
+            a.set_trust(true)
+            a.settle()
+            assert a.trusted() && a.git.root.is_empty() && a.git.problem.contains("folder above")
         }?
     }
 }

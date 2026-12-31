@@ -8,6 +8,7 @@ CodeRed is MIT licensed (`LICENSE`). The notice texts to distribute are in `THIR
 | Blood compiler runtime and `std` | 0.0.28 | MIT, (c) 2026 Anomaly | compiled into every program |
 | Third-party data and algorithms inside `std` | same | Unicode-3.0; FDLIBM; MIT; BSD; Apache-2.0 (which apply depends on the modules linked) | listed in Blood's `THIRD-PARTY-NOTICES.md` |
 | Blood `pkg/ui` and its deps (`abi`, `color`, `gpu`, `motion`, `ui.*`), and `ui.desktop`/`pty` if used | same | MIT | `ui.tokens` includes a Ghostty-derived table (MIT) |
+| Blood `pkg/diff` | same | MIT | compares lines for the change marks |
 | Wayland client stubs in `pkg/ui/linux` (Linux only) | same | MIT; wlr-layer-shell is HPND-sell-variant | |
 | `wgpu-native` (Linux, only if bundled) | v29 per `pkg/ui/README.md` | MIT or Apache-2.0 upstream | not audited here; add its notices and those of its Rust dependencies if shipped |
 

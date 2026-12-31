@@ -35,7 +35,7 @@ PY
 |---|---|---|---|
 | core | 61 | 41 | 67% |
 | ui | 22 | 7 | 31% |
-| workbench | 53 | 20 | 37% |
+| workbench | 53 | 23 | 43% |
 | extensions | 6 | 0 | 0% |
 | platform | 12 | 2 | 16% |
 | performance | 11 | 9 | 81% |
@@ -144,7 +144,7 @@ PY
 | `workbench.tabs.breadcrumbs` | P3 | NOT STARTED | Breadcrumbs |  |
 | `workbench.explorer.tree` | P0 | PARTIAL | File explorer tree | No preview tabs, multiple selection or file icons |
 | `workbench.explorer.ops` | P1 | PARTIAL | Create, rename, delete, move files | No dragging, copying or pasting files; Trash and Reveal in Finder on macOS only |
-| `workbench.explorer.decorations` | P3 | NOT STARTED | Git and problem badges |  |
+| `workbench.explorer.decorations` | P3 | PARTIAL | Git and problem badges | Git only: problems aren't shown in the explorer |
 | `workbench.layout.sidebar-panel` | P1 | PARTIAL | Side bar, activity bar, panel layout | Side bar on the left and panel below; neither can be moved or maximised |
 | `workbench.layout.statusbar` | P1 | TESTED | Status bar with position, EOL, encoding, language |  |
 | `workbench.layout.zen-fullscreen` | P3 | IMPLEMENTED | Zen mode and full screen | Full screen only |
@@ -171,15 +171,15 @@ PY
 | `workbench.workspace.folder` | P0 | TESTED | Open folder |  |
 | `workbench.workspace.multi-root` | P3 | NOT STARTED | Multi-root workspaces |  |
 | `workbench.workspace.session` | P1 | VERIFIED | Restore open editors and window state | Undo history isn't kept; one window |
-| `workbench.workspace.trust` | P2 | PARTIAL | Workspace trust | Nothing in a folder can run a program, so there's no trust prompt |
+| `workbench.workspace.trust` | P2 | TESTED | Workspace trust | One answer for each folder; there's no page that lists them; Files opened without a folder are trusted |
 | `workbench.workspace.search` | P1 | PARTIAL | Search and replace across files | Searches only: no replacing, no include and exclude boxes, no .gitignore; files over 16 MB are left out and counted |
 | `workbench.workspace.ignore` | P1 | NOT STARTED | Respect gitignore and excludes |  |
 | `workbench.terminal.integrated` | P1 | NOT STARTED | Integrated terminal |  |
 | `workbench.tasks.run` | P2 | NOT STARTED | Tasks |  |
 | `workbench.debug.dap` | P3 | NOT STARTED | Debugger via DAP |  |
-| `workbench.scm.git-status` | P1 | NOT STARTED | Git status, stage, commit |  |
+| `workbench.scm.git-status` | P1 | TESTED | Git status, stage, commit | One repository per folder, and it has to begin at or below a trusted folder; No stash, amend, merge, rebase, tags or history view; Changes made by other programs show within about five seconds |
 | `workbench.scm.diff-editor` | P2 | NOT STARTED | Diff editor |  |
-| `workbench.scm.gutter` | P2 | NOT STARTED | Gutter change marks |  |
+| `workbench.scm.gutter` | P2 | TESTED | Gutter change marks | Pressing a mark doesn't show the old text; files over 2 MB have no marks |
 | `workbench.lang.lsp-client` | P1 | TESTED | Language server client | Sends whole texts; one server per language |
 | `workbench.lang.diagnostics` | P1 | TESTED | Diagnostics and Problems view | No filter in the list; underlines don't move while you type |
 | `workbench.lang.completion` | P1 | TESTED | Completion | No snippets, no documentation beside the list; without a server, words from the open file only |
