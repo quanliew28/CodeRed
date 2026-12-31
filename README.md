@@ -29,7 +29,7 @@ No Electron, no browser engine, no JavaScript. The program is 2.6 MB.
 
 - Tabs, up to four editors side by side, a file explorer that creates, renames and deletes to the Trash, Quick Open and a command palette
 - Multiple cursors, moving and copying lines, comments, bracket pairs, full undo and redo
-- Find and replace with case, whole word and regular expressions
+- Find and replace with case, whole word and regular expressions, and a search through every file in the folder
 - Colours for Blood, Rust, C, C++, Python, JavaScript, TypeScript, JSON, Markdown, Shell, HTML, CSS and others
 - Suggestions while you type, problems, hover and Go to Definition from language servers you choose
 - Saving that replaces a file only once the new contents are safely written, notices when another program changed it, and asks before anything is lost

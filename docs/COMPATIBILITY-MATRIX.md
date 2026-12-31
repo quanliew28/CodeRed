@@ -172,7 +172,7 @@ PY
 | `workbench.workspace.multi-root` | P3 | NOT STARTED | Multi-root workspaces |  |
 | `workbench.workspace.session` | P1 | VERIFIED | Restore open editors and window state | Undo history isn't kept; one window |
 | `workbench.workspace.trust` | P2 | PARTIAL | Workspace trust | Nothing in a folder can run a program, so there's no trust prompt |
-| `workbench.workspace.search` | P1 | NOT STARTED | Search and replace across files |  |
+| `workbench.workspace.search` | P1 | PARTIAL | Search and replace across files | Searches only: no replacing, no include and exclude boxes, no .gitignore; files over 16 MB are left out and counted |
 | `workbench.workspace.ignore` | P1 | NOT STARTED | Respect gitignore and excludes |  |
 | `workbench.terminal.integrated` | P1 | NOT STARTED | Integrated terminal |  |
 | `workbench.tasks.run` | P2 | NOT STARTED | Tasks |  |

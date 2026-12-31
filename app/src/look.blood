@@ -1,0 +1,231 @@
+/// Searching every file in the folder. It works in slices between frames, so the window never
+/// waits for it, and it reads what's open and unsaved as it's shown.
+namespace codered
+
+/// Upstream's `search.maxResults`.
+priv const LOOK_MAX: u64 = 20_000
+/// Bigger files are left out, and the panel says how many. One is read and searched in one go.
+priv const LOOK_FILE_MAX: u64 = 16 * 1024 * 1024
+/// Upstream's `search.searchOnTypeDebouncePeriod`.
+priv const LOOK_WAIT: u64 = 300 * MS
+priv const LOOK_SLICE: u64 = 5 * MS
+
+/// The panel's head: its title, the box and the line below it.
+pub const LOOK_HEAD: f32 = 96.0
+
+pub enum Panel { Files, Search }
+
+/// A match: its line, the byte in that line, the text itself, and the line as it's shown.
+pub struct LookHit { pub line: u64, pub col: u64, pub text: str, pub shown: str, pub lead: u64 }
+pub struct LookFile { pub path: str, pub hits: Vec<LookHit>, pub open: bool = true }
+
+pub struct Look {
+    pub what: codered.core.Doc
+    pub case: bool = false
+    pub word: bool = false
+    pub regex: bool = false
+    pub found: Vec<LookFile> = []
+    pub total: u64 = 0
+    /// More was there than is kept.
+    pub cut: bool = false
+    pub skipped: u64 = 0
+    pub problem: str = ""
+    pub running: bool = false
+    /// When the search for what's typed starts; 0 when nothing is due.
+    pub due: u64 = 0
+    /// The chosen line of the list, counting files and the matches that show.
+    pub at: Option<u64> = .None
+    pub top: f32 = 0.0
+    /// Still to visit, the next one last.
+    priv todo: Vec<(str, bool)> = []
+}
+
+pub fn Look.query(l: Look) -> codered.core.Query { codered.core.Query { text: l.what.buf.all(), match_case: l.case, whole_word: l.word, regex: l.regex } }
+
+/// Another folder: what was found is about the old one.
+pub fn App.drop_look(mut a: App) { a.look.found.clear(); a.look.todo.clear(); a.look.total = 0; a.look.cut = false; a.look.skipped = 0; a.look.running = false; a.look.at = .None; a.look.top = 0.0 }
+
+/// How many lines the list has.
+pub fn Look.lines(l: Look) -> u64 { let n: u64 = 0; for f in l.found { n += 1 + if f.open { f.hits.len() } else { 0 } }; n }
+
+/// What's on line `n`: a file, and one of its matches unless it's the file's own line.
+pub fn Look.line(l: Look, n: u64) -> Option<(u64, Option<u64>)> {
+    let left = n
+    for k in 0..l.found.len() {
+        if left == 0 { return .Some((k, .None)) }
+        left -= 1
+        let m = if l.found[k].open { l.found[k].hits.len() } else { 0 }
+        if left < m { return .Some((k, .Some(left))) }
+        left -= m
+    }
+    .None
+}
+
+pub fn App.open_look(mut a: App) {
+    if a.focus is .Editor && a.here() is .Some(i) {
+        let s = a.files[i].doc.cursor()
+        let b = a.files[i].doc.buf
+        if !s.is_empty() && b.line_of(s.from()) == b.line_of(s.to()) { let text = b.text(s.from(), s.to()); a.look.what = field(text); a.look.due = a.now }
+    }
+    a.look.what.select_all()
+    a.side_open = true
+    a.panel = .Search
+    a.focus = .In { field: .Look }
+    a.stale = true
+}
+
+/// The query changed: what's found goes when the new search starts.
+pub fn App.look_again(mut a: App, wait: bool) { a.look.due = std.num.max(a.now + if wait { LOOK_WAIT } else { 0 }, 1); a.look.at = .None; a.stale = true }
+
+priv fn App.start_look(mut a: App) {
+    a.look.due = 0
+    a.look.found.clear()
+    a.look.total = 0
+    a.look.cut = false
+    a.look.skipped = 0
+    a.look.top = 0.0
+    a.look.at = .None
+    a.look.todo.clear()
+    let s = a.look.query().compile()
+    a.look.problem = match s { .Bad { why } => why.clone(), _ => "" }
+    a.look.running = !a.root.is_empty() && !(s is .Empty | .Bad { .. })
+    if a.look.running { a.look.todo.push((a.root.clone(), true)) }
+    a.stale = true
+}
+
+/// Goes on searching for a few milliseconds.
+pub fn App.seek(mut a: App) needs { std.sys.Fs, std.sys.Clock } {
+    if a.look.due > 0 && a.now >= a.look.due { a.start_look() }
+    if !a.look.running { return }
+    let s = a.look.query().compile()
+    let end = std.sys.Clock.now() + LOOK_SLICE
+    while std.sys.Clock.now() < end {
+        let next = try a.look.todo.pop()
+        let .Ok(n) = move next else { a.look.running = false; a.stale = true; return }
+        if n.1 { a.look_in(n.0) } else { a.look_at(n.0, s) }
+        if a.look.cut { a.look.running = false; a.look.todo.clear(); return }
+    }
+}
+
+/// Lists a folder, so that its files and folders come in the order of their names.
+priv fn App.look_in(mut a: App, dir: str) needs { std.sys.Fs } {
+    let items = (try std.sys.Fs.list(dir)).ok() ?? Vec.new<std.sys.DirEntry>()
+    let names = [e.name.clone() for e in items]
+    let some: Vec<(str, bool)> = []
+    for e in items {
+        let path = std.path.join(dir, e.name)
+        let below = a.inside(path)
+        if e.name == "target" || hidden(a.settings.exclude, below, names) || hidden(a.settings.search_exclude, below, names) { continue }
+        // Links aren't followed, so this ends.
+        match e.kind { .Dir => some.push((path, true)), .File => some.push((path, false)), _ => () }
+    }
+    some.sort_by({ (x: (str, bool), y: (str, bool)) -> Ordering => y.0.cmp(x.0) })
+    a.look.todo.append_move(move some)
+}
+
+priv fn App.look_at(mut a: App, path: str, s: codered.core.Searcher) needs { std.sys.Fs } {
+    let open: Option<u64> = .None
+    for i in 0..a.files.len() { if a.files[i].path == path && a.files[i].doc.dirty() { open = .Some(i) } }
+    let d: Vec<u8> = []
+    if open is .Some(i) { d = a.files[i].doc.buf.read(0, a.files[i].doc.buf.len()) } else {
+        let there = try std.sys.Fs.stat(path)
+        let .Ok(st) = there else { return }
+        if st.len > LOOK_FILE_MAX { a.look.skipped += 1; return }
+        d = (try std.sys.Fs.read(path)).ok() ?? Vec.new<u8>()
+        if d.len() >= 3 && d[0] == 0xEF && d[1] == 0xBB && d[2] == 0xBF { d = d.view_of()[3..].to_vec() }
+        // Like Git: a zero near the start means it isn't text.
+        for k in 0..std.num.min(d.len(), 8000) { if d[k] == 0 { return } }
+    }
+    let got = s.find_all(d, LOOK_MAX - a.look.total + 1)
+    if got.is_empty() { return }
+    let room = LOOK_MAX - a.look.total
+    if got.len() > room { a.look.cut = true }
+    let hits: Vec<LookHit> = []
+    let line: u64 = 0
+    let start: u64 = 0
+    let k: u64 = 0
+    for h in got {
+        if hits.len() >= room { break }
+        while k < h.from { if d[k] == '\n' { line += 1; start = k + 1 }; k += 1 }
+        hits.push(look_hit(d, line, start, h))
+    }
+    a.look.total += hits.len()
+    if !hits.is_empty() { a.look.found.push(LookFile { path: path.clone(), hits: move hits }) }
+    a.stale = true
+}
+
+/// The line around a match, without its indentation, and from near the match when it's long.
+priv fn look_hit(d: [u8], line: u64, start: u64, h: codered.core.Hit) -> LookHit {
+    let end = h.from
+    while end < d.len() && end - h.from < 200 && d[end] != '\n' && d[end] != '\r' { end += 1 }
+    let from = start
+    while from < h.from && (d[from] == ' ' || d[from] == '\t') { from += 1 }
+    if h.from - from > 40 { from = h.from - 30; while from < h.from && d[from] >= 0x80 && d[from] < 0xC0 { from += 1 } }
+    let lead = std.text.from_utf8_lossy(d[from..h.from])
+    let rest = std.text.from_utf8_lossy(d[h.from..end])
+    LookHit { line, col: h.from - start, text: std.text.from_utf8_lossy(d[h.from..h.to]), lead: lead.len(), shown: "$lead$rest" }
+}
+
+/// Opens line `n` of the list at its match, or folds the file there.
+pub fn App.take_look(mut a: App, n: u64) needs { std.sys.Fs } {
+    let .Some(x) = a.look.line(n) else { return }
+    let (k, m) = x
+    a.look.at = .Some(n)
+    a.stale = true
+    let .Some(j) = m else { a.look.found[k].open = !a.look.found[k].open; return }
+    let path = a.look.found[k].path.clone()
+    let h = a.look.found[k].hits[j].clone()
+    if !a.open(path) { return }
+    let .Some(i) = a.here() else { return }
+    let buf = a.files[i].doc.buf
+    let line = std.num.min(h.line, buf.line_count() - 1)
+    let from = buf.line_start(line) + h.col
+    let to = from + h.text.len()
+    // The text may have changed since it was searched.
+    if to <= buf.len() && buf.read(from, to) == std.bytes.of_str(h.text) { a.files[i].doc.set_sel(from, to) } else { a.files[i].doc.set_cursor(buf.line_start(line)) }
+    a.center()
+}
+
+/// The next match, or the one before, from anywhere.
+pub fn App.step_look(mut a: App, back: bool) needs { std.sys.Fs } {
+    let n = a.look.lines()
+    if n == 0 { return }
+    let to = match a.look.at { .Some(k) => k, .None => if back { 0 } else { n - 1 } }
+    for _ in 0..n {
+        to = if back { (to + n - 1) % n } else { (to + 1) % n }
+        if a.look.line(to) is .Some(x) && x.1 is .Some(_) { a.take_look(to); a.show_look(to); return }
+    }
+}
+
+pub fn App.show_look(mut a: App, n: u64) {
+    let y = n.to_f32() * ROW_H
+    let h = std.f32.max(a.frame().side.h - LOOK_HEAD, ROW_H)
+    if y < a.look.top { a.look.top = y } else if y + ROW_H > a.look.top + h { a.look.top = y + ROW_H - h }
+}
+
+/// The search box's keys. The arrows walk through the list below it.
+pub fn App.look_key(mut a: App, c: str) -> bool needs { std.sys.Fs } {
+    let n = a.look.lines()
+    match c {
+        "enter" => { if a.look.at is .Some(k) { a.take_look(k) } else { a.look_again(false) }; true }
+        "escape" => { a.focus = .Editor; true }
+        "down" | "up" => {
+            if n == 0 { return true }
+            let to: Option<u64> = match a.look.at { .Some(k) => if c == "down" { .Some(std.num.min(k + 1, n - 1)) } else if k > 0 { .Some(k - 1) } else { .None }, .None => if c == "down" { .Some(0) } else { Option<u64>.None } }
+            a.look.at = to
+            if to is .Some(k) { a.show_look(k) }
+            true
+        }
+        _ => false
+    }
+}
+
+pub fn Look.summary(l: Look, folder: bool) -> str {
+    if !folder { return "Open a folder to search in it." }
+    if !l.problem.is_empty() { return l.problem.clone() }
+    if l.what.buf.len() == 0 { return "" }
+    if l.running && l.total == 0 { return "Searching..." }
+    if l.total == 0 { return if l.due > 0 { "" } else if l.skipped > 0 { "No results. Too big to search: ${l.skipped}" } else { "No results" } }
+    let more = if l.cut { ", and more" } else if l.running { "..." } else if l.skipped > 0 { ". Too big to search: ${l.skipped}" } else { "" }
+    "${l.total} ${if l.total == 1 { "result" } else { "results" }} in ${l.found.len()} ${if l.found.len() == 1 { "file" } else { "files" }}$more"
+}
