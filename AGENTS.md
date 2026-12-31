@@ -21,6 +21,8 @@ Blood 0.0.28, pinned in `workspace.blood`. `scripts/dev` lists every command; it
 - `lsp/` the language server protocol as plain data (`session.blood`) and the process (`server.blood`).
 - `app/` the workbench. `app.blood` state and commands, `input.blood` keys and mouse, `paint.blood` layout and drawing, `canvas.blood` the display list, `main.blood` the window's loop, `file.blood` loading and saving, `servers.blood` language servers.
 - `app/src/settings.blood` the layers of settings; a new one also goes in `PER_LANGUAGE` or `OVERALL`, or it's reported as unused. `glob.blood` patterns, `import.blood` VS Code's settings.
+- `menubar/` the Mac's menu bar, the only native code of our own; what's in the menus is `app/src/menubar.blood`.
+- `assets/icon.svg` the icon. After a change, make `icon.png` from it with `sips -s format png`.
 - `probes/` a separate package that proves what the compiler can do.
 
 ## Rules

@@ -1,5 +1,7 @@
 <div align="center">
 
+<img alt="" src="assets/icon.png" width="128">
+
 # CodeRed
 
 **Written in Blood. Built for Code.**

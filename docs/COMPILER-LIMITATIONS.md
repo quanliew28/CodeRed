@@ -48,3 +48,7 @@ Refused with `dot_call: no method .total on std.Box<List>`. Workaround: `List.to
 ## Windows: `ui.desktop` is refused in 0.0.28
 
 Blood doesn't let a downloaded package bring inline assembly into an x64 Windows build, and `ui.desktop` did so through `wchar.h`. Fixed upstream on 31 December 2026 (anomalyco/blood#13413), after 0.0.28. The type-check and the `core` and `lsp` tests pass on Windows; the app can be built there once a release has the fix and `workspace.blood` names it.
+
+## The toolkit's menu bar is fixed
+
+`ui.app` builds App, Edit, View and Window menus and offers no way to add to them, though `ui.Menu` can describe one. `menubar/menubar_mac.m` adds ours. A menu runs an item for its shortcut before the window sees the key, which would break shortcuts of two steps, and on macOS 26 a menu delegate's `menuHasKeyEquivalent:` doesn't stop it (tried). So our items carry their shortcuts only while the menu is open.

@@ -156,7 +156,7 @@ PY
 | `workbench.command.keybindings` | P0 | VERIFIED | Keybinding resolution and chords |  |
 | `workbench.command.user-keybindings` | P2 | TESTED | User keybindings.json with removals | Bindings for commands CodeRed doesn't have are ignored |
 | `workbench.command.context-keys` | P1 | PARTIAL | When-clause context keys | No =~, in, < or >; about 25 names are known, others count as false |
-| `workbench.command.menus` | P1 | NOT STARTED | Menu bar and context menus |  |
+| `workbench.command.menus` | P1 | PARTIAL | Menu bar and context menus | The Mac has a menu bar; Linux and Windows have none yet; No menus from settings or extensions |
 | `workbench.config.layers` | P1 | PARTIAL | Default, user, workspace, folder settings | Twenty-seven settings; user, folder and language layers. No profiles, no multi-folder workspaces |
 | `workbench.config.language-overrides` | P2 | TESTED | Per-language settings | Only the nine settings that may differ by language |
 | `workbench.config.settings-ui` | P3 | NOT STARTED | Settings editor |  |
@@ -207,7 +207,7 @@ PY
 | id | P | Status | Description | Limitations |
 |---|---|---|---|---|
 | `platform.macos.app` | P0 | PARTIAL | macOS app bundle and window | Bundle is signed for this Mac only, and has no icon |
-| `platform.macos.menus-dialogs` | P1 | PARTIAL | Native menu bar and file dialogs | Open and save panels are written but weren't tried by hand; menus are the toolkit's |
+| `platform.macos.menus-dialogs` | P1 | PARTIAL | Native menu bar and file dialogs | Open and save panels are written but weren't tried by hand |
 | `platform.macos.signing` | P2 | NOT STARTED | Signing and notarisation |  |
 | `platform.linux.app` | P1 | PARTIAL | Linux Wayland and X11 | Builds, passes the tests and renders headless on arm64; never used in a real window |
 | `platform.windows.app` | P2 | NOT STARTED | Windows 11 | Never built there |
