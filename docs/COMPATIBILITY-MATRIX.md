@@ -33,7 +33,7 @@ PY
 
 | Area | Features | TESTED or VERIFIED | Progress |
 |---|---|---|---|
-| core | 61 | 52 | 85% |
+| core | 61 | 53 | 86% |
 | ui | 22 | 11 | 50% |
 | workbench | 53 | 28 | 52% |
 | extensions | 6 | 0 | 0% |
@@ -102,7 +102,7 @@ PY
 | `core.syntax.textmate` | P3 | PARTIAL | TextMate grammar compatibility | JSON grammars only, not .tmLanguage plists; No injections, and conditionals in expressions are refused; Recursive groups are unrolled three deep; Only for files without a native lexer; Scopes come down to twelve colours, so a theme's finer rules are lost |
 | `core.syntax.semantic-tokens` | P3 | NOT STARTED | Semantic highlighting |  |
 | `core.syntax.brackets` | P1 | TESTED | Bracket matching and jump |  |
-| `core.syntax.bracket-colors` | P3 | NOT STARTED | Bracket pair colorisation |  |
+| `core.syntax.bracket-colors` | P3 | TESTED | Bracket pair colorisation | Only round, square and curly brackets, whatever a language's configuration says; A bracket that's never closed turns red once the end of what holds it is in view; After a far jump, depths start from nought until the lexer has caught up; No guides between brackets |
 | `core.syntax.language-detect` | P1 | TESTED | Language from file name and first line | An untitled file's language isn't guessed as it's typed; The language can't be picked from a list |
 | `core.syntax.folding` | P2 | TESTED | Code folding | By indentation and region comments; none from language servers, no manual ranges, no Markdown headings; Splits of one file fold together, and folds are not kept across restarts |
 
