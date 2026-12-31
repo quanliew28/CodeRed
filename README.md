@@ -7,7 +7,7 @@
 **Written in Blood. Built for Code.**
 
 A native code editor for macOS that works the way VS Code does, written in [Blood](https://github.com/anomalyco/blood).<br>
-No Electron, no browser engine, no JavaScript. The program is 2.6 MB.
+No Electron, no browser engine, no JavaScript. The program is 3.7 MB.
 
 [![Stars](https://img.shields.io/github/stars/quanliew28/CodeRed?style=flat-square&color=FF3347&labelColor=16181D)](https://github.com/quanliew28/CodeRed/stargazers)
 [![License: MIT](https://img.shields.io/github/license/quanliew28/CodeRed?style=flat-square&color=FF3347&labelColor=16181D)](LICENSE)
@@ -25,7 +25,7 @@ No Electron, no browser engine, no JavaScript. The program is 2.6 MB.
 </div>
 
 > [!NOTE]
-> This is a developer preview (0.3.0). The goal is a drop-in replacement for VS Code. Today it's usable for editing text and code, and it's far from everything VS Code does.
+> This is a developer preview (0.3.0). The goal is a drop-in replacement for VS Code. Today you can edit, search, build and commit with it. It can't debug or run VS Code extensions yet.
 
 ## What works
 
@@ -42,12 +42,22 @@ No Electron, no browser engine, no JavaScript. The program is 2.6 MB.
 - VS Code's names and default keys for the commands it has, and its `keybindings.json`, with two-step keys and `when`
 - Unsaved text and open tabs that come back at the next start, after a crash too
 - A Mac menu bar, and names for screen readers
-- Thirty-six of VS Code's settings, for all files, one folder or one language, among them auto save, clean-up on save and hidden files
+- Thirty-seven of VS Code's settings, for all files, one folder or one language, among them auto save, clean-up on save and hidden files
 - **Import Settings and Shortcuts from VS Code** in the command palette, which also lists what CodeRed can't use yet
 
 CodeRed has no network code of its own, and the compiler would refuse any: the app's package doesn't have that permission. Git reaches a server only when you push, pull, fetch or sync.
 
 The first time you open a folder, CodeRed asks whether you trust it. Until you say yes, Git, language servers, tasks and the terminal stay off there, because a folder's own files can make them run programs.
+
+## What's missing
+
+| | |
+|---|---|
+| Debugging | Being built now |
+| All of VS Code's settings, themes, snippets, extensions that are only data | Next |
+| Extensions that run code, notebooks, remote work, settings sync | Before 1.0 |
+
+[The roadmap](docs/ROADMAP.md) has the order, and [the compatibility matrix](docs/COMPATIBILITY-MATRIX.md) has every feature with its state and tests.
 
 ## Screenshots
 
@@ -64,6 +74,10 @@ The first time you open a folder, CodeRed asks whether you trust it. Until you s
 **Git: every change beside what it was**
 
 ![The Source Control panel, and a file compared with its last version](docs/images/git.png)
+
+**Tasks: a failed build, marked in the text**
+
+![A build task in the terminal, with its error underlined in the file](docs/images/tasks.png)
 
 **The terminal**
 
@@ -91,6 +105,12 @@ A server runs only if you name it in your own settings (Cmd+,). A folder you ope
 ```
 
 Cmd+Shift+M lists every problem and F8 goes to the next one. At the cursor, Cmd+K Cmd+I explains, F12 goes to the definition, Shift+F12 lists the references and F2 renames. Shift+Option+F formats the file; with `"editor.formatOnSave": true`, so does saving.
+
+## Tasks
+
+Cmd+Shift+B runs the default build task of your `.vscode/tasks.json`, and **Tasks: Run Task** in the command palette lists them all, package.json scripts included. Tasks that depend on others wait for them.
+
+Errors are read by VS Code's problem matchers: `$tsc`, `$eslint-stylish`, `$eslint-compact`, `$go`, `$msCompile`, `$jshint`, `$lessCompile`, or your own. `$gcc` and `$rustc`, which need an extension in VS Code, are built in.
 
 ## Good to know
 
