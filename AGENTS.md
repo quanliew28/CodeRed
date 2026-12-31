@@ -18,6 +18,7 @@ Blood 0.0.28, pinned in `workspace.blood`. `scripts/dev` lists every command; it
 - `core/` text buffer, documents, cursors, undo, search. No files, no windows, no permissions.
 - `lsp/` the language server protocol as plain data (`session.blood`) and the process (`server.blood`).
 - `app/` the workbench. `app.blood` state and commands, `input.blood` keys and mouse, `paint.blood` layout and drawing, `canvas.blood` the display list, `main.blood` the window's loop, `file.blood` loading and saving, `servers.blood` language servers.
+- `app/src/settings.blood` the layers of settings; a new one also goes in `PER_LANGUAGE` or `OVERALL`, or it's reported as unused. `glob.blood` patterns, `import.blood` VS Code's settings.
 - `probes/` a separate package that proves what the compiler can do.
 
 ## Rules

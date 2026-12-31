@@ -19,6 +19,10 @@ pub struct File {
     /// The version its language server has; 0 when it hasn't heard of the file.
     pub told: u64 = 0
     pub problems: Vec<codered.lsp.Problem> = []
+    /// For auto save: the version last seen and since when, and the one it last tried to write.
+    priv seen: u64 = 0
+    priv since: u64 = 0
+    priv tried: u64 = 0
 }
 
 @derive(Copy)
@@ -61,7 +65,7 @@ pub enum Then { Close, Quit, Folder { path: str } }
 pub struct Leaving { pub files: Vec<u64>, pub dropped: Vec<u64> = [], pub then: Then }
 
 @derive(Copy, Eq)
-pub enum Answer { Save, Discard, Cancel, Overwrite, Reload }
+pub enum Answer { Save, Discard, Cancel, Overwrite, Reload, Import }
 pub struct Question { pub file: u64, pub title: str, pub detail: str, pub answers: Vec<(str, Answer)> }
 
 /// What only the window can do.
@@ -121,6 +125,10 @@ pub struct App {
     priv ids: u64 = 0
     priv untitled: u64 = 0
     priv check_at: u64 = 0
+    /// The file that had the keyboard, for saving when it loses it.
+    priv was_in: u64 = 0
+    /// Where VS Code keeps the user's settings.
+    pub code_home: str = ""
 }
 
 pub fn field(text: str) -> codered.core.Doc { let d = codered.core.Doc.from_str(text); d.select_all(); d }
@@ -163,10 +171,18 @@ priv fn App.add(mut a: App, path: str, name: str, move doc: codered.core.Doc) ->
     a.files.len() - 1
 }
 
+priv fn Format.indent(f: Format) -> codered.core.Indent { codered.core.Indent { tabs: !f.insert_spaces, size: f.tab_size } }
+
+/// Sets up a document with nothing in it yet.
+priv fn Format.start(f: Format, mut d: codered.core.Doc) {
+    d.indent = f.indent()
+    if f.eol == "\r\n" || (f.eol == "auto" && std.os.target() is .Windows) { d.eol = .CrLf }
+}
+
 pub fn App.new_file(mut a: App) {
     a.untitled += 1
     let doc = codered.core.Doc.from_str("")
-    doc.indent = codered.core.Indent { tabs: !a.settings.insert_spaces, size: a.settings.tab_size }
+    a.settings.of("plaintext").start(mut doc)
     let n = a.untitled
     let i = a.add("", "Untitled-$n", move doc)
     let id = a.files[i].id
@@ -180,7 +196,8 @@ pub fn App.open(mut a: App, given: str) -> bool needs { std.sys.Fs } {
     let l = try { load(path)? } catch { e => { a.say("Can't open ${base_name(path)}. ${explain(e)}"); return false } }
     let doc = codered.core.Doc.new(move l.text)
     doc.read_only = l.read_only
-    if !a.settings.detect_indentation { doc.indent = codered.core.Indent { tabs: !a.settings.insert_spaces, size: a.settings.tab_size } } else if doc.indent.tabs { doc.indent.size = a.settings.tab_size }
+    let f = a.settings.of(language_id(Highlight.new(base_name(path)).language))
+    if doc.buf.len() == 0 { f.start(mut doc) } else if !f.detect_indentation { doc.indent = f.indent() } else if doc.indent.tabs { doc.indent.size = f.tab_size }
     let i = a.add(path, base_name(path), move doc)
     a.files[i].bom = l.bom
     a.files[i].stamp = l.stamp
@@ -200,9 +217,63 @@ priv fn App.remember(mut a: App, path: str) {
 
 /// Writes a file. False when it wasn't: there's a question to answer, a place to choose, or a
 /// problem that has been said.
-pub fn App.save(mut a: App, i: u64, force: bool) -> bool needs { std.sys.Fs, std.os.Libc } {
+pub fn App.save(mut a: App, i: u64, force: bool) -> bool needs { std.sys.Fs, std.os.Libc } { a.put_away(i, force, false) }
+
+/// Cleans up as the settings ask, in upstream's order. `spare` leaves the cursors' surroundings.
+priv fn App.groom(mut a: App, i: u64, spare: bool) {
+    let f = a.settings.of(language_id(a.files[i].paint.language))
+    if f.trim_spaces && a.files[i].doc.trim_ends(spare) { a.edited(i) }
+    if f.final_newline && a.files[i].doc.end_last_line() { a.edited(i) }
+    if f.trim_newlines && a.files[i].doc.trim_last_lines(spare) { a.edited(i) }
+}
+
+/// Saves without being asked. Never puts a question in the way of somebody typing.
+priv fn App.auto_save(mut a: App, i: u64, spare: bool) needs { std.sys.Fs, std.os.Libc } {
+    if a.question is .Some(_) || a.files[i].path.is_empty() || !a.files[i].doc.dirty() || a.files[i].conflict || a.files[i].damaged || a.files[i].doc.read_only { return }
+    let done = a.put_away(i, false, spare)
+    a.files[i].tried = a.files[i].doc.version
+    if done { a.after_save(i); return }
+    if a.question is .Some(_) {
+        a.question = .None
+        a.files[i].conflict = true
+        let n = a.files[i].name.clone()
+        a.say("$n has changed on disk, so it wasn't saved by itself. Save it to decide.")
+    }
+}
+
+/// How long until a file has rested enough to be saved, in ms; `.None` when none is waiting.
+priv fn App.rest(a: App, i: u64) -> Option<u64> {
+    if a.question is .Some(_) || a.files[i].path.is_empty() || a.files[i].conflict || a.files[i].tried == a.files[i].doc.version || !a.files[i].doc.dirty() { return .None }
+    let f = a.settings.of(language_id(a.files[i].paint.language))
+    if f.auto_save != "afterDelay" { return .None }
+    let gone = (a.now - std.num.min(a.files[i].since, a.now)) / MS
+    .Some(f.auto_save_delay - std.num.min(gone, f.auto_save_delay))
+}
+
+priv fn App.auto_saves(mut a: App) needs { std.sys.Fs, std.os.Libc } {
+    let id = if a.focus is .Editor { match a.tab() { .Some(t) => t.file, .None => 0 } } else { 0 }
+    if id != a.was_in {
+        if a.index(a.was_in) is .Some(i) && a.settings.of(language_id(a.files[i].paint.language)).auto_save == "onFocusChange" { a.auto_save(i, false) }
+        a.was_in = id
+    }
+    for i in 0..a.files.len() {
+        if a.files[i].seen != a.files[i].doc.version { a.files[i].seen = a.files[i].doc.version; a.files[i].since = a.now }
+        if a.rest(i) == Option<u64>.Some(0) { a.auto_save(i, true) }
+    }
+}
+
+/// The window lost the keyboard to another program.
+pub fn App.left(mut a: App) needs { std.sys.Fs, std.os.Libc } {
+    for i in 0..a.files.len() {
+        let mode = a.settings.of(language_id(a.files[i].paint.language)).auto_save
+        if mode == "onFocusChange" || mode == "onWindowChange" { a.auto_save(i, false) }
+    }
+}
+
+priv fn App.put_away(mut a: App, i: u64, force: bool, spare: bool) -> bool needs { std.sys.Fs, std.os.Libc } {
     if a.files[i].path.is_empty() { a.wants.push(.SaveAs { file: a.files[i].id }); return false }
     if !a.files[i].doc.dirty() && !a.files[i].conflict && !force { return true }
+    a.groom(i, spare)
     let text = a.files[i].doc.buf.read(0, a.files[i].doc.buf.len())
     let path = a.files[i].path.clone()
     let name = a.files[i].name.clone()
@@ -360,9 +431,10 @@ pub fn App.answer(mut a: App, n: u64) needs { std.sys.Fs, std.os.Libc } {
     a.stale = true
     let .Some(q) = move held else { return }
     if n >= q.answers.len() { return }
+    if q.answers[n].1 is .Import { a.import(); return }
     let .Some(i) = a.index(q.file) else { return }
     match q.answers[n].1 {
-        .Cancel => a.leaving = .None
+        .Cancel | .Import => a.leaving = .None
         // Only an untitled file, or one with a new question, still has a way on from here. Anything
         // else that couldn't be saved calls the leaving off, or it would happen much later.
         .Save => if a.save(i, false) { a.go_on() } else if !a.files[i].path.is_empty() && a.question is .None { a.leaving = .None }
@@ -384,12 +456,16 @@ pub fn App.set_root(mut a: App, path: str) needs { std.sys.Fs } {
     a.listing.clear()
     a.row = .None
     a.tree_top = 0.0
-    a.load_tree()
+    a.load_config()
     let r = a.root.clone()
     a.remember(r)
 }
 
-priv fn skipped(name: str) -> bool { name == ".git" || name == ".DS_Store" || name == ".svn" || name == ".hg" }
+/// Below the folder that's open, with "/" between the parts.
+priv fn App.inside(a: App, path: str) -> str {
+    let from = if a.root.ends_with("/") { a.root.len() } else { a.root.len() + 1 }
+    if path.len() > from { path[from..].clone() } else { "" }
+}
 
 /// Reads the folders that are open in the explorer, and no others.
 pub fn App.load_tree(mut a: App) needs { std.sys.Fs } {
@@ -405,9 +481,10 @@ pub fn App.load_tree(mut a: App) needs { std.sys.Fs } {
 priv fn App.list_into(a: App, dir: str, depth: u64, mut out: Vec<Row>) needs { std.sys.Fs } {
     let items = (try std.sys.Fs.list(dir)).ok() ?? Vec.new<std.sys.DirEntry>()
     let found: Vec<(bool, str, str)> = []
+    let names = [e.name.clone() for e in items]
     for e in items {
-        if skipped(e.name) || (!a.settings.show_hidden && e.name.starts_with(".")) { continue }
         let path = std.path.join(dir, e.name)
+        if hidden(a.settings.exclude, a.inside(path), names) { continue }
         let is_dir = match e.kind { .Dir => true, .Symlink => match try std.sys.Fs.stat(path) { .Ok(s) => s.kind is .Dir, .Err(_) => false }, _ => false }
         found.push((is_dir, std.text.ascii_lower_str(e.name), e.name.clone()))
     }
@@ -441,9 +518,12 @@ priv fn App.list_files(mut a: App) needs { std.sys.Fs } {
     while at < todo.len() && a.listing.len() < 50_000 {
         let dir = todo[at].clone()
         at += 1
-        for e in (try std.sys.Fs.list(dir)).ok() ?? Vec.new<std.sys.DirEntry>() {
-            if skipped(e.name) || e.name == "node_modules" || e.name == "target" { continue }
+        let items = (try std.sys.Fs.list(dir)).ok() ?? Vec.new<std.sys.DirEntry>()
+        let names = [e.name.clone() for e in items]
+        for e in items {
             let path = std.path.join(dir, e.name)
+            let below = a.inside(path)
+            if e.name == "target" || hidden(a.settings.exclude, below, names) || hidden(a.settings.search_exclude, below, names) { continue }
             // Links aren't followed, so this ends.
             match e.kind { .Dir => todo.push(path), .File => a.listing.push(path), _ => () }
         }
@@ -734,20 +814,41 @@ priv fn App.config(a: App, name: str) -> str { std.path.join(a.home, name) }
 
 /// Reads the settings, the keys and the files opened lately.
 pub fn App.load_config(mut a: App) needs { std.sys.Fs } {
-    a.settings = Settings.parse((try std.sys.Fs.read_text(a.config("settings.json"))).ok() ?? "")
-    if !a.settings.problem.is_empty() { let p = a.settings.problem.clone(); a.say(p) }
-    a.keys = bindings(a.commands, (try std.sys.Fs.read_text(a.config("keybindings.json"))).ok() ?? "[]")
+    let font = (a.settings.font_size, a.settings.font_family.clone())
+    a.settings = Settings.parse((try std.sys.Fs.read_text(a.config("settings.json"))).ok() ?? "", a.folder_settings())
+    a.keys = bindings(a.commands, (try std.sys.Fs.read_text(a.config("keybindings.json"))).ok() ?? "")
+    let problem = if a.settings.problem.is_empty() { a.keys.problem.clone() } else { a.settings.problem.clone() }
+    if !problem.is_empty() { a.say(problem) }
     a.theme = if std.text.ascii_lower_str(a.settings.theme).contains("light") { Theme.day() } else { Theme.night() }
     let known = (try std.sys.Fs.read_text(a.config("recent"))).ok() ?? ""
     if a.recent.is_empty() { a.recent = [l.clone() for l in known.lines() if !l.is_empty()] }
-    a.wants.push(.Font)
-    a.stale = true
+    if font.0 != a.settings.font_size || font.1 != a.settings.font_family { a.wants.push(.Font) }
+    a.load_tree()
+}
+
+priv fn App.folder_config(a: App) -> str { if a.root.is_empty() { "" } else { std.path.join(a.root, ".vscode/settings.json") } }
+
+/// What the folder's own settings say. A megabyte is more than anybody writes.
+pub fn App.folder_settings(a: App) -> str needs { std.sys.Fs } {
+    let path = a.folder_config()
+    if path.is_empty() { return "" }
+    match try std.sys.Fs.stat(path) { .Ok(s) => if !(s.kind is .File) || s.len > 1_000_000 { return "" }, .Err(_) => { return "" } }
+    (try std.sys.Fs.read_text(path)).ok() ?? ""
 }
 
 pub fn App.save_recent(a: App) needs { std.sys.Fs } {
     if a.home.is_empty() { return }
     let _ = try std.sys.Fs.make_dir_all(a.home)
     let _ = try std.sys.Fs.write_atomic(a.config("recent"), std.bytes.of_str(std.text.join(a.recent, "\n")))
+}
+
+pub fn App.config_at(a: App, name: str) -> str { a.config(name) }
+
+/// Shows a text that belongs to no file.
+pub fn App.show_text(mut a: App, name: str, text: str) {
+    let i = a.add("", name, codered.core.Doc.from_str(text))
+    let id = a.files[i].id
+    a.show(id)
 }
 
 priv fn App.open_config(mut a: App, name: str, start: str) needs { std.sys.Fs } {
@@ -809,6 +910,8 @@ pub fn App.run(mut a: App, cmd: Cmd) needs { std.sys.Fs, std.os.Libc } {
         .RefreshTree => { a.listing.clear(); a.load_tree() }
         .Split => if a.tab() is .Some(t) && a.groups.len() < 4 { let g = a.group + 1; let _ = try a.groups.insert(g, Group { tabs: [t] }); a.group = g }
         .FocusSplit => { a.group = (a.group + 1) % a.groups.len(); a.focus = .Editor }
+        .Import => a.ask_import()
+        .Unused => a.show_unused()
         .Settings => a.open_config("settings.json", SETTINGS_START)
         .Keys => a.open_config("keybindings.json", KEYS_START)
         .ThemeSwap => a.theme = if a.theme.dark { Theme.day() } else { Theme.night() }
@@ -830,7 +933,7 @@ priv fn App.edit(mut a: App, f: (mut codered.core.Doc) -> ()) { if a.focus is .E
 /// Settings take effect when they're saved.
 priv fn App.after_save(mut a: App, i: u64) needs { std.sys.Fs } {
     let path = a.files[i].path.clone()
-    if parent_of(path) == ((try std.sys.Fs.resolve(a.home)).ok() ?? a.home.clone()) { a.load_config() }
+    if parent_of(path) == ((try std.sys.Fs.resolve(a.home)).ok() ?? a.home.clone()) || path == a.folder_config() { a.load_config() }
 }
 
 priv fn App.zoom(mut a: App, to: f32) { a.settings.font_size = std.f32.clamp(to, 6.0, 60.0); a.wants.push(.Font) }
@@ -876,11 +979,12 @@ pub fn App.open_find(mut a: App, replacing: bool) {
 pub fn App.close_find(mut a: App) { a.finder.open = false; a.finder.replacing = false; a.finder.hits.clear(); a.focus = .Editor; a.stale = true }
 
 /// Whatever is due by now.
-pub fn App.tick(mut a: App, now: u64) needs { std.sys.Fs } {
+pub fn App.tick(mut a: App, now: u64) needs { std.sys.Fs, std.os.Libc } {
     let was = a.caret_on()
     a.now = now
     if a.caret_on() != was { a.stale = true }
     a.catch_up()
+    a.auto_saves()
     a.listen()
     a.talk()
     if a.toast_until > 0 && now >= a.toast_until { a.toast = ""; a.toast_until = 0; a.stale = true }
@@ -912,5 +1016,7 @@ pub fn App.caret_on(a: App) -> bool {
 pub fn App.nap(a: App) -> u64 {
     if a.behind() { return 1 }
     let since = (a.now - std.num.min(a.typed_at, a.now)) / MS
-    std.num.min(if a.focused && since <= 20_000 { 530 - since % 530 + 1 } else { 2000 }, a.listen_wait() ?? 2000)
+    let wait = std.num.min(if a.focused && since <= 20_000 { 530 - since % 530 + 1 } else { 2000 }, a.listen_wait() ?? 2000)
+    for i in 0..a.files.len() { wait = std.num.min(wait, (a.rest(i) ?? 2000) + 1) }
+    wait
 }

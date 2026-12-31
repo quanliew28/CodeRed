@@ -35,7 +35,7 @@ PY
 |---|---|---|---|
 | core | 61 | 40 | 65% |
 | ui | 22 | 6 | 27% |
-| workbench | 53 | 14 | 26% |
+| workbench | 53 | 16 | 30% |
 | extensions | 6 | 0 | 0% |
 | platform | 12 | 1 | 8% |
 | performance | 11 | 9 | 81% |
@@ -157,8 +157,8 @@ PY
 | `workbench.command.user-keybindings` | P2 | TESTED | User keybindings.json with removals | Bindings for commands CodeRed doesn't have are ignored |
 | `workbench.command.context-keys` | P1 | PARTIAL | When-clause context keys | No =~, in, < or >; about 25 names are known, others count as false |
 | `workbench.command.menus` | P1 | NOT STARTED | Menu bar and context menus |  |
-| `workbench.config.layers` | P1 | PARTIAL | Default, user, workspace, folder settings | User settings only, eight keys and the language servers |
-| `workbench.config.language-overrides` | P2 | RESEARCHED | Per-language settings |  |
+| `workbench.config.layers` | P1 | PARTIAL | Default, user, workspace, folder settings | Fifteen settings; user, folder and language layers. No profiles, no multi-folder workspaces |
+| `workbench.config.language-overrides` | P2 | TESTED | Per-language settings | Only the nine settings that may differ by language |
 | `workbench.config.settings-ui` | P3 | NOT STARTED | Settings editor |  |
 | `workbench.config.editorconfig` | P3 | NOT STARTED | EditorConfig files |  |
 | `workbench.file.open-save` | P0 | VERIFIED | Open, save, save as, new untitled |  |
@@ -166,8 +166,8 @@ PY
 | `workbench.file.atomic-save` | P0 | VERIFIED | Atomic write preserving permissions | Extended attributes and hard links are lost |
 | `workbench.file.watch` | P1 | PARTIAL | File watching and reload | Looks every two seconds and on focus |
 | `workbench.file.hot-exit` | P1 | RESEARCHED | Backup dirty buffers and restore |  |
-| `workbench.file.auto-save` | P2 | NOT STARTED | Auto save |  |
-| `workbench.file.save-participants` | P2 | RESEARCHED | Trim whitespace, final newline, format on save |  |
+| `workbench.file.auto-save` | P2 | TESTED | Auto save | A file closed while unsaved still asks, even with onFocusChange |
+| `workbench.file.save-participants` | P2 | PARTIAL | Trim whitespace, final newline, format on save | Trailing spaces and final newlines; no formatting or code actions on save |
 | `workbench.workspace.folder` | P0 | TESTED | Open folder |  |
 | `workbench.workspace.multi-root` | P3 | NOT STARTED | Multi-root workspaces |  |
 | `workbench.workspace.session` | P1 | PARTIAL | Restore open editors and window state | Remembers recent files and folders, not open tabs |

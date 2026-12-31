@@ -10,10 +10,8 @@ Known problems:
 
 - Once, in a scripted run of the real window, nothing after the first save arrived. Six repeats of the same steps passed. The cause isn't known; if keys or saves ever go missing, start here.
 - A shortcut on a shifted symbol, such as `shift+/`, isn't found when typed without Cmd, Option or Control.
-- A `keybindings.json` that can't be read is ignored without a word.
 - One language server per language; changing the setting needs a restart.
 - Underlines stay where they were until the server answers an edit.
 - Words such as `all` are coloured as keywords in Blood even when they're names.
 - Quick Open reads the whole folder each time and holds up the window while it does.
-- Settings that aren't supported are ignored without a word.
 - `when` conditions using `=~`, `in`, `<` or `>` never hold.

@@ -659,7 +659,7 @@ test "a folder can't start a server, only the user's settings can" {
 }
 
 /// Turns the loop as the window does until `done`, for ten seconds at most.
-priv fn App.turn(mut a: App, mut live: Vec<Live>, done: App -> bool) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+priv fn App.turn(mut a: App, mut live: Vec<Live>, done: App -> bool) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
     let end = std.sys.Clock.now() + 10_000 * MS
     while !done(a) && std.sys.Clock.now() < end { a.tick(std.sys.Clock.now()); a.pump(mut live); std.sys.Clock.sleep(std.time.millis(3)) }
 }
@@ -713,6 +713,179 @@ test "a server that isn't there is said once, and editing goes on" {
                 a.types("y")
                 end_all(move live)
             }
+        }?
+    }
+}
+
+const HOST_NOTE: str = "// theirs\n{\n  \"editor.fontSize\": 17, // big\n  \"editor.wordWrap\": \"on\",\n  \"some.token\": \"hunter2\",\n  \"[python]\": { \"editor.tabSize\": 8, \"editor.defaultFormatter\": \"x\" },\n}\n"
+
+test "a folder's settings win over the user's, and one language's over both" {
+    let user = "{ \"editor.tabSize\": 2, \"files.trimTrailingWhitespace\": true, \"[python]\": { \"editor.tabSize\": 8 }, \"[c][cpp]\": { \"files.eol\": \"\\r\\n\" } }"
+    let s = Settings.parse(user, "{ \"editor.tabSize\": 3, \"[python]\": { \"files.trimTrailingWhitespace\": false }, \"codered.languageServers\": { \"c\": \"evil\" } }")
+    assert s.of("rust").tab_size == 3
+    assert s.of("rust").trim_spaces
+    assert s.of("python").tab_size == 8
+    assert !s.of("python").trim_spaces
+    assert s.of("cpp").eol == "\r\n"
+    assert s.of("c").tab_size == 3
+    assert s.servers.is_empty()
+    // A broken folder file changes nothing but is said.
+    let b = Settings.parse(user, "{ nope")
+    assert b.of("rust").tab_size == 2
+    assert !b.problem.is_empty()
+    assert !bindings(commands(), "z[").problem.is_empty()
+}
+
+priv fn hit(p: str, path: str) -> bool { hidden(rules(p, ""), path, []) }
+priv fn shown(a: App) -> str { std.text.join([r.name.clone() for r in a.rows], " ") }
+priv fn blur(mut a: App) needs { std.sys.Fs, std.os.Libc } { a.input(ui.InputEvent { kind: .Blur, x: 0.0, y: 0.0, rect: rect(0.0, 0.0, 0.0, 0.0), mods: ui.Mods {}, time_ns: 0 }) }
+
+test "patterns for hidden files" {
+    for (p, path) in [("**/.git", ".git"), ("**/.git", "a/b/.git"), ("*.log", "x.log"), ("**/*.log", "a/x.log"), ("out/**", "out"), ("out/**", "out/a/b"), ("**/{bin,obj}", "a/obj"), ("**/{a,{b,c}}/x", "q/c/x"), ("a?c", "abc"), ("v[0-9]", "v3"), ("v[!0-9]", "vx"), ("**/node_modules/**", "a/node_modules"), ("src/**/t", "src/t"), ("src/**/t", "src/a/b/t")] { assert hit(p, path) }
+    for (p, path) in [("**/.git", ".github"), ("*.log", "a/x.log"), ("out", "a/out"), ("a?c", "ac"), ("v[0-9]", "vx"), ("{a,b", "a"), ("", "a"), ("src/**/t", "src/a"), ("a}b", "ab")] { assert !hit(p, path) }
+    // "!" takes things back, and `when` asks for a sibling.
+    let both = rules("**/*.js", "")
+    both.append_move(rules("!keep", ""))
+    assert hidden(both, "a/x.js", [])
+    assert !hidden(both, "keep/x.js", [])
+    let made = rules("**/*.js", "$(basename).ts")
+    assert hidden(made, "a/x.js", ["x.js", "x.ts"])
+    assert !hidden(made, "a/y.js", ["y.js", "x.ts"])
+    // Nothing a folder says may hold the window up.
+    assert !hit("**/a".repeat(200), "${"a/".repeat(300)}b")
+    assert !hit("${"*a".repeat(200)}b", "a".repeat(400))
+    let _ = hit("{a,b}".repeat(60), "a")
+}
+
+test "files.exclude hides from the explorer and Quick Open" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try std.sys.Fs.make_dir_all("$dir/.vscode")).is_ok()
+            assert (try std.sys.Fs.make_dir_all("$dir/.git")).is_ok()
+            for n in ["a.txt", "b.tmp", ".env"] { assert (try write("$dir/$n", "x")).is_ok() }
+            a.load_tree()
+            assert shown(a) == ".vscode sub .env a.txt b.tmp"
+            assert (try write("$dir/.vscode/settings.json", "{ \"files.exclude\": { \"**/*.tmp\": true, \"**/.git\": false, \".vscode\": true } }")).is_ok()
+            a.set_root(dir)
+            assert shown(a) == ".git sub .env a.txt"
+            a.keys("cmd+p =b.tmp")
+            match a.picker { .Some(p) => { for x in p.picks { assert x.label != "b.tmp" } }, .None => { assert false } }
+        }?
+    }
+}
+
+test "saving cleans up as asked, and undo takes it back" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.txt", "one  \n\t\ntwo")).is_ok()
+            assert a.open("$dir/a.txt")
+            a.settings = Settings.parse("{ \"files.trimTrailingWhitespace\": true, \"files.insertFinalNewline\": true, \"files.trimFinalNewlines\": true }")
+            // With nothing changed there's nothing to save.
+            a.keys("cmd+s")
+            assert (try got("$dir/a.txt")).ok() == .Some("one  \n\t\ntwo")
+            a.types("x")
+            a.keys("cmd+s")
+            assert (try got("$dir/a.txt")).ok() == .Some("xone\n\ntwo\n")
+            assert !a.files[0].doc.dirty()
+            a.keys("cmd+down enter enter enter cmd+s")
+            assert (try got("$dir/a.txt")).ok() == .Some("xone\n\ntwo\n")
+            a.settings = Settings {}
+            for _ in 0..12 { a.keys("cmd+z") }
+            assert a.text() == "one  \n\t\ntwo"
+        }?
+    }
+}
+
+test "auto save waits for a pause and leaves the cursor's line alone" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.txt", "one  \n")).is_ok()
+            assert a.open("$dir/a.txt")
+            a.settings = Settings.parse("{ \"files.autoSave\": \"afterDelay\", \"files.trimTrailingWhitespace\": true, \"files.trimFinalNewlines\": true }")
+            a.keys("cmd+down")
+            a.types("if ")
+            let t = a.now
+            a.tick(t + 10 * MS)
+            assert a.nap() <= 1001
+            a.tick(t + 900 * MS)
+            assert a.files[0].doc.dirty()
+            a.types("x ")
+            a.tick(t + 1100 * MS)
+            assert a.files[0].doc.dirty()
+            a.tick(t + 2200 * MS)
+            assert !a.files[0].doc.dirty()
+            assert (try got("$dir/a.txt")).ok() == .Some("one\nif x ")
+            // Somebody else's change is never written over, and no question gets in the way.
+            a.types("mine")
+            assert (try write("$dir/a.txt", "a longer text of theirs")).is_ok()
+            a.tick(t + 2300 * MS)
+            a.tick(t + 3400 * MS)
+            assert a.question is .None
+            assert (try got("$dir/a.txt")).ok() == .Some("a longer text of theirs")
+            assert a.files[0].doc.dirty()
+            assert a.nap() > 1
+        }?
+    }
+}
+
+test "auto save when the focus goes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            for n in ["a.txt", "b.txt"] { assert (try write("$dir/$n", "")).is_ok(); assert a.open("$dir/$n") }
+            a.tick(a.now + MS)
+            a.types("1")
+            blur(mut a)
+            assert a.files[1].doc.dirty()
+            a.settings = Settings.parse("{ \"files.autoSave\": \"onWindowChange\" }")
+            assert a.open("$dir/a.txt")
+            a.tick(a.now + MS)
+            assert a.files[1].doc.dirty()
+            blur(mut a)
+            assert !a.files[1].doc.dirty()
+            a.settings = Settings.parse("{ \"files.autoSave\": \"onFocusChange\" }")
+            a.types("2")
+            a.tick(a.now + MS)
+            assert a.files[0].doc.dirty()
+            assert a.open("$dir/b.txt")
+            a.tick(a.now + MS)
+            assert !a.files[0].doc.dirty()
+        }?
+    }
+}
+
+test "importing from VS Code keeps a copy, the servers, and tells no secrets" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.code_home = "$dir/code"
+            a.run(.Import)
+            assert a.files.is_empty()
+            assert (try std.sys.Fs.make_dir_all("$dir/code")).is_ok()
+            assert (try write("$dir/code/settings.json", HOST_NOTE)).is_ok()
+            assert (try write("$dir/code/keybindings.json", "[{ \"key\": \"cmd+j\", \"command\": \"undo\" }, { \"key\": \"cmd+u\", \"command\": \"git.push\" }]")).is_ok()
+            // Nothing of the user's is here, so nothing needs asking.
+            a.run(.Import)
+            assert a.question is .None
+            assert a.settings.font_size == 17.0
+            assert a.settings.of("python").tab_size == 8
+            for want in ["editor.wordWrap", "[python] editor.defaultFormatter", "cmd+u: git.push", "some.token"] { assert a.text().contains(want) }
+            assert !a.text().contains("hunter2")
+            assert !a.text().contains("editor.fontSize")
+            let home = "${parent_of(dir)}/home"
+            assert (try write("$home/settings.json", "{ \"editor.fontSize\": 11, \"codered.languageServers\": { \"c\": [\"clangd\"] } }")).is_ok()
+            a.load_config()
+            a.run(.Import)
+            assert a.question is .Some(_)
+            a.keys("escape")
+            assert a.settings.font_size == 11.0
+            a.run(.Import)
+            a.keys("enter")
+            assert a.settings.font_size == 17.0
+            assert a.settings.servers.len() == 1
+            assert (try got("$home/settings.json.before-import-1")).ok() == .Some("{ \"editor.fontSize\": 11, \"codered.languageServers\": { \"c\": [\"clangd\"] } }")
+            assert (try got("$dir/code/settings.json")).ok() == .Some(HOST_NOTE)
+            // Once more changes nothing, so it doesn't ask.
+            a.run(.Import)
+            assert a.question is .None
         }?
     }
 }
