@@ -122,12 +122,16 @@ test "saving keeps the permission bits and goes through a link" {
         at_work { mut a, dir =>
             assert (try write("$dir/run.sh", "echo\n")).is_ok()
             assert (try chmod("$dir/run.sh", "755")).is_ok()
-            assert (try std.sys.Fs.symlink("$dir/run.sh", "$dir/link.sh")).is_ok()
+            if std.os.target() is .Windows {
+                let c = std.sys.argv_command(["cmd.exe", "/d", "/c", "mklink", "link.sh", "run.sh"])
+                c.cwd = dir.clone()
+                assert (try std.sys.Process.run_status(c)).is_ok()
+            } else { assert (try std.sys.Fs.symlink("$dir/run.sh", "$dir/link.sh")).is_ok() }
             assert a.open("$dir/link.sh")
             a.types("# ")
             a.keys("cmd+s")
             assert (try got("$dir/run.sh")).ok() == .Some("# echo\n")
-            assert (try std.sys.Fs.stat("$dir/run.sh")) is .Ok(s) && (s.mode & 0o777) == 0o755
+            assert (try std.sys.Fs.stat("$dir/run.sh")) is .Ok(s) && (if std.os.target() is .Windows { (s.mode & 0o200) != 0 } else { (s.mode & 0o777) == 0o755 })
             for e in (try std.sys.Fs.list(dir)).ok() ?? Vec.new<std.sys.DirEntry>() { if e.name == "link.sh" { assert e.kind is .Symlink } }
             // The same file by its other name is the same tab.
             assert a.open("$dir/run.sh")
@@ -147,14 +151,16 @@ test "read-only files and unwritable folders refuse without losing the text" {
             assert (try write("$dir/sub/s.txt", "keep")).is_ok()
             assert a.open("$dir/sub/s.txt")
             a.types("my ")
-            assert (try chmod("$dir/sub", "555")).is_ok()
+            // The Windows directory read-only attribute doesn't deny writes to its children.
+            let protected = if std.os.target() is .Windows { "$dir/sub/s.txt" } else { "$dir/sub" }
+            assert (try chmod(protected, "555")).is_ok()
             a.keys("cmd+s")
             let i = a.here() ?? 9
             assert a.files[i].doc.dirty()
             assert a.text() == "my keep"
             assert !a.toast.is_empty()
             assert (try got("$dir/sub/s.txt")).ok() == .Some("keep")
-            assert (try chmod("$dir/sub", "755")).is_ok()
+            assert (try chmod(protected, "755")).is_ok()
             a.keys("cmd+s")
             assert (try got("$dir/sub/s.txt")).ok() == .Some("my keep")
             assert !a.open("$dir/nothing.txt")
@@ -326,7 +332,7 @@ test "clicks land on the right character, tabs and all" {
             assert a.files[0].doc.cursor().head == 2
             // Two wide characters are four cells and six bytes.
             a.click(f.x + a.cell * 4.0, f.y + lh * 1.5)
-            assert a.files[0].doc.cursor().head == 4 + 6
+            assert a.files[0].doc.cursor().head == a.files[0].doc.buf.line_start(1) + 6
             a.click(f.x + a.cell * 6.4, f.y + lh * 1.5, 2)
             assert a.files[0].doc.buf.text(a.files[0].doc.cursor().from(), a.files[0].doc.cursor().to()) == "word"
             a.click(f.x + 700.0, f.y + lh * 30.0)
@@ -1802,7 +1808,9 @@ priv fn App.settle(mut a: App) needs { std.sys.Fs, std.sys.Process, std.sys.Env,
     let end = std.sys.Clock.now() + 10_000 * MS
     let calm: u64 = 0
     while calm < 3 && std.sys.Clock.now() < end {
-        a.now += 200 * MS
+        // Advance past edit debounce while idle. Let slow child processes run
+        // without expiring a five-second notification in 25 polling turns.
+        a.now += if a.running { 2 * MS } else { 200 * MS }
         // The status isn't asked for by the clock, so that this ends.
         a.focused = false
         a.tick(a.now)
@@ -1866,21 +1874,22 @@ test "git: changes show, are staged, and committed with a message of two lines" 
             assert a.git.root == dir
             assert a.git.now.head() == "main"
             assert (try write("$dir/a.txt", "one\nTWO\nthree\n")).is_ok()
-            assert (try write("$dir/sub/-odd *name.txt", "x\n")).is_ok()
+            let odd = if std.os.target() is .Windows { "-odd [name].txt" } else { "-odd *name.txt" }
+            assert (try write("$dir/sub/$odd", "x\n")).is_ok()
             a.git_soon()
             a.settle()
-            assert a.changed() == "changes M a.txt; changes U sub/-odd *name.txt"
+            assert a.changed() == "changes M a.txt; changes U sub/$odd"
             assert a.git.marks.lookup("$dir/a.txt") == .Some("M")
             assert a.git.marks.lookup("$dir/sub") == .Some("•")
             a.keys("ctrl+shift+g")
             assert a.focus == (Focus.In { field: .Message })
             a.paint()
-            assert a.canvas.words().contains("-odd *name.txt")
+            assert a.canvas.words().contains(odd)
             // The new file alone, by its button.
             assert a.press_on(.Scm { at: 2 })
             assert a.press_on(.ScmDo { at: 2, cmd: .GitStage })
             a.settle()
-            assert a.changed() == "changes M a.txt; staged A sub/-odd *name.txt"
+            assert a.changed() == "changes M a.txt; staged A sub/$odd"
             a.focus = .In { field: .Message }
             a.types("Add a file")
             a.keys("enter enter")
@@ -2236,11 +2245,12 @@ test "terminal: a real shell runs what's typed, in the folder, and leaves when t
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc, pty.PtySys } {
         at_work { mut a, dir =>
             let live: Vec<Shell> = []
-            a.shell = "/bin/sh"
+            let win = std.os.target() is .Windows
+            a.shell = if win { "powershell.exe" } else { "/bin/sh" }
             a.keys("ctrl+`")
             assert a.focus is .Term && a.dock.open && a.terms.len() == 1
             a.paint()
-            a.types("echo $$((6*7))-$$TERM; pwd")
+            a.types(if win { "echo \"$$(6*7)-$$env:TERM\"; pwd" } else { "echo $$((6*7))-$$TERM; pwd" })
             a.keys("enter")
             assert a.until(mut live, "42-xterm-256color")
             assert a.until(mut live, base_name(dir))
@@ -2250,7 +2260,7 @@ test "terminal: a real shell runs what's typed, in the folder, and leaves when t
             a.dock.h = 300.0
             a.paint()
             let size = a.terms[0].screen.size()
-            a.types("stty size")
+            a.types(if win { "echo \"$$([Console]::WindowHeight) $$([Console]::WindowWidth)\"" } else { "stty size" })
             a.keys("enter")
             assert a.until(mut live, "${size.rows} ${size.cols}")
             // Control+C ends what runs and not the terminal.
@@ -2258,7 +2268,7 @@ test "terminal: a real shell runs what's typed, in the folder, and leaves when t
             a.keys("enter")
             for _ in 0..40 { a.run_shells(mut live); std.sys.Clock.sleep(std.time.millis(5)) }
             a.press_key(.Char { ch: 'c' }, ui.Mods { ctrl: true })
-            a.types("echo still-$$((1+1))")
+            a.types(if win { "echo \"still-$$(1+1)\"" } else { "echo still-$$((1+1))" })
             a.keys("enter")
             assert a.until(mut live, "still-2")
             // The panel closes with its last terminal.
@@ -2269,7 +2279,7 @@ test "terminal: a real shell runs what's typed, in the folder, and leaves when t
             assert a.terms.is_empty() && live.is_empty() && !a.dock.open && a.focus is .Editor
             // One that's killed takes its shell along.
             a.run(.TermNew)
-            assert a.until(mut live, "$$") || a.until(mut live, "#")
+            assert a.until(mut live, if win { "PS " } else { "$$" }) || a.until(mut live, "#")
             a.run(.TermKill)
             assert a.terms.is_empty()
             for _ in 0..400 { a.now += 5 * MS; a.run_shells(mut live); if live.is_empty() { break }; std.sys.Clock.sleep(std.time.millis(5)) }
