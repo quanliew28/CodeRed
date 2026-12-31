@@ -1,0 +1,156 @@
+namespace codered
+
+/// The text, and then each stop as "number:text" with its place among the others.
+priv fn laid_out(body: str) -> str {
+    let made = snippet_text(body, 10, { n => n is "NAME" | "EMPTY" }, { n => if n == "NAME" { .Some("my_file") } else { .None } })
+    let .Some((text, stops)) = move made else { return "too large" }
+    let out = text.clone()
+    for s in stops { out.push(" [${s.order}:${text[s.start - 10..s.end - 10]}]") }
+    out
+}
+
+test "snippets: stops, names, choices and escapes read as upstream reads them" {
+    assert laid_out("a$$1b$${2}c$$0d") == "abcd [1:] [2:] [0:]"
+    assert laid_out("$${1:out $${2:in} end}") == "out in end [1:out in end] [2:in] [0:]"
+    // The first with something in it says what the others have.
+    assert laid_out("$$1 $${1:x} $${1:y}") == "x x x [1:x] [1:x] [1:x] [0:]"
+    assert laid_out("$${1|one,t\\,wo,three|}-$$1") == "one-one [1:one] [1:one] [0:]"
+    assert laid_out("$$NAME.$${NAME}.$${EMPTY:else $${1:x}}.$$EMPTY.") == "my_file.my_file.else x.. [1:x] [0:]"
+    // One that nobody knows is a stop after the others.
+    assert laid_out("$$foo $${3:a} $${foo}") == "foo a foo [4:foo] [3:a] [4:foo] [0:]"
+    assert laid_out("\\$$1 \\} \\\\ \\n } $$ $$- {") == "$$1 } \\ \\n } $$ $$- { [0:]"
+    // What isn't finished stays as it is.
+    assert laid_out("$${1:abc $$2") == "$${1:abc  [2:] [0:]"
+    assert laid_out("$${1|a,b}") == "$${1|a,b} [0:]"
+    assert laid_out("$${1/a/b") == "$${1/a/b [0:]"
+    assert laid_out("$${NAME/(/b/}") == "$${NAME/(/b/} [0:]"
+    assert laid_out("$${99999999999999999999:x}") == "$${99999999999999999999:x} [0:]"
+    assert laid_out("") == " [0:]"
+}
+
+test "snippets: patterns change what a variable says" {
+    assert laid_out("$${NAME/(.*)/$${1:/pascalcase}/}") == "MyFile [0:]"
+    assert laid_out("$${NAME/(.*)/$${1:/camelcase}/}") == "myFile [0:]"
+    assert laid_out("$${NAME/_/-/}") == "my-file [0:]"
+    assert laid_out("$${NAME/[a-z]/x/g}") == "xx_xxxx [0:]"
+    assert laid_out("$${NAME/(MY)|(zz)/$${1:?yes:no}$${2:+two}$${2:-none}/i}") == "yesnone_file [0:]"
+    assert laid_out("$${EMPTY/(.+)/$${1:-nothing}/}") == "nothing [0:]"
+    assert laid_out("$${NAME/x*/./g}") == ".m.y._.f.i.l.e. [0:]"
+    assert laid_out("$${NAME/_/\\//}") == "my/file [0:]"
+    assert recased("kebabcase", "someHTTPServer name2") == "some-http-server-name2"
+    assert recased("snakecase", "someName here-now") == "some_name_here_now"
+    assert recased("upcase", "été") == "ÉTÉ" && recased("capitalize", "été") == "Été"
+}
+
+test "snippets: ones that multiply or nest without end are bounded" {
+    let deep = ""
+    for k in 1..40 { deep.push("$${$k:$$${k + 1}$$${k + 1}}") }
+    deep.push("$${40:x}")
+    assert laid_out(deep) == "too large"
+    let nested = ""
+    for _ in 0..5000 { nested.push("$${1:") }
+    assert laid_out(nested).len() > 0
+    let open = ""
+    for _ in 0..5000 { open.push("$${1/a") }
+    assert laid_out(open).len() > 0
+    assert laid_out("$${1:a$$1}") == "a [1:a] [1:] [0:]"
+    assert laid_out("$${1:$$2}$${2:$$1}").len() > 0
+}
+
+/// A C file with one snippet in the profile, expanded.
+priv fn App.expanded(mut a: App, dir: str, body: str) needs { std.sys.Fs, std.os.Libc } {
+    assert (try std.sys.Fs.make_dir_all("${a.home}/snippets")).is_ok()
+    assert (try write("${a.home}/snippets/c.json", "{\"one\":{\"prefix\":\"snip\",\"body\":\"$body\"}}")).is_ok()
+    a.load_config()
+    if a.files.is_empty() { assert (try write("$dir/my_demo.c", "")).is_ok(); assert a.open("$dir/my_demo.c") }
+    a.keys("cmd+a backspace =snip tab")
+}
+
+test "snippets: the same stop in several places is typed in all of them" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.expanded(dir, "for (int $${1:i} = 0; $$1 < $${2:n}; $$1++) $$0")
+            assert a.files[0].doc.sels.len() == 3 && sel_text(a) == "i"
+            a.keys("=kk")
+            assert a.files[0].doc.buf.all() == "for (int kk = 0; kk < n; kk++) "
+            a.keys("tab")
+            assert a.files[0].doc.sels.len() == 1 && sel_text(a) == "n"
+            a.keys("=len shift+tab")
+            assert a.files[0].doc.sels.len() == 3 && sel_text(a) == "kk"
+            a.keys("=q tab tab")
+            assert a.files[0].doc.buf.all() == "for (int q = 0; q < len; q++) "
+            assert a.files[0].doc.cursor().head == a.files[0].doc.buf.len() && a.filling is .None
+            // Two that touch.
+            a.expanded(dir, "$${1:ab}$${1:ab}|$${2:z}")
+            a.keys("=xy tab")
+            assert a.files[0].doc.buf.all() == "xyxy|z" && sel_text(a) == "z"
+            // Undoing goes along, and Escape leaves one cursor.
+            a.expanded(dir, "$${1:a} $$1 $${2:b}")
+            a.keys("=xyz cmd+z tab")
+            assert a.files[0].doc.buf.all() == "a a b" && sel_text(a) == "b"
+            a.keys("shift+tab escape")
+            assert a.files[0].doc.sels.len() == 1 && a.filling is .None
+        }?
+    }
+}
+
+test "snippets: stops within stops grow, and go when what they're in is replaced" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.expanded(dir, "$${1:f($${2:x})};$${3:y}")
+            assert sel_text(a) == "f(x)"
+            a.keys("tab")
+            assert sel_text(a) == "x"
+            a.keys("=long shift+tab")
+            assert sel_text(a) == "f(long)"
+            a.keys("=g tab")
+            assert a.files[0].doc.buf.all() == "g;y" && sel_text(a) == "y"
+            // Typing elsewhere moves the stops; Tab there is only Tab.
+            a.expanded(dir, "$${1:a} $${2:b} end")
+            a.keys("cmd+right =! tab")
+            assert a.files[0].doc.buf.all().starts_with("a b end!") && a.filling is .None
+        }?
+    }
+}
+
+test "snippets: choices are offered, and picking one goes on to the next stop" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.expanded(dir, "$${1|int,long,char|} $${2:x}; /* $$1 */")
+            assert a.files[0].doc.buf.all() == "int x; /* int */"
+            assert a.list is .Some(l) && l.shown.len() == 3 && l.at == 0
+            a.paint()
+            assert a.canvas.words().contains("char")
+            a.keys("down enter")
+            assert a.files[0].doc.buf.all() == "long x; /* long */" && sel_text(a) == "x" && a.list is .None
+            a.keys("shift+tab")
+            assert a.list is .Some(l) && l.at == 1
+            // Typing something else is fine too.
+            a.keys("=bool tab")
+            assert a.files[0].doc.buf.all() == "bool x; /* bool */" && sel_text(a) == "x"
+        }?
+    }
+}
+
+test "snippets: variables say where and when, and a pattern works as a stop is left" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            // 1 January 2027, 23:05:09.042 UTC, and an hour later east of there.
+            a.wall = std.time.Timestamp { ns: 1_798_844_709_042_000_000 }
+            a.zone = 3600
+            a.expanded(dir, "$$TM_FILENAME_BASE $$RELATIVE_FILEPATH $$TM_LINE_NUMBER $$TM_CURRENT_WORD $$WORKSPACE_NAME $$LINE_COMMENT $$BLOCK_COMMENT_END")
+            assert a.files[0].doc.buf.all() == "my_demo my_demo.c 1 snip work // */"
+            a.expanded(dir, "$$CURRENT_YEAR-$$CURRENT_MONTH-$$CURRENT_DATE $$CURRENT_HOUR:$$CURRENT_MINUTE:$$CURRENT_SECOND.$$CURRENT_MILLISECOND $$CURRENT_DAY_NAME $$CURRENT_MONTH_NAME_SHORT $$CURRENT_TIMEZONE_OFFSET $$CURRENT_SECONDS_UNIX")
+            assert a.files[0].doc.buf.all() == "2027-01-02 00:05:09.042 Saturday Jan +01:00 1798844709"
+            a.expanded(dir, "$$UUID")
+            let id = a.files[0].doc.buf.all()
+            assert id.len() == 36 && id[14..15] == "4" && id.split("-").len() == 5
+            a.expanded(dir, "$${1:name} $${1/(.*)/$${1:/upcase}/}; $$0")
+            a.keys("=size tab")
+            assert a.files[0].doc.buf.all() == "size SIZE; "
+            assert a.files[0].doc.cursor().head == 11
+            a.keys("cmd+z")
+            assert a.files[0].doc.buf.all() == "size size; "
+        }?
+    }
+}

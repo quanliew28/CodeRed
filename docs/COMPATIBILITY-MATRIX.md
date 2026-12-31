@@ -187,7 +187,7 @@ PY
 | `workbench.lang.navigation` | P2 | PARTIAL | Go to definition and references | Definition and references; no type definition, implementation or symbols; references are listed in the panel, not in a peek view |
 | `workbench.lang.rename-actions` | P2 | PARTIAL | Rename and code actions | Rename without preview or a server's own choice of name to start from; no code actions |
 | `workbench.lang.format` | P2 | TESTED | Format document and selection | One formatter per language, from its language server |
-| `workbench.lang.snippets` | P2 | PARTIAL | Snippets | Profile files and single-cursor suggestions only; No linked edits, variables, nested placeholders, choices or transforms |
+| `workbench.lang.snippets` | P2 | PARTIAL | Snippets | Profile files and extensions only, not a folder's own .code-snippets; One cursor when expanding; A snippet inside another's stop ends the outer one; CLIPBOARD, selected text and the time zone's name are left empty; Snippets from language servers go in as plain text |
 | `workbench.output.notifications` | P2 | PARTIAL | Notifications and output channels | One short message at a time |
 | `workbench.window.multi` | P2 | NOT STARTED | Multiple windows |  |
 

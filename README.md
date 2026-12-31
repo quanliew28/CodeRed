@@ -67,7 +67,7 @@ The first time you open a folder, CodeRed asks whether you trust it. Until you s
 
 **Appearance** uses `editor.lineNumbers` (`on`, `off`, `relative` or `interval`) and `editor.lineNumbersMinChars`. To try a local theme, put `themes/Paper.json` beside your profile's `settings.json` and set `"workbench.colorTheme": "Paper"`. The loader reads a subset of `colors` and inline `tokenColors`. You can override individual colors with `workbench.colorCustomizations`.
 
-**Snippets** live in your profile's `snippets` directory. Use `c.json` for C or a `.code-snippets` file with a comma-separated `scope`. Type the prefix and accept the suggestion with Tab. Tab and Shift+Tab move between numbered placeholders. For example, a C snippet can look like this.
+**Snippets** live in your profile's `snippets` directory. Use `c.json` for C or a `.code-snippets` file with a comma-separated `scope`. Type the prefix and accept the suggestion with Tab. Tab and Shift+Tab move between placeholders, and typing in one fills in every other with the same number. Nested placeholders, choices such as `${1|int,long|}`, variables such as `$TM_FILENAME_BASE` and `$CURRENT_YEAR`, and transforms work as in VS Code. For example, a C snippet can look like this.
 
 ```json
 {

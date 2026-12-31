@@ -30,7 +30,7 @@ Positions in VS Code are 1-based `(lineNumber, column)` where column counts **UT
 
 ## Snippets
 
-`workbench/contrib/snippets/browser/snippetsFile.ts` joins body arrays with newlines, expands prefix arrays and splits comma-separated scopes. `editor/contrib/snippet/browser/snippetParser.ts` orders numbered placeholders with zero last. CodeRed supports flat numbered stops and defaults, without linked editing.
+`workbench/contrib/snippets/browser/snippetsFile.ts` joins body arrays with newlines, expands prefix arrays and splits comma-separated scopes. `editor/contrib/snippet/browser/snippetParser.ts` orders numbered placeholders with zero last. The first placeholder of a number that has content gives it to the others, and a name that is neither a known variable nor given a default becomes a placeholder after the rest. `snippetSession.ts` selects all placeholders of a number together, applies their transforms on leaving and skips ones that were deleted. CodeRed follows these rules. It also stops at 20,000 parts, because placeholders that repeat each other can multiply without end.
 
 ## Colour themes
 

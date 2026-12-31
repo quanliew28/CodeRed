@@ -1,8 +1,9 @@
 namespace codered
 
 pub struct Snippet { pub name: str, pub prefix: str, pub body: str, pub languages: Vec<str> }
-pub struct StopAt { pub order: u64, pub start: u64, pub end: u64 }
-pub struct Filling { pub file: u64, pub size: u64, pub stops: Vec<StopAt>, pub at: u64 = 0 }
+/// A snippet being filled in. `orders` are the numbers of its stops as Tab goes through them, and
+/// every stop with the number at `at` is selected. `version` is the text's the stops are right for.
+pub struct Filling { pub file: u64, pub version: u64, pub stops: Vec<StopAt>, pub orders: Vec<u64>, pub at: u64 = 0 }
 
 priv fn snippet_strings(v: std.json.Value) -> Vec<str> {
     if v.as_str() is .Some(s) { return [s.clone()] }
@@ -44,47 +45,105 @@ pub fn App.read_snippets(mut a: App, extras: Contributions) needs { std.sys.Fs }
     }
 }
 
-/// Parse simple numbered placeholders. Leave unsupported syntax visible.
-priv fn snippet_text(text: str, base: u64) -> (str, Vec<StopAt>) {
+priv const VARIABLES: [str; 39] = ["CURRENT_YEAR", "CURRENT_YEAR_SHORT", "CURRENT_MONTH", "CURRENT_DATE", "CURRENT_HOUR", "CURRENT_MINUTE", "CURRENT_SECOND", "CURRENT_MILLISECOND", "CURRENT_DAY_NAME", "CURRENT_DAY_NAME_SHORT", "CURRENT_MONTH_NAME", "CURRENT_MONTH_NAME_SHORT", "CURRENT_SECONDS_UNIX", "CURRENT_MILLISECONDS_UNIX", "CURRENT_TIMEZONE_OFFSET", "CURRENT_TIMEZONE_NAME", "SELECTION", "CLIPBOARD", "TM_SELECTED_TEXT", "TM_CURRENT_LINE", "TM_CURRENT_WORD", "TM_LINE_INDEX", "TM_LINE_NUMBER", "TM_FILENAME", "TM_FILENAME_BASE", "TM_DIRECTORY", "TM_DIRECTORY_BASE", "TM_FILEPATH", "CURSOR_INDEX", "CURSOR_NUMBER", "RELATIVE_FILEPATH", "BLOCK_COMMENT_START", "BLOCK_COMMENT_END", "LINE_COMMENT", "WORKSPACE_NAME", "WORKSPACE_FOLDER", "RANDOM", "RANDOM_HEX", "UUID"]
+
+/// The date and the time zone, for snippets that write them.
+pub fn App.read_clock(mut a: App) needs { std.sys.Clock } {
+    a.wall = std.sys.Clock.wall()
+    a.zone = (try std.sys.Clock.zone_offset(a.wall)).ok() ?? 0
+}
+
+priv fn padded(n: u64, wide: u64) -> str { let s = "$n"; while s.len() < wide { s = "0$s" }; s }
+
+/// `n` digits nobody can guess at a glance; not for secrets.
+priv fn dice(seed: u64, n: u64, base: u64) -> str {
+    // Three generators, so that all of the clock's digits count.
+    let x = seed % 2_147_483_646 + 1
+    let y = seed / 2_147_483_646 % 2_147_483_398 + 1
+    let z = seed / 1000 % 2_147_483_562 + 1
     let out = ""
-    let stops: Vec<StopAt> = []
-    let i: u64 = 0
-    let start: u64 = 0
-    let final = false
-    while i < text.len() {
-        let mark = i
-        i += 1
-        if text.byte(mark) != 36 { continue }
-        if mark > start && text.byte(mark - 1) == 92 { out.push(text[start..mark - 1]); start = mark; continue }
-        let brace = i < text.len() && text.byte(i) == 123
-        if brace { i += 1 }
-        let first = i
-        while i < text.len() && text.byte(i) >= 48 && text.byte(i) <= 57 { i += 1 }
-        if i == first { continue }
-        let digits = text[first..i].clone()
-        let .Some(order) = (try std.num.parse_u64(digits)).ok() else { continue }
-        let value = ""
-        if brace {
-            if i < text.len() && text.byte(i) == 58 {
-                i += 1
-                let at = i
-                while i < text.len() && text.byte(i) != 125 { i += 1 }
-                value = text[at..i].clone()
-            }
-            if i == text.len() || text.byte(i) != 125 { continue }
-            i += 1
-        }
-        out.push(text[start..mark])
-        start = i
-        let at = base + out.len()
-        out.push(value)
-        stops.push(StopAt { order, start: at, end: base + out.len() })
-        if order == 0 { final = true }
+    for k in 0..n + 8 {
+        x = x * 48_271 % 2_147_483_647
+        y = y * 40_692 % 2_147_483_399
+        z = z * 40_014 % 2_147_483_563
+        if k >= 8 { let d = (x / 1024 + y / 1024 + z / 1024) % base; out.push("0123456789abcdef"[d..d + 1]) }
     }
-    out.push(text[start..])
-    if !final { stops.push(StopAt { order: 0, start: base + out.len(), end: base + out.len() }) }
-    stops.sort_by({ (x: StopAt, y: StopAt) -> Ordering => if x.order == y.order { x.start.cmp(y.start) } else if x.order == 0 { .Greater } else if y.order == 0 { .Less } else { x.order.cmp(y.order) } })
-    (out, stops)
+    out
+}
+
+priv fn block_comment(language: str) -> (str, str) {
+    match language {
+        "HTML" | "Markdown" => ("<!--", "-->")
+        "C" | "C++" | "CSS" | "Rust" | "JavaScript" | "JavaScript JSX" | "TypeScript" | "TypeScript JSX" | "JSON" | "Swift" | "Kotlin" | "SQL" | "Go" | "Java" => ("/*", "*/")
+        _ => ("", "")
+    }
+}
+
+priv fn unless_empty(s: str) -> Option<str> { if s.is_empty() { .None } else { .Some(s.clone()) } }
+
+priv fn is_variable(name: str) -> bool { for v in VARIABLES { if v == name { return true } }; false }
+
+/// What a variable says at `head` in file `i`; `.None` when it has nothing to say there.
+priv fn App.snippet_value(a: App, i: u64, head: u64, name: str) -> Option<str> {
+    let path = if a.files[i].path.is_empty() { a.files[i].name.clone() } else { a.files[i].path.clone() }
+    let line = a.files[i].doc.buf.line_of(head)
+    if name.starts_with("CURRENT_") {
+        let ms = std.num.max(a.wall.ns, 0i64).to_u64() / 1_000_000
+        let there = (try std.time.add(a.wall, std.time.seconds(a.zone))).ok() ?? a.wall
+        let t = std.time.utc(there)
+        let year = "${t.date.year}"
+        let day = std.time.weekday(t.date)
+        return match name {
+            "CURRENT_YEAR" => .Some(year)
+            "CURRENT_YEAR_SHORT" => .Some(year[if year.len() > 2 { year.len() - 2 } else { 0 }..].clone())
+            "CURRENT_MONTH" => .Some(padded(t.date.month.to_u64(), 2))
+            "CURRENT_DATE" => .Some(padded(t.date.day.to_u64(), 2))
+            "CURRENT_HOUR" => .Some(padded(t.time.hour.to_u64(), 2))
+            "CURRENT_MINUTE" => .Some(padded(t.time.minute.to_u64(), 2))
+            "CURRENT_SECOND" => .Some(padded(t.time.second.to_u64(), 2))
+            "CURRENT_MILLISECOND" => .Some(padded(ms % 1000, 3))
+            "CURRENT_DAY_NAME" => .Some(std.time.weekday_long(day))
+            "CURRENT_DAY_NAME_SHORT" => .Some(std.time.weekday_short(day))
+            "CURRENT_MONTH_NAME" => .Some(std.time.month_long(t.date.month))
+            "CURRENT_MONTH_NAME_SHORT" => .Some(std.time.month_short(t.date.month))
+            "CURRENT_SECONDS_UNIX" => .Some("${ms / 1000}")
+            "CURRENT_MILLISECONDS_UNIX" => .Some("$ms")
+            "CURRENT_TIMEZONE_OFFSET" => { let m = (if a.zone < 0 { 0 - a.zone } else { a.zone }).to_u64() / 60; .Some("${if a.zone < 0 { "-" } else { "+" }}${padded(m / 60, 2)}:${padded(m % 60, 2)}") }
+            _ => .None
+        }
+    }
+    match name {
+        "TM_CURRENT_LINE" => { let l = a.files[i].doc.buf.line(line); .Some(l.trim_end().clone()) }
+        "TM_CURRENT_WORD" => { let (from, to) = a.files[i].doc.word_at(head); let w = a.files[i].doc.buf.text(from, to); unless_empty(w.trim()) }
+        "TM_LINE_INDEX" => .Some("$line")
+        "TM_LINE_NUMBER" => .Some("${line + 1}")
+        "CURSOR_INDEX" => .Some("0")
+        "CURSOR_NUMBER" => .Some("1")
+        "TM_FILENAME" => .Some(base_name(path))
+        "TM_FILENAME_BASE" => {
+            let n = base_name(path)
+            let dot = n.len()
+            for k in 1..n.len() { if n.byte(k) == '.' { dot = k } }
+            .Some(n[..dot].clone())
+        }
+        "TM_DIRECTORY" => .Some(if a.files[i].path.is_empty() { "" } else { parent_of(path) })
+        "TM_DIRECTORY_BASE" => .Some(if a.files[i].path.is_empty() { "" } else { base_name(parent_of(path)) })
+        "TM_FILEPATH" => .Some(path)
+        "RELATIVE_FILEPATH" => .Some(if !a.root.is_empty() && within(path, a.root) { a.inside(path) } else { path })
+        "LINE_COMMENT" => unless_empty(comment_mark(a.files[i].paint.language))
+        "BLOCK_COMMENT_START" => unless_empty(block_comment(a.files[i].paint.language).0)
+        "BLOCK_COMMENT_END" => unless_empty(block_comment(a.files[i].paint.language).1)
+        "WORKSPACE_NAME" => unless_empty(if a.root.is_empty() { "" } else { base_name(a.root) })
+        "WORKSPACE_FOLDER" => unless_empty(a.root)
+        "RANDOM" => .Some(dice(std.num.max(a.wall.ns, 0i64).to_u64() + a.now % 1_000_000_007, 6, 10))
+        "RANDOM_HEX" => .Some(dice(std.num.max(a.wall.ns, 0i64).to_u64() + a.now % 1_000_000_007, 6, 16))
+        "UUID" => {
+            let d = dice(std.num.max(a.wall.ns, 0i64).to_u64() + a.now % 1_000_000_007, 32, 16)
+            let v = match d.byte(16) { '0' | '4' | '8' | 'c' => "8", '1' | '5' | '9' | 'd' => "9", '2' | '6' | 'a' | 'e' => "a", _ => "b" }
+            .Some("${d[..8]}-${d[8..12]}-4${d[13..16]}-$v${d[17..20]}-${d[20..32]}")
+        }
+        _ => .None
+    }
 }
 
 pub fn App.expand_snippet(mut a: App, i: u64, from: u64, head: u64, body: str) {
@@ -95,49 +154,142 @@ pub fn App.expand_snippet(mut a: App, i: u64, from: u64, head: u64, body: str) {
     if (end - line) * body.split("\n").len() > 4_000_000 { a.say("The indented snippet would be too large."); return }
     let indent = a.files[i].doc.buf.text(line, end)
     let raw = body.replace("\r\n", "\n").replace("\n", "\n$indent")
-    let (text, stops) = snippet_text(std.text.from_utf8_lossy(a.files[i].doc.with_eol(raw)), from)
+    let ready = std.text.from_utf8_lossy(a.files[i].doc.with_eol(raw))
+    let made = snippet_text(ready, from, { n => is_variable(n) }, { n => a.snippet_value(i, head, n) })
+    let .Some((text, stops)) = move made else { a.say("The snippet would be too large."); return }
     a.filling = .None
-    let first = stops[0].clone()
+    let orders: Vec<u64> = []
+    for s in stops { if s.order > 0 && !orders.contains(s.order) { orders.push(s.order) } }
+    orders.sort()
+    orders.push(0)
     a.with_doc { mut d => {
         d.seal()
-        let _ = d.apply([codered.core.Change { from, to: head, text: std.bytes.of_str(text) }], [codered.core.Sel { anchor: first.start, head: first.end }], 0, .Other)
+        let _ = d.apply([codered.core.Change { from, to: head, text: std.bytes.of_str(text) }], [codered.core.Sel.at(from)], 0, .Other)
     } }
-    if stops.len() > 1 { a.filling = .Some(Filling { file: a.files[i].id, size: a.files[i].doc.buf.len(), stops }) }
+    a.go_stop(Filling { file: a.files[i].id, version: a.files[i].doc.version, stops, orders })
 }
 
-pub fn App.shift_stops(mut a: App, i: u64) {
-    let .Some(f) = std.mem.take(mut a.filling) else { return }
-    if f.file != a.files[i].id { return }
-    let size = a.files[i].doc.buf.len()
-    let tail = a.files[i].doc.changed_tail
-    let current = f.stops[f.at].clone()
-    if tail > f.size || a.files[i].doc.changed_from < current.start || f.size - tail > current.end { return }
-    let next = f.clone()
-    for k in 0..next.stops.len() {
-        if k == f.at || next.stops[k].start >= current.end {
-            if k != f.at { next.stops[k].start = next.stops[k].start + size - f.size }
-            next.stops[k].end = next.stops[k].end + size - f.size
-        }
+/// Selects every stop that's next, and offers its choices.
+priv fn App.go_stop(mut a: App, f: Filling) {
+    let .Some(i) = a.index(f.file) else { return }
+    let sels: Vec<codered.core.Sel> = []
+    let choices: Vec<str> = []
+    for s in f.stops { if s.order == f.orders[f.at] { sels.push(codered.core.Sel { anchor: s.start, head: s.end }); if choices.is_empty() { choices = s.choices.clone() } } }
+    let from = sels[0].anchor
+    let now = a.files[i].doc.buf.text(from, sels[0].head)
+    a.files[i].doc.seal()
+    a.files[i].doc.select(move sels, 0)
+    // At the last one the snippet is done.
+    a.filling = if f.orders[f.at] == 0 { .None } else { .Some(f.clone()) }
+    a.list = .None
+    if !choices.is_empty() {
+        let at: u64 = 0
+        for k in 0..choices.len() { if choices[k] == now { at = k } }
+        let all = [codered.lsp.Choice { label: c.clone(), detail: "", insert: c.clone(), kind: 12 } for c in choices]
+        let top = if at >= SUGGEST_ROWS { at + 1 - SUGGEST_ROWS } else { 0 }
+        a.list = .Some(Suggest { file: f.file, from, typed: now, all, shown: [k for k in 0..choices.len()], at, top, choosing: true })
     }
-    next.size = size
-    a.filling = .Some(move next)
+    a.reveal()
+}
+
+/// Carries the stops along with what the last change did, or lets go of the snippet when the change
+/// went through the edge of one.
+pub fn App.shift_stops(mut a: App, i: u64) {
+    let held = std.mem.take(mut a.filling)
+    let .Some(kept) = move held else { return }
+    let f = move kept
+    if f.file != a.files[i].id { return }
+    if f.version != a.files[i].doc.version {
+        if f.version + 1 != a.files[i].doc.version { return }
+        let used = [false for _ in f.stops]
+        for m in a.files[i].doc.moved { if !f.follow(m, mut used) { return } }
+        f.version = a.files[i].doc.version
+    }
+    a.filling = .Some(move f)
+}
+
+priv fn Filling.follow(mut f: Filling, m: codered.core.Moved, mut used: Vec<bool>) -> bool {
+    let end = m.at + m.gone
+    // The stop being filled in that this belongs to. Of two that touch, the one not yet changed.
+    let mine: Option<u64> = .None
+    for k in 0..f.stops.len() {
+        if f.stops[k].order != f.orders[f.at] || f.stops[k].start > m.at || end > f.stops[k].end { continue }
+        if mine is .None || (mine is .Some(j) && used[j] && !used[k]) { mine = .Some(k) }
+    }
+    if mine is .Some(j) { used[j] = true }
+    for k in 0..f.stops.len() {
+        let s = f.stops[k].clone()
+        if mine is .Some(j) && (k == j || (k < j && s.last > j)) { f.stops[k].end = s.end + m.come - m.gone; continue }
+        if mine is .Some(j) && k < j { continue }
+        let inside = mine is .Some(j) && k < f.stops[j].last
+        if inside && m.at <= s.start && s.end <= end { f.stops[k].start = m.at + m.come; f.stops[k].end = m.at + m.come; continue }
+        if end <= s.start { f.stops[k].start = s.start + m.come - m.gone; f.stops[k].end = s.end + m.come - m.gone; continue }
+        if m.at >= s.end { continue }
+        if m.at < s.start || end > s.end { return false }
+        f.stops[k].end = s.end + m.come - m.gone
+    }
+    true
+}
+
+/// Whether every cursor is in a stop that's being filled in.
+priv fn App.in_stops(a: App, f: Filling, i: u64) -> bool {
+    for c in a.files[i].doc.sels {
+        let there = false
+        for s in f.stops { if s.order == f.orders[f.at] && c.from() >= s.start && c.to() <= s.end { there = true } }
+        if !there { return false }
+    }
+    true
+}
+
+/// Everything in the next stops was deleted, along with what they're in.
+priv fn Filling.gone(f: Filling) -> bool {
+    for k in 0..f.stops.len() {
+        if f.stops[k].order != f.orders[f.at] { continue }
+        let empty = false
+        for j in 0..k + 1 { if f.stops[j].last > k && f.stops[j].full && f.stops[j].start == f.stops[j].end { empty = true } }
+        if !empty { return false }
+    }
+    true
 }
 
 pub fn App.snippet_key(mut a: App, key: str) -> bool {
     if !(key is "tab" | "shift+tab" | "escape") { return false }
-    let .Some(f) = std.mem.take(mut a.filling) else { return false }
+    let .Some(now) = a.filling.clone() else { return false }
+    a.filling = .None
     let .Some(i) = a.here() else { return false }
-    if a.files[i].id != f.file || a.files[i].doc.sels.len() != 1 { return false }
-    let cursor = a.files[i].doc.cursor()
-    if cursor.from() < f.stops[f.at].start || cursor.to() > f.stops[f.at].end { return false }
-    if key == "escape" { return true }
-    let next = f.clone()
-    if key == "tab" { next.at += 1 } else if next.at > 0 { next.at -= 1 }
-    if next.at >= next.stops.len() { return false }
-    let s = next.stops[next.at].clone()
-    a.files[i].doc.seal()
-    a.files[i].doc.set_sel(s.start, s.end)
-    if s.order != 0 { a.filling = .Some(move next) }
-    a.reveal()
+    if a.files[i].id != now.file || !a.in_stops(now, i) { return false }
+    if key == "escape" {
+        let c = a.files[i].doc.cursor()
+        if a.files[i].doc.sels.len() > 1 { a.files[i].doc.set_sel(c.anchor, c.head) }
+        return true
+    }
+    // What was typed is changed as it's left.
+    let changes: Vec<codered.core.Change> = []
+    for s in now.stops {
+        if s.order != now.orders[now.at] || s.alter is .None { continue }
+        let was = a.files[i].doc.buf.text(s.start, s.end)
+        if s.alter is .Some(x) { let to = x.of(was); if to != was { changes.push(codered.core.Change { from: s.start, to: s.end, text: a.files[i].doc.with_eol(to) }) } }
+    }
+    a.filling = .Some(move now)
+    if !changes.is_empty() { a.with_doc { mut d => { d.seal(); let _ = d.apply_keeping(changes.clone(), .Other) } } }
+    let held = std.mem.take(mut a.filling)
+    let .Some(kept) = move held else { return true }
+    let f = move kept
+    let going = true
+    while going {
+        if key == "tab" && f.at + 1 < f.orders.len() { f.at += 1 } else if key != "tab" && f.at > 0 { f.at -= 1 } else { break }
+        going = f.gone()
+    }
+    a.go_stop(f)
     true
+}
+
+/// One of a stop's choices goes in everywhere the stop is, and the next stop is up.
+pub fn App.choose(mut a: App, i: u64, text: str) {
+    let .Some(f) = a.filling.clone() else { return }
+    if a.files[i].id != f.file || !a.in_stops(f, i) { return }
+    let to = a.files[i].doc.with_eol(text)
+    let changes = [codered.core.Change { from: s.start, to: s.end, text: to.clone() } for s in f.stops if s.order == f.orders[f.at]]
+    a.with_doc { mut d => { d.seal(); let _ = d.apply_keeping(changes.clone(), .Other) } }
+    let _ = a.snippet_key("tab")
 }

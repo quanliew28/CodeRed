@@ -1,0 +1,365 @@
+/// A snippet's body, read as VS Code's snippetParser.ts does: stops within stops, the same stop in
+/// several places, choices, variables, and regular expressions that change what's typed.
+namespace codered
+
+priv enum BitKind { Text, Stop, Name }
+
+/// `text` is what a text says, or what a variable is called.
+priv struct Bit { kind: BitKind, text: str = "", order: u64 = 0, inner: Vec<Bit> = [], choices: Vec<str> = [], alter: Option<Alter> = .None }
+
+/// `/pattern/format/flags` after a stop or a variable.
+pub struct Alter { re: regex.PcreMatcher, all: bool, parts: Vec<AlterPart> }
+priv struct AlterPart { text: str = "", group: Option<u64> = .None, how: str = "", yes: str = "", no: str = "" }
+
+/// A stop in the text. `last` is the first stop after it that isn't inside it, and `full` says that
+/// it had something in it as written.
+pub struct StopAt { pub order: u64, pub start: u64, pub end: u64, pub last: u64 = 0, pub full: bool = false, pub choices: Vec<str> = [], pub alter: Option<Alter> = .None }
+
+priv const DEEPEST: u64 = 40
+/// Parts one snippet may come to: stops that repeat each other's text can multiply.
+priv const PARTS_MAX: u64 = 20_000
+priv const TEXT_MAX: u64 = 4_000_000
+
+priv struct SnipReader { text: str, at: u64 = 0, depth: u64 = 0, misses: u64 = 0 }
+
+priv fn SnipReader.done(r: SnipReader) -> bool { r.at >= r.text.len() }
+priv fn SnipReader.is(r: SnipReader, b: u8) -> bool { r.at < r.text.len() && r.text.byte(r.at) == b }
+priv fn SnipReader.eat(mut r: SnipReader, b: u8) -> bool { if r.at < r.text.len() && r.text.byte(r.at) == b { r.at += 1; true } else { false } }
+
+/// The next character, whole.
+priv fn SnipReader.one(mut r: SnipReader) -> str {
+    let from = r.at
+    r.at += 1
+    while r.at < r.text.len() && r.text.byte(r.at) >= 0x80 && r.text.byte(r.at) < 0xC0 { r.at += 1 }
+    r.text[from..r.at].clone()
+}
+
+priv fn SnipReader.digits(mut r: SnipReader) -> Option<u64> {
+    let from = r.at
+    while r.at < r.text.len() && r.text.byte(r.at) >= '0' && r.text.byte(r.at) <= '9' { r.at += 1 }
+    if r.at == from { return .None }
+    let n = (try std.num.parse_u64(r.text[from..r.at])).ok()
+    if n is .None { r.at = from }
+    n
+}
+
+priv fn SnipReader.name(mut r: SnipReader) -> str {
+    let from = r.at
+    while r.at < r.text.len() {
+        let b = r.text.byte(r.at)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || (r.at > from && b >= '0' && b <= '9')) { break }
+        r.at += 1
+    }
+    r.text[from..r.at].clone()
+}
+
+priv fn say_text(mut out: Vec<Bit>, text: str) {
+    if text.is_empty() { return }
+    if out.len() > 0 && out[out.len() - 1].kind is .Text { let k = out.len() - 1; out[k].text.push(text); return }
+    out.push(Bit { kind: .Text, text: text.clone() })
+}
+
+/// Reads until the "}" that closes this level, or to the end at the top. False when it never closes.
+priv fn SnipReader.parts(mut r: SnipReader, inside: bool, mut out: Vec<Bit>) -> bool {
+    while !r.done() {
+        let from = r.at
+        while !r.done() && !(r.text.byte(r.at) is 36 | 92 | 125) { r.at += 1 }
+        say_text(mut out, r.text[from..r.at].clone())
+        if r.done() { break }
+        if r.eat(92) {
+            say_text(mut out, if !r.done() && (r.text.byte(r.at) is 36 | 92 | 125) { r.one() } else { "\\" })
+        } else if r.eat(125) {
+            if inside { return true }
+            say_text(mut out, "}")
+        } else if !r.stop(mut out) {
+            r.at += 1
+            say_text(mut out, "$$")
+        }
+    }
+    !inside
+}
+
+/// What begins with "$$". Leaves the place alone and says false when it's nothing of ours.
+priv fn SnipReader.stop(mut r: SnipReader, mut out: Vec<Bit>) -> bool {
+    let from = r.at
+    r.at += 1
+    let brace = r.eat(123)
+    let p = Bit { kind: .Stop }
+    match r.digits() {
+        .Some(n) => p.order = n
+        .None => {
+            p.kind = .Name
+            p.text = r.name()
+            if p.text.is_empty() { r.at = from; return false }
+        }
+    }
+    if !brace { out.push(move p); return true }
+    let head = r.at
+    if r.eat(125) { out.push(move p); return true }
+    if r.is(':') && r.depth < DEEPEST {
+        r.at += 1
+        r.depth += 1
+        let closed = r.parts(true, mut p.inner)
+        r.depth -= 1
+        if closed { out.push(move p); return true }
+        // Never closed: what it says so far is only text, though the stops in it count.
+        say_text(mut out, r.text[from..head + 1].clone())
+        for x in p.inner { if x.kind is .Text { say_text(mut out, x.text) } else { out.push(x.clone()) } }
+        return true
+    }
+    // Each of these may read to the end in vain, so not without limit.
+    if r.misses < 200 {
+        if p.kind is .Stop && p.order > 0 && r.eat('|') && r.choices(mut p.choices) { out.push(move p); return true }
+        r.at = head
+        if r.eat('/') && r.alter() is .Some(x) { p.alter = .Some(x.clone()); out.push(move p); return true }
+        r.misses += 1
+    }
+    r.at = from
+    false
+}
+
+/// `one,two,three|}`
+priv fn SnipReader.choices(mut r: SnipReader, mut out: Vec<str>) -> bool {
+    let one = ""
+    while !r.done() {
+        if r.eat(92) { one.push(if !r.done() && (r.text.byte(r.at) is 44 | 124 | 92) { r.one() } else { "\\" }); continue }
+        let more = r.is(',')
+        if !more && !r.is('|') { one.push(r.one()); continue }
+        r.at += 1
+        if one.is_empty() { break }
+        out.push(one.clone())
+        one = ""
+        if !more { if r.eat(125) { return true }; break }
+    }
+    out.clear()
+    false
+}
+
+/// `pattern/format/flags}`
+priv fn SnipReader.alter(mut r: SnipReader) -> Option<Alter> {
+    let pattern = ""
+    while !r.is('/') {
+        if r.done() { return .None }
+        if r.eat(92) { if r.is('/') { pattern.push(r.one()) } else { pattern.push("\\"); if !r.done() { pattern.push(r.one()) } } } else { pattern.push(r.one()) }
+    }
+    r.at += 1
+    let parts: Vec<AlterPart> = []
+    while !r.is('/') {
+        if r.done() { return .None }
+        if r.is(36) && r.format() is .Some(f) { parts.push(f.clone()); continue }
+        let text = if r.eat(92) { if r.is(92) || r.is('/') { r.one() } else { "\\" } } else { r.one() }
+        if parts.len() > 0 && parts[parts.len() - 1].group is .None { let k = parts.len() - 1; parts[k].text.push(text) } else { parts.push(AlterPart { text }) }
+    }
+    r.at += 1
+    let o = regex.PcreOptions { need_captures: true }
+    let all = false
+    while !r.eat(125) {
+        if r.done() { return .None }
+        match r.one() { "g" => all = true, "i" => o.case_insensitive = true, "m" => o.multi_line = true, "s" => o.dot_all = true, "u" => (), _ => return .None }
+    }
+    let made = try regex.compile_pcre_with(pattern, o)
+    match move made { .Ok(re) => .Some(Alter { re: move re, all, parts }), .Err(_) => .None }
+}
+
+/// `$1`, `${1}`, `${1:/upcase}`, `${1:+yes}`, `${1:-no}`, `${1:?yes:no}` or `${1:no}`
+priv fn SnipReader.format(mut r: SnipReader) -> Option<AlterPart> {
+    let from = r.at
+    r.at += 1
+    let brace = r.eat(123)
+    let n = r.digits()
+    if n is .Some(_) {
+        let p = AlterPart { group: n }
+        if !brace || r.eat(125) { return .Some(move p) }
+        if r.eat(':') {
+            let good = false
+            if r.eat('/') { p.how = r.name(); good = !p.how.is_empty() && r.eat(125) }
+            else if r.eat('+') { p.yes = r.until(125); good = !p.yes.is_empty() }
+            else if r.eat('?') { p.yes = r.until(':'); if !p.yes.is_empty() { p.no = r.until(125) }; good = !p.no.is_empty() }
+            else { let _ = r.eat('-'); p.no = r.until(125); good = !p.no.is_empty() }
+            if good { return .Some(move p) }
+        }
+    }
+    r.at = from
+    .None
+}
+
+/// Empty when `end` never comes.
+priv fn SnipReader.until(mut r: SnipReader, end: u8) -> str {
+    let out = ""
+    while !r.done() {
+        if r.eat(end) { return out }
+        if r.eat(92) { if r.done() || !(r.text.byte(r.at) is 36 | 92 | 125) { return "" } }
+        out.push(r.one())
+    }
+    ""
+}
+
+/// Every match of `pattern`, which is one of ours.
+priv fn words_like(pattern: str, text: str) -> Vec<str> {
+    let made = try regex.compile_pcre(pattern)
+    let .Ok(re) = move made else { return [] }
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let .Some(got) = re.captures_at(std.bytes.of_str(text), at) else { break }
+        let .Some(s) = got[0] else { break }
+        if s.hi == s.lo { break }
+        out.push(text[s.lo..s.hi].clone())
+        at = s.hi
+    }
+    out
+}
+
+/// The first letter in capitals or not, and the rest as it is.
+priv fn first_letter(word: str, up: bool) -> str {
+    let n: u64 = 1
+    while n < word.len() && word.byte(n) >= 0x80 && word.byte(n) < 0xC0 { n += 1 }
+    if word.is_empty() { return "" }
+    "${if up { std.text.upper(word[..n]) } else { std.text.lower(word[..n]) }}${word[n..]}"
+}
+
+pub fn recased(how: str, value: str) -> str {
+    if value.is_empty() { return "" }
+    match how {
+        "upcase" => std.text.upper(value)
+        "downcase" => std.text.lower(value)
+        "capitalize" => first_letter(value, true)
+        "pascalcase" | "camelcase" => {
+            let words = words_like("[\\p{L}0-9]+", value)
+            if words.is_empty() { return value.clone() }
+            let out = ""
+            for k in 0..words.len() { out.push(first_letter(words[k], k > 0 || how == "pascalcase")) }
+            out
+        }
+        "kebabcase" => {
+            let words = words_like("\\p{Lu}{2,}(?=\\p{Lu}\\p{Ll}+[0-9]*|[\\s_-]|$$)|\\p{Lu}?\\p{Ll}+[0-9]*|\\p{Lu}(?=\\p{Lu}\\p{Ll})|\\p{Lu}(?=[\\s_-]|$$)|[0-9]+", value.trim())
+            if words.is_empty() { value.clone() } else { std.text.lower(std.text.join(words, "-")) }
+        }
+        "snakecase" => {
+            let out = ""
+            let small = false
+            let gap = false
+            for w in value.chars() {
+                let c = std.text.from_scalar(w)
+                if c is " " | "\t" | "\n" | "\r" | "-" { if !gap { out.push("_") }; gap = true; small = false; continue }
+                let low = std.text.lower(c)
+                if small && low != c { out.push("_") }
+                small = low == c && std.text.upper(c) != c
+                gap = false
+                out.push(low)
+            }
+            out
+        }
+        _ => value.clone()
+    }
+}
+
+pub fn Alter.of(x: Alter, value: str) -> str {
+    let out = ""
+    let done: u64 = 0
+    let at: u64 = 0
+    let hit = false
+    while at <= value.len() {
+        let .Some(got) = x.re.captures_at(std.bytes.of_str(value), at) else { break }
+        let .Some(s) = got[0] else { break }
+        hit = true
+        out.push(value[done..s.lo])
+        out.push(x.said(value, got))
+        done = s.hi
+        at = s.hi
+        if s.hi == s.lo { at += 1; while at < value.len() && value.byte(at) >= 0x80 && value.byte(at) < 0xC0 { at += 1 } }
+        if !x.all { break }
+    }
+    if !hit { for p in x.parts { if !p.no.is_empty() { return x.said("", []) } } }
+    out.push(value[done..])
+    out
+}
+
+priv fn Alter.said(x: Alter, value: str, got: Vec<Option<regex.Span>>) -> str {
+    let out = ""
+    for p in x.parts {
+        let .Some(n) = p.group else { out.push(p.text); continue }
+        let g = if n < got.len() && got[n] is .Some(s) { value[s.lo..s.hi].clone() } else { "" }
+        out.push(if !p.how.is_empty() { recased(p.how, g) } else if !g.is_empty() && !p.yes.is_empty() { p.yes.clone() } else if g.is_empty() { p.no.clone() } else { g })
+    }
+    out
+}
+
+/// The highest number a stop has.
+priv fn highest(parts: Vec<Bit>) -> u64 {
+    let n: u64 = 0
+    for p in parts { n = std.num.max(n, highest(p.inner)); if p.kind is .Stop { n = std.num.max(n, p.order) } }
+    n
+}
+
+/// A name nobody knows, with nothing to say instead, becomes a stop that has the name in it.
+priv fn adopt(mut parts: Vec<Bit>, mut names: Vec<str>, base: u64, known: str -> bool) {
+    for k in 0..parts.len() {
+        if !(parts[k].kind is .Name) || !parts[k].inner.is_empty() || known(parts[k].text) { continue }
+        let name = parts[k].text.clone()
+        let n: u64 = 0
+        while n < names.len() && names[n] != name { n += 1 }
+        if n == names.len() { names.push(name.clone()) }
+        parts[k] = Bit { kind: .Stop, order: base + n + 1, inner: [Bit { kind: .Text, text: name }] }
+    }
+    for k in 0..parts.len() { if parts[k].kind is .Stop { adopt(mut parts[k].inner, mut names, base, known) } }
+}
+
+/// The first stop of each number that has something in it says what's in the others.
+priv fn defaults(parts: Vec<Bit>, mut out: Map<u64, Bit>) {
+    for p in parts {
+        if p.kind is .Stop && p.order > 0 && !(p.inner.is_empty() && p.choices.is_empty()) && !out.contains(p.order) { out.insert(p.order, p.clone()) }
+        defaults(p.inner, mut out)
+    }
+}
+
+priv struct Filled { text: str = "", stops: Vec<StopAt> = [], base: u64, made: u64 = 0, within: Vec<u64> = [] }
+
+priv fn Filled.put(mut l: Filled, parts: Vec<Bit>, first: Map<u64, Bit>, value: str -> Option<str>) {
+    for p in parts {
+        l.made += 1
+        if l.made > PARTS_MAX || l.text.len() > TEXT_MAX { return }
+        match p.kind {
+            .Text => l.text.push(p.text)
+            .Name => {
+                let v = value(p.text)
+                if p.alter is .Some(x) { l.text.push(x.of(v ?? "")) } else if v is .Some(s) { l.text.push(s) } else { l.put(p.inner, first, value) }
+            }
+            .Stop => {
+                let k = l.stops.len()
+                let start = l.base + l.text.len()
+                l.stops.push(StopAt { order: p.order, start, end: start, alter: p.alter.clone() })
+                if !l.within.contains(p.order) {
+                    l.within.push(p.order)
+                    if (try first.get(p.order)).ok() is .Some(d) {
+                        l.stops[k].choices = d.choices.clone()
+                        if d.choices.is_empty() { l.put(d.inner, first, value) } else { l.text.push(d.choices[0]) }
+                    } else { l.put(p.inner, first, value) }
+                    let _ = l.within.pop() catch { std.NotFound => 0 }
+                }
+                l.stops[k].end = l.base + l.text.len()
+                l.stops[k].full = l.stops[k].end > start
+                l.stops[k].last = l.stops.len()
+            }
+        }
+    }
+}
+
+/// The text of a snippet that goes in at `base`, and its stops in the order they're written.
+/// `.None` when it would be too large.
+pub fn snippet_text(text: str, base: u64, known: str -> bool, value: str -> Option<str>) -> Option<(str, Vec<StopAt>)> {
+    let r = SnipReader { text: text.clone() }
+    let parts: Vec<Bit> = []
+    let _ = r.parts(false, mut parts)
+    let names: Vec<str> = []
+    adopt(mut parts, mut names, highest(parts), known)
+    let first: Map<u64, Bit> = Map.new()
+    defaults(parts, mut first)
+    let l = Filled { base }
+    l.put(parts, first, value)
+    if l.made > PARTS_MAX || l.text.len() > TEXT_MAX { return .None }
+    let final = false
+    for s in l.stops { if s.order == 0 { final = true } }
+    if !final { let end = base + l.text.len(); l.stops.push(StopAt { order: 0, start: end, end, last: l.stops.len() + 1 }) }
+    .Some((l.text.clone(), l.stops.clone()))
+}

@@ -20,11 +20,11 @@
 
 In the packaged Mac app, F9 and F5 stopped a C program at line 2. The accessibility tree exposed the local variable and both source frames. Quitting while paused left neither the program nor the adapter running.
 
-Work toward 0.5 includes named profiles, configurable line numbers, JSON themes and numbered snippets. The optional installer fetched Tokyo Night 1.1.2 from Open VSX into a temporary profile and the Mac build rendered its colours.
+Work toward 0.5 includes named profiles, configurable line numbers, JSON themes, `files.associations` and snippets with linked stops, choices, variables and transforms. The optional installer fetched Tokyo Night 1.1.2 from Open VSX into a temporary profile and the Mac build rendered its colours.
 
-Mac and Docker Linux runs passed 47 core, 7 LSP, 4 DAP and 99 app tests. The live debugger test skips systems without a detected adapter. Five offline tests cover the separate installer.
+Mac and Docker Linux runs passed 47 core, 7 LSP, 4 DAP and 106 app tests. The live debugger test skips systems without a detected adapter. Five offline tests cover the separate installer.
 
-Windows CI built the executable and ran `--version` with the pinned desktop package. Run 53014212922 passed every core, protocol and app test there. The window itself is still untried on Windows.
+Windows CI built the executable and ran `--version` with the pinned desktop package. Run 53015004486 passed every core, protocol and app test there. The window itself is still untried on Windows.
 
 Tried in the real window: opening, typing with accents and Japanese, saving, closing a tab with changes, Quick Open, two-step shortcuts, copy, cut, paste, undo, redo. **Not tried there:** the open and save panels, a real input method, dragging, scrolling, full screen. The problems panel was, with clangd, and the terminal, with zsh.
 
