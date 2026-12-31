@@ -10,6 +10,8 @@ Positions in VS Code are 1-based `(lineNumber, column)` where column counts **UT
 
 ## Saving before tasks
 
+`workbench/contrib/tasks/browser/terminalTaskSystem.ts` uses `-Command` for PowerShell and `/d /c` for cmd. PowerShell invokes a quoted executable with `&`. Cmd wraps the entire command line when both command and argument are quoted.
+
 `workbench/contrib/tasks/browser/abstractTaskService.ts` asks whether to save dirty editors in prompt mode. Declining still executes the task. CodeRed prompts for dirty named files and leaves untitled documents alone.
 
 ## Declarative extensions

@@ -37,7 +37,7 @@ One codebase, with VS Code's own default keys for each system.
 |---|---|---|
 | **macOS** | Works on Apple silicon, with a native menu bar | Signed downloads, Intel Macs |
 | **Linux** | Builds, passes the same tests and draws correctly; nobody has worked in a real window yet | Tried on real desktops, packages |
-| **Windows** | Core and protocol tests pass. The app is experimental. | The same features and tests as the others |
+| **Windows** | Builds and runs `--version` in CI. Core and protocol tests pass. | Native window testing, app test parity and packaging |
 
 ## What works
 

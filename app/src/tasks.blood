@@ -199,15 +199,23 @@ priv fn LineRule.hear(l: LineRule, line: str, mut h: Heard) -> bool {
 
 priv fn number(s: str) -> Option<u64> { (try std.num.parse_u64(s.trim())).ok() }
 
+priv fn task_absolute(path: str) -> bool {
+    path.starts_with("/") || path.starts_with("\\\\") || (path.len() >= 3 && path.byte(1) == ':' && (path.byte(2) == '/' || path.byte(2) == 92))
+}
+
 /// "a/./b/../c" as "a/c".
 pub fn flat_path(path: str) -> str {
     let out: Vec<str> = []
-    for p in path.replace("\\", "/").split("/") {
+    let normal = path.replace("\\", "/")
+    let unc = normal.starts_with("//")
+    let root: u64 = if unc { 3 } else if task_absolute(normal) { 1 } else { 0 }
+    for p in normal.split("/") {
         if p == "." || (p.is_empty() && !out.is_empty()) { continue }
         let n = out.len()
-        if p != ".." || n == 0 || out[n - 1] == ".." { out.push(p.clone()) } else if !out[n - 1].is_empty() { let _ = try out.pop() }
+        if p != ".." || n == 0 || out[n - 1] == ".." { out.push(p.clone()) } else if n > root { let _ = try out.pop() }
     }
-    std.text.join(out, "/")
+    let joined = std.text.join(out, "/")
+    if unc { "/$joined" } else if root == 1 && out.len() == 1 { "$joined/" } else { joined }
 }
 
 priv fn less(n: u64) -> u64 { if n > 0 { n - 1 } else { 0 } }
@@ -230,7 +238,7 @@ priv fn Spotter.problem(r: Spotter, h: Heard) -> Option<(str, codered.lsp.Proble
     let end = if number(ec) is .Some(x) { codered.lsp.Pos { line: less(number(el) ?? line), ch: less(x) } } else { start }
     let said = std.text.ascii_lower_str(if h.severity.is_empty() { r.severity.clone() } else { h.severity.clone() })
     let severity: codered.lsp.Severity = match said { "warning" | "warn" | "w" => .Warning, "info" | "i" | "hint" | "note" => .Info, _ => .Error }
-    let path = if h.file.starts_with("/") || r.paths is .Absolute { h.file.clone() } else { join(r.dir, h.file) }
+    let path = if task_absolute(h.file) || r.paths is .Absolute { clean(h.file) } else { join(r.dir, h.file) }
     .Some((flat_path(path), codered.lsp.Problem { range: codered.lsp.Range { start, end }, severity, message, source: r.source.clone() }))
 }
 
@@ -448,8 +456,16 @@ priv fn wants_quotes(s: str) -> bool {
     false
 }
 
-pub fn quoted_word(w: TaskWord) -> str {
+pub fn quoted_word(w: TaskWord, shell: str = "") -> str {
     let how = if !w.quoting.is_empty() { w.quoting.clone() } else if wants_quotes(w.text) { "strong" } else { "" }
+    if shell is "cmd" | "cmd.exe" { return if how == "strong" { "\"${w.text}\"" } else { w.text.clone() } }
+    if power_shell(shell) {
+        match how {
+            "strong" => return "'${w.text.replace("'", "''")}'"
+            "escape" => return w.text.replace(" ", "` ").replace("\"", "`\"").replace("'", "`'").replace("(", "`(").replace(")", "`)")
+            _ => ()
+        }
+    }
     match how {
         "strong" => "'${w.text}'", "weak" => "\"${w.text}\""
         "escape" => w.text.replace(" ", "\\ ").replace("\"", "\\\"").replace("'", "\\'")
@@ -457,14 +473,24 @@ pub fn quoted_word(w: TaskWord) -> str {
     }
 }
 
+priv fn power_shell(shell: str) -> bool { shell is "pwsh" | "pwsh.exe" | "powershell" | "powershell.exe" }
+
 /// The words of a task as one line for a shell.
-priv fn App.task_line(a: App, t: Task, mut why: str) -> str {
+pub fn App.task_line(a: App, t: Task, mut why: str, shell: str = "") -> str {
     let command = TaskWord { text: a.fill_in(t.command.text, mut why), quoting: t.command.quoting.clone() }
     // A command by itself is a whole line already.
     if t.args.is_empty() && t.command.quoting.is_empty() { return command.text }
-    let out: Vec<str> = [quoted_word(command)]
-    for x in t.args { out.push(quoted_word(TaskWord { text: a.fill_in(x.text, mut why), quoting: x.quoting.clone() })) }
-    std.text.join(out, " ")
+    let out: Vec<str> = [quoted_word(command, shell)]
+    let quoted = out[0] != command.text
+    let wrapped = false
+    for x in t.args {
+        let raw = a.fill_in(x.text, mut why)
+        let word = quoted_word(TaskWord { text: raw.clone(), quoting: x.quoting.clone() }, shell)
+        if word != raw { wrapped = true }
+        out.push(word)
+    }
+    let line = std.text.join(out, " ")
+    if quoted && power_shell(shell) { "& $line" } else if quoted && wrapped && (shell is "cmd" | "cmd.exe") { "\"$line\"" } else { line }
 }
 
 // --- running -------------------------------------------------------------------------------------------
@@ -556,8 +582,9 @@ priv fn App.start_step(mut a: App, k: u64) {
     if t.command.text.is_empty() { a.steps[k].state = .Good; return }
     let why = ""
     let cwd = if t.cwd.is_empty() { a.root.clone() } else { a.fill_in(t.cwd, mut why) }
-    if !cwd.starts_with("/") && !a.root.is_empty() { cwd = join(a.root, cwd) }
-    let line = a.task_line(t, mut why)
+    if !task_absolute(cwd) && !a.root.is_empty() { cwd = join(a.root, cwd) }
+    let shell = std.text.ascii_lower_str(base_name(clean(if t.shell.is_empty() { a.shell.clone() } else { t.shell[0].clone() })))
+    let line = a.task_line(t, mut why, shell)
     let env = [(n.clone(), a.fill_in(v, mut why)) for (n, v) in t.env]
     for r in 0..a.steps[k].task.readers.len() {
         let dir = a.steps[k].task.readers[r].dir.clone()
@@ -570,7 +597,11 @@ priv fn App.start_step(mut a: App, k: u64) {
     if t.bare { argv.push(a.fill_in(t.command.text, mut why)); for x in t.args { argv.push(a.fill_in(x.text, mut why)) } } else {
         argv = if t.shell.is_empty() { [a.shell.clone()] } else { t.shell.clone() }
         if t.shell.is_empty() && std.os.target() is .MacOs { argv.push("-l") }
-        if t.shell.len() < 2 { argv.push("-c") }
+        if t.shell.len() < 2 {
+            if shell is "cmd" | "cmd.exe" { argv.push("/d"); argv.push("/c") }
+            else if power_shell(shell) { argv.push("-Command") }
+            else { argv.push("-c") }
+        }
         argv.push(line.clone())
     }
     // One terminal does for all, as long as nothing runs in it any more.

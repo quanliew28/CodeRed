@@ -175,7 +175,7 @@ PY
 | `workbench.workspace.search` | P1 | PARTIAL | Search and replace across files | Searches only: no replacing, no include and exclude boxes, no .gitignore; files over 16 MB are left out and counted |
 | `workbench.workspace.ignore` | P1 | NOT STARTED | Respect gitignore and excludes |  |
 | `workbench.terminal.integrated` | P1 | TESTED | Integrated terminal | No splits, links, search or profiles; Uses the editor's font and size; Shells don't come back after a restart; Not tried on Windows |
-| `workbench.tasks.run` | P2 | TESTED | Tasks with always, prompt and never save policies for named files | No input, config or command variables; Nothing runs by itself when a folder opens; Task types from extensions are refused; Quoting is for Unix shells only; Not tried on Windows |
+| `workbench.tasks.run` | P2 | TESTED | Tasks with always, prompt and never save policies for named files | No input, config or command variables; Nothing runs by itself when a folder opens; Task types from extensions are refused; Basic PowerShell and cmd quoting tested as strings; Windows shell execution not yet verified |
 | `workbench.debug.dap` | P3 | PARTIAL | Debugger via DAP | Standard I/O adapters only; No compound launches; Real adapter tested only on macOS |
 | `workbench.scm.git-status` | P1 | TESTED | Git status, stage, commit | One repository per folder, and it has to begin at or below a trusted folder; No stash, amend, merge, rebase, tags or history view; Changes made by other programs show within about five seconds |
 | `workbench.scm.diff-editor` | P2 | TESTED | Diff editor | Side by side only, and only for Git's changes; Whole lines are marked, not the words in them; The left side can't be selected or copied; A file and its comparison share one tab |
@@ -210,7 +210,7 @@ PY
 | `platform.macos.menus-dialogs` | P1 | PARTIAL | Native menu bar and file dialogs | Open and save panels are written but weren't tried by hand |
 | `platform.macos.signing` | P2 | NOT STARTED | Signing and notarisation |  |
 | `platform.linux.app` | P1 | PARTIAL | Linux Wayland and X11 | Builds, passes the tests and renders headless on arm64; never used in a real window |
-| `platform.windows.app` | P2 | IN PROGRESS | Windows 11 | App link failed with the stock Blood 0.0.28 desktop package; Native window unverified |
+| `platform.windows.app` | P2 | PARTIAL | Windows 11 | Uses pinned desktop fix; Native window unverified |
 | `platform.cli.open` | P1 | PARTIAL | Command line open files, folders, line:column | Opens files and folders; starts a new window each time |
 | `platform.url.protocol` | P3 | NOT STARTED | URL protocol and file associations |  |
 | `platform.update.auto` | P3 | NOT STARTED | Auto update |  |
