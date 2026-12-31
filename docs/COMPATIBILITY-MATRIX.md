@@ -99,7 +99,7 @@ PY
 | `core.search.replace-patterns` | P2 | RESEARCHED | Capture groups, case modifiers, preserve case |  |
 | `core.search.in-selection` | P2 | RESEARCHED | Find in selection |  |
 | `core.syntax.highlight` | P0 | TESTED | Incremental syntax highlighting | Lexers, not TextMate grammars. Markdown, HTML and CSS are basic |
-| `core.syntax.textmate` | P3 | PARTIAL | TextMate grammar compatibility | Single-line JSON match rules with local includes; No begin/end, captures, injections or Oniguruma parity; Only for files without a native lexer |
+| `core.syntax.textmate` | P3 | PARTIAL | TextMate grammar compatibility | JSON grammars only, not .tmLanguage plists; No injections, and conditionals in expressions are refused; Recursive groups are unrolled three deep; Only for files without a native lexer; Scopes come down to twelve colours, so a theme's finer rules are lost |
 | `core.syntax.semantic-tokens` | P3 | NOT STARTED | Semantic highlighting |  |
 | `core.syntax.brackets` | P1 | TESTED | Bracket matching and jump |  |
 | `core.syntax.bracket-colors` | P3 | NOT STARTED | Bracket pair colorisation |  |

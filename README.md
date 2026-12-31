@@ -75,7 +75,7 @@ The first time you open a folder, CodeRed asks whether you trust it. Until you s
 }
 ```
 
-**Declarative extensions** can supply JSON themes, snippets and simple TextMate grammars. Put each unpacked extension in its own profile subdirectory, for example `extensions/publisher.name/package.json`. Restart CodeRed and select the theme by label or ID. Grammars apply to plain-text files with declared suffixes and support single-line `match` patterns and local repository includes. Extension scripts do not run.
+**Declarative extensions** can supply JSON themes, snippets and TextMate grammars. Put each unpacked extension in its own profile subdirectory, for example `extensions/publisher.name/package.json`. Restart CodeRed and select the theme by label or ID. Grammars colour files that CodeRed has no lexer of its own for, by the suffixes their extension declares. They have to be JSON. Extension scripts do not run.
 
 To install from [Open VSX](https://open-vsx.org/), run the optional command below with Python 3.9 or newer. The installer checks the registry's SHA-256 digest and copies supported data into a new directory. It refuses to overwrite an installed package. Add `--profile Work` to target a named profile. For this example, set `workbench.colorTheme` to `Tokyo Night` and restart.
 

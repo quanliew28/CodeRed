@@ -1,0 +1,144 @@
+namespace codered
+
+/// Colours `lines` by a grammar and says what each part of them got.
+priv fn painted(dir: str, grammar: str, lines: Vec<str>, others: Vec<(str, str)> = []) -> str needs { std.sys.Fs } {
+    let files: Vec<(str, str)> = []
+    for (scope, text) in others {
+        let path = "$dir/${files.len()}.other.json"
+        assert (try write(path, text)).is_ok()
+        files.push((scope.clone(), path))
+    }
+    assert (try write("$dir/main.json", grammar)).is_ok()
+    let made = Machine.load("$dir/main.json", files)
+    let .Some(kept) = move made else { return "no grammar" }
+    let m = move kept
+    let stack = m.start()
+    let out: Vec<str> = []
+    for k in 0..lines.len() {
+        let spans: Vec<syntax.Span> = []
+        m.line(lines[k], k == 0, mut stack, mut spans)
+        out.push(std.text.join(["${lines[k][s.start..s.end]}=${short(s.tone)}" for s in spans], " "))
+    }
+    std.text.join(out, " / ")
+}
+
+priv fn short(t: syntax.Tone) -> str {
+    match t { .Keyword => "key", .StringLit => "str", .Comment => "com", .Constant => "con", .Number => "num", .Function => "fun", .Variable => "var", .Punctuation => "pun", .Type => "typ", .Operator => "op", _ => "?" }
+}
+
+priv fn onig(pattern: str, text: str) -> str {
+    let .Some(p) = from_onig(pattern, true, true) else { return "unread" }
+    let made = try regex.compile_pcre(p)
+    let .Ok(re) = move made else { return "refused $p" }
+    let .Some(got) = re.captures_at(std.bytes.of_str(text), 0) else { return "none" }
+    std.text.join([match g { .Some(s) => text[s.lo..s.hi].clone(), .None => "-" } for g in got], "|")
+}
+
+test "grammars: Oniguruma's expressions are written as ours" {
+    assert onig("\\h+", "xyz1Fg") == "1F" && onig("[\\h_]+", "zz_aF") == "_aF"
+    // A group that calls itself, and numbers that stay what they were.
+    assert onig("(?<p>\\((?:[^()]|\\g<p>)*\\))(x)", "f(a(b)c)x") == "(a(b)c)x|(a(b)c)|x"
+    assert onig("(?<q>['\"])a\\k<q>", "'a\" 'a'") == "'a'|'"
+    // Classes in classes, both ways.
+    assert onig("[a[bc]d]+", "xxabcd") == "abcd" && onig("[a-z&&[^m]]+", "mmabm") == "ab" && onig("[^a[^a-c]]+", "abcz") == "bc"
+    assert onig("[]x]+", "]x") == "]x" && onig("[[:alpha:]_]+", "1a_") == "a_"
+    // A look-behind without an end gets one.
+    assert onig("(?<!\\.\\s*)b", ".  b b") == "b" && onig("(?<=a+)b", "aab") == "b"
+    assert onig("x{2,0}", "xxx") == "xx" && onig("a{2,}", "aaa") == "aaa"
+    assert onig("(?x) a # one (\n b (?# two ) [ ]", "ab ") == "ab "
+    assert onig("/\\*(?~\\*/)\\*/", "/* a */ b */") == "/* a */"
+    assert onig("(a", "a") == "unread" && onig("a)", "a") == "unread" && onig("\\g<nobody>", "a") == "none"
+    // Calls that call each other end, and the size with them.
+    let .Some(big) = from_onig("(?<a>\\g<b>\\g<b>\\g<b>)|(?<b>\\g<c>\\g<c>\\g<c>)|(?<c>\\g<a>\\g<a>\\g<a>x)", true, true) else { assert false; return }
+    assert big.len() < 200_000
+}
+
+test "grammars: rules that go over lines, captures, and ends that repeat the beginning" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            let _ = a.now
+            let g = """
+                {"scopeName":"source.t","patterns":[{"include":"#block"},{"include":"#text"},{"include":"#here"},{"include":"#call"},{"include":"#quote"}],"repository":{
+                "block":{"name":"comment.block","begin":"/\\\\*","end":"\\\\*/"},
+                "text":{"name":"string.quoted","begin":"\\"","end":"\\"","patterns":[{"name":"constant.character.escape","match":"\\\\\\\\."},
+                  {"name":"meta.embedded","begin":"\\\\{","end":"\\\\}","beginCaptures":{"0":{"name":"punctuation.section"}},"endCaptures":{"0":{"name":"punctuation.section"}},"patterns":[{"include":"$$self"}]}]},
+                "here":{"contentName":"string.unquoted","begin":"<<(\\\\w+)","end":"^\\\\1$$","beginCaptures":{"1":{"name":"keyword.tag"}},"endCaptures":{"0":{"name":"keyword.tag"}}},
+                "call":{"match":"(fn) (\\\\w+)(\\\\((.*)\\\\))","captures":{"1":{"name":"keyword.fn"},"2":{"name":"entity.name.function"},"4":{"patterns":[{"name":"constant.numeric","match":"\\\\d+"}]}}},
+                "quote":{"name":"comment.quote","begin":"^> ","while":"^> ","patterns":[{"name":"keyword.star","match":"\\\\*"}]}}}
+                """
+            assert painted(dir, g, ["a /* b", "c", "d */ e"]) == "/* b=com / c=com / d */=com"
+            assert painted(dir, g, ["\"a\\\"b\" x"]) == "\"a=str \\\"=con b\"=str"
+            // In a string, code, and in that a string again.
+            assert painted(dir, g, ["\"a{b \"c\" /*d*/}e\""]) == "\"a=str {=pun \"c\"=str /*d*/=com }=pun e\"=str"
+            assert painted(dir, g, ["<<END x", " END", "END", "x"]) == "END=key  x=str /  END=str / END=key / "
+            assert painted(dir, g, ["fn go(12, a3)"]) == "fn=key go=fun 12=num 3=num"
+            assert painted(dir, g, ["> a", "> *b", "c"]) == "> a=com / > =com *=key b=com / "
+        }?
+    }
+}
+
+test "grammars: one includes another, itself, and what isn't there" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            let _ = a.now
+            let other = "{\"scopeName\":\"source.b\",\"patterns\":[{\"match\":\"b\",\"name\":\"keyword\"}],\"repository\":{\"n\":{\"match\":\"\\\\d\",\"name\":\"constant.numeric\"},\"back\":{\"include\":\"$$base\"}}}"
+            let g = "{\"scopeName\":\"source.a\",\"patterns\":[{\"include\":\"source.b\"},{\"include\":\"source.b#n\"},{\"include\":\"source.none\"},{\"include\":\"#none\"},{\"include\":\"#loop\"}],\"repository\":{\"loop\":{\"patterns\":[{\"include\":\"#loop\"},{\"include\":\"source.b#back\"},{\"match\":\"z\",\"name\":\"string\"}]}}}"
+            assert painted(dir, g, ["a b 1 z"], [("source.b", other)]) == "b=key 1=num z=str"
+            // A repository inside a rule comes before the grammar's.
+            let own = "{\"scopeName\":\"s\",\"patterns\":[{\"begin\":\"<\",\"end\":\">\",\"patterns\":[{\"include\":\"#x\"}],\"repository\":{\"x\":{\"match\":\"x\",\"name\":\"keyword\"}}},{\"include\":\"#x\"}],\"repository\":{\"x\":{\"match\":\"x\",\"name\":\"string\"}}}"
+            assert painted(dir, own, ["x <x> x"]) == "x=str x=key x=str"
+            assert painted(dir, "{}", ["x"]) == "no grammar" && painted(dir, "[1", ["x"]) == "no grammar"
+        }?
+    }
+}
+
+test "grammars: mistakes in one neither hang nor colour the rest of the file" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            let _ = a.now
+            // Rules that match nothing, over and over.
+            for one in ["{\"match\":\"\"}", "{\"begin\":\"\",\"end\":\"\"}", "{\"begin\":\"(?=x)\",\"end\":\"(?=x)\"}", "{\"begin\":\"\",\"end\":\"never\",\"patterns\":[{\"include\":\"$$self\"}]}", "{\"begin\":\"x\",\"while\":\"\"}"] {
+                assert painted(dir, "{\"scopeName\":\"s\",\"patterns\":[$one]}", ["xxxx", "x", ""]) == " /  / "
+            }
+            // An end that can't be read would never come, so it isn't gone into.
+            assert painted(dir, "{\"scopeName\":\"s\",\"patterns\":[{\"name\":\"string\",\"begin\":\"a\",\"end\":\"(\"}]}", ["ab", "b"]) == "a=str / "
+            // Nested as deep as a line is long, and an expression that tries everything.
+            let long = ""
+            for _ in 0..3000 { long.push("(") }
+            let deep = painted(dir, "{\"scopeName\":\"s\",\"patterns\":[{\"begin\":\"\\\\(\",\"end\":\"\\\\)\",\"patterns\":[{\"include\":\"$$self\"}]}]}", [long.clone(), long.clone()])
+            assert deep == " / "
+            let same = ""
+            for _ in 0..3000 { same.push("a") }
+            let began = std.sys.Clock.now()
+            assert painted(dir, "{\"scopeName\":\"s\",\"patterns\":[{\"name\":\"string\",\"match\":\"(a+)+$$!\"}]}", ["${same}b"]) == ""
+            assert std.sys.Clock.now() - began < 5_000 * MS
+        }?
+    }
+}
+
+test "grammars: read when a file needs them, and right after an edit above and far below" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            let root = "${a.home}/extensions/local.demo"
+            assert (try std.sys.Fs.make_dir_all(root)).is_ok()
+            assert (try write("$root/package.json", "{\"contributes\":{\"languages\":[{\"id\":\"demo\",\"extensions\":[\".demo\"]}],\"grammars\":[{\"language\":\"demo\",\"scopeName\":\"source.demo\",\"path\":\"./g.json\"}]}}")).is_ok()
+            assert (try write("$root/g.json", "{\"scopeName\":\"source.demo\",\"patterns\":[{\"name\":\"comment\",\"begin\":\"/\\\\*\",\"end\":\"\\\\*/\"}]}")).is_ok()
+            a.load_config()
+            assert a.grammars.len() == 1 && !a.grammars[0].tried
+            let text = ""
+            for _ in 0..1000 { text.push("line\n") }
+            assert (try write("$dir/a.demo", text)).is_ok()
+            assert a.open("$dir/a.demo")
+            assert a.grammars[0].tried && a.files[0].paint.language == "demo"
+            assert a.files[0].colours(5, 6)[0].is_empty()
+            a.keys("=/*")
+            assert a.files[0].colours(5, 6)[0].len() == 1
+            // Far below it's plain until the lines between have been read, a few at a time.
+            assert a.files[0].colours(900, 901)[0].is_empty()
+            let turns: u64 = 0
+            while a.files[0].paint.behind() && turns < 100 { let _ = a.files[0].paint.catch_up(a.files[0].doc.buf); turns += 1 }
+            assert turns > 1 && turns < 100
+            assert a.files[0].colours(900, 901)[0].len() == 1
+        }?
+    }
+}

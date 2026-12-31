@@ -1,76 +1,25 @@
-/// A bounded subset of JSON TextMate grammars, for languages without a native lexer.
+/// Which language a file is in, and the grammars that extensions bring for those without a lexer here.
 namespace codered
 
-pub struct Grammar { pub language: str, pub suffixes: Vec<str>, pub rules: Vec<TokenRule> = [] }
-pub struct TokenRule { pub pattern: regex.Matcher, pub tone: syntax.Tone }
+pub struct Grammar { pub language: str, pub suffixes: Vec<str>, pub path: str, pub machine: Option<Machine> = .None, pub tried: bool = false }
 
-priv fn scope_tone(name: str) -> syntax.Tone {
-    if name.starts_with("entity.name.function") { return .Function }
-    if name.starts_with("entity.name.type") || name.starts_with("support.type") { return .Type }
-    if name.starts_with("constant.numeric") { return .Number }
-    if name.starts_with("keyword.operator") { return .Operator }
-    match name.split(".")[0] {
-        "keyword" | "storage" => .Keyword
-        "string" => .StringLit
-        "comment" => .Comment
-        "constant" => .Constant
-        "variable" => .Variable
-        "punctuation" => .Punctuation
-        _ => .Plain
-    }
-}
-
-priv fn Grammar.collect(mut g: Grammar, v: std.json.Value, root: std.json.Value, mut seen: Vec<str>, depth: u64) {
-    if depth > 12 || g.rules.len() >= 64 { return }
-    let include = json_s(v, "include")
-    if include.starts_with("#") && !seen.contains(include) && seen.len() < 128 {
-        seen.push(include.clone())
-        if root.get_view("repository") is .Some(repo) && repo.get_view(include[1..].clone()) is .Some(child) {
-            g.collect(child.to_owned(), root, mut seen, depth + 1)
-        }
-        return
-    }
-    if v.get_view("begin") is .Some(_) { return }
-    let pattern = json_s(v, "match")
-    if !pattern.is_empty() && pattern.len() <= 512 {
-        let tone = scope_tone(json_s(v, "name"))
-        let made = try regex.Matcher.compile(pattern, regex.CompileOptions { budget: .Runtime })
-        if move made is .Ok(m) { g.rules.push(TokenRule { pattern: move m, tone }) }
-    }
-    if v.get_view("patterns") is .Some(list) && list.is_array() {
-        for k in 0..list.len() {
-            if g.rules.len() >= 64 { break }
-            if list.at_view(k) is .Some(rule) { g.collect(rule.to_owned(), root, mut seen, depth + 1) }
+/// Reads the grammars that open files wait for. They can be large, so none is read before that.
+pub fn App.read_grammars(mut a: App) needs { std.sys.Fs } {
+    for i in 0..a.files.len() {
+        if !a.files[i].paint.waiting { continue }
+        a.files[i].paint.waiting = false
+        for k in 0..a.grammars.len() {
+            if a.grammars[k].language != a.files[i].paint.language { continue }
+            if !a.grammars[k].tried { a.grammars[k].tried = true; a.grammars[k].machine = Machine.load(a.grammars[k].path, a.grammar_files) }
+            if a.grammars[k].machine is .Some(m) { a.files[i].paint.use_grammar(m); a.stale = true }
+            break
         }
     }
 }
 
-pub fn Grammar.load(path: str, language: str, suffixes: Vec<str>) -> Grammar needs { std.sys.Fs } {
-    let g = Grammar { language: language.clone(), suffixes: suffixes.clone() }
-    let seen: Vec<str> = []
-    if read(small_text(path)) is .Some(v) { g.collect(v, v, mut seen, 0) }
-    g
-}
-
-/// Keep each rule's next match until consumed. Earlier rules win ties.
-pub fn tokens(rules: Vec<TokenRule>, text: str, mut spans: Vec<syntax.Span>) {
-    let data = std.bytes.of_str(text)
-    let next: Vec<(u64, u64)> = [(0u64, 0u64) for _ in rules]
-    let pos: u64 = 0
-    while pos < data.len() && spans.len() < 1024 {
-        let best = data.len()
-        let which: u64 = 0
-        for k in 0..rules.len() {
-            if next[k].0 < pos || next[k].1 == 0 {
-                let found = rules[k].pattern.find_bytes_at(data, pos)
-                next[k] = match found { .Some(m) => if m.hi > m.lo { (m.lo, m.hi) } else { (data.len(), data.len()) }, .None => (data.len(), data.len()) }
-            }
-            if next[k].0 < best { best = next[k].0; which = k }
-        }
-        if best >= data.len() { break }
-        pos = next[which].1
-        spans.push(syntax.Span { start: best, end: pos, tone: rules[which].tone })
-    }
+priv fn Highlight.know(mut h: Highlight, g: Grammar) {
+    h.language = g.language.clone()
+    if g.machine is .Some(m) { h.use_grammar(m) } else { h.waiting = !g.tried }
 }
 
 pub fn App.highlighter(a: App, name: str, path: str = "") -> Highlight {
@@ -90,7 +39,7 @@ pub fn App.highlighter(a: App, name: str, path: str = "") -> Highlight {
                 if language_id(label) == id { return Highlight.new("x.${ext.split(" ")[0]}") }
             }
             for g in a.grammars {
-                if g.language == id { let selected = Highlight.new("x.txt"); selected.language = id; selected.rules = g.rules.clone(); return selected }
+                if g.language == id { let selected = Highlight.new("x.txt"); selected.know(g); return selected }
             }
         }
     }
@@ -98,9 +47,8 @@ pub fn App.highlighter(a: App, name: str, path: str = "") -> Highlight {
     if h.language == "Plain Text" {
         let suffix = ".${extension(name)}"
         for g in a.grammars {
-            if g.suffixes.contains(suffix) && !g.rules.is_empty() {
-                h.language = g.language.clone()
-                h.rules = g.rules.clone()
+            if g.suffixes.contains(suffix) {
+                h.know(g)
                 break
             }
         }

@@ -24,7 +24,9 @@ Positions in VS Code are 1-based `(lineNumber, column)` where column counts **UT
 
 `workbench/services/keybinding/browser/keybindingService.ts` accepts a single keybinding or an array. CodeRed applies the platform key (`mac`, `linux` or `win`) over `key` and gives user shortcuts precedence. Only existing commands without arguments are supported.
 
-`workbench/services/textMate/common/TMGrammars.ts` links contributed grammars to languages by ID, scope name and relative path. CodeRed currently loads single-line JSON match rules from packages that also declare their language's file suffixes.
+`workbench/services/textMate/common/TMGrammars.ts` links contributed grammars to languages by ID, scope name and relative path. CodeRed loads a grammar when a file first needs it, from packages that also declare their language's file suffixes.
+
+`microsoft/vscode-textmate` 9.2.0, `src/grammar/tokenizeString.ts` and `src/rule.ts`, gives the order of things in a line: `while` conditions from the outside in, then the leftmost match with the end rule first, captures with rules of their own, and the ways out of rules that match nothing. `app/src/textmate.blood` follows it. On 1 January 2027 its colours were compared with those of vscode-textmate and vscode-oniguruma 2.0.1, with injections left out: 19 grammars and their samples from the VS Code repository and nine longer files, some 6,900 lines, without a difference.
 
 `workbench/contrib/snippets/browser/snippetsService.ts` checks that snippet paths stay inside the extension and requires a language for ordinary JSON. `workbench/services/themes/common/themeExtensionPoints.ts` describes theme labels, IDs, paths and base themes. CodeRed resolves each path before checking containment and uses ordinary light and dark colours for high-contrast bases.
 
@@ -262,7 +264,7 @@ Blood replacements are namespace directories as planned (the buffer currently li
 | `model/indentationGuesser.ts` | indent detection | `src/model/document` | not started | none | |
 | `model/textModelSearch.ts`, `contrib/find/*` | find/replace | `src/model/search` | not started | none | regex dialect is Blood `pkg/regex`, not JS |
 | `model/intervalTree.ts` | decorations | `src/model` | not started | none | |
-| `languages/*`, TextMate | tokenisation | `src/syntax` | not started | none | Blood `pkg/syntax` first; no TextMate grammars |
+| `languages/*`, TextMate | tokenisation | `app/src/highlight.blood`, `app/src/textmate.blood` | works | `textmate_tests.blood` | Blood `pkg/syntax` first; TextMate grammars from extensions for other languages |
 | `platform/files/*`, `workbench/services/textfile/*` | save, conflicts, backup | `src/workspace` | not started | none | |
 | `platform/commands/*`, `keybinding/*`, `contextkey/*` | commands, keys, when | `src/command` | not started | none | |
 | `platform/configuration/*` | settings | `src/workspace` | not started | none | |

@@ -5,7 +5,7 @@ The end goal is a drop-in replacement for VS Code on macOS, Linux and Windows: y
 - **0.2, done.** Restoring unsaved text and tabs, completion, creating, renaming and deleting files, search across files, VS Code's settings and shortcuts, Linux builds.
 - **0.3, done.** `.gitignore`, word wrap, folding, screen reader support, an icon and menus on the Mac, rename, references, formatting, a list of all problems.
 - **0.4, developer preview.** Git status, commits and diffs, the terminal, tasks and debugging over standard input and output.
-- **0.5, under way.** Named profiles, basic JSON themes, file icon glyphs, snippets with linked stops, choices and variables, single-line grammar matches, keymaps and an optional Open VSX installer work. Remaining work includes settings coverage, profile management, SVG and font icons and multiline grammars.
+- **0.5, under way.** Named profiles, basic JSON themes, file icon glyphs, snippets with linked stops, choices and variables, TextMate grammars, keymaps and an optional Open VSX installer work. Remaining work includes settings coverage, profile management, SVG and font icons.
 - **0.6 to 1.0.** Notebooks, testing, remote work and settings sync. Extension support is limited to declarative contributions for now. CodeRed will not execute extension JavaScript.
 
 ## Platforms

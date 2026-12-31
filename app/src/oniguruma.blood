@@ -1,0 +1,288 @@
+/// TextMate grammars are written for Oniguruma. This writes their expressions the way our own engine
+/// reads them.
+namespace codered
+
+/// Beyond this a group that calls others isn't unrolled any further.
+priv const PATTERN_MAX: u64 = 24_000
+/// How often a group that calls itself may be inside itself.
+priv const ROUNDS: u64 = 3
+
+/// A group from its bracket to the one that closes it. `number` is 0 for one that captures nothing.
+@derive(Copy)
+priv struct Bracket { from: u64, to: u64, number: u64 }
+
+priv struct Onig {
+    s: str
+    spaced: bool
+    brackets: Vec<Bracket> = []
+    names: Vec<(str, u64)> = []
+    a: bool
+    g: bool
+    /// The most that an open-ended repetition behind the cursor may take.
+    reach: u64
+    out: Vec<u8> = []
+    within: Vec<u64> = []
+}
+
+priv fn Onig.at(o: Onig, i: u64) -> u8 { if i < o.s.len() { o.s.byte(i) } else { 0 } }
+priv fn Onig.say(mut o: Onig, text: str) { o.out.push_bytes(std.bytes.of_str(text)) }
+
+/// The place after a class that starts at `i`.
+priv fn Onig.past_class(o: Onig, i: u64) -> u64 {
+    let k = i + 1
+    if o.at(k) == '^' { k += 1 }
+    if o.at(k) == ']' { k += 1 }
+    while k < o.s.len() {
+        let c = o.at(k)
+        if c == 92 { k += 2; continue }
+        if c == ']' { return k + 1 }
+        if c == '[' {
+            if o.at(k + 1) == ':' { while k < o.s.len() && o.at(k) != ']' { k += 1 }; k += 1 } else { k = o.past_class(k) }
+            continue
+        }
+        k += 1
+    }
+    o.s.len()
+}
+
+/// Whether what's at `i` says nothing, and where it ends.
+priv fn Onig.past_note(o: Onig, i: u64) -> Option<u64> {
+    let k = i
+    if o.at(i) == '(' && o.at(i + 1) == '?' && o.at(i + 2) == '#' {
+        while k < o.s.len() && o.at(k) != ')' { if o.at(k) == 92 { k += 1 }; k += 1 }
+        return .Some(k + 1)
+    }
+    if !o.spaced || o.at(i) != '#' { return .None }
+    while k < o.s.len() && o.at(k) != '\n' { k += 1 }
+    .Some(k)
+}
+
+/// Finds every group. False when they don't add up.
+priv fn Onig.find_groups(mut o: Onig) -> bool {
+    let open: Vec<u64> = []
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < o.s.len() {
+        if o.past_note(i) is .Some(k) { i = k; continue }
+        let c = o.at(i)
+        if c == 92 { i += 2; continue }
+        if c == '[' { i = o.past_class(i); continue }
+        if c == '(' {
+            let named = o.at(i + 1) == '?' && o.at(i + 2) == '<' && !(o.at(i + 3) is '=' | '!')
+            let plain = o.at(i + 1) != '?' && o.at(i + 1) != '*'
+            if named || plain { count += 1 }
+            if named {
+                let k = i + 3
+                while k < o.s.len() && o.at(k) != '>' { k += 1 }
+                o.names.push((o.s[i + 3..k].clone(), count))
+            }
+            open.push(o.brackets.len())
+            o.brackets.push(Bracket { from: i, to: 0, number: if named || plain { count } else { 0 } })
+        }
+        if c == ')' {
+            if open.is_empty() { return false }
+            o.brackets[open[open.len() - 1]].to = i
+            open.truncate(open.len() - 1)
+        }
+        i += 1
+    }
+    open.is_empty()
+}
+
+priv fn Onig.group_at(o: Onig, i: u64) -> Option<Bracket> { for b in o.brackets { if b.from == i { return .Some(b) } }; .None }
+
+/// Which group `\g<..>` or `\k<..>` at `i` means, and the place after it.
+priv fn Onig.called(o: Onig, i: u64) -> (u64, u64) {
+    let k = i + 3
+    while k < o.s.len() && o.at(k) != '>' && o.at(k) != '\'' { k += 1 }
+    let name = o.s[std.num.min(i + 3, k)..k].clone()
+    let n = (try std.num.parse_u64(name)).ok() ?? 0
+    for (x, number) in o.names { if x == name { n = number } }
+    (n, k + 1)
+}
+
+/// `\p{..}` under the names our engine has.
+priv fn property(name: str, class: bool) -> str {
+    match name {
+        "Cntrl" => "\\p{Cc}", "Alpha" => "\\p{L}", "Digit" => "\\p{Nd}", "Lower" => "\\p{Ll}", "Upper" => "\\p{Lu}", "Punct" => "\\p{P}"
+        "Space" => "\\s", "Word" => "\\w", "Alnum" => if class { "\\p{L}\\p{N}" } else { "[\\p{L}\\p{N}]" }
+        "Surrogate" => if class { "" } else { "(?!)" }
+        _ => "\\p{$name}"
+    }
+}
+
+/// An escape at `i`, and the place after it.
+priv fn Onig.escape(o: Onig, i: u64, class: bool) -> (str, u64) {
+    let d = o.at(i + 1)
+    if (d == 'p' || d == 'x') && o.at(i + 2) == '{' {
+        let k = i + 3
+        while k < o.s.len() && o.at(k) != '}' { k += 1 }
+        let body = o.s[i + 3..k].clone()
+        if d == 'p' { return (property(body, class), k + 1) }
+        let all = [w.clone() for w in body.split(" ") if !w.is_empty()]
+        let text = std.text.join(["\\x{$w}" for w in all], "")
+        return (if all.len() > 1 && !class { "(?:$text)" } else { text }, k + 1)
+    }
+    if d == 'h' { return (if class { "0-9a-fA-F" } else { "[0-9a-fA-F]" }, i + 2) }
+    if d == 'H' && !class { return ("[^0-9a-fA-F]", i + 2) }
+    // The whole of a character that isn't ASCII.
+    let k = i + 2
+    while k < o.s.len() && o.at(k) >= 0x80 && o.at(k) < 0xC0 { k += 1 }
+    (o.s[std.num.min(i, o.s.len())..std.num.min(k, o.s.len())].clone(), k)
+}
+
+/// A class at `i`: what's in it when that's all it is, or else an expression for it, and the place
+/// after it.
+priv fn Onig.class(o: Onig, i: u64) -> (Option<str>, str, u64) {
+    let k = i + 1
+    let not = o.at(k) == '^'
+    if not { k += 1 }
+    let items = ""
+    let nested: Vec<str> = []
+    let all: Vec<str> = []
+    let several = false
+    if o.at(k) == ']' { items.push("\\]"); k += 1 }
+    while k < o.s.len() && o.at(k) != ']' {
+        let c = o.at(k)
+        if c == 92 { let (text, to) = o.escape(k, true); items.push(text); k = to; continue }
+        if c == '&' && o.at(k + 1) == '&' {
+            all.push(either(items, nested))
+            items = ""
+            nested.clear()
+            several = true
+            k += 2
+            continue
+        }
+        if c == '[' {
+            if o.at(k + 1) == ':' {
+                let from = k
+                while k < o.s.len() && o.at(k) != ']' { k += 1 }
+                k = std.num.min(k + 1, o.s.len())
+                items.push(o.s[from..k].clone())
+                continue
+            }
+            let (inner, whole, to) = o.class(k)
+            if inner is .Some(x) { items.push(x) } else { nested.push(whole) }
+            k = to
+            continue
+        }
+        let from = k
+        k += 1
+        while k < o.s.len() && o.at(k) >= 0x80 && o.at(k) < 0xC0 { k += 1 }
+        items.push(o.s[from..k].clone())
+    }
+    k += 1
+    if !several && nested.is_empty() {
+        let whole = if items.is_empty() { if not { "[\\s\\S]" } else { "(?!)" } } else { "[${if not { "^" } else { "" }}$items]" }
+        return (if not { .None } else { .Some(items) }, whole, k)
+    }
+    let last = either(items, nested)
+    let whole = ""
+    for x in all { whole.push("(?=$x)") }
+    whole.push(last)
+    (.None, if not { "(?:(?!$whole)[\\s\\S])" } else { "(?:$whole)" }, k)
+}
+
+priv fn either(items: str, nested: Vec<str>) -> str {
+    let all = nested.clone()
+    if !items.is_empty() { all.push("[$items]") }
+    if all.is_empty() { "(?!)" } else if all.len() == 1 { all[0].clone() } else { "(?:${std.text.join(all, "|")})" }
+}
+
+/// Writes what's between two places. A `copy` of a group captures nothing, so the numbers of the
+/// real ones stay. `behind` is inside a look-behind, which must have an end.
+priv fn Onig.write(mut o: Onig, from: u64, to: u64, copy: bool, behind: bool) {
+    let i = from
+    let repeated = false
+    while i < to {
+        if o.past_note(i) is .Some(k) { i = k; continue }
+        let c = o.at(i)
+        let was = repeated
+        repeated = false
+        if c == 92 {
+            let d = o.at(i + 1)
+            if (d == 'g' || d == 'k') && (o.at(i + 2) is '<' | '\'') {
+                let (n, next) = o.called(i)
+                i = next
+                if d == 'k' { o.say("(?:\\$n)"); continue }
+                o.call(n, behind)
+                continue
+            }
+            if (d == 'A' && !o.a) || (d == 'G' && !o.g) { o.say("(?!)"); i += 2; continue }
+            if d == 'z' { o.say("$$(?!\\n)(?<!\\n)"); i += 2; continue }
+            let (text, next) = o.escape(i, false)
+            o.say(text)
+            i = next
+            continue
+        }
+        if c == '[' { let (_, whole, next) = o.class(i); o.say(whole); i = next; continue }
+        if c == '(' && o.group_at(i) is .Some(b) {
+            let start = i + 1
+            let back = behind
+            if b.number > 0 {
+                o.say(if copy { "(?:" } else { "(" })
+                if o.at(i + 1) == '?' { while o.at(start) != '>' { start += 1 }; start += 1 }
+            } else {
+                // As much as has none of it.
+                if o.at(i + 1) == '?' && o.at(i + 2) == '~' { o.say("(?:(?!"); o.write(i + 3, b.to, true, behind); o.say(")[\\s\\S])*"); i = b.to + 1; continue }
+                o.say("(")
+                if o.at(i + 1) == '?' && o.at(i + 2) == '<' { o.say("?<"); o.out.push(o.at(i + 3)); start = i + 4; back = true }
+            }
+            o.within.push(b.number)
+            o.write(start, b.to, copy, back)
+            o.within.truncate(o.within.len() - 1)
+            o.say(")")
+            i = b.to + 1
+            continue
+        }
+        if c == '{' {
+            // `{2,0}` is Oniguruma's for zero to two and no going back.
+            let k = i + 1
+            while k < to && ((o.at(k) >= '0' && o.at(k) <= '9') || o.at(k) == ',') { k += 1 }
+            let bounds = o.s[i + 1..k].clone()
+            let parts = bounds.split(",")
+            if o.at(k) == '}' && parts.len() == 2 {
+                let least = (try std.num.parse_u64(parts[0])).ok()
+                let most = (try std.num.parse_u64(parts[1])).ok()
+                if least is .Some(x) && most is .Some(y) && y < x { o.say("{$y,$x}+"); i = k + 1; continue }
+                if behind && most is .None { o.say("{${least ?? 0},${(least ?? 0) + o.reach}}"); i = k + 1; repeated = true; continue }
+                repeated = true
+                o.say(o.s[i..k + 1].clone())
+                i = k + 1
+                continue
+            }
+        }
+        if behind && !was && (c == '*' || c == '+') { o.say(if c == '*' { "{0,${o.reach}}" } else { "{1,${o.reach}}" }); repeated = true; i += 1; continue }
+        if c == '*' || c == '+' || c == '?' { repeated = !was }
+        o.out.push(c)
+        i += 1
+    }
+}
+
+priv fn Onig.call(mut o: Onig, n: u64, behind: bool) {
+    let rounds: u64 = 0
+    for x in o.within { if x == n { rounds += 1 } }
+    let whole: Option<Bracket> = .None
+    for b in o.brackets { if b.number == n && n > 0 { whole = .Some(b) } }
+    let .Some(b) = whole else { o.say("(?!)"); return }
+    if rounds >= ROUNDS || o.out.len() > PATTERN_MAX || o.within.len() > 60 { o.say("(?!)"); return }
+    let start = b.from + 1
+    if o.at(start) == '?' { while o.at(start) != '>' { start += 1 }; start += 1 }
+    o.within.push(n)
+    o.say("(?:")
+    o.write(start, b.to, true, behind)
+    o.say(")")
+    o.within.truncate(o.within.len() - 1)
+}
+
+/// `\A` and `\G` match nothing unless they're allowed to.
+pub fn from_onig(s: str, a: bool, g: bool, reach: u64 = 24) -> Option<str> {
+    let head = if s.len() > 200 { 200 } else { s.len() }
+    let spaced = false
+    for k in 0..head { if s.byte(k) == '(' && k + 2 < s.len() && s.byte(k + 1) == '?' { let j = k + 2; while j < s.len() && (s.byte(j) is 'i' | 'm' | 's' | 'x') { if s.byte(j) == 'x' { spaced = true }; j += 1 } } }
+    let o = Onig { s: s.clone(), spaced, a, g, reach }
+    if !o.find_groups() { return .None }
+    let end = s.len()
+    o.write(0, end, false, false)
+    .Some(std.text.from_utf8_lossy(o.out))
+}

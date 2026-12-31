@@ -1,0 +1,457 @@
+/// TextMate grammars, matched line by line as vscode-textmate's tokenizeString.ts does it: rules that
+/// begin and end, rules that go on while a line matches, captures, and grammars within grammars.
+namespace codered
+
+priv const RULES_MAX: u64 = 20_000
+priv const STACK_MAX: u64 = 100
+/// Searches one line may cost. What's left of a line that needs more stays plain.
+priv const FUEL: u64 = 20_000
+/// Expressions kept that came out of a back-reference.
+priv const ENDS_KEPT: u64 = 32
+
+@derive(Copy, Eq)
+priv enum RuleKind { Group, Match, Pair, While }
+
+/// `tone` is `.None` where the scope says nothing and what's around it counts.
+priv struct TmCapture { tone: Option<syntax.Tone>, rule: Option<u64> }
+
+priv struct TmRule {
+    kind: RuleKind = .Group
+    tone: Option<syntax.Tone> = .None
+    inner: Option<syntax.Tone> = .None
+    begin: str = ""
+    end: str = ""
+    refers: bool = false
+    end_last: bool = false
+    caps: Vec<Option<TmCapture>> = []
+    end_caps: Vec<Option<TmCapture>> = []
+    patterns: Vec<u64> = []
+    /// The rules that can match inside this one, once somebody asked.
+    flat: Option<Vec<u64>> = .None
+}
+
+priv enum Made { Not, Bad, Good { re: regex.PcreMatcher } }
+
+/// What an expression last found, on which line and from where it looked.
+priv struct LastFound { line: u64 = 0, from: u64 = 0, got: Vec<Option<regex.Span>> = [] }
+
+pub struct Machine {
+    rules: Vec<TmRule>
+    /// Eight for each rule: begin or end, by which of `\A` and `\G` may match.
+    made: Vec<Made> = []
+    found: Vec<LastFound> = []
+    ends: Vec<(str, Made)> = []
+    line: u64 = 0
+    lines: u64 = 0
+    fuel: u64 = 0
+}
+
+/// A rule we're inside of.
+@derive(Eq)
+pub struct Level { rule: u64, tone: syntax.Tone, inner: syntax.Tone, end: str = "", enter: Option<u64> = .None, anchor: Option<u64> = .None, at_end: bool = false }
+
+/// What a scope looks like. `.None` leaves it to the scope around it.
+pub fn scope_tone(names: str) -> Option<syntax.Tone> {
+    let out: Option<syntax.Tone> = .None
+    for n in names.split(" ") { if one_tone(n) is .Some(t) { out = .Some(t) } }
+    out
+}
+
+priv fn one_tone(n: str) -> Option<syntax.Tone> {
+    let known: [(str, syntax.Tone); 28] = [
+        ("punctuation.definition.string", .StringLit), ("punctuation.definition.comment", .Comment), ("punctuation.definition.template-expression", .Keyword)
+        ("punctuation.definition.tag", .Punctuation), ("punctuation.definition", .Plain), ("punctuation", .Punctuation)
+        ("entity.name.function", .Function), ("support.function", .Function), ("entity.other.attribute-name", .Function)
+        ("entity.name.tag", .Keyword), ("entity.name.section", .Keyword), ("markup.heading", .Keyword)
+        ("entity.name.type", .Type), ("entity.name.class", .Type), ("entity.other.inherited-class", .Type), ("support.type", .Type), ("support.class", .Type)
+        ("constant.numeric", .Number), ("constant", .Constant), ("support.constant", .Constant)
+        ("keyword.operator", .Operator), ("keyword", .Keyword), ("storage", .Keyword)
+        ("string", .StringLit), ("comment", .Comment), ("variable", .Variable), ("markup.inline.raw", .StringLit), ("meta.embedded", .Plain)
+    ]
+    for (name, tone) in known {
+        if n.starts_with(name) && (n.len() == name.len() || n.byte(name.len()) == '.') { return if name == "punctuation.definition" { .None } else { .Some(tone) } }
+    }
+    if n.starts_with("meta.template.expression") { .Some(.Plain) } else { .None }
+}
+
+// --- reading a grammar -----------------------------------------------------------------------------------
+
+/// Makes one list of rules out of a grammar and those it includes, which `files` finds by scope.
+priv struct Builder { files: Vec<(str, str)>, trees: Vec<(str, std.json.Value)> = [], locals: Vec<(u64, u64, std.json.Value)> = [], rules: Vec<TmRule> = [], named: Map<str, u64> = Map.new() }
+
+pub fn Machine.load(path: str, files: Vec<(str, str)>) -> Option<Machine> needs { std.sys.Fs } {
+    let .Some(v) = read(grammar_text(path)) else { return .None }
+    let b = Builder { files: files.clone() }
+    let scope = json_s(v, "scopeName")
+    b.trees.push((scope, v))
+    let _ = b.named_rule(0, "$$self", 0)
+    if b.rules.len() < 2 { return .None }
+    .Some(Machine { rules: b.rules.clone() })
+}
+
+/// Grammars come larger than settings do.
+priv fn grammar_text(path: str) -> str needs { std.sys.Fs } {
+    match try std.sys.Fs.stat(path) { .Ok(s) => if s.kind is .File && s.len < 8_000_000 { (try std.sys.Fs.read_text(path)).ok() ?? "" } else { "" }, .Err(_) => "" }
+}
+
+/// The rule for a whole grammar or for a name in its repository; made once, so they may go round.
+priv fn Builder.named_rule(mut b: Builder, tree: u64, name: str, depth: u64) -> Option<u64> needs { std.sys.Fs } {
+    let whole = name == "$$self"
+    // A rule may have a repository of its own; the nearest one counts.
+    let near: Option<u64> = .None
+    if !whole { for k in 0..b.locals.len() { if b.locals[k].1 == tree && b.locals[k].2.get_view(name) is .Some(_) { near = .Some(k) } } }
+    let key = "$tree ${match near { .Some(k) => b.locals[k].0, .None => 0 }} $name"
+    if (try b.named.get(key)).ok() is .Some(id) { return .Some(id) }
+    let root = b.trees[tree].1.clone()
+    let v = if whole { root } else if near is .Some(k) {
+        let .Some(x) = b.locals[k].2.get_view(name) else { return .None }
+        x.to_owned()
+    } else {
+        let .Some(repo) = root.get_view("repository") else { return .None }
+        let .Some(x) = repo.get_view(name) else { return .None }
+        x.to_owned()
+    }
+    if b.rules.len() >= RULES_MAX { return .None }
+    let id = b.rules.len()
+    b.rules.push(TmRule {})
+    b.named.insert(key, id)
+    if whole { let list = b.list(v, tree, depth); b.rules[id].patterns = list } else { b.fill(id, v, tree, depth) }
+    .Some(id)
+}
+
+priv fn Builder.tree(mut b: Builder, scope: str) -> Option<u64> needs { std.sys.Fs } {
+    for k in 0..b.trees.len() { if b.trees[k].0 == scope { return .Some(k) } }
+    for (name, path) in b.files.clone() {
+        if name != scope || b.trees.len() >= 64 { continue }
+        let .Some(v) = read(grammar_text(path)) else { return .None }
+        b.trees.push((scope.clone(), v))
+        return .Some(b.trees.len() - 1)
+    }
+    .None
+}
+
+priv fn Builder.include(mut b: Builder, what: str, tree: u64, depth: u64) -> Option<u64> needs { std.sys.Fs } {
+    if what == "$$self" { return b.named_rule(tree, "$$self", depth) }
+    if what == "$$base" { return b.named_rule(0, "$$self", depth) }
+    if what.starts_with("#") { return b.named_rule(tree, what[1..].clone(), depth) }
+    let parts = what.split("#")
+    let .Some(other) = b.tree(parts[0]) else { return .None }
+    b.named_rule(other, if parts.len() > 1 { parts[1].clone() } else { "$$self" }, depth)
+}
+
+priv fn Builder.list(mut b: Builder, v: std.json.Value, tree: u64, depth: u64) -> Vec<u64> needs { std.sys.Fs } {
+    let out: Vec<u64> = []
+    let .Some(all) = v.get_view("patterns") else { return out }
+    if !all.is_array() || depth > 200 { return out }
+    for k in 0..all.len() {
+        let .Some(one) = all.at_view(k) else { continue }
+        if b.one(one.to_owned(), tree, depth + 1) is .Some(id) { out.push(id) }
+    }
+    out
+}
+
+priv fn Builder.one(mut b: Builder, v: std.json.Value, tree: u64, depth: u64) -> Option<u64> needs { std.sys.Fs } {
+    let what = json_s(v, "include")
+    if !what.is_empty() { return b.include(what, tree, depth) }
+    if b.rules.len() >= RULES_MAX { return .None }
+    let id = b.rules.len()
+    b.rules.push(TmRule {})
+    b.fill(id, v, tree, depth)
+    .Some(id)
+}
+
+priv fn Builder.fill(mut b: Builder, id: u64, v: std.json.Value, tree: u64, depth: u64) needs { std.sys.Fs } {
+    let known = b.locals.len()
+    if v.get_view("repository") is .Some(own) && own.is_object() { b.locals.push((id, tree, own.to_owned())) }
+    let r = TmRule { tone: scope_tone(json_s(v, "name")), inner: scope_tone(json_s(v, "contentName")) }
+    if v.get_view("match") is .Some(m) {
+        r.kind = .Match
+        r.begin = m.as_str() ?? ""
+        r.caps = b.captures(v, "captures", tree, depth)
+    } else if v.get_view("begin") is .Some(m) {
+        r.begin = m.as_str() ?? ""
+        r.kind = if v.get_view("while") is .Some(_) { .While } else { .Pair }
+        let last = if r.kind is .While { "while" } else { "end" }
+        r.end = json_s(v, last)
+        r.refers = back_refers(r.end)
+        r.end_last = v.get_view("applyEndPatternLast") is .Some(x) && ((x.as_bool() ?? false) || (x.as_u64() ?? 0) > 0)
+        r.caps = b.captures(v, if v.get_view("beginCaptures") is .Some(_) { "beginCaptures" } else { "captures" }, tree, depth)
+        r.end_caps = b.captures(v, if v.get_view("${last}Captures") is .Some(_) { "${last}Captures" } else { "captures" }, tree, depth)
+        r.patterns = b.list(v, tree, depth)
+    } else {
+        r.patterns = b.list(v, tree, depth)
+        let what = json_s(v, "include")
+        if r.patterns.is_empty() && !what.is_empty() && depth < 200 && b.include(what, tree, depth + 1) is .Some(x) { r.patterns.push(x) }
+    }
+    b.rules[id] = move r
+    b.locals.truncate(known)
+}
+
+priv fn Builder.captures(mut b: Builder, v: std.json.Value, name: str, tree: u64, depth: u64) -> Vec<Option<TmCapture>> needs { std.sys.Fs } {
+    let out: Vec<Option<TmCapture>> = []
+    let .Some(all) = v.get_view(name) else { return out }
+    if !all.is_object() { return out }
+    let held = all.to_owned()
+    for key in names(held) {
+        let .Some(n) = (try std.num.parse_u64(key)).ok() else { continue }
+        let .Some(x) = held.get_view(key) else { continue }
+        if n > 99 { continue }
+        while out.len() <= n { out.push(.None) }
+        let rule: Option<u64> = .None
+        if x.get_view("patterns") is .Some(_) && b.rules.len() < RULES_MAX {
+            let id = b.rules.len()
+            b.rules.push(TmRule {})
+            let list = b.list(x.to_owned(), tree, depth)
+            b.rules[id].patterns = list
+            rule = .Some(id)
+        }
+        out[n] = .Some(TmCapture { tone: scope_tone(json_s(x.to_owned(), "name")), rule })
+    }
+    out
+}
+
+// --- expressions -----------------------------------------------------------------------------------------
+
+priv fn back_refers(s: str) -> bool {
+    let i: u64 = 0
+    while i + 1 < s.len() { if s.byte(i) == 92 { if s.byte(i + 1) >= '0' && s.byte(i + 1) <= '9' { return true }; i += 2 } else { i += 1 } }
+    false
+}
+
+/// `end` with what the beginning captured in place of `\1` and the like.
+priv fn referred(end: str, hay: [u8], got: Vec<Option<regex.Span>>) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < end.len() {
+        if end.byte(i) != 92 || i + 1 >= end.len() { out.push(end.byte(i)); i += 1; continue }
+        let d = end.byte(i + 1)
+        if d < '0' || d > '9' { out.push(92); out.push(d); i += 2; continue }
+        i += 1
+        let n: u64 = 0
+        while i < end.len() && end.byte(i) >= '0' && end.byte(i) <= '9' { n = std.num.min(n * 10 + (end.byte(i) - '0').to_u64(), 1000); i += 1 }
+        if n < got.len() && got[n] is .Some(s) {
+            for k in s.lo..s.hi {
+                let c = hay[k]
+                if c < 0x80 && !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '\n') { out.push(92) }
+                out.push(c)
+            }
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn made_of(pattern: str, a: bool, g: bool) -> Made {
+    // A look-behind may still be too wide with a generous reach.
+    for reach in [24u64, 4] {
+        let .Some(p) = from_onig(pattern, a, g, reach) else { return .Bad }
+        let made = try regex.compile_pcre(p)
+        if move made is .Ok(re) { return .Good { re: move re } }
+        if !pattern.contains("(?<") { return .Bad }
+    }
+    .Bad
+}
+
+/// Looks for a rule's beginning, or with `last` its end. Empty when it isn't there.
+priv fn Machine.search(mut m: Machine, rule: u64, last: bool, hay: [u8], at: u64, a: bool, g: bool) -> Vec<Option<regex.Span>> {
+    if m.fuel == 0 { return [] }
+    m.fuel -= 1
+    if m.made.is_empty() { for _ in 0..m.rules.len() * 8 { m.made.push(.Not); m.found.push(LastFound {}) } }
+    let text = if last { m.rules[rule].end.clone() } else { m.rules[rule].begin.clone() }
+    let to_g = text.contains("\\G")
+    let k = rule * 8 + (if last { 4 } else { 0 }) + (if a && text.contains("\\A") { 1 } else { 0 }) + if g && to_g { 2 } else { 0 }
+    if m.made[k] is .Not { m.made[k] = made_of(text, a, g) }
+    // What was found further on is still the first there is.
+    if !to_g && m.found[k].line == m.line && m.found[k].from <= at {
+        if m.found[k].got.is_empty() { return [] }
+        if m.found[k].got[0] is .Some(s) && s.lo >= at { return m.found[k].got.clone() }
+    }
+    let got = match m.made[k] { .Good { re } => re.captures_at(hay, at) ?? [], _ => [] }
+    m.found[k] = LastFound { line: m.line, from: at, got: got.clone() }
+    got
+}
+
+/// The same for an end that depends on what the beginning said.
+priv fn Machine.search_end(mut m: Machine, end: str, hay: [u8], at: u64, a: bool, g: bool) -> Vec<Option<regex.Span>> {
+    if m.fuel == 0 { return [] }
+    m.fuel -= 1
+    let key = "${if a { "a" } else { "-" }}${if g { "g" } else { "-" }}$end"
+    let k: u64 = 0
+    while k < m.ends.len() && m.ends[k].0 != key { k += 1 }
+    if k == m.ends.len() {
+        if k >= ENDS_KEPT { m.ends.clear(); k = 0 }
+        m.ends.push((key, made_of(end, a, g)))
+    }
+    match m.ends[k].1 { .Good { re } => re.captures_at(hay, at) ?? [], _ => [] }
+}
+
+/// The rules that can match in `rule`: groups stand for what's in them.
+priv fn Machine.inside_of(mut m: Machine, rule: u64) -> Vec<u64> {
+    if m.rules[rule].flat is .Some(f) { return f.clone() }
+    let out: Vec<u64> = []
+    let seen: Set<u64> = Set.new()
+    let next: Vec<u64> = []
+    for k in 0..m.rules[rule].patterns.len() { next.push(m.rules[rule].patterns[m.rules[rule].patterns.len() - 1 - k]) }
+    while !next.is_empty() {
+        let id = next[next.len() - 1]
+        next.truncate(next.len() - 1)
+        if !seen.insert(id) { continue }
+        if !(m.rules[id].kind is .Group) { out.push(id); continue }
+        let n = m.rules[id].patterns.len()
+        for k in 0..n { next.push(m.rules[id].patterns[n - 1 - k]) }
+    }
+    m.rules[rule].flat = .Some(out.clone())
+    out
+}
+
+// --- a line ----------------------------------------------------------------------------------------------
+
+/// Where painting has got to.
+priv struct Brush { to: u64 = 0, len: u64, spans: Vec<syntax.Span> = [] }
+
+priv fn Brush.paint(mut b: Brush, tone: syntax.Tone, upto: u64) {
+    let end = std.num.min(upto, b.len)
+    if end <= b.to { return }
+    let start = b.to
+    b.to = end
+    if tone is .Plain { return }
+    if b.spans.len() > 0 { let k = b.spans.len() - 1; if b.spans[k].end == start && b.spans[k].tone == tone { b.spans[k].end = end; return } }
+    b.spans.push(syntax.Span { start, end, tone })
+}
+
+pub fn Machine.start(m: Machine) -> Vec<Level> { [Level { rule: 0, tone: .Plain, inner: .Plain }] }
+
+/// Colours one line and leaves in `stack` what the next one starts inside of.
+pub fn Machine.line(mut m: Machine, text: str, first: bool, mut stack: Vec<Level>, mut spans: Vec<syntax.Span>) {
+    let hay = std.bytes.of_str(text)
+    hay.push('\n')
+    m.lines += 1
+    m.line = m.lines
+    m.fuel = FUEL
+    let b = Brush { len: text.len() }
+    let at: u64 = 0
+    let start = first
+    let anchor: Option<u64> = if stack[stack.len() - 1].at_end { .Some(0) } else { .None }
+    for l in 0..stack.len() { stack[l].enter = .None; stack[l].anchor = .None }
+    // Those that go on only while the line says so.
+    let l: u64 = 0
+    while l < stack.len() {
+        let id = stack[l].rule
+        if m.rules[id].kind is .While {
+            let g = anchor == .Some(at)
+            let got = if m.rules[id].refers { let end = stack[l].end.clone(); m.search_end(end, hay, at, start, g) } else { m.search(id, true, hay, at, start, g) }
+            // Unlike the others it has to match right here, which its expression sees to.
+            if got.is_empty() { stack.truncate(l); break }
+            let whole = got[0] ?? regex.Span { lo: at, hi: at }
+            b.paint(stack[l].inner, whole.lo)
+            let caps = m.rules[id].end_caps.clone()
+            m.captures(caps, got, hay, start, stack[l].clone(), mut b, 0)
+            b.paint(stack[l].inner, whole.hi)
+            anchor = .Some(whole.hi)
+            if whole.hi > at { at = whole.hi; start = false }
+        }
+        l += 1
+    }
+    m.scan(hay, at, start, anchor, mut stack, mut b, 0)
+    for s in b.spans { spans.push(s) }
+}
+
+priv fn Machine.scan(mut m: Machine, hay: Vec<u8>, from: u64, first: bool, from_anchor: Option<u64>, mut stack: Vec<Level>, mut b: Brush, depth: u64) {
+    let at = from
+    let start = first
+    let anchor = from_anchor
+    while true {
+        let top = stack[stack.len() - 1].clone()
+        let g = anchor == .Some(at)
+        let kind = m.rules[top.rule].kind
+        let best: Vec<Option<regex.Span>> = []
+        let lowest = std.u64.MAX
+        let which: Option<u64> = .None
+        let ends = kind is .Pair
+        let end_last = m.rules[top.rule].end_last
+        if ends && !end_last {
+            let got = if m.rules[top.rule].refers { m.search_end(top.end, hay, at, start, g) } else { m.search(top.rule, true, hay, at, start, g) }
+            if !got.is_empty() && got[0] is .Some(s) { lowest = s.lo; best = got.clone() }
+        }
+        for id in m.inside_of(top.rule) {
+            if lowest == at { break }
+            let got = m.search(id, false, hay, at, start, g)
+            if !got.is_empty() && got[0] is .Some(s) && s.lo < lowest { lowest = s.lo; best = got.clone(); which = .Some(id) }
+        }
+        if ends && end_last && lowest > at {
+            let got = if m.rules[top.rule].refers { m.search_end(top.end, hay, at, start, g) } else { m.search(top.rule, true, hay, at, start, g) }
+            if !got.is_empty() && got[0] is .Some(s) && s.lo < lowest { lowest = s.lo; best = got.clone(); which = .None }
+        }
+        if best.is_empty() || m.fuel == 0 { b.paint(top.inner, hay.len()); return }
+        let whole = best[0] ?? regex.Span { lo: at, hi: at }
+        let moved = whole.hi > at
+        b.paint(top.inner, whole.lo)
+        match which {
+            .None => {
+                let caps = m.rules[top.rule].end_caps.clone()
+                m.captures(caps, best, hay, start, Level { rule: top.rule, tone: top.tone, inner: top.tone }, mut b, depth)
+                b.paint(top.tone, whole.hi)
+                // In and out again without a step: the grammar's mistake, so stay in.
+                if (!moved && top.enter == .Some(at)) || stack.len() < 2 { b.paint(top.tone, hay.len()); return }
+                stack.truncate(stack.len() - 1)
+                anchor = top.anchor
+            }
+            .Some(id) => {
+                let tone = m.rules[id].tone ?? top.inner
+                let caps = m.rules[id].caps.clone()
+                m.captures(caps, best, hay, start, Level { rule: id, tone, inner: tone }, mut b, depth)
+                b.paint(tone, whole.hi)
+                if m.rules[id].kind is .Match {
+                    if !moved { if stack.len() > 1 { stack.truncate(stack.len() - 1) }; b.paint(stack[stack.len() - 1].inner, hay.len()); return }
+                } else {
+                    let same = !moved && top.rule == id
+                    if same || stack.len() >= STACK_MAX { b.paint(top.inner, hay.len()); return }
+                    let end = if m.rules[id].refers { referred(m.rules[id].end, hay, best) } else { "" }
+                    // An end that can't be read would never come.
+                    if m.unending(id, end) { if !moved { b.paint(top.inner, hay.len()); return } } else {
+                        stack.push(Level { rule: id, tone, inner: m.rules[id].inner ?? tone, end, enter: .Some(at), anchor, at_end: whole.hi == hay.len() })
+                        anchor = .Some(whole.hi)
+                    }
+                }
+            }
+        }
+        if moved { at = whole.hi; start = false }
+    }
+}
+
+priv fn Machine.unending(mut m: Machine, id: u64, end: str) -> bool {
+    if m.rules[id].refers { return made_of(end, true, true) is .Bad }
+    let k = id * 8 + 7
+    if m.made[k] is .Not { m.made[k] = made_of(m.rules[id].end, true, true) }
+    m.made[k] is .Bad
+}
+
+/// Paints the parts of a match that have rules of their own, one inside another as they come.
+priv fn Machine.captures(mut m: Machine, caps: Vec<Option<TmCapture>>, got: Vec<Option<regex.Span>>, hay: Vec<u8>, first: bool, around: Level, mut b: Brush, depth: u64) {
+    let open: Vec<(syntax.Tone, u64)> = []
+    let end = match got[0] { .Some(s) => s.hi, .None => return }
+    for n in 0..std.num.min(caps.len(), got.len()) {
+        let .Some(c) = caps[n] else { continue }
+        let .Some(s) = got[n] else { continue }
+        if s.hi <= s.lo { continue }
+        if s.lo > end { break }
+        while open.len() > 0 && open[open.len() - 1].1 <= s.lo { let (tone, to) = open[open.len() - 1]; b.paint(tone, to); open.truncate(open.len() - 1) }
+        let under = if open.len() > 0 { open[open.len() - 1].0 } else { around.inner }
+        b.paint(under, s.lo)
+        let tone = c.tone ?? under
+        if c.rule is .Some(id) {
+            if depth < 8 {
+                let part = hay.view_of()[..s.hi].to_vec()
+                let line = m.line
+                m.lines += 1
+                m.line = m.lines
+                let stack: Vec<Level> = [Level { rule: id, tone, inner: tone }]
+                m.scan(part, s.lo, first && s.lo == 0, .None, mut stack, mut b, depth + 1)
+                m.line = line
+            }
+            b.paint(tone, s.hi)
+            continue
+        }
+        if c.tone is .Some(_) { open.push((tone, s.hi)) }
+    }
+    while open.len() > 0 { let (tone, to) = open[open.len() - 1]; b.paint(tone, to); open.truncate(open.len() - 1) }
+}

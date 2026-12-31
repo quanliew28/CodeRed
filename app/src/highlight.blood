@@ -14,12 +14,15 @@ priv const SLICE: u64 = 256
 priv const REACH: u64 = 200_000
 
 @derive(Copy, Eq)
-priv enum Own { None, Markdown, Html, Css }
+priv enum Own { None, Markdown, Html, Css, Grammar }
 
-priv struct Mark { lexer: syntax.Lexer, mode: u8 }
+priv struct Mark { lexer: syntax.Lexer, mode: u8, stack: Vec<Level> = [] }
 
 pub struct Highlight {
-    pub rules: Vec<TokenRule> = []
+    /// For a language that only an extension knows.
+    priv machine: Option<Machine> = .None
+    /// That grammar hasn't been read yet.
+    pub waiting: bool = false
     pub language: str
     priv own: Own
     priv fresh: Mark
@@ -63,6 +66,19 @@ pub fn Highlight.new(name: str) -> Highlight {
     Highlight { language: label, own, fresh: Mark { lexer: move lexer, mode: 0 }, marks: [] }
 }
 
+pub fn Highlight.use_grammar(mut h: Highlight, m: Machine) {
+    h.own = .Grammar
+    h.fresh.stack = m.start()
+    h.marks.clear()
+    h.machine = .Some(m.clone())
+}
+
+pub fn Highlight.by_grammar(h: Highlight) -> bool { h.waiting || h.own is .Grammar }
+
+/// Expressions take many times longer than a lexer, so less is done at once.
+priv fn Highlight.leap(h: Highlight) -> u64 { if h.own is .Grammar { LEAP / 4 } else { LEAP } }
+priv fn Highlight.slice(h: Highlight) -> u64 { if h.own is .Grammar { STRIDE * 2 } else { SLICE } }
+
 pub fn comment_mark(language: str) -> str {
     for (_, label, _, mark) in LANGUAGES { if label == language { return mark.clone() } }
     ""
@@ -78,10 +94,10 @@ pub fn Highlight.catch_up(mut h: Highlight, buf: codered.core.Buffer) -> bool {
     if h.goal == 0 { return false }
     let goal = h.goal
     let have = (h.marks.len() - 1) * STRIDE
-    let to = std.num.min(have + SLICE, buf.line_count())
+    let to = std.num.min(have + h.slice(), buf.line_count())
     let _ = h.spans(buf, std.num.max(have, to - std.num.min(to, 1)), to)
     let now = (h.marks.len() - 1) * STRIDE
-    let done = goal <= now + LEAP || now == have
+    let done = goal <= now + h.leap() || now == have
     h.goal = if done { 0 } else { goal }
     done
 }
@@ -89,21 +105,10 @@ pub fn Highlight.catch_up(mut h: Highlight, buf: codered.core.Buffer) -> bool {
 /// Spans of each line in `from..to`, in bytes of the line.
 pub fn Highlight.spans(mut h: Highlight, buf: codered.core.Buffer, from: u64, to: u64) -> Vec<Vec<syntax.Span>> {
     let out: Vec<Vec<syntax.Span>> = []
-    if !h.rules.is_empty() {
-        for line in from..to {
-            let start = buf.line_start(line)
-            let end = buf.line_end(line)
-            let spans: Vec<syntax.Span> = []
-            if end - start <= LEX_MAX { tokens(h.rules, buf.text(start, end), mut spans) }
-            out.push(move spans)
-            h.lexed += 1
-        }
-        return out
-    }
     if h.marks.is_empty() { h.marks.push(h.fresh.clone()) }
     let have = (h.marks.len() - 1) * STRIDE
     let line = std.num.min(from / STRIDE * STRIDE, have)
-    let far = from > have + LEAP
+    let far = from > have + h.leap()
     if far { line = from / STRIDE * STRIDE }
     h.goal = if far && from - have <= REACH { from } else { 0 }
     let at = if far { h.fresh.clone() } else { h.marks[line / STRIDE].clone() }
@@ -119,6 +124,7 @@ pub fn Highlight.spans(mut h: Highlight, buf: codered.core.Buffer, from: u64, to
                 .Markdown => at.mode = markdown(text, at.mode, mut spans)
                 .Html => at.mode = html(text, at.mode, mut spans)
                 .Css => at.mode = css(text, at.mode, mut spans)
+                .Grammar => if h.machine is .Some(_) { h.with_grammar(text, line == 0, mut at.stack, mut spans) }
             }
         }
         h.lexed += 1
@@ -126,6 +132,14 @@ pub fn Highlight.spans(mut h: Highlight, buf: codered.core.Buffer, from: u64, to
         line += 1
     }
     out
+}
+
+priv fn Highlight.with_grammar(mut h: Highlight, text: str, first: bool, mut stack: Vec<Level>, mut spans: Vec<syntax.Span>) {
+    let held = std.mem.take(mut h.machine)
+    let .Some(kept) = move held else { return }
+    let m = move kept
+    m.line(text, first, mut stack, mut spans)
+    h.machine = .Some(move m)
 }
 
 priv fn put(mut out: Vec<syntax.Span>, start: u64, end: u64, tone: syntax.Tone) { if end > start { out.push(syntax.Span { start, end, tone }) } }
