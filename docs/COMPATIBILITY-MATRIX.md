@@ -167,7 +167,7 @@ PY
 | `workbench.file.watch` | P1 | PARTIAL | File watching and reload | Looks every two seconds and on focus |
 | `workbench.file.hot-exit` | P1 | VERIFIED | Backup dirty buffers and restore | Undo history isn't kept; one window |
 | `workbench.file.auto-save` | P2 | TESTED | Auto save | A file closed while unsaved still asks, even with onFocusChange |
-| `workbench.file.save-participants` | P2 | PARTIAL | Trim whitespace, final newline, format on save | Trailing spaces, final newlines and formatting; no code actions on save, and Save All doesn't format |
+| `workbench.file.save-participants` | P2 | PARTIAL | Trim whitespace, final newline, format on save | Of several code actions a server offers for one kind on save, only the first is done; editor.formatOnSaveMode isn't read; the whole file is formatted |
 | `workbench.workspace.folder` | P0 | TESTED | Open folder |  |
 | `workbench.workspace.multi-root` | P3 | NOT STARTED | Multi-root workspaces |  |
 | `workbench.workspace.session` | P1 | VERIFIED | Restore open editors and window state | Undo history isn't kept; one window |

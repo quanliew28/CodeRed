@@ -1,0 +1,90 @@
+/// What happens between Cmd+S and the file on disk.
+namespace codered
+
+priv fn on_disk(path: str) -> str needs { std.sys.Fs } { (try std.sys.Fs.read_text(path)).ok() ?? "gone" }
+priv fn App.asked_last(a: App) -> str {
+    let said = std.text.from_utf8_lossy(a.talks[0].session.out)
+    if said.contains("\"only\":[\"source.fixAll\"]") { "fix" } else if said.contains("\"only\":[\"source.organizeImports\"]") { "sort" } else if said.contains("textDocument/formatting") { "format" } else { "nothing" }
+}
+priv fn swap(from: u64, to: u64, text: str) -> str { "{\"range\":{\"start\":{\"line\":0,\"character\":$from},\"end\":{\"line\":0,\"character\":$to}},\"newText\":\"$text\"}" }
+priv fn action(path: str, kind: str, edit: str) -> str { "{\"title\":\"T\",\"kind\":\"$kind\",\"edit\":{\"changes\":{\"${codered.lsp.to_uri(path)}\":[$edit]}}}" }
+
+test "saving runs source actions, then the formatter, then writes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.c", "one two\n")).is_ok()
+            assert (try write("$dir/b.c", "bee\n")).is_ok()
+            a.pretend("c", ["codeActionProvider", "documentFormattingProvider"])
+            a.settings = Settings.parse("{ \"editor.formatOnSave\": true, \"editor.codeActionsOnSave\": { \"source.organizeImports\": \"explicit\", \"source.fixAll\": true, \"source.fixAll.x\": true, \"source.fixAll.no\": \"never\" } }")
+            assert a.open("$dir/b.c")
+            assert a.open("$dir/a.c")
+            let i = a.here() ?? 9
+            let path = a.files[i].path.clone()
+            a.files[i].doc.set_cursor(0)
+            a.files[i].doc.insert("x")
+            a.edited(i)
+            a.tick(a.now + 1000 * MS)
+            a.talks[0].session.out.clear()
+            a.keys("cmd+s")
+            assert a.asked_last() == "fix"
+            a.answers("[${action(path, "source.fixAll.no", swap(0, 1, "bad"))},${action(path, "source.fixAll", swap(0, 1, "1"))}]")
+            assert a.files[i].doc.buf.all() == "1one two\n" && on_disk(path) == "one two\n"
+            assert a.asked_last() == "sort"
+            // Finding nothing isn't worth a word.
+            a.answers("[]")
+            assert a.asked_last() == "format" && a.toast.is_empty()
+            a.answers("[${swap(4, 5, "   ")}]")
+            assert on_disk(path) == "1one   two\n" && !a.files[i].doc.dirty() && a.saves.is_empty() && a.work is .None
+
+            // A refusal goes on to the next step.
+            a.files[i].doc.insert("y")
+            a.edited(i)
+            a.keys("cmd+s")
+            a.talks[0].session.out.clear()
+            a.work_over()
+            assert a.asked_last() == "sort"
+            // Silence doesn't keep a file from being saved.
+            a.tick(a.now + 6000 * MS)
+            assert on_disk(path) == a.files[i].doc.buf.all() && !a.files[i].doc.dirty()
+            assert a.saves.is_empty() && a.toast.contains("too long")
+        }?
+    }
+}
+
+test "Save All takes files in turn, each with its steps, and waits for a question" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            for n in ["a.c", "b.txt", "c.c"] { assert (try write("$dir/$n", "one\n")).is_ok() }
+            a.pretend("c", ["documentFormattingProvider"])
+            a.settings = Settings.parse("{ \"editor.formatOnSave\": true }")
+            for n in ["a.c", "b.txt", "c.c"] { assert a.open("$dir/$n") }
+            a.pin()
+            for i in 0..a.files.len() { a.files[i].doc.set_cursor(0); a.files[i].doc.insert("x"); a.edited(i) }
+            let n = a.files.len()
+            a.tick(a.now + 1000 * MS)
+            a.run(.SaveAll)
+            for i in 0..n { if a.files[i].name.ends_with(".c") { a.answers("[${swap(0, 1, "F")}]") } }
+            for i in 0..n { assert "${a.files[i].name} ${on_disk(a.files[i].path)}" == "${a.files[i].name} ${if a.files[i].name == "b.txt" { "xone\n" } else { "Fone\n" }}" }
+
+            // Something else begun meanwhile saves what's left at once, as it is.
+            for i in 0..n { a.files[i].doc.insert("z"); a.edited(i) }
+            a.run(.SaveAll)
+            assert a.work is .Some(_)
+            a.end_work()
+            for i in 0..n { assert !a.files[i].doc.dirty() }
+            assert a.saves.is_empty()
+
+            // One that changed on disk asks, and the others wait for the answer.
+            for i in 0..n { a.files[i].doc.insert("q"); a.edited(i) }
+            let first = a.files[0].path.clone()
+            a.settings = Settings.parse("{}")
+            assert (try write(first, "somebody else's\n")).is_ok()
+            a.run(.SaveAll)
+            assert a.question is .Some(_) && on_disk(first) == "somebody else's\n"
+            a.keys("escape")
+            a.tick(a.now + 10 * MS)
+            assert on_disk(first) == "somebody else's\n" && a.files[0].doc.dirty()
+            for i in 1..n { assert !a.files[i].doc.dirty() }
+        }?
+    }
+}

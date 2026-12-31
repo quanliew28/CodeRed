@@ -3,7 +3,8 @@ namespace codered
 
 /// What was asked for: `only` the kinds below this one, `best` just what the server prefers. With
 /// `once`, a single answer is done without choosing. `none` is said when there's nothing.
-pub struct Wanted { pub only: str, pub best: bool, pub once: bool, pub none: str }
+/// `never` has kinds to leave out.
+pub struct Wanted { pub only: str, pub best: bool, pub once: bool, pub none: str, pub never: Vec<str> = [] }
 
 /// What the server offered, for the text as it was then.
 pub struct Offered { pub items: Vec<codered.lsp.Action>, pub language: str, pub file: u64, pub versions: Vec<(u64, u64)> }
@@ -27,17 +28,22 @@ pub fn App.want_actions(mut a: App, cmd: Cmd) needs { std.sys.Fs, std.os.Libc } 
     if a.files[i].doc.read_only { a.say("${a.files[i].name} is read-only."); return }
     let .Some(t) = a.able(i, "codeActionProvider", "suggest changes") else { return }
     a.end_work()
+    a.ask_actions(i, t, false, wanted(cmd), 0)
+}
+
+/// Asks about what's selected, or the whole file. `save_by` is as in `Work`.
+pub fn App.ask_actions(mut a: App, i: u64, t: u64, all: bool, move w: Wanted, save_by: u64) {
     a.send_now()
     let s = a.files[i].doc.cursor()
-    let range = codered.lsp.Range { start: a.files[i].place_of(s.from()), end: a.files[i].place_of(s.to()) }
+    let (from, to) = if all { (0u64, a.files[i].doc.buf.len()) } else { (s.from(), s.to()) }
+    let range = codered.lsp.Range { start: a.files[i].place_of(from), end: a.files[i].place_of(to) }
     // What's wrong here comes along, for the server to say what would put it right.
     let wrong: Vec<str> = []
     for p in a.files[i].problems { if !before(p.range.end, range.start) && !before(range.end, p.range.start) && !p.raw.is_empty() { wrong.push(p.raw.clone()) } }
     let path = a.files[i].path.clone()
-    let w = wanted(cmd)
     let id = a.talks[t].session.actions(path, range, wrong, w.only)
     let file = a.files[i].id
-    a.begin(t, id, .Fix, file, 0)
+    a.begin(t, id, .Fix, file, save_by)
     a.want = .Some(move w)
 }
 
@@ -52,9 +58,13 @@ pub fn App.offer_actions(mut a: App, items: Vec<codered.lsp.Action>) needs { std
     for x in items {
         // Those for the whole file only come when asked for, as upstream has it.
         if !is_kind(x.kind, w.only) || (w.only.is_empty() && is_kind(x.kind, "source")) || (w.best && !x.best) { continue }
+        let left_out = false
+        for k in w.never { if is_kind(x.kind, k) && !is_kind(w.only, k) { left_out = true } }
+        if left_out { continue }
         if !x.off.is_empty() { why = x.off.clone(); continue }
         all.push(x.clone())
     }
+    if all.is_empty() && work.save_by > 0 { a.step_saves(); return }
     if all.is_empty() { a.say(if why.is_empty() { w.none } else { "${w.none}: $why" }); return }
     // First what puts a problem right, and of those what the server prefers.
     let order = [k for k in 0..all.len()]
@@ -63,6 +73,7 @@ pub fn App.offer_actions(mut a: App, items: Vec<codered.lsp.Action>) needs { std
     let picks: Vec<Pick> = []
     for k in 0..sorted.len() { picks.push(Pick { label: sorted[k].title.replace("\n", " "), detail: "", key: kind_name(sorted[k].kind), choice: .Fix { at: k } }) }
     a.offered = .Some(Offered { items: move sorted, language: work.language.clone(), file: work.file, versions: work.versions.clone() })
+    if work.save_by > 0 { a.run_action(0, work.save_by); return }
     if w.once && picks.len() == 1 { a.take_action(0); return }
     // Somebody may have gone on to something else meanwhile.
     if !(a.focus is .Editor) || a.waiting() { a.offered = .None; return }
@@ -79,17 +90,17 @@ priv fn kind_name(kind: str) -> str {
 }
 
 /// Does the chosen one. A server may have kept back what it changes until now.
-pub fn App.take_action(mut a: App, at: u64) needs { std.sys.Fs, std.os.Libc } {
+pub fn App.take_action(mut a: App, at: u64) needs { std.sys.Fs, std.os.Libc } { a.end_work(); a.focus = .Editor; a.run_action(at, 0) }
+
+priv fn App.run_action(mut a: App, at: u64, save_by: u64) needs { std.sys.Fs, std.os.Libc } {
     let held = std.mem.take(mut a.offered)
     let .Some(o) = move held else { return }
-    a.focus = .Editor
     if at >= o.items.len() { return }
     let x = o.items[at].clone()
     let t: Option<u64> = .None
     for k in 0..a.talks.len() { if a.talks[k].language == o.language && a.talks[k].session.phase is .Ready { t = .Some(k) } }
     let .Some(k) = t else { a.say("The language server is gone, so nothing was changed."); return }
-    a.end_work()
-    let work = Work { id: 0, language: o.language.clone(), job: .Fix, file: o.file, versions: o.versions.clone() }
+    let work = Work { id: 0, language: o.language.clone(), job: .Fix, file: o.file, versions: o.versions.clone(), save_by }
     if !x.edits && a.talks[k].session.can.contains("codeActionResolve") && !x.raw.is_empty() {
         work.id = a.talks[k].session.resolve(x.raw)
         a.work = .Some(move work)
@@ -106,19 +117,28 @@ pub fn App.take_resolved(mut a: App, language: str, x: codered.lsp.Action) needs
     for k in 0..a.talks.len() { if a.talks[k].language == language { a.do_action(k, x, move w); return } }
 }
 
-/// First the changes, then the command, as the protocol has it.
+/// First the changes, then the command, as the protocol has it. A save goes on either way.
 priv fn App.do_action(mut a: App, t: u64, x: codered.lsp.Action, move work: Work) needs { std.sys.Fs, std.os.Libc } {
     a.stale = true
+    let saving = work.save_by > 0
+    if a.try_action(t, x, move work) is .Some(why) && !saving { a.say(why) }
+    a.step_saves()
+}
+
+/// Says why when it couldn't be done.
+priv fn App.try_action(mut a: App, t: u64, x: codered.lsp.Action, move work: Work) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
+    let (file, save_by) = (work.file, work.save_by)
     if x.edits {
-        if !x.whole { a.say("The language server also wants to make, move or delete files, which CodeRed can't do yet. Nothing was changed."); return }
-        if a.put_edits(work, x.files) is .Some(why) { a.say(why); return }
+        if !x.whole { return .Some("The language server also wants to make, move or delete files, which CodeRed can't do yet. Nothing was changed.") }
+        if a.put_edits(work, x.files) is .Some(why) { return .Some(why) }
     }
-    if x.command.is_empty() { if !x.edits { a.say("The language server had nothing to change.") }; return }
+    if x.command.is_empty() { return if x.edits { .None } else { .Some("The language server had nothing to change.") } }
     // Many are for the editor's extension to carry out, and mean nothing to the server.
-    if !a.talks[t].session.commands.contains(x.command) { a.say("\"${x.title}\" needs an extension's own command, ${x.command}, which CodeRed doesn't have."); return }
+    if !a.talks[t].session.commands.contains(x.command) { return .Some("\"${x.title}\" needs an extension's own command, ${x.command}, which CodeRed doesn't have.") }
     a.send_now()
     let id = a.talks[t].session.execute(x.command, x.arguments)
-    a.begin(t, id, .Fix, work.file, 0)
+    a.begin(t, id, .Fix, file, save_by)
+    .None
 }
 
 /// Changes a server asks for by itself, mostly while it carries out a command. They have to fit the
