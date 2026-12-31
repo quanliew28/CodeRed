@@ -4,6 +4,10 @@ Source: `microsoft/vscode` at `2b340e82846db589c2575b1aee8aa9edb49c1479` (MIT). 
 
 Positions in VS Code are 1-based `(lineNumber, column)` where column counts **UTF-16 code units**. CodeRed's buffer (`core/src/buffer/buffer.blood`) stores **UTF-8 byte offsets** and counts UTF-16 units per piece. Every rule below that says "column" must be converted at the model boundary (LSP and extension APIs need UTF-16).
 
+## Snippets
+
+`workbench/contrib/snippets/browser/snippetsFile.ts` joins body arrays with newlines, expands prefix arrays and splits comma-separated scopes. `editor/contrib/snippet/browser/snippetParser.ts` orders numbered placeholders with zero last. CodeRed supports flat numbered stops and defaults, without linked editing.
+
 ## Colour themes
 
 `workbench/services/themes/common/colorThemeData.ts` reads hex values from `colors` and appends inline `tokenColors` rules. CodeRed maps a subset onto its palette. It does not follow external paths or implement TextMate selector precedence.

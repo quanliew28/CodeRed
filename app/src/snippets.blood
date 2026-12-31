@@ -1,0 +1,138 @@
+namespace codered
+
+pub struct Snippet { pub name: str, pub prefix: str, pub body: str, pub languages: Vec<str> }
+pub struct StopAt { pub order: u64, pub start: u64, pub end: u64 }
+pub struct Filling { pub file: u64, pub size: u64, pub stops: Vec<StopAt>, pub at: u64 = 0 }
+
+priv fn snippet_strings(v: std.json.Value) -> Vec<str> {
+    if v.as_str() is .Some(s) { return [s.clone()] }
+    let out: Vec<str> = []
+    if v.is_array() { for i in 0..v.len() { if v.at_view(i) is .Some(x) && x.as_str() is .Some(s) { out.push(s.clone()) } else { return [] } } }
+    out
+}
+
+pub fn App.read_snippets(mut a: App) needs { std.sys.Fs } {
+    a.snippets = []
+    if a.home.is_empty() { return }
+    let dir = join(a.home, "snippets")
+    let bytes: u64 = 0
+    for e in (try std.sys.Fs.list(dir)).ok() ?? Vec.new<std.sys.DirEntry>() {
+        if !(e.kind is .File) || !(e.name.ends_with(".json") || e.name.ends_with(".code-snippets")) { continue }
+        let .Some(v) = read(small_text(join(dir, e.name))) else { continue }
+        for name in names(v) {
+            let .Some(x) = v.get_view(name) else { continue }
+            let .Some(p) = x.get_view("prefix") else { continue }
+            let .Some(b) = x.get_view("body") else { continue }
+            let lines = snippet_strings(b.to_owned())
+            if lines.is_empty() { continue }
+            let body = std.text.join(lines, "\n")
+            let langs: Vec<str> = []
+            if e.name.ends_with(".json") { langs.push(e.name[..e.name.len() - 5].clone()) }
+            else { for l in json_s(x, "scope").split(",") { if !l.trim().is_empty() { langs.push(l.trim().clone()) } } }
+            for prefix in snippet_strings(p.to_owned()) {
+                if prefix.is_empty() { continue }
+                bytes += prefix.len() + body.len() + name.len()
+                if bytes > 4_000_000 || a.snippets.len() >= 4096 { a.say("The profile has too many snippets to load them all."); return }
+                a.snippets.push(Snippet { name: name.clone(), prefix: prefix.clone(), body: body.clone(), languages: langs.clone() })
+            }
+        }
+    }
+}
+
+/// Parse simple numbered placeholders. Leave unsupported syntax visible.
+priv fn snippet_text(text: str, base: u64) -> (str, Vec<StopAt>) {
+    let out = ""
+    let stops: Vec<StopAt> = []
+    let i: u64 = 0
+    let start: u64 = 0
+    let final = false
+    while i < text.len() {
+        let mark = i
+        i += 1
+        if text.byte(mark) != 36 { continue }
+        if mark > start && text.byte(mark - 1) == 92 { out.push(text[start..mark - 1]); start = mark; continue }
+        let brace = i < text.len() && text.byte(i) == 123
+        if brace { i += 1 }
+        let first = i
+        while i < text.len() && text.byte(i) >= 48 && text.byte(i) <= 57 { i += 1 }
+        if i == first { continue }
+        let digits = text[first..i].clone()
+        let .Some(order) = (try std.num.parse_u64(digits)).ok() else { continue }
+        let value = ""
+        if brace {
+            if i < text.len() && text.byte(i) == 58 {
+                i += 1
+                let at = i
+                while i < text.len() && text.byte(i) != 125 { i += 1 }
+                value = text[at..i].clone()
+            }
+            if i == text.len() || text.byte(i) != 125 { continue }
+            i += 1
+        }
+        out.push(text[start..mark])
+        start = i
+        let at = base + out.len()
+        out.push(value)
+        stops.push(StopAt { order, start: at, end: base + out.len() })
+        if order == 0 { final = true }
+    }
+    out.push(text[start..])
+    if !final { stops.push(StopAt { order: 0, start: base + out.len(), end: base + out.len() }) }
+    stops.sort_by({ (x: StopAt, y: StopAt) -> Ordering => if x.order == y.order { x.start.cmp(y.start) } else if x.order == 0 { .Greater } else if y.order == 0 { .Less } else { x.order.cmp(y.order) } })
+    (out, stops)
+}
+
+pub fn App.expand_snippet(mut a: App, i: u64, from: u64, head: u64, body: str) {
+    if a.files[i].doc.sels.len() != 1 || from > head || a.files[i].doc.read_only { return }
+    let line = a.files[i].doc.buf.line_start(a.files[i].doc.buf.line_of(from))
+    let end = line
+    while end < from && (a.files[i].doc.buf.byte_at(end) is 32 | 9) { end += 1 }
+    if (end - line) * body.split("\n").len() > 4_000_000 { a.say("The indented snippet would be too large."); return }
+    let indent = a.files[i].doc.buf.text(line, end)
+    let raw = body.replace("\r\n", "\n").replace("\n", "\n$indent")
+    let (text, stops) = snippet_text(std.text.from_utf8_lossy(a.files[i].doc.with_eol(raw)), from)
+    a.filling = .None
+    let first = stops[0].clone()
+    a.with_doc { mut d => {
+        d.seal()
+        let _ = d.apply([codered.core.Change { from, to: head, text: std.bytes.of_str(text) }], [codered.core.Sel { anchor: first.start, head: first.end }], 0, .Other)
+    } }
+    if stops.len() > 1 { a.filling = .Some(Filling { file: a.files[i].id, size: a.files[i].doc.buf.len(), stops }) }
+}
+
+pub fn App.shift_stops(mut a: App, i: u64) {
+    let .Some(f) = std.mem.take(mut a.filling) else { return }
+    if f.file != a.files[i].id { return }
+    let size = a.files[i].doc.buf.len()
+    let tail = a.files[i].doc.changed_tail
+    let current = f.stops[f.at].clone()
+    if tail > f.size || a.files[i].doc.changed_from < current.start || f.size - tail > current.end { return }
+    let next = f.clone()
+    for k in 0..next.stops.len() {
+        if k == f.at || next.stops[k].start >= current.end {
+            if k != f.at { next.stops[k].start = next.stops[k].start + size - f.size }
+            next.stops[k].end = next.stops[k].end + size - f.size
+        }
+    }
+    next.size = size
+    a.filling = .Some(move next)
+}
+
+pub fn App.snippet_key(mut a: App, key: str) -> bool {
+    if !(key is "tab" | "shift+tab" | "escape") { return false }
+    let .Some(f) = std.mem.take(mut a.filling) else { return false }
+    let .Some(i) = a.here() else { return false }
+    if a.files[i].id != f.file || a.files[i].doc.sels.len() != 1 { return false }
+    let cursor = a.files[i].doc.cursor()
+    if cursor.from() < f.stops[f.at].start || cursor.to() > f.stops[f.at].end { return false }
+    if key == "escape" { return true }
+    let next = f.clone()
+    if key == "tab" { next.at += 1 } else if next.at > 0 { next.at -= 1 }
+    if next.at >= next.stops.len() { return false }
+    let s = next.stops[next.at].clone()
+    a.files[i].doc.seal()
+    a.files[i].doc.set_sel(s.start, s.end)
+    if s.order != 0 { a.filling = .Some(move next) }
+    a.reveal()
+    true
+}
