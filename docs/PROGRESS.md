@@ -14,8 +14,8 @@
 | 11 Measurements | Done for CodeRed; no other editor measured |
 | 12 Language servers | Problems, hover and definition work with clangd; completion only in the protocol |
 
-Tests: 41 in `core`, 5 in `lsp`, 29 in `app`. All pass.
+Tests: 41 in `core`, 5 in `lsp`, 31 in `app`. All pass.
 
-Tried in the real window: opening, typing with accents and Japanese, saving, closing a tab with changes, Quick Open, copy, cut, paste, undo, redo. **Not tried there:** the open and save panels, a real input method, dragging, scrolling, full screen, language servers.
+Tried in the real window: opening, typing with accents and Japanese, saving, closing a tab with changes, Quick Open, two-step shortcuts, copy, cut, paste, undo, redo. **Not tried there:** the open and save panels, a real input method, dragging, scrolling, full screen, language servers.
 
 Two independent reviews found 11 bugs, all fixed. Ten have a test; the colouring of `/*/` in CSS doesn't.

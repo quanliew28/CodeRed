@@ -43,6 +43,8 @@ Blood 0.0.28, pinned in `workspace.blood`. `scripts/dev` lists every command; it
 - A struct literal in an `if` needs parentheses: `if x == (Focus.In { field: .Find }) {`.
 - Something `linear`, such as a child process, must be ended on every path or it won't compile.
 - In a regex, `\<` and `\>` mean word edges, so don't escape blindly.
+- A letter without Cmd, Option or Control reaches the app only as `.Text`, never as `.Key`. `--keys` does the same.
+- On a Mac the window's buttons lie over what we paint, so the layout starts at `title_h()`.
 - The window needs `tabbed: true`, or the system's Close item takes Cmd+W.
 
 State of things: `docs/PROGRESS.md`. What to do next: `docs/NEXT-STEPS.md`.

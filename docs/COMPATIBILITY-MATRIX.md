@@ -35,7 +35,7 @@ PY
 |---|---|---|---|
 | core | 61 | 40 | 65% |
 | ui | 22 | 6 | 27% |
-| workbench | 53 | 13 | 24% |
+| workbench | 53 | 14 | 26% |
 | extensions | 6 | 0 | 0% |
 | platform | 12 | 1 | 8% |
 | performance | 11 | 9 | 81% |
@@ -154,8 +154,8 @@ PY
 | `workbench.palette.goto-symbol` | P2 | NOT STARTED | Go to symbol |  |
 | `workbench.command.registry` | P0 | TESTED | Command registry |  |
 | `workbench.command.keybindings` | P0 | VERIFIED | Keybinding resolution and chords |  |
-| `workbench.command.user-keybindings` | P2 | PARTIAL | User keybindings.json with removals | No `when` clauses and no two-step chords |
-| `workbench.command.context-keys` | P1 | RESEARCHED | When-clause context keys |  |
+| `workbench.command.user-keybindings` | P2 | TESTED | User keybindings.json with removals | Bindings for commands CodeRed doesn't have are ignored |
+| `workbench.command.context-keys` | P1 | PARTIAL | When-clause context keys | No =~, in, < or >; about 25 names are known, others count as false |
 | `workbench.command.menus` | P1 | NOT STARTED | Menu bar and context menus |  |
 | `workbench.config.layers` | P1 | PARTIAL | Default, user, workspace, folder settings | User settings only, eight keys and the language servers |
 | `workbench.config.language-overrides` | P2 | RESEARCHED | Per-language settings |  |

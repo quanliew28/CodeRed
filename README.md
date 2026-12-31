@@ -6,7 +6,7 @@ A native code editor for macOS that works the way VS Code does, written in [Bloo
 
 ![The editor](docs/images/servers.png)
 
-This is a developer preview (0.1.0). It's usable for editing text and code, and it's far from everything VS Code does: see [what works](docs/COMPATIBILITY-MATRIX.md) and [what's next](docs/ROADMAP.md).
+This is a developer preview (0.1.0). The goal is a drop-in replacement for VS Code. Today it's usable for editing text and code, and it's far from everything VS Code does: see [what works](docs/COMPATIBILITY-MATRIX.md) and [what's next](docs/ROADMAP.md).
 
 ## What works
 
@@ -16,7 +16,8 @@ This is a developer preview (0.1.0). It's usable for editing text and code, and 
 - Colours for Blood, Rust, C, C++, Python, JavaScript, TypeScript, JSON, Markdown, Shell, HTML, CSS and others
 - Problems, hover and Go to Definition from language servers you choose
 - Saving that replaces a file only once the new contents are safely written, notices when another program changed it, and asks before anything is lost
-- VS Code's names for commands, settings and keys
+- VS Code's names and default keys for the commands it has, and its `keybindings.json`, with two-step keys and `when`
+- Seven of VS Code's settings so far; the others are ignored
 
 It has no network code, and the compiler would refuse any: the app's package doesn't have that permission.
 
@@ -39,7 +40,7 @@ A server runs only if you name it in your own settings (Cmd+,). A folder you ope
 { "codered.languageServers": { "rust": "rust-analyzer", "c": ["clangd", "--log=error"] } }
 ```
 
-F8 goes to the next problem, Cmd+I explains what's at the cursor, F12 goes to its definition.
+F8 goes to the next problem, Cmd+K Cmd+I explains what's at the cursor, F12 goes to its definition.
 
 ## Good to know
 
