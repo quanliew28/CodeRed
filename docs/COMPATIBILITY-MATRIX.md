@@ -33,9 +33,9 @@ PY
 
 | Area | Features | TESTED or VERIFIED | Progress |
 |---|---|---|---|
-| core | 61 | 50 | 81% |
+| core | 61 | 52 | 85% |
 | ui | 22 | 10 | 45% |
-| workbench | 53 | 26 | 49% |
+| workbench | 53 | 27 | 50% |
 | extensions | 6 | 0 | 0% |
 | platform | 12 | 2 | 16% |
 | performance | 11 | 9 | 81% |
@@ -52,7 +52,7 @@ PY
 | `core.buffer.validate-position` | P0 | TESTED | Position and range validation, surrogate safety |  |
 | `core.document.edits` | P0 | TESTED | Atomic multi-range edits with inverse edits |  |
 | `core.document.eol-change` | P2 | TESTED | Change EOL sequence, undoable |  |
-| `core.document.indent-guess` | P1 | PARTIAL | Detect tabs or spaces and tab size | Simpler counting than upstream's guessIndentation |
+| `core.document.indent-guess` | P1 | TESTED | Detect tabs or spaces and tab size | Reads no more than the first megabyte |
 | `core.document.encodings` | P2 | PARTIAL | Open and save non-UTF-8 encodings | UTF-8 only; anything else opens read-only and is never written |
 | `core.document.large-file` | P2 | TESTED | Large file mode limits expensive features | 100 MB measured; 1 GB not tried |
 | `core.cursor.move-char` | P0 | TESTED | Character movement with surrogate and grapheme safety |  |
@@ -103,7 +103,7 @@ PY
 | `core.syntax.semantic-tokens` | P3 | NOT STARTED | Semantic highlighting |  |
 | `core.syntax.brackets` | P1 | TESTED | Bracket matching and jump |  |
 | `core.syntax.bracket-colors` | P3 | NOT STARTED | Bracket pair colorisation |  |
-| `core.syntax.language-detect` | P1 | PARTIAL | Language from file name and first line | File names and files.associations globs only; No first-line detection |
+| `core.syntax.language-detect` | P1 | TESTED | Language from file name and first line | An untitled file's language isn't guessed as it's typed; The language can't be picked from a list |
 | `core.syntax.folding` | P2 | TESTED | Code folding | By indentation and region comments; none from language servers, no manual ranges, no Markdown headings; Splits of one file fold together, and folds are not kept across restarts |
 
 ## ui
@@ -149,13 +149,13 @@ PY
 | `workbench.layout.statusbar` | P1 | TESTED | Status bar with position, EOL, encoding, language |  |
 | `workbench.layout.zen-fullscreen` | P3 | IMPLEMENTED | Zen mode and full screen | Full screen only |
 | `workbench.palette.commands` | P0 | TESTED | Command palette |  |
-| `workbench.palette.quick-open` | P0 | PARTIAL | Fuzzy quick open of files | Ignores .gitignore; stops at 50,000 files |
+| `workbench.palette.quick-open` | P0 | PARTIAL | Fuzzy quick open of files | Stops at 50,000 files |
 | `workbench.palette.goto-line` | P1 | TESTED | Go to line |  |
 | `workbench.palette.goto-symbol` | P2 | NOT STARTED | Go to symbol |  |
 | `workbench.command.registry` | P0 | TESTED | Command registry |  |
 | `workbench.command.keybindings` | P0 | VERIFIED | Keybinding resolution and chords |  |
 | `workbench.command.user-keybindings` | P2 | TESTED | User keybindings.json with removals | Bindings for commands CodeRed doesn't have are ignored |
-| `workbench.command.context-keys` | P1 | PARTIAL | When-clause context keys | Regex uses Blood syntax; Membership checks only selected configuration collections; Unknown names count as false |
+| `workbench.command.context-keys` | P1 | PARTIAL | When-clause context keys | Membership checks only selected configuration collections; Unknown names count as false |
 | `workbench.command.menus` | P1 | PARTIAL | Menu bar and context menus | The Mac has a menu bar; Linux and Windows have none yet; No menus from settings or extensions |
 | `workbench.config.layers` | P1 | PARTIAL | Default, user, workspace, folder settings | Named profiles via --profile only; User, folder and language layers with a subset of settings; No multi-folder workspaces |
 | `workbench.config.language-overrides` | P2 | TESTED | Per-language settings | Only the nine settings that may differ by language |
@@ -173,7 +173,7 @@ PY
 | `workbench.workspace.session` | P1 | VERIFIED | Restore open editors and window state | Undo history isn't kept; one window |
 | `workbench.workspace.trust` | P2 | TESTED | Workspace trust | One answer for each folder; there's no page that lists them; Files opened without a folder are trusted |
 | `workbench.workspace.search` | P1 | PARTIAL | Search and replace across files | Files over 16 MB are left out and counted; Include patterns outside the folder, such as ../x or an absolute path, find nothing; Files that aren't open are replaced on disk, without an undo; upstream keeps one; Opening a match while replacing shows the file, not a comparison; Open files with unsaved changes are changed but not saved, where upstream saves them; No search editor and no tree view |
-| `workbench.workspace.ignore` | P1 | NOT STARTED | Respect gitignore and excludes |  |
+| `workbench.workspace.ignore` | P1 | TESTED | Respect gitignore and excludes | Git's own global ignore file and ignore files above the folder aren't read; The explorer still shows ignored files |
 | `workbench.terminal.integrated` | P1 | TESTED | Integrated terminal | No splits, links, search or profiles; Uses the editor's font and size; Shells don't come back after a restart; Not tried on Windows |
 | `workbench.tasks.run` | P2 | TESTED | Tasks with always, prompt and never save policies for named files | No input, config or command variables; Nothing runs by itself when a folder opens; Task types from extensions are refused; Basic PowerShell and cmd quoting tested as strings; Windows shell execution not yet verified |
 | `workbench.debug.dap` | P3 | PARTIAL | Debugger via DAP | Standard I/O adapters only; No compound launches; Real adapter tested only on macOS |
