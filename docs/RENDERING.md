@@ -9,4 +9,6 @@ Blood's `ui` package owns the window, Metal and text shaping. CodeRed only hands
 - The caret blinks for 20 seconds after the last key, then stays lit so the window can sleep.
 - Text being composed by an input method is drawn at the caret and stays out of the document until it's done.
 
-Not there: word wrap, minimap, folding, a horizontal scroll bar, right-to-left lines, and any accessibility. The editor paints itself, so a screen reader finds an empty window. That's the most serious gap.
+Under the picture lie invisible, named controls, and over whatever has the keyboard lies an invisible text field. That's how a screen reader finds its way (`speech.blood`).
+
+Not there: minimap, a horizontal scroll bar and right-to-left lines.

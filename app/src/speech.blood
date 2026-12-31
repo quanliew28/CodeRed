@@ -1,0 +1,143 @@
+/// What a screen reader is told: names for everything clickable, and the text being edited.
+/// The window is one painted picture, so nothing here is known to the system unless it's said.
+namespace codered
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Button, Switch, Note }
+
+/// Something on screen with a name. `on` is chosen, open or switched on.
+pub struct Named { pub at: ui.Rect, pub act: Act, pub kind: Kind, pub label: str, pub on: bool = false }
+
+/// The field or list that has the keyboard. `from` and `to` are the selection in UTF-16 units of `value`.
+pub struct Typing { pub at: ui.Rect, pub label: str, pub value: str, pub from: u64 = 0, pub to: u64 = 0, pub lines: bool = false }
+
+/// Lines of the text a screen reader gets at a time. Pages stay put while the cursor moves in one,
+/// as upstream's do.
+priv const PAGE: u64 = 20
+
+priv const SWITCHES: [str; 3] = ["Match Case", "Match Whole Word", "Use Regular Expression"]
+
+priv fn App.title_of(a: App, cmd: Cmd) -> str {
+    for c in a.commands { if c.cmd == cmd { let key = pretty(a.keys.of(cmd)); return if key.is_empty() { c.title.clone() } else { "${c.title}, $key" } } }
+    ""
+}
+
+/// What a spot is called; nothing for those that are only places to drag or click away.
+priv fn App.name_of(a: App, s: Spot) -> Option<Named> {
+    let kind: Kind = .Button
+    let on = false
+    let label = match s.act {
+        .Run { cmd } => { on = (cmd is .Sidebar) && a.side_open; a.title_of(cmd) }
+        .Tab { group, at } => {
+            let .Some(i) = a.index(a.groups[group].tabs[at].file) else { return .None }
+            on = a.groups[group].at == at
+            "${a.files[i].name}, editor${if a.files[i].doc.dirty() { ", unsaved" } else { "" }}"
+        }
+        .CloseTab { group, at } => match a.index(a.groups[group].tabs[at].file) { .Some(i) => "Close ${a.files[i].name}", .None => return .None }
+        .Row { at } => { let r = a.rows[at]; on = a.row == Option<u64>.Some(at); a.say_row(r) }
+        .Pick { at } => { let .Some(p) = a.picker else { return .None }; on = p.at == at; say_pick(p.picks[at]) }
+        .Suggestion { at } => { let .Some(l) = a.list else { return .None }; on = l.at == at; let c = l.all[l.shown[at]]; if c.detail.is_empty() { c.label.trim() } else { "${c.label.trim()}, ${c.detail}" } }
+        .Item { at } => { let .Some(m) = a.menu else { return .None }; on = m.at == Option<u64>.Some(at); m.items[at].0.clone() }
+        .Flag { n } => { kind = .Switch; on = [a.finder.case, a.finder.word, a.finder.regex][n]; SWITCHES[n].clone() }
+        .LookFlag { n } => { kind = .Switch; on = [a.look.case, a.look.word, a.look.regex][n]; SWITCHES[n].clone() }
+        .LookLine { at } => {
+            let .Some((k, m)) = a.look.line(at) else { return .None }
+            on = a.look.at == Option<u64>.Some(at)
+            match m { .Some(j) => "Line ${a.look.found[k].hits[j].line + 1}: ${a.look.found[k].hits[j].shown.trim()}", .None => "${base_name(a.look.found[k].path)}, ${a.look.found[k].hits.len()} results" }
+        }
+        // The one with the keyboard is there already, as a field.
+        .Field { field } => if a.focus == (Focus.In { field }) { "" } else { a.field_name(field) }
+        .CloseFind => "Close Find"
+        .ReplaceOne => "Replace"
+        .ReplaceAll => "Replace All"
+        .Answer { at } => { let .Some(q) = a.question else { return .None }; q.answers[at].0.clone() }
+        .Recent { at } => "Open ${a.recent[at]}"
+        .Fold { group, line } => {
+            let .Some(i) = a.index(a.groups[group].tabs[a.groups[group].at].file) else { return .None }
+            if a.files[i].folds.is_shut(line) { "Unfold line ${line + 1}" } else { "Fold line ${line + 1}" }
+        }
+        .None | .Shade | .SideEdge | .Text { .. } | .Gutter { .. } | .Thumb { .. } | .TreeSpace | .EndMenu => return .None
+    }
+    if label.is_empty() || s.at.w <= 0.0 || s.at.h <= 0.0 { return .None }
+    .Some(Named { at: s.at, act: s.act, kind, label, on })
+}
+
+priv fn App.say_row(a: App, r: Row) -> str { if r.dir { "${r.name}, folder, ${if r.open { "open" } else { "closed" }}" } else { r.name.clone() } }
+priv fn say_pick(p: Pick) -> str { "${p.label}${if p.detail.is_empty() { "" } else { ", ${p.detail}" }}${if p.key.is_empty() { "" } else { ", ${p.key}" }}" }
+priv fn App.field_name(a: App, f: Field) -> str { match f { .Palette => "Search files and commands", .Find => "Find", .Replace => "Replace", .Name => "Name", .Look => "Search in all files" } }
+
+/// Everything on screen with a name. Under a question, a picker or a menu, only what's in it.
+pub fn App.names(a: App) -> Vec<Named> {
+    let from: u64 = 0
+    for i in 0..a.canvas.spots.len() { let s = a.canvas.spots[i]; if (s.act is .Shade | .EndMenu | .None) && s.at.w >= a.w && s.at.h >= a.h { from = i + 1 } }
+    let out: Vec<Named> = []
+    if a.question is .Some(q) { out.push(Named { at: rect(0.0, 0.0, a.w, a.h * 0.3), act: .None, kind: .Note, label: "${q.title}. ${q.detail}" }) }
+    for i in from..a.canvas.spots.len() { if a.name_of(a.canvas.spots[i]) is .Some(n) { out.push(n) } }
+    if from == 0 { let s = a.state_line(); if !s.is_empty() { out.push(Named { at: rect(0.0, a.h - STATUS_H, a.w, STATUS_H), act: .None, kind: .Note, label: s }) } }
+    out
+}
+
+/// The status bar in words.
+priv fn App.state_line(a: App) -> str {
+    let .Some(i) = a.here() else { return "" }
+    let at = a.files[i].doc.cursor().head
+    let n = a.files[i].problems.len()
+    let problems = if n == 0 { "" } else if n == 1 { ", 1 problem" } else { ", $n problems" }
+    "Line ${a.files[i].doc.buf.line_of(at) + 1}, column ${a.files[i].doc.visual_col(at) + 1}, ${a.files[i].paint.language}$problems"
+}
+
+/// What has the keyboard, as text.
+pub fn App.typing(a: App) -> Typing {
+    let f = a.frame()
+    match a.focus {
+        .In { field } => {
+            let (text, s) = a.field_text(field)
+            let at = rect(0.0, 0.0, 1.0, 1.0)
+            for x in a.canvas.spots { if x.act == (Act.Field { field }) { at = x.at } }
+            Typing { at, label: a.field_name(field), from: codered.core.utf16_len(text[..s.from()]), to: codered.core.utf16_len(text[..s.to()]), value: text }
+        }
+        .Tree => Typing { at: rect(f.side.x, f.side.y + TABS_H, f.side.w, f.side.h - TABS_H), label: if a.panel is .Search { "Search results" } else { "Files" }, value: a.chosen_words() }
+        .Editor => {
+            let .Some(i) = a.here() else { return Typing { at: f.groups[a.group].text, label: "No editor is open", value: "" } }
+            let s = a.files[i].doc.cursor()
+            let page = a.files[i].doc.buf.line_of(s.head) / PAGE * PAGE
+            let start = a.files[i].doc.buf.line_start(page)
+            // A page of very long lines is cut round the cursor.
+            let end = a.files[i].doc.buf.line_start(page + PAGE)
+            if end - start > 20_000 { start = std.num.max(start, a.files[i].doc.snap(if s.head > 10_000 { s.head - 10_000 } else { 0 })); end = std.num.min(end, a.files[i].doc.snap(s.head + 10_000)) }
+            let from = std.num.clamp(s.from(), start, end)
+            let to = std.num.clamp(s.to(), start, end)
+            let text = a.files[i].doc.buf.text(start, end)
+            Typing { at: f.groups[a.group].text, label: a.files[i].name.clone(), from: codered.core.utf16_len(text[..from - start]), to: codered.core.utf16_len(text[..to - start]), value: text, lines: true }
+        }
+    }
+}
+
+priv fn App.chosen_words(a: App) -> str {
+    if a.panel is .Search {
+        let .Some(at) = a.look.at else { return "" }
+        for s in a.canvas.spots { if s.act == (Act.LookLine { at }) && a.name_of(s) is .Some(n) { return n.label.clone() } }
+        return ""
+    }
+    match a.chosen() { .Some(r) => a.say_row(r), .None => "" }
+}
+
+/// What moves without the keyboard's field changing, and so has to be said: the message at the
+/// bottom, and what's chosen in a list.
+pub fn App.news(a: App) -> str {
+    if a.question is .Some(q) { return "${q.title}. ${q.detail}" }
+    if a.menu is .Some(m) { return match m.at { .Some(k) => m.items[k].0.clone(), .None => "Menu" } }
+    if a.picker is .Some(p) { return if p.at < p.picks.len() { say_pick(p.picks[p.at]) } else { "No results" } }
+    if a.list is .Some(l) && l.at < l.shown.len() { return l.all[l.shown[l.at]].label.trim() }
+    if a.toast_until > 0 { return a.toast.clone() }
+    if !a.tip.is_empty() { return a.tip.clone() }
+    ""
+}
+
+/// A press that came from a screen reader and not from the mouse.
+pub fn App.press_act(mut a: App, act: Act) needs { std.sys.Fs, std.os.Libc } {
+    a.pressed = ""
+    a.stale = true
+    if a.menu is .Some(_) && !(act is .Item { .. }) { a.menu = .None }
+    a.do_act(act, 1)
+}

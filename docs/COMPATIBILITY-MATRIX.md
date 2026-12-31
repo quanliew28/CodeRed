@@ -130,7 +130,7 @@ PY
 | `ui.view.themes` | P1 | PARTIAL | Light and dark colour themes | One dark and one light theme; no custom colours |
 | `ui.view.theme-import` | P3 | NOT STARTED | Load VS Code theme JSON |  |
 | `ui.view.high-dpi` | P0 | VERIFIED | Sharp text on high-DPI displays |  |
-| `ui.view.accessibility` | P2 | NOT STARTED | Screen reader support | The editor paints itself, so a screen reader sees an empty window |
+| `ui.view.accessibility` | P2 | PARTIAL | Screen reader support | macOS only; names, roles, focus, text, selection and presses were read back through the system's accessibility interface, not yet listened to with VoiceOver; The text comes 20 lines at a time; Pointing at things with VoiceOver finds the picture, not the control under it |
 | `ui.view.rtl` | P3 | PARTIAL | Right-to-left and bidi text | Joined scripts are shaped, but lines always run left to right |
 
 ## workbench

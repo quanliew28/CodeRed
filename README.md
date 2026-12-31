@@ -23,7 +23,7 @@ No Electron, no browser engine, no JavaScript. The program is 2.6 MB.
 </div>
 
 > [!NOTE]
-> This is a developer preview (0.2.0), and there's no download yet: you build it yourself. The goal is a drop-in replacement for VS Code. Today it's usable for editing text and code, and it's far from everything VS Code does.
+> This is a developer preview (0.2.0). The goal is a drop-in replacement for VS Code. Today it's usable for editing text and code, and it's far from everything VS Code does.
 
 ## What works
 
@@ -75,7 +75,7 @@ F8 goes to the next problem, Cmd+K Cmd+I explains what's at the cursor, F12 goes
 ## Good to know
 
 - macOS on Apple silicon is where it's used. On Linux it builds, passes the same tests and draws correctly, but nobody has worked in a real Linux window yet. Windows is being worked on.
-- Screen readers can't read the editor yet.
+- On a Mac, screen readers get the text, the selection and a name for every control. That was checked through the system's accessibility interface, but nobody has used it with VoiceOver yet: reports are welcome.
 - Files that aren't UTF-8 open read-only.
 - The app is signed only for the Mac that built it.
 

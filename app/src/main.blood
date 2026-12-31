@@ -2,7 +2,33 @@
 namespace codered
 
 @derive(Eq)
-pub enum Msg { In(ui.InputEvent), Sized(ui.WindowInfo), Quit }
+pub enum Msg { In(ui.InputEvent), Press { act: Act }, Sized(ui.WindowInfo), Quit }
+
+priv fn take(move e: ui.InputEvent) -> ui.Reply<Msg> { match e.kind { .Mods | .KeyUp { .. } => .Pass, _ => .Send(.In(e)) } }
+
+/// The names lie under the picture, where the mouse never gets to them, and what's being typed in
+/// is a field without looks of its own over it.
+priv fn show(mut v: ui.View<Msg>, a: App) {
+    let clear = v.style(ui.Style { color: .Some(ui.Color.clear()), hover_color: .Some(ui.Color.clear()), pressed_color: .Some(ui.Color.clear()), bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear()), caret_ink: .Some(ui.Color.clear()) })
+    v.stack("window", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        let names = a.names()
+        for i in 0..names.len() {
+            let n = names[i]
+            v.col_ix(i, ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: n.at.x, top: n.at.y, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+                v.col("n", ui.Box { w: .Fixed { pt: n.at.w }, h: .Fixed { pt: n.at.h } }) { _v => () }
+                v.describe_label(n.label)
+                if n.kind is .Switch { v.describe_switch(n.on) } else { v.describe(if n.on { ui.SELECTED } else { 0u8 }, "") }
+                if !(n.kind is .Note) { v.on_click(.Press { act: n.act }) }
+            }
+        }
+        replay(mut v, a.canvas, a.theme.bg, a.theme.line)
+        let t = a.typing()
+        v.col("over", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: t.at.x, top: t.at.y, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+            v.platform_field("typing", t.label, t.value, ui.doc.Selection { anchor: 0, caret: 0 }, a.now, t.lines, ui.FieldSpec { w: .Fixed { pt: t.at.w }, h: .Fixed { pt: t.at.h }, style: clear })
+            v.on_input { move e => take(move e) }
+        }
+    }
+}
 
 /// Plays the canvas back into the window.
 priv fn replay(mut v: ui.View<Msg>, c: Canvas, bg: ui.Color, line: ui.Color) {
@@ -18,7 +44,7 @@ priv fn replay(mut v: ui.View<Msg>, c: Canvas, bg: ui.Color, line: ui.Color) {
             }
         }
     }
-    v.on_input { move e => match e.kind { .Mods | .KeyUp { .. } => .Pass, _ => .Send(.In(e)) } }
+    v.on_input { move e => take(move e) }
 }
 
 priv fn replay_layer(mut v: ui.View<Msg>, c: Canvas, l: Layer) {
@@ -129,7 +155,10 @@ priv fn App.window(mut a: App, args: Args) needs { std.sys.Fs, std.sys.Clock, st
     let quiet = !args.shot.is_empty()
     let r = if quiet { ui.app.Runner.open_headless<ui.app.Main, Msg>() } else { ui.app.Runner.open<ui.app.Main, Msg>() }
     defer r.close()
-    let rooted = false
+    let said = ""
+    // Turns until losing the keyboard counts. Going from the picture to the field over it is no loss.
+    let lost: u64 = 0
+    let held = false
     let title = ""
     let shape: Pointer = .Arrow
     let turns: u64 = 0
@@ -152,12 +181,18 @@ priv fn App.window(mut a: App, args: Args) needs { std.sys.Fs, std.sys.Clock, st
             sh.on_close(.Quit)
             sh.on_quit(.Quit)
             sh.on_change { i => .Sized(i) }
-        }, { _w, s, mut v => replay(mut v, s.canvas, s.theme.bg, s.theme.line) }, { mut s, move m, mut c =>
+        }, { _w, s, mut v => show(mut v, s) }, { mut s, move m, mut c =>
             // Nothing takes keys until something in the window has the focus.
-            if !rooted { rooted = true; c.focus(ui.key("root")) }
+            if !held { held = true; c.focus(ui.key("window").child("over").child("typing")) }
             s.now = std.sys.Clock.now()
             match move m {
-                .In(e) => s.input(move e)
+                .In(e) => match e.kind {
+                    .Blur => lost = 3
+                    .Focus => if lost > 0 { lost = 0 } else { s.input(move e) }
+                    .Down { .. } => { held = false; s.input(move e) }
+                    _ => s.input(move e)
+                }
+                .Press { act } => s.press_act(act)
                 .Sized(i) => if i.w > 0.0 && (i.w != s.w || i.h != s.h) { s.w = i.w; s.h = i.h; s.stale = true }
                 .Quit => s.quit()
             }
@@ -165,6 +200,15 @@ priv fn App.window(mut a: App, args: Args) needs { std.sys.Fs, std.sys.Clock, st
             if s.stale { s.paint() }
         })
         if !alive { break }
+        if lost > 0 {
+            lost -= 1
+            if lost == 0 { a.input(ui.InputEvent { kind: .Blur, x: 0.0, y: 0.0, rect: rect(0.0, 0.0, 0.0, 0.0), mods: ui.Mods {}, time_ns: 0 }) } else { r.wake_now() }
+        }
+        let news = a.news()
+        if news != said {
+            said = news.clone()
+            if !quiet && !news.is_empty() { let _ = r.with_window(ui.app.MAIN) { mut w => { let _ = w.a11y_announce(news, true) } } }
+        }
         let want = a.pointer()
         if want != shape || name != title {
             shape = want
@@ -181,7 +225,7 @@ priv fn App.window(mut a: App, args: Args) needs { std.sys.Fs, std.sys.Clock, st
             // A few turns settle the fonts and icons, and a language server gets time to answer.
             if turns > 12 + args.wait / 5 { let _ = r.with_window(ui.app.MAIN) { mut w => { let _ = w.screenshot(args.shot) } }; break }
         } else {
-            let ime = if a.question is .Some(_) || a.focus is .Tree { ui.ImeCursor.inactive() } else { ui.ImeCursor.at(a.canvas.caret, 0u32, 0u32) }
+            let ime = if a.question is .Some(_) || a.focus is .Tree { ui.ImeCursor.inactive() } else { let t = a.typing(); ui.ImeCursor.at(a.canvas.caret, t.from.to_u32(), t.to.to_u32()) }
             let _ = r.with_window(ui.app.MAIN) { mut w => { let _ = w.set_ime_cursor(ime) } }
         }
     }
