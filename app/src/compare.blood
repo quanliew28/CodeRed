@@ -1,0 +1,156 @@
+/// Two texts beside each other: what Git has on the left, and on the right the file itself, which
+/// can be edited there as anywhere.
+namespace codered
+
+/// The left side of a comparison, kept while it's on screen. `gen` says for which text it was made.
+pub struct Old { pub of: u64, pub gen: u64, pub file: File }
+
+/// A comparison of two of Git's own texts, while they're being fetched.
+pub struct Showing { pub view: str, pub path: str, was_id: u64 = 0, now_id: u64 = 0, was: Vec<u8> = [] }
+
+/// The empty rows that line one side up with the other, before which line and how many.
+pub fn Base.gaps(b: Base, left: bool) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for m in b.marks {
+        let come = m.to - m.from
+        if left && come > m.gone { out.push((m.old + m.gone, come - m.gone)) }
+        if !left && m.gone > come { out.push((m.to, m.gone - come)) }
+    }
+    out
+}
+
+pub fn App.tab_name(a: App, g: u64, k: u64) -> str {
+    let t = a.groups[g].tabs[k]
+    let .Some(i) = a.index(t.file) else { return "" }
+    if t.diff && a.files[i].view.is_empty() { "${a.files[i].name} (Working Tree)" } else { a.files[i].name.clone() }
+}
+
+/// Switches the tab in front between the file and the comparison.
+pub fn App.set_diff(mut a: App, on: bool) {
+    let g = a.group
+    if a.groups[g].tabs.is_empty() { return }
+    let at = a.groups[g].at
+    a.groups[g].tabs[at].diff = on
+    a.stale = true
+}
+
+/// Shows what's different in a change, as upstream does for each kind.
+pub fn App.open_changes(mut a: App, k: u64) needs { std.sys.Fs } {
+    let c = a.git.now.changes[k].clone()
+    let path = join(a.git.root, c.path)
+    // Nothing to compare with, or three texts and not two.
+    if c.letter == "U" || c.part is .Merge { let _ = a.open(path); return }
+    if c.part is .Changes && c.letter != "D" {
+        if !a.open(path) { return }
+        if a.here() is .Some(i) && a.files[i].doc.buf.len() > MARKS_MAX { a.say("${c.path} is too large to compare."); return }
+        a.set_diff(true)
+        return
+    }
+    let staged = c.part is .Staged
+    let s = Showing { view: "${if staged { "index" } else { "gone" }} ${c.path}", path: c.path.clone() }
+    let from = if c.from.is_empty() { c.path.clone() } else { c.from.clone() }
+    s.was_id = a.git(.Was, ["cat-file", "blob", if staged { "HEAD:$from" } else { ":0:$from" }], [], "show")
+    // A file that was deleted has nothing on the right.
+    s.now_id = a.git(.Now, ["cat-file", "blob", if staged && c.letter != "D" { ":0:${c.path}" } else { "" }], [], "show")
+    a.showing = .Some(move s)
+}
+
+/// One of the two texts is here. One that Git doesn't have counts as empty.
+pub fn App.take_side(mut a: App, id: u64, ok: bool, text: Vec<u8>) {
+    let held = std.mem.take(mut a.showing)
+    let .Some(x) = move held else { return }
+    let s = move x
+    let d: Vec<u8> = if ok { without_cr(text) } else { [] }
+    if id == s.was_id { s.was = move d; a.showing = .Some(move s); return }
+    if id != s.now_id { a.showing = .Some(move s); return }
+    let name = base_name(s.path)
+    if d.len() > MARKS_MAX || s.was.len() > MARKS_MAX { a.say("$name is too large to compare."); return }
+    if d.contains(0) || s.was.contains(0) { a.say("$name isn't text."); return }
+    let doc = codered.core.Doc.from_str(std.text.from_utf8_lossy(d))
+    doc.read_only = true
+    let at: Option<u64> = .None
+    for i in 0..a.files.len() { if a.files[i].view == s.view { at = .Some(i) } }
+    let i = match at {
+        .Some(i) => { doc.version = a.files[i].doc.version + 1; a.files[i].doc = move doc; a.files[i].paint = Highlight.new(name); i }
+        .None => a.add("", name, move doc)
+    }
+    a.files[i].name = if s.view.starts_with("gone ") { "$name (Deleted)" } else { "$name (Index)" }
+    a.files[i].view = s.view.clone()
+    a.files[i].base.known = true
+    a.files[i].base.gen += 1
+    a.files[i].base.marks = marks_of(s.was, d)
+    a.files[i].base.text = s.was.clone()
+    let id = a.files[i].id
+    let focus = a.focus
+    a.show(id)
+    a.set_diff(true)
+    // Opened from the list, which keeps the keyboard.
+    if focus is .Scm { a.focus = .Scm }
+}
+
+/// Which line of Git's text stands on a row, if any does.
+pub fn Base.old_line(b: Base, row: u64) -> Option<u64> {
+    // The row after the last change, and the line of Git's that's on it.
+    let (at, old) = (0u64, 0u64)
+    let end: u64 = 0
+    for m in b.marks {
+        let start = at + (m.from - end)
+        if row < start { break }
+        let come = m.to - m.from
+        if row < start + m.gone { return .Some(m.old + row - start) }
+        let tall = std.num.max(come, m.gone)
+        if row < start + tall { return .None }
+        at = start + tall
+        old = m.old + m.gone
+        end = m.to
+    }
+    .Some(old + row - at)
+}
+
+pub fn App.paint_old(mut a: App, g: u64, i: u64, tab: Tab, f: GroupFrame) {
+    let t = a.theme
+    let lh = a.line_h()
+    a.canvas.sheet(f.was, .Some(t.bg))
+    a.canvas.fill(rect(f.was.x + f.was.w - 1.0, f.was.y, 1.0, f.was.h), t.line)
+    if !a.files[i].base.known { return }
+    let id = a.files[i].id
+    let gen = a.files[i].base.gen
+    let open = [x.id for x in a.files]
+    a.olds.retain({ (o: Old) -> bool => open.contains(o.of) && (o.of != id || o.gen == gen) })
+    let k: u64 = 0
+    while k < a.olds.len() && a.olds[k].of != id { k += 1 }
+    if k == a.olds.len() {
+        let name = if a.files[i].view.is_empty() { a.files[i].name.clone() } else { base_name(a.files[i].view) }
+        let doc = codered.core.Doc.new(a.files[i].base.text.clone())
+        a.olds.push(Old { of: id, gen, file: File { id: 0, path: "", name: name.clone(), doc: move doc, paint: Highlight.new(name) } })
+    }
+    let size = a.files[i].doc.indent.size
+    let ty = Type { face: a.code_face(), pt: a.settings.font_size }
+    let drop = (lh - line_box(ty)) / 2.0
+    let count = a.olds[k].file.doc.buf.line_count()
+    let first = (tab.top / lh.to_f64()).to_u64()
+    let gutter = f.gutter.w
+    let x = f.was.x + gutter
+    let text = rect(x, f.was.y, f.was.w - gutter - 1.0, f.was.h)
+    let from_col = (tab.left / a.cell).to_u64()
+    let to_col = from_col + (text.w / a.cell).to_u64() + 2
+    let rows: Vec<(f32, u64)> = []
+    for n in first..first + (f.was.h / lh).to_u64() + 2 {
+        let y = f.was.y + (n.to_f64() * lh.to_f64() - tab.top).to_f32()
+        match a.files[i].base.old_line(n) { .Some(l) => if l < count { rows.push((y, l)) }, .None => a.canvas.fill(rect(x, y, text.w, lh), t.side) }
+    }
+    if rows.is_empty() { return }
+    let low = rows[0].1
+    let spans = a.olds[k].file.colours(low, rows[rows.len() - 1].1 + 1)
+    for (y, l) in rows {
+        let n = "${l + 1}"
+        a.canvas.text(x - n.len().to_f32() * a.cell - a.cell * 2.0, y + drop, n, ty, t.faint)
+        for m in a.files[i].base.marks { if l >= m.old && l < m.old + m.gone { a.canvas.fill(rect(x, y, text.w, lh), ui.Color.mix_srgb(t.bg, t.accent, 0.15)) } }
+    }
+    a.canvas.sheet(text, .None)
+    for (y, l) in rows {
+        let line = a.olds[k].file.doc.row_text(l)
+        let r = Strip { line: l, y, start: 0, lo: 0, hi: line.len(), col: 0, indent: 0, first: true, last: true }
+        a.paint_line(line, spans[l - low], r, text.x - tab.left, y + drop, from_col, to_col, size, ty)
+    }
+}

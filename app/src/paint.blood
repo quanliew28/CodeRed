@@ -11,7 +11,9 @@ priv const PICKS: u64 = 14
 priv const OVERSCAN: u64 = 1
 
 @derive(Copy)
-pub struct GroupFrame { pub all: ui.Rect, pub tabs: ui.Rect, pub gutter: ui.Rect, pub text: ui.Rect }
+pub struct GroupFrame { pub all: ui.Rect, pub tabs: ui.Rect, pub gutter: ui.Rect, pub text: ui.Rect,
+    /// The left half of a comparison; nothing elsewhere.
+    pub was: ui.Rect }
 pub struct Frame { pub title: ui.Rect, pub activity: ui.Rect, pub side: ui.Rect, pub groups: Vec<GroupFrame>, pub dock: ui.Rect, pub status: ui.Rect }
 
 /// On a Mac the window's own buttons lie over the top of what we paint.
@@ -35,7 +37,8 @@ pub fn App.frame(a: App) -> Frame {
         while n >= 1000 { digits += 1; n /= 10 }
         let gutter_w = std.f32.round((digits.to_f32() + 3.0) * a.cell)
         let y = all.y + TABS_H
-        groups.push(GroupFrame { all, tabs: rect(all.x, all.y, each, TABS_H), gutter: rect(all.x, y, gutter_w, below - y), text: rect(all.x + gutter_w, y, each - gutter_w, below - y) })
+        let half = if a.in_diff(g) { std.f32.floor(each / 2.0) } else { 0.0 }
+        groups.push(GroupFrame { all, tabs: rect(all.x, all.y, each, TABS_H), gutter: rect(all.x + half, y, gutter_w, below - y), text: rect(all.x + half + gutter_w, y, each - half - gutter_w, below - y), was: rect(all.x, y, half, below - y) })
     }
     Frame { title: rect(0.0, 0.0, a.w, top), activity: rect(0.0, top, ACTIVITY_W, body - top), side: rect(ACTIVITY_W, top, side_w, body - top), groups: move groups, dock: rect(x, below, a.w - x, dock_h), status: rect(0.0, body, a.w, STATUS_H) }
 }
@@ -242,6 +245,7 @@ priv fn App.paint_group(mut a: App, g: u64, f: GroupFrame) {
     let tab = a.groups[g].tabs[a.groups[g].at]
     let .Some(i) = a.index(tab.file) else { return }
     a.paint_text(g, i, tab, f)
+    if tab.diff { a.paint_old(g, i, tab, f) }
     if g > 0 { a.canvas.sheet(rect(f.all.x, f.all.y, 1.0, f.all.h), .Some(t.line)) }
 }
 
@@ -253,7 +257,7 @@ priv fn App.paint_tabs(mut a: App, g: u64, at: ui.Rect) {
     let widths: Vec<f32> = []
     let total: f32 = 0.0
     for k in 0..n {
-        let name = match a.index(a.groups[g].tabs[k].file) { .Some(i) => a.files[i].name.clone(), .None => "" }
+        let name = a.tab_name(g, k)
         let w = std.f32.clamp(a.canvas.width(name, T_UI) + 52.0, 90.0, 240.0)
         widths.push(w)
         total += w
@@ -270,7 +274,7 @@ priv fn App.paint_tabs(mut a: App, g: u64, at: ui.Rect) {
         let hot = a.canvas.spot(r, .Tab { group: g, at: k }, .Arrow)
         if on { a.canvas.fill(r, t.bg); a.canvas.fill(rect(r.x, r.y, r.w, 2.0), if g == a.group { t.accent } else { t.faint }) } else if hot { a.canvas.fill(rect(r.x, r.y, r.w, r.h - 1.0), t.hover) }
         a.canvas.fill(rect(r.x + r.w - 1.0, r.y, 1.0, r.h), t.line)
-        let name = a.files[i].name.clone()
+        let name = a.tab_name(g, k)
         let ink = if a.files[i].conflict { t.accent } else if on { t.text } else { t.dim }
         let _ = a.canvas.label(rect(r.x + 14.0, r.y, r.w - 44.0, r.h), name, T_UI, ink)
         let x_at = rect(r.x + r.w - 27.0, r.y + 8.0, 19.0, 19.0)
@@ -321,7 +325,7 @@ pub fn App.line_text(a: App, i: u64, line: u64) -> str {
 
 /// A row on screen: which line, and which bytes and columns of it.
 @derive(Copy)
-priv struct Strip { line: u64, y: f32, start: u64, lo: u64, hi: u64, col: u64, indent: u64, first: bool, last: bool }
+pub struct Strip { line: u64, y: f32, start: u64, lo: u64, hi: u64, col: u64, indent: u64, first: bool, last: bool }
 
 priv fn App.paint_text(mut a: App, g: u64, i: u64, tab: Tab, f: GroupFrame) {
     let t = a.theme
@@ -368,7 +372,7 @@ priv fn App.paint_text(mut a: App, g: u64, i: u64, tab: Tab, f: GroupFrame) {
     // Line numbers, and arrows where something folds.
     a.canvas.sheet(f.gutter, .None)
     let near = a.canvas.spot(f.gutter, .Gutter { group: g }, .Arrow)
-    let arrows = if a.folds(i) { a.settings.of(language_id(a.files[i].paint.language)).fold_arrows } else { "off" }
+    let arrows = if a.folds(i) && !tab.diff { a.settings.of(language_id(a.files[i].paint.language)).fold_arrows } else { "off" }
     for r in rows {
         if !r.first { continue }
         let n = "${r.line + 1}"
@@ -377,6 +381,7 @@ priv fn App.paint_text(mut a: App, g: u64, i: u64, tab: Tab, f: GroupFrame) {
     }
     let mx = f.gutter.x + f.gutter.w - a.cell * 1.75
     for m in a.files[i].base.marks {
+        if tab.diff { break }
         for r in rows {
             // Lines that are gone show where they were, at the top of the line after them.
             if m.to == m.from { if (r.line == m.from && r.first) || (r.line + 1 == m.from && r.last && m.from == a.files[i].doc.buf.line_count()) { a.canvas.fill(rect(mx, if r.line == m.from { r.y - 2.0 } else { r.y + lh - 2.0 }, a.cell, 4.0), t.accent, 1.0) }; continue }
@@ -399,6 +404,11 @@ priv fn App.paint_text(mut a: App, g: u64, i: u64, tab: Tab, f: GroupFrame) {
 
     a.canvas.sheet(f.text, .None)
     let _ = a.canvas.spot(f.text, .Text { group: g }, .Beam)
+    if tab.diff {
+        for m in a.files[i].base.marks { for r in rows { if r.line >= m.from && r.line < m.to { a.canvas.fill(rect(f.text.x, r.y, f.text.w, lh), ui.Color.mix_srgb(t.bg, t.string, 0.13)) } } }
+        // Where the other side has more.
+        for n in first..last { if a.groups[g].laid[laid].rows.is_gap(a.files[i].doc, n) { a.canvas.fill(rect(f.text.x, f.text.y + (n.to_f64() * lh.to_f64() - tab.top).to_f32(), f.text.w, lh), t.side) } }
+    }
     let from_col = (tab.left / a.cell).to_u64()
     let to_col = from_col + (f.text.w / a.cell).to_u64() + 2
     let at: u64 = 0
@@ -410,8 +420,8 @@ priv fn App.paint_text(mut a: App, g: u64, i: u64, tab: Tab, f: GroupFrame) {
         let x0 = f.text.x - tab.left + (r.indent.to_f32() - r.col.to_f32()) * a.cell
         let start = r.start + r.lo
         let end = r.start + r.hi
-        if active && r.line == main_line && sels.len() == 1 && sels[0].is_empty() { a.canvas.fill(rect(f.text.x, y, f.text.w, lh), t.current) }
-        let shut = r.last && a.files[i].folds.is_shut(r.line)
+        if active && r.line == main_line && sels.len() == 1 && sels[0].is_empty() && !tab.diff { a.canvas.fill(rect(f.text.x, y, f.text.w, lh), t.current) }
+        let shut = r.last && !tab.diff && a.files[i].folds.is_shut(r.line)
         if shut { a.canvas.fill(rect(f.text.x, y, f.text.w, lh), t.select.with_alpha(0.25)) }
         // Matches, then selections over them.
         if a.finder.open && g == a.group {
@@ -498,7 +508,7 @@ priv fn joins(c: u32) -> bool { (c >= 0x590 && c < 0x1100) || (c >= 0x1780 && c 
 
 /// Paints the part of a line in view. Plain runs go out whole; every wide or combined character is
 /// put on its own cell, so columns stay true whatever font it comes from.
-priv fn App.paint_line(mut a: App, text: str, spans: Vec<syntax.Span>, r: Strip, x0: f32, y: f32, from_col: u64, to_col: u64, size: u64, ty: Type) {
+pub fn App.paint_line(mut a: App, text: str, spans: Vec<syntax.Span>, r: Strip, x0: f32, y: f32, from_col: u64, to_col: u64, size: u64, ty: Type) {
     let col = r.col
     let at = r.lo
     let k: u64 = 0

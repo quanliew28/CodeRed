@@ -35,7 +35,7 @@ PY
 |---|---|---|---|
 | core | 61 | 41 | 67% |
 | ui | 22 | 7 | 31% |
-| workbench | 53 | 23 | 43% |
+| workbench | 53 | 24 | 45% |
 | extensions | 6 | 0 | 0% |
 | platform | 12 | 2 | 16% |
 | performance | 11 | 9 | 81% |
@@ -178,7 +178,7 @@ PY
 | `workbench.tasks.run` | P2 | NOT STARTED | Tasks |  |
 | `workbench.debug.dap` | P3 | NOT STARTED | Debugger via DAP |  |
 | `workbench.scm.git-status` | P1 | TESTED | Git status, stage, commit | One repository per folder, and it has to begin at or below a trusted folder; No stash, amend, merge, rebase, tags or history view; Changes made by other programs show within about five seconds |
-| `workbench.scm.diff-editor` | P2 | NOT STARTED | Diff editor |  |
+| `workbench.scm.diff-editor` | P2 | TESTED | Diff editor | Side by side only, and only for Git's changes; Whole lines are marked, not the words in them; The left side can't be selected or copied; A file and its comparison share one tab |
 | `workbench.scm.gutter` | P2 | TESTED | Gutter change marks | Pressing a mark doesn't show the old text; files over 2 MB have no marks |
 | `workbench.lang.lsp-client` | P1 | TESTED | Language server client | Sends whole texts; one server per language |
 | `workbench.lang.diagnostics` | P1 | TESTED | Diagnostics and Problems view | No filter in the list; underlines don't move while you type |
