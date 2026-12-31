@@ -32,6 +32,7 @@ Blood 0.0.28, pinned in `workspace.blood`. `scripts/dev` lists every command; it
 - `app/src/quick.blood` Quick Open: reading the folder and ranking in slices; `rank.blood` how well a name fits, which has to agree with upstream's fuzzyScorer.ts.
 - `app/src/errand.blood` runs programs to their end without holding up the window; `git.blood` what Git says and the commands on it; `scm.blood` its panel and the marks beside lines; `compare.blood` two texts side by side; `tasks.blood` tasks.json, running it and reading problems from what it prints; `terminal.blood` the terminal: screens are data in `App`, the shells belong to the window's loop; `trust.blood` whether a folder may have programs run on it.
 - `app/src/cli.blood` the command line and handing files to a window that's open; each window is a process, and they leave each other files in `windows/` in the settings folder.
+- `app/src/watching.blood` changes on disk as they happen: the window's loop holds the watcher, `App.heard` takes what it says and `App.heed` acts on it.
 - `app/src/settings.blood` the layers of settings; a new one also goes in `PER_LANGUAGE` or `OVERALL`, or it's reported as unused. `glob.blood` patterns, `import.blood` VS Code's settings.
 - `app/src/textmate.blood` grammars from extensions, `oniguruma.blood` their expressions in our engine's terms, `snippet_text.blood` and `snippets.blood` snippets.
 - `menubar/` the Mac's menu bar, the only native code of our own; what's in the menus is `app/src/menubar.blood`.

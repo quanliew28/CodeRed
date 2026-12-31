@@ -35,7 +35,7 @@ PY
 |---|---|---|---|
 | core | 61 | 57 | 93% |
 | ui | 22 | 13 | 59% |
-| workbench | 53 | 33 | 62% |
+| workbench | 53 | 34 | 64% |
 | extensions | 6 | 0 | 0% |
 | platform | 12 | 3 | 25% |
 | performance | 11 | 10 | 90% |
@@ -164,7 +164,7 @@ PY
 | `workbench.file.open-save` | P0 | VERIFIED | Open, save, save as, new untitled |  |
 | `workbench.file.conflict` | P0 | TESTED | Detect on-disk changes before save |  |
 | `workbench.file.atomic-save` | P0 | VERIFIED | Atomic write preserving permissions | Extended attributes and hard links are lost |
-| `workbench.file.watch` | P1 | PARTIAL | File watching and reload | Looks every two seconds and on focus |
+| `workbench.file.watch` | P1 | TESTED | File watching and reload | Only the open folder is watched; files elsewhere are looked at every two seconds and on focus; files.watcherInclude isn't read; On Linux a home folder or / opened as the folder isn't watched, only looked at |
 | `workbench.file.hot-exit` | P1 | VERIFIED | Backup dirty buffers and restore | Undo history isn't kept; one window |
 | `workbench.file.auto-save` | P2 | TESTED | Auto save | A file closed while unsaved still asks, even with onFocusChange |
 | `workbench.file.save-participants` | P2 | PARTIAL | Trim whitespace, final newline, format on save | Of several code actions a server offers for one kind on save, only the first is done; editor.formatOnSaveMode isn't read; the whole file is formatted |

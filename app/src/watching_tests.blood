@@ -1,0 +1,91 @@
+/// Hearing of what other programs do to files.
+namespace codered
+
+/// Looks and acts until `done`, for a few seconds at most.
+priv fn App.watch_until(mut a: App, mut e: Vec<Eyes>, done: (App) -> bool) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    for _ in 0..400 {
+        a.look_around(mut e)
+        a.now += 25 * MS
+        a.heed()
+        if done(a) { return true }
+        std.sys.Clock.sleep(std.time.millis(25))
+    }
+    false
+}
+priv fn App.has_row(a: App, name: str) -> bool { a.rows.any({ (r: Row) -> bool => r.name == name }) }
+
+test "what other programs do to files is seen as it happens" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.txt", "old\n")).is_ok()
+            assert (try write("$dir/mine.txt", "old\n")).is_ok()
+            a.load_config()
+            a.load_tree()
+            assert a.open("$dir/mine.txt")
+            a.pin()
+            a.put("my ")
+            assert a.open("$dir/a.txt")
+            a.pin()
+            // Not even in front, where nothing is looked at by itself.
+            a.focused = false
+            let e: Vec<Eyes> = []
+            a.look_around(mut e)
+            assert e.len() == 1
+
+            assert (try write("$dir/a.txt", "new text\n")).is_ok()
+            assert a.watch_until(mut e, { (x: App) -> bool => x.files[1].doc.buf.all() == "new text\n" })
+            assert (try write("$dir/sub/fresh.txt", "")).is_ok()
+            assert (try write("$dir/fresh.txt", "")).is_ok()
+            assert a.watch_until(mut e, { (x: App) -> bool => x.has_row("fresh.txt") })
+            assert (try std.sys.Fs.remove("$dir/fresh.txt")).is_ok()
+            assert a.watch_until(mut e, { (x: App) -> bool => !x.has_row("fresh.txt") })
+
+            // Unsaved text stays.
+            assert (try write("$dir/mine.txt", "theirs, longer\n")).is_ok()
+            assert a.watch_until(mut e, { (x: App) -> bool => x.files[0].conflict })
+            assert a.files[0].doc.buf.all() == "my old\n"
+
+            // Settings that something else wrote.
+            assert (try std.sys.Fs.make_dir_all("$dir/.vscode")).is_ok() && (try write("$dir/.vscode/settings.json", "{\"editor.tabSize\": 7}")).is_ok()
+            assert a.watch_until(mut e, { (x: App) -> bool => x.settings.of("plaintext").tab_size == 7 })
+
+            // Another folder gets another watcher.
+            a.set_root("$dir/sub")
+            a.look_around(mut e)
+            assert e.len() == 1 && e[0].root == "$dir/sub"
+            assert (try write("$dir/sub/more.txt", "")).is_ok()
+            assert a.watch_until(mut e, { (x: App) -> bool => x.has_row("more.txt") })
+            end_eyes(move e)
+        }?
+    }
+}
+
+test "only what matters is acted on" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.settings = Settings.parse("{ \"files.watcherExclude\": { \"out/**\": true } }")
+            let cases: [(str, bool, bool); 9] = [
+                (".git/index.lock", false, false), (".git/objects/ab/cd", false, false), (".git/index", true, false), (".git/refs/heads/main", true, false)
+                ("out/x.o", false, false), ("new.txt", true, true), ("sub/new.txt", true, false), (".git/COMMIT_EDITMSG", false, false), ("deep/.git/objects/x", false, false)
+            ]
+            for (path, git, tree) in cases {
+                a.told = Told {}
+                a.heard("$dir/$path", false)
+                assert "$path ${a.told.git} ${a.told.tree}" == "$path $git $tree"
+            }
+            a.told = Told {}
+            a.heard("$dir/new.txt", true)
+            a.heard("/elsewhere/x", false)
+            assert !a.told.tree
+            // Nothing moves under a menu.
+            a.heard_too_much()
+            a.menu = .Some(Menu { x: 0.0, y: 0.0, items: [] })
+            a.heed()
+            assert a.told.tree && !a.told.files
+            a.menu = .None
+            a.heed()
+            assert !a.told.tree
+            assert anchored("out") == "/out" && anchored("**/out") == "**/out"
+        }?
+    }
+}

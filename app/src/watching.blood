@@ -1,0 +1,129 @@
+/// Hearing of changes on disk as they happen. The window's loop holds the watcher; what it says
+/// goes to `App.heard`, and `App.heed` acts on it a moment later, once for many changes.
+namespace codered
+
+/// Changes that come within this time are taken together, as upstream's watcher does.
+priv const TOGETHER: u64 = 75
+/// The explorer isn't read again more often than this, in ms.
+priv const BREATH: u64 = 200
+
+@derive(std.Default)
+pub struct Told {
+    /// Open files to compare with the disk, folders in the explorer to read again, settings.
+    pub files: bool = false
+    pub tree: bool = false
+    pub git: bool = false
+    pub settings: bool = false
+    pub tree_at: u64 = 0
+    /// How the settings files were when they were last read.
+    pub config: Vec<Option<Stamp>> = []
+}
+
+/// The watcher and what it was asked to watch.
+pub struct Eyes { w: watch.Watch, root: str, skip: Vec<str>, id: Option<u32> }
+
+/// There's one at most.
+pub fn shut_eyes(mut e: Vec<Eyes>) needs { std.sys.Fs } {
+    while !e.is_empty() {
+        let got = try e.pop()
+        match move got { .Ok(x) => { let Eyes { w, .. } = move x; watch.Watch.close(move w) }, .Err(_) => { return } }
+    }
+}
+
+/// The compiler won't let the watcher be forgotten.
+pub fn end_eyes(move e: Vec<Eyes>) needs { std.sys.Fs } {
+    match std.Vec.into_empty(move e) {
+        .Ok(_) => ()
+        .Err(some) => {
+            let rest = move some
+            let got = try rest.pop()
+            match move got { .Ok(x) => { let Eyes { w, .. } = move x; watch.Watch.close(move w) }, .Err(_) => () }
+            end_eyes(move rest)
+        }
+    }
+}
+
+/// Keeps the watcher on the folder that's open, and takes what it has seen.
+pub fn App.look_around(mut a: App, mut e: Vec<Eyes>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let right = if e.is_empty() { a.root.is_empty() || a.root == a.unseen || !a.may_watch() } else { e[0].root == a.root && e[0].skip == a.settings.unwatched_text }
+    if !right {
+        shut_eyes(mut e)
+        if !a.root.is_empty() && a.may_watch() {
+            let c = watch.Config.new()
+            c.gitignore = false
+            c.coalesce_ms = TOGETHER
+            c.ignore = [anchored(p) for p in a.settings.unwatched_text]
+            match move (try watch.Watch.open(move c)) {
+                .Ok(w) => { let q = move w; let id = q.attach(a.root); e.push(Eyes { w: move q, root: a.root.clone(), skip: a.settings.unwatched_text.clone(), id }) }
+                .Err(_) => a.unseen = a.root.clone()
+            }
+        }
+    }
+    let seen: Vec<watch.Event> = []
+    let lost: Vec<watch.Overflow> = []
+    for i in 0..e.len() {
+        let _ = try e[i].w.next_batch(mut seen, 0)
+        if e[i].w.take_overflow(mut lost) > 0 { let _ = e[i].w.rescan() }
+    }
+    if !lost.is_empty() { a.heard_too_much() }
+    for v in seen { a.heard(clean(v.path), v.kind is .Update) }
+}
+
+/// On Linux every folder below is asked for by itself, which for a whole disk would take minutes.
+priv fn App.may_watch(a: App) -> bool needs { std.sys.Env } { !(std.os.target() is .Linux) || (a.root != "/" && a.root != (std.sys.Env.var("HOME") ?? "")) }
+
+/// Our patterns start at the folder. In the watcher's, one without "/" would fit anywhere.
+pub fn anchored(p: str) -> str { if p.contains("/") { p.clone() } else { "/$p" } }
+
+/// Something at `path` was made, changed or removed.
+pub fn App.heard(mut a: App, path: str, changed: bool) needs { std.sys.Fs } {
+    if path == a.root { a.heard_too_much(); return }
+    if !within(path, a.root) { return }
+    let rel = a.inside(path)
+    if hidden(a.settings.unwatched, rel, []) { return }
+    for f in a.files { if f.path == path || within(f.path, path) { a.told.files = true } }
+    // What's made inside a new folder right away may go unsaid.
+    if a.is_config(path) || within(a.folder_config(), path) { a.told.settings = true }
+    if of_git(rel) { a.told.git = a.told.git || git_matters(rel); return }
+    a.told.git = true
+    // The explorer shows names, so only what comes and goes counts, and only where it's open.
+    if !changed { let dir = parent_of(path); if dir == a.root || a.opened.contains(dir) { a.told.tree = true } }
+    if base_name(path) == ".gitignore" { a.told.tree = true }
+}
+
+pub fn App.heard_too_much(mut a: App) { a.told.files = true; a.told.tree = true; a.told.git = true; a.told.settings = true }
+
+priv fn of_git(rel: str) -> bool { rel == ".git" || rel.starts_with(".git/") || rel.contains("/.git/") }
+
+/// What in `.git` says that the state of things is another. Locks come and go with every command.
+priv fn git_matters(rel: str) -> bool {
+    if rel.ends_with(".lock") { return false }
+    let name = base_name(rel)
+    let all: Vec<str> = ["HEAD", "ORIG_HEAD", "MERGE_HEAD", "FETCH_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "index", "packed-refs", "config"]
+    rel.contains(".git/refs/") || all.contains(name)
+}
+
+/// Acts on what was heard.
+pub fn App.heed(mut a: App) needs { std.sys.Fs } {
+    if a.told.files { a.told.files = false; a.check_disk() }
+    if a.told.settings { a.told.settings = false; a.check_config() }
+    if a.told.git { a.told.git = false; a.git_soon() }
+    // Rows mustn't change places under something that's being dragged, chosen or named.
+    if a.told.tree && a.now >= a.told.tree_at && a.lift is .None && a.menu is .None && a.naming is .None {
+        a.told.tree = false
+        a.told.tree_at = a.now + BREATH * MS
+        a.load_tree()
+    }
+}
+
+/// How the settings files are now.
+pub fn App.config_stamps(a: App) -> Vec<Option<Stamp>> needs { std.sys.Fs } {
+    if a.home.is_empty() { return [] }
+    [(try stamp_of(p)).ok() for p in [a.config("settings.json"), a.config("keybindings.json"), a.folder_config()]]
+}
+
+/// Reads the settings again when something else wrote them.
+pub fn App.check_config(mut a: App) needs { std.sys.Fs } {
+    if a.told.config.is_empty() || a.config_stamps() == a.told.config { return }
+    a.load_config()
+}
