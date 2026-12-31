@@ -1,0 +1,218 @@
+/// The command line, and handing what it names to a window that's already open. Which window gets it
+/// follows upstream's windowsMainService.ts and launchMainService.ts.
+///
+/// Every window is a process of its own. `windows/<owner>/` is what others may know of it: `about`
+/// says when it was last used and its folder, and whoever has something for it leaves a file
+/// `<name>.call` there. The owner's lock in `sessions/` says whether it still lives.
+namespace codered
+
+/// How often a window looks whether there's something for it, in ms.
+pub const CALL_WAIT: u64 = 250
+/// How long to wait for a window to take what it's given before opening another, in ms.
+priv const CALL_PATIENCE: u64 = 3000
+
+/// A file to open and where: the line and column count from 1, and 0 means none was named.
+@derive(Eq, Show)
+pub struct Target { pub path: str, pub line: u64 = 0, pub col: u64 = 0 }
+
+@derive(std.Default, Eq, Show)
+pub struct Call {
+    pub folder: str = ""
+    pub files: Vec<Target> = []
+    /// `--new-window`, `--reuse-window`, `--wait`.
+    pub fresh: bool = false
+    pub reuse: bool = false
+    pub wait: bool = false
+    /// The file that's removed when nobody needs to wait any longer.
+    pub marker: str = ""
+}
+
+/// Another window.
+@derive(Eq, Show)
+pub struct Other { pub owner: str, pub root: str = "", pub used: u64 = 0 }
+
+/// Somebody waits until these files are closed. Without a marker it's whoever started this window.
+pub struct Waiting { pub marker: str, pub files: Vec<u64>, pub folder: bool = false }
+
+priv fn whole_number(s: str) -> Option<u64> { if s.is_empty() { .None } else { (try std.num.parse_u64(s)).ok() } }
+
+/// `FILE:LINE:COLUMN` taken apart, as upstream's `parseLineAndColumnAware`: a colon can be part of the name.
+pub fn goto_of(given: str) -> Target {
+    let out = Target { path: "" }
+    let (line, col): (Option<u64>, Option<u64>) = (.None, .None)
+    for s in given.split(":") {
+        match whole_number(s) {
+            .None => out.path = if out.path.is_empty() { s.clone() } else { "${out.path}:$s" }
+            .Some(n) => if line is .None { line = .Some(n) } else if col is .None { col = .Some(n) }
+        }
+    }
+    if out.path.is_empty() { return Target { path: given.clone() } }
+    if line is .Some(l) { out.line = std.num.max(l, 1); out.col = std.num.max(col ?? 1, 1) }
+    out
+}
+
+/// Which of the windows gets it; none when it needs one of its own.
+pub fn window_for(c: Call, all: Vec<Other>, s: Settings, mac: bool) -> Option<u64> {
+    if c.fresh || all.is_empty() { return .None }
+    let last: u64 = 0
+    for i in 0..all.len() { if all[i].used > all[last].used { last = i } }
+    if !c.folder.is_empty() {
+        for i in 0..all.len() { if all[i].root == c.folder { return .Some(i) } }
+        return if c.reuse || s.folders_apart == "off" { .Some(last) } else { .None }
+    }
+    if c.files.is_empty() {
+        let apart = !c.reuse && match s.bare_apart { "on" => true, "off" => false, _ => !mac }
+        return if apart { .None } else { .Some(last) }
+    }
+    if s.files_apart && !c.reuse { return .None }
+    // The window whose folder holds the file, the innermost if there are several.
+    let best: Option<u64> = .None
+    for i in 0..all.len() {
+        let r = if all[i].root.ends_with("/") { all[i].root.clone() } else { "${all[i].root}/" }
+        if all[i].root.is_empty() || !c.files[0].path.starts_with(r) { continue }
+        if best is .Some(b) && all[b].root.len() >= all[i].root.len() { continue }
+        best = .Some(i)
+    }
+    .Some(best ?? last)
+}
+
+/// A call as it's written down. No path can have a zero byte in it.
+pub fn Call.text(c: Call) -> str {
+    let parts: Vec<str> = ["codered 1", c.marker.clone(), c.folder.clone()]
+    for f in c.files { parts.push(f.path.clone()); parts.push("${f.line}"); parts.push("${f.col}") }
+    std.text.join(parts, "\0")
+}
+
+pub fn call_of(text: str) -> Option<Call> {
+    let p = text.split("\0")
+    if p.len() < 3 || p[0] != "codered 1" || p.len() % 3 != 0 { return .None }
+    let c = Call { marker: p[1].clone(), folder: p[2].clone() }
+    let i: u64 = 3
+    while i < p.len() { c.files.push(Target { path: p[i].clone(), line: whole_number(p[i + 1]) ?? 0, col: whole_number(p[i + 2]) ?? 0 }); i += 3 }
+    .Some(c)
+}
+
+priv fn windows_dir(home: str) -> str { join(home, "windows") }
+priv fn lives(home: str, owner: str) -> bool needs { std.sys.Fs } {
+    match move (try std.sys.Fs.try_lock_path("$home/sessions/$owner")) {
+        .Ok(l) => match move l { .Some(l) => { std.sys.Fs.Lock.release(move l); false }, .None => true }
+        .Err(_) => false
+    }
+}
+
+/// The windows that are open. What dead ones left is cleared away.
+pub fn other_windows(home: str) -> Vec<Other> needs { std.sys.Fs } {
+    let out: Vec<Other> = []
+    for d in (try std.sys.Fs.list(windows_dir(home))).ok() ?? Vec.new<std.sys.DirEntry>() {
+        let dir = join(windows_dir(home), d.name)
+        if !lives(home, d.name) { let _ = try std.sys.Fs.remove_tree(dir); let _ = try std.sys.Fs.remove("$home/sessions/${d.name}"); continue }
+        let about = (try std.sys.Fs.read_text(join(dir, "about"))).ok() ?? ""
+        let p = about.split("\0")
+        if p.len() == 2 { out.push(Other { owner: d.name.clone(), root: p[1].clone(), used: whole_number(p[0]) ?? 0 }) }
+    }
+    out
+}
+
+/// Gives a call to a window. False when it's gone before it took it.
+pub fn hand_over(home: str, to: Other, c: Call, name: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let path = join(join(windows_dir(home), to.owner), "$name.call")
+    if (try std.sys.Fs.write_atomic(path, std.bytes.of_str(c.text()))).is_err() { return false }
+    let end = std.sys.Clock.now() + CALL_PATIENCE * MS
+    while (try std.sys.Fs.stat(path)).is_ok() {
+        if !lives(home, to.owner) { let _ = try std.sys.Fs.remove(path); return false }
+        // It's there but busy, with one of the system's panels say, and will get to it.
+        if std.sys.Clock.now() > end { return true }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    true
+}
+
+/// Waits until the marker is gone, or the window.
+pub fn wait_for(home: str, owner: str, marker: str) needs { std.sys.Fs, std.sys.Clock } {
+    while (try std.sys.Fs.stat(marker)).is_ok() && lives(home, owner) { std.sys.Clock.sleep(std.time.millis(100)) }
+    let _ = try std.sys.Fs.remove(marker)
+}
+
+/// Says that this window is the one last used, and what folder it has.
+pub fn App.show_self(a: App) needs { std.sys.Fs } {
+    if a.kept.owner.is_empty() { return }
+    let dir = join(windows_dir(a.home), a.kept.owner)
+    if (try std.sys.Fs.make_dir_all(dir)).is_ok() { let _ = try std.sys.Fs.write_atomic(join(dir, "about"), std.bytes.of_str("${a.now}\0${a.root}")) }
+}
+
+pub fn App.leave_windows(a: App) needs { std.sys.Fs } { if !a.kept.owner.is_empty() { let _ = try std.sys.Fs.remove_tree(join(windows_dir(a.home), a.kept.owner)) } }
+
+/// Takes what others left for this window, and lets go those who waited long enough.
+pub fn App.hear_calls(mut a: App) needs { std.sys.Fs, std.os.Libc } {
+    if a.now < a.calls_at { return }
+    a.calls_at = a.now + CALL_WAIT * MS
+    if !a.kept.owner.is_empty() {
+        let dir = join(windows_dir(a.home), a.kept.owner)
+        for e in (try std.sys.Fs.list(dir)).ok() ?? Vec.new<std.sys.DirEntry>() {
+            if !e.name.ends_with(".call") { continue }
+            let path = join(dir, e.name)
+            let text = (try std.sys.Fs.read_text(path)).ok() ?? ""
+            // Taken first, so that one that goes wrong isn't tried for ever.
+            if (try std.sys.Fs.remove(path)).is_err() { continue }
+            if call_of(text) is .Some(c) { a.take_call(c); a.wants.push(.Raise); a.show_self() }
+        }
+    }
+    a.let_waiting_go()
+}
+
+/// Opens what a call names.
+pub fn App.take_call(mut a: App, c: Call) needs { std.sys.Fs, std.os.Libc } {
+    if !c.folder.is_empty() && c.folder != a.root { a.open_folder(c.folder) }
+    let ids: Vec<u64> = []
+    for f in c.files {
+        if !a.open_or_new(f.path) { continue }
+        if a.here() is .Some(i) { ids.push(a.files[i].id) }
+        if f.line > 0 { a.go_to(f.line - 1, f.col) }
+    }
+    if c.wait || !c.marker.is_empty() { a.waiting.push(Waiting { marker: c.marker.clone(), files: move ids, folder: !c.folder.is_empty() }) }
+    a.stale = true
+}
+
+priv fn App.let_waiting_go(mut a: App) needs { std.sys.Fs, std.os.Libc } {
+    let left: Vec<Waiting> = []
+    let done = false
+    for w in std.mem.take(mut a.waiting) {
+        if w.folder || w.files.any({ (id: u64) -> bool => a.index(id) is .Some(_) }) { left.push(Waiting { marker: w.marker.clone(), files: w.files.clone(), folder: w.folder }); continue }
+        if w.marker.is_empty() { done = true } else { let _ = try std.sys.Fs.remove(w.marker) }
+    }
+    a.waiting = move left
+    // This window was opened for those files alone.
+    if done && a.files.is_empty() { a.quit() }
+}
+
+/// Opens a file, or an empty one that will be there once it's saved.
+pub fn App.open_or_new(mut a: App, given: str) -> bool needs { std.sys.Fs } {
+    let gone = match try std.sys.Fs.stat(given) { .Err(e) => e.kind is .NotFound, .Ok(_) => false }
+    let dir = match try std.sys.Fs.stat(parent_of(given)) { .Ok(s) => s.kind is .Dir, .Err(_) => false }
+    if !gone || !dir { return a.open(given) }
+    let path = join(real_path(parent_of(given)), base_name(given))
+    for f in a.files { if f.path == path { let id = f.id; a.show(id); return true } }
+    let id = a.add_unborn(path)
+    a.show(id)
+    true
+}
+
+/// A path as this folder means it, whether or not there's something there.
+pub fn full_path(path: str) -> str needs { std.sys.Fs } {
+    let p = clean(path)
+    if (try std.sys.Fs.stat(p)).is_ok() { return real_path(p) }
+    if p.starts_with("/") || (p.len() > 1 && p.byte(1) == ':') { p } else { join(real_path("."), p) }
+}
+
+pub const USAGE: str = "Usage: codered [options] [paths...]
+
+  -n, --new-window     Open a new window
+  -r, --reuse-window   Open files or a folder in the window last used
+  -g, --goto           Take FILE:LINE:COLUMN as a place in a file
+  -w, --wait           Return once the files are closed
+      --profile NAME   Use a profile of its own
+  -v, --version        Print the version
+  -h, --help           Print this
+
+Without a new window or --wait, files go to a window that's already open.
+"

@@ -37,7 +37,7 @@ PY
 | ui | 22 | 13 | 59% |
 | workbench | 53 | 31 | 58% |
 | extensions | 6 | 0 | 0% |
-| platform | 12 | 2 | 16% |
+| platform | 12 | 3 | 25% |
 | performance | 11 | 10 | 90% |
 
 ## core
@@ -211,7 +211,7 @@ PY
 | `platform.macos.signing` | P2 | NOT STARTED | Signing and notarisation |  |
 | `platform.linux.app` | P1 | PARTIAL | Linux Wayland and X11 | Builds, passes the tests and renders headless on arm64; never used in a real window |
 | `platform.windows.app` | P2 | PARTIAL | Windows 11 | Uses pinned desktop fix; Native window unverified |
-| `platform.cli.open` | P1 | PARTIAL | Command line open files, folders, line:column | Opens files and folders; starts a new window each time |
+| `platform.cli.open` | P1 | TESTED | Command line open files, folders, line:column | No --diff, --merge, --add or --remove: they're refused with a message; Text piped in with - isn't read; Of several folders only the last opens; A window comes to the front by itself only on the Mac; Files opened from Finder don't arrive |
 | `platform.url.protocol` | P3 | NOT STARTED | URL protocol and file associations |  |
 | `platform.update.auto` | P3 | NOT STARTED | Auto update |  |
 | `platform.remote.ssh` | P3 | NOT STARTED | Remote development |  |

@@ -18,6 +18,8 @@ pub struct File {
     pub damaged: bool = false
     /// Somebody else wrote the file while it has changes here.
     pub conflict: bool = false
+    /// It was named before there was such a file, and hasn't been saved yet.
+    pub unborn: bool = false
     /// The version its language server has; 0 when it hasn't heard of the file.
     pub told: u64 = 0
     /// How many lines there were after the last change, or 0 before anybody looked.
@@ -75,7 +77,7 @@ pub enum Answer { Save, Discard, Cancel, Overwrite, Reload, Import, Trash, Repla
 pub struct Question { pub file: u64, pub title: str, pub detail: str, pub answers: Vec<(str, Answer)> }
 
 /// What only the window can do.
-pub enum Want { ClipSet { text: str }, ClipGet, FilesSet { paths: Vec<str> }, FilesGet, OpenFile, OpenFolder, SaveAs { file: u64 }, FullScreen, Font, Trash { path: str }, Reveal { path: str } }
+pub enum Want { ClipSet { text: str }, ClipGet, FilesSet { paths: Vec<str> }, FilesGet, OpenFile, OpenFolder, SaveAs { file: u64 }, FullScreen, Raise, Font, Trash { path: str }, Reveal { path: str } }
 
 @derive(Copy)
 pub enum Grab { None, Text { group: u64, unit: u64, from: u64, to: u64 }, Side, Dock, Thumb { group: u64, by: f32 }, Map { group: u64, y: f32, top: f64 }, Across { group: u64, by: f32 }, Box { group: u64, from: (u64, u64) }, Term { unit: u64, line: u64, from: u64, to: u64 }, TermMouse }
@@ -101,6 +103,9 @@ pub struct App {
     /// Toggle Minimap was used: it's the other way round than the settings say.
     pub map_flipped: bool = false
     pub sticky_flipped: bool = false
+    /// When to look next for calls from the command line, and who waits for files to close.
+    pub calls_at: u64 = 0
+    pub waiting: Vec<Waiting> = []
     /// The mouse is drawing a selection out.
     pub dragging: bool = false
     /// Whether that was read for the picker that's open.
@@ -356,6 +361,16 @@ pub fn App.load_file(mut a: App, path: str) -> Option<u64> needs { std.sys.Fs } 
     .Some(i)
 }
 
+/// An empty text for a file that isn't there yet. Gives its number.
+pub fn App.add_unborn(mut a: App, path: str) -> u64 {
+    let doc = codered.core.Doc.from_str("")
+    a.settings.of(language_id(a.highlighter(base_name(path), path, "").language)).start(mut doc)
+    let i = a.add(path, base_name(path), move doc)
+    a.files[i].unborn = true
+    a.files[i].doc.mark_unsaved()
+    a.files[i].id
+}
+
 priv fn App.remember(mut a: App, path: str) {
     a.recent = [p.clone() for p in a.recent if p != path]
     let _ = try a.recent.insert(0, path.clone())
@@ -426,13 +441,16 @@ priv fn App.put_away(mut a: App, i: u64, force: bool, spare: bool) -> bool needs
     let name = a.files[i].name.clone()
     if a.files[i].damaged { a.say("$name isn't ${encoding_name(a.files[i].encoding)}, so saving it would damage it."); return false }
     let raw = match codered.core.encode(a.files[i].encoding, text) { .Ok(r) => r, .Err(at) => { a.unwritable(i, at); return false } }
-    let expect: Option<Stamp> = if force { .None } else { .Some(a.files[i].stamp) }
+    // A new file has nothing to compare with, unless somebody made one meanwhile.
+    let first = a.files[i].unborn && (try std.sys.Fs.stat(path)).is_err()
+    let expect: Option<Stamp> = if force || first { .None } else { .Some(a.files[i].stamp) }
     let done = try save(path, raw, expect)
     a.stale = true
     match move done {
         .Ok(stamp) => {
             a.files[i].stamp = stamp
             a.files[i].conflict = false
+            a.files[i].unborn = false
             a.files[i].doc.mark_saved()
             a.tell_saved(i)
             a.git_soon()
@@ -502,7 +520,7 @@ pub fn App.reload(mut a: App, i: u64) needs { std.sys.Fs } {
 /// Looks for files changed by somebody else: takes the new text if there's nothing to lose here.
 pub fn App.check_disk(mut a: App) needs { std.sys.Fs } {
     for i in 0..a.files.len() {
-        if a.files[i].path.is_empty() || a.files[i].conflict { continue }
+        if a.files[i].path.is_empty() || a.files[i].conflict || a.files[i].unborn { continue }
         let s = try { stamp_of(a.files[i].path)? } catch { _ => {
             // Gone or out of reach: this may be the only copy now, so it mustn't close unasked.
             a.files[i].conflict = true
@@ -1354,6 +1372,7 @@ pub fn App.nap(a: App) -> u64 {
     if a.shells > 0 || !a.terms.is_empty() { let hot = std.num.max(a.term_busy, a.typed_at); return if a.now < hot + 1000 * MS { 6 } else if a.focused { 30 } else { 100 } }
     let since = (a.now - std.num.min(a.typed_at, a.now)) / MS
     let wait = std.num.min(if a.focused && since <= 20_000 { 530 - since % 530 + 1 } else { 2000 }, a.listen_wait() ?? 2000)
+    if !a.kept.owner.is_empty() || !a.waiting.is_empty() { wait = std.num.min(wait, CALL_WAIT) }
     for i in 0..a.files.len() { wait = std.num.min(wait, (a.rest(i) ?? 2000) + 1) }
     wait = std.num.min(wait, std.num.max(a.keep_wait(), 50))
     if a.git.due > 0 { wait = std.num.min(wait, (a.git.due - std.num.min(a.git.due, a.now)) / MS + 1) }

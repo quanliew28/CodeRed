@@ -12,7 +12,7 @@ Blood 0.0.28, pinned in `workspace.blood`. `scripts/dev` lists every command; it
 | Measure | `scripts/dev bench`, with nothing else running | 40 s |
 | See a state without a window | `build/codered --shot out.png --keys "cmd+f =word" FILE` | 1 s |
 
-`--keys` presses keys in order; `=word` types text. `--size 1100x700` and `--wait MS` (for language servers) help. Set `CODERED_HOME` to an empty folder so your own settings stay out of it.
+`--keys` presses keys in order; `=word` types text. `--size 1100x700` and `--settle MS` (for language servers) help. Set `CODERED_HOME` to an empty folder so your own settings stay out of it.
 
 ## Where things are
 
@@ -31,6 +31,7 @@ Blood 0.0.28, pinned in `workspace.blood`. `scripts/dev` lists every command; it
 - `app/src/finder.blood` the find box; `look.blood` searching the folder, and `swap.blood` replacing in it. An expression runs on PCRE in `core/src/doc/search.blood`, with the other engine only to find where to try.
 - `app/src/quick.blood` Quick Open: reading the folder and ranking in slices; `rank.blood` how well a name fits, which has to agree with upstream's fuzzyScorer.ts.
 - `app/src/errand.blood` runs programs to their end without holding up the window; `git.blood` what Git says and the commands on it; `scm.blood` its panel and the marks beside lines; `compare.blood` two texts side by side; `tasks.blood` tasks.json, running it and reading problems from what it prints; `terminal.blood` the terminal: screens are data in `App`, the shells belong to the window's loop; `trust.blood` whether a folder may have programs run on it.
+- `app/src/cli.blood` the command line and handing files to a window that's open; each window is a process, and they leave each other files in `windows/` in the settings folder.
 - `app/src/settings.blood` the layers of settings; a new one also goes in `PER_LANGUAGE` or `OVERALL`, or it's reported as unused. `glob.blood` patterns, `import.blood` VS Code's settings.
 - `app/src/textmate.blood` grammars from extensions, `oniguruma.blood` their expressions in our engine's terms, `snippet_text.blood` and `snippets.blood` snippets.
 - `menubar/` the Mac's menu bar, the only native code of our own; what's in the menus is `app/src/menubar.blood`.

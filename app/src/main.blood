@@ -65,7 +65,7 @@ priv fn replay_layer(mut v: ui.View<Msg>, c: Canvas, l: Layer) {
     }
 }
 
-priv struct Args { paths: Vec<str>, profile: Option<str> = .None, shot: str = "", w: f32 = 1280.0, h: f32 = 820.0, wait: u64 = 0, script: str = "" }
+priv struct Args { paths: Vec<str>, call: Call = Call {}, goto: bool = false, stay: bool = false, tell: str = "", cant: str = "", profile: Option<str> = .None, shot: str = "", w: f32 = 1280.0, h: f32 = 820.0, wait: u64 = 0, script: str = "" }
 
 priv fn read_args(given: Vec<str>) -> Args {
     let out = Args { paths: [] }
@@ -73,10 +73,20 @@ priv fn read_args(given: Vec<str>) -> Args {
     while i < given.len() {
         let next = if i + 1 < given.len() { given[i + 1].clone() } else { "" }
         match given[i] {
+            "--" => { for p in given[i + 1..] { out.paths.push(p.clone()) }; break }
+            "-n" | "--new-window" => out.call.fresh = true
+            "-r" | "--reuse-window" => out.call.reuse = true
+            "-w" | "--wait" => out.call.wait = true
+            "-g" | "--goto" => out.goto = true
+            "-v" | "--version" => out.tell = "CodeRed 0.4.0\n"
+            "-h" | "--help" => out.tell = USAGE
+            "-d" | "--diff" | "-m" | "--merge" | "-a" | "--add" | "--remove" => out.cant = given[i].clone()
+            // Started by a terminal's CodeRed that has returned already.
+            "--stay" => out.stay = true
             "--profile" => { out.profile = .Some(next); i += 1 }
             "--shot" => { out.shot = next; i += 1 }
             "--keys" => { out.script = next; i += 1 }
-            "--wait" => { out.wait = (try std.num.parse_u64(next)).ok() ?? 0; i += 1 }
+            "--settle" => { out.wait = (try std.num.parse_u64(next)).ok() ?? 0; i += 1 }
             "--size" => {
                 let p = next.split("x")
                 if p.len() == 2 { out.w = ((try std.num.parse_u64(p[0])).ok() ?? 1280).to_f32(); out.h = ((try std.num.parse_u64(p[1])).ok() ?? 820).to_f32() }
@@ -126,7 +136,8 @@ priv fn code_home() -> str needs { std.sys.Env } {
 pub fn main() -> u8 {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, ui.WindowHost, ui.desktop.Host.Live, std.os.Libc, codered.menubar.Bar, pty.PtySys } {
         let args = read_args(std.os.args())
-        if std.os.args().contains("--version") { let _ = try std.sys.Stdio.write_out("CodeRed 0.4.0\n"); return 0 }
+        if !args.tell.is_empty() { let _ = try std.sys.Stdio.write_out(args.tell); return 0 }
+        if !args.cant.is_empty() { let _ = try std.sys.Stdio.write_err_bytes("CodeRed can't do ${args.cant} from the command line yet.\n"); return 2 }
         let .Some(home) = profile_home(config_home(), args.profile) else {
             let _ = try std.sys.Stdio.write_out("Use --profile NAME with a nonblank name of up to 60 UTF-8 bytes and an available configuration directory.\n")
             return 2
@@ -142,6 +153,23 @@ pub fn main() -> u8 {
         a.shell = clean(std.sys.Env.var("SHELL") ?? match std.os.target() { .MacOs => "/bin/zsh", .Windows => "powershell.exe", _ => "/bin/sh" })
         a.environ = [(k.clone(), v.clone()) for (k, v) in std.sys.Env.vars()]
         a.load_config()
+        for p in args.paths {
+            let t = if args.goto { goto_of(p) } else { Target { path: p.clone() } }
+            t.path = full_path(t.path)
+            let dir = match try std.sys.Fs.stat(t.path) { .Ok(s) => s.kind is .Dir, .Err(_) => false }
+            if dir { args.call.folder = t.path } else { args.call.files.push(move t) }
+        }
+        if args.shot.is_empty() && !a.home.is_empty() {
+            let all = other_windows(a.home)
+            if window_for(args.call, all, a.settings, std.os.target() is .MacOs) is .Some(k) {
+                let name = "${std.os.current_pid()}x${a.now}"
+                if args.call.wait { args.call.marker = join(a.home, "windows/$name.wait"); if (try std.sys.Fs.write_atomic(args.call.marker, [])).is_err() { args.call.marker = "" } }
+                if hand_over(a.home, all[k], args.call, name) { if !args.call.marker.is_empty() { wait_for(a.home, all[k].owner, args.call.marker) }; return 0 }
+                if !args.call.marker.is_empty() { let _ = try std.sys.Fs.remove(args.call.marker); args.call.marker = "" }
+            }
+            // A terminal gets its prompt back, as with upstream's.
+            if !args.stay && !args.call.wait && std.sys.Stdio.is_tty(0) && start_apart(std.os.args()) { return 0 }
+        }
         a.trust.ask = args.shot.is_empty()
         a.wants.push(.Font)
         // A picture for the documentation leaves no traces and shows none.
@@ -149,21 +177,34 @@ pub fn main() -> u8 {
         let lock = claim(a.home, a.kept.owner)
         // Without the lock another CodeRed could take our things away while we run.
         if lock is .None { a.kept.owner = "" }
-        if args.paths.is_empty() && !a.kept.owner.is_empty() { let last = a.last_root(); if !last.is_empty() && (a.settings.restore || a.has_unsaved(last)) { a.set_root(last) } }
-        let folders: u64 = 0
-        let names: u64 = 0
-        for p in args.paths { if (try std.sys.Fs.stat(p)) is .Ok(s) && s.kind is .Dir { let full = real_path(p); a.set_root(full); folders += 1 } else { names += 1 } }
-        a.take_up(a.settings.restore && (names == 0 || folders > 0))
+        if args.paths.is_empty() && !args.call.fresh && !a.kept.owner.is_empty() { let last = a.last_root(); if !last.is_empty() && (a.settings.restore || a.has_unsaved(last)) { a.set_root(last) } }
+        let folder = args.call.folder.clone()
+        if !folder.is_empty() { a.set_root(folder) }
+        a.take_up(a.settings.restore && !args.call.fresh && (args.call.files.is_empty() || !folder.is_empty()))
         a.note_root()
-        for p in args.paths {
-            let full = real_path(p)
-            if (try std.sys.Fs.stat(full)) is .Ok(s) && s.kind is .Dir { continue }
-            let _ = a.open(full)
-        }
+        a.take_call(args.call)
         a.window(mut args)
         a.save_recent()
+        a.leave_windows()
         if move lock is .Some(l) { std.sys.Fs.Lock.release(move l) }
         0
+    }
+}
+
+/// Starts this program again, on its own, with the same arguments. False when that didn't work.
+priv fn start_apart(given: Vec<str>) -> bool needs { std.sys.Process } {
+    let .Ok(me) = try std.sys.Process.self_path() else { return false }
+    let argv: Vec<str> = [me, "--stay"]
+    for x in given { argv.push(x.clone()) }
+    let how = std.sys.SpawnOptions.piped()
+    how.stdin = .Null
+    how.stdout = .Null
+    how.stderr = .Null
+    how.own_group = true
+    how.detached = true
+    match move (try std.sys.spawn_io(std.sys.argv_command(argv), how)) {
+        .Ok(c) => match move std.sys.IoChild.detach(move c) { .Ok(_) => true, .Err(e) => { let std.sys.IoDetachError { child, .. } = move e; std.sys.IoChild.abort(move child); false } }
+        .Err(_) => false
     }
 }
 
@@ -193,6 +234,7 @@ priv fn App.window(mut a: App, mut args: Args) needs { std.sys.Fs, std.sys.Env, 
         a.look_outside()
         a.quick()
         a.colour_maps()
+        a.hear_calls()
         a.serve(mut r)
         if a.stale { a.paint(); r.invalidate(ui.app.MAIN); r.wake_now() }
         if a.quitting { break }
@@ -315,7 +357,7 @@ priv fn App.full_screen(mut a: App) -> bool {
 }
 
 /// Does what the workbench asked of the system since the last turn.
-priv fn App.serve(mut a: App, mut r: ui.app.Runner<ui.app.Main, Msg>) needs { std.sys.Fs, std.sys.Process, std.os.Libc, ui.WindowHost, ui.desktop.Host } {
+priv fn App.serve(mut a: App, mut r: ui.app.Runner<ui.app.Main, Msg>) needs { std.sys.Fs, std.sys.Process, std.os.Libc, ui.WindowHost, ui.desktop.Host, codered.menubar.Bar } {
     let later: Vec<Want> = []
     for w in std.mem.take(mut a.wants) {
         match w {
@@ -359,6 +401,7 @@ priv fn App.serve(mut a: App, mut r: ui.app.Runner<ui.app.Main, Msg>) needs { st
                 if failed { a.say("The file manager couldn't be opened.") }
             }
             .FullScreen => later.push(.FullScreen)
+            .Raise => { let _ = codered.menubar.Bar.raise() }
             .Font => if !a.measure(mut r) { later.push(.Font) }
         }
     }

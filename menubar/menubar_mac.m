@@ -107,6 +107,18 @@ int32_t codered_menubar_set(const uint8_t *spec, size_t len) {
     return 1;
 }
 
+// Brings the window to the front, over other programs too.
+int32_t codered_menubar_raise(void) {
+    [NSApp activateIgnoringOtherApps:YES];
+    for (NSWindow *w in NSApp.orderedWindows) {
+        if (!w.canBecomeKeyWindow) continue;
+        if (w.miniaturized) [w deminiaturize:nil];
+        [w makeKeyAndOrderFront:nil];
+        return 1;
+    }
+    return 0;
+}
+
 // The oldest choice not yet taken, or 0.
 uint32_t codered_menubar_take(void) {
     if (g_menus.chosen.count == 0) return 0;

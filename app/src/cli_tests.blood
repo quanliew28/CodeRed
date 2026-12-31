@@ -1,0 +1,118 @@
+/// The command line and calls between windows.
+namespace codered
+
+priv fn other(owner: str, root: str, used: u64) -> Other { Other { owner: owner.clone(), root: root.clone(), used } }
+priv fn files_call(path: str) -> Call { Call { files: [Target { path: path.clone() }] } }
+
+test "file:line:column is taken apart as upstream does" {
+    let cases: [(str, str, u64, u64); 8] = [
+        ("a.c", "a.c", 0, 0), ("a.c:12", "a.c", 12, 1), ("a.c:12:5", "a.c", 12, 5), ("C:/x/a.c:3", "C:/x/a.c", 3, 1)
+        ("a:b.c:7", "a:b.c", 7, 1), ("a.c:12:5:9", "a.c", 12, 5), ("12", "12", 0, 0), ("a.c:0", "a.c", 1, 1)
+    ]
+    for (given, path, line, col) in cases { assert goto_of(given) == (Target { path: path.clone(), line, col }) }
+}
+
+test "which window gets what the command line names" {
+    let all: Vec<Other> = [other("a", "/w", 5), other("b", "/w/in", 1), other("c", "", 9)]
+    let s = Settings.parse("")
+    // Files go where their folder is open, the innermost, or else to the window last used.
+    assert window_for(files_call("/w/x.c"), all, s, true) == .Some(0)
+    assert window_for(files_call("/w/in/x.c"), all, s, true) == .Some(1)
+    assert window_for(files_call("/w/inner.c"), all, s, false) == .Some(0)
+    assert window_for(files_call("/else/x.c"), all, s, false) == .Some(2)
+    assert window_for(files_call("/w/x.c"), [], s, true) is .None
+    let fresh = files_call("/w/x.c")
+    fresh.fresh = true
+    assert window_for(fresh, all, s, true) is .None
+    // A folder gets its own window, unless one has it or that's asked for.
+    assert window_for(Call { folder: "/w/in" }, all, s, true) == .Some(1)
+    assert window_for(Call { folder: "/new" }, all, s, true) is .None
+    assert window_for(Call { folder: "/new", reuse: true }, all, s, true) == .Some(2)
+    // Nothing at all: the Mac goes back to the window there is.
+    assert window_for(Call {}, all, s, true) == .Some(2) && window_for(Call {}, all, s, false) is .None
+    let set = Settings.parse("{ \"window.openFilesInNewWindow\": \"on\", \"window.openFoldersInNewWindow\": \"off\", \"window.openWithoutArgumentsInNewWindow\": \"off\" }")
+    assert window_for(files_call("/w/x.c"), all, set, true) is .None
+    assert window_for(Call { folder: "/new" }, all, set, true) == .Some(2)
+    assert window_for(Call {}, all, set, false) == .Some(2)
+}
+
+test "the command line's options" {
+    let a = read_args(["-g", "a.c:3", "--wait", "-r", "--", "-n"])
+    assert a.goto && a.call.wait && a.call.reuse && !a.call.fresh && a.paths == ["a.c:3", "-n"]
+    assert read_args(["-n"]).call.fresh && read_args(["--help"]).tell == USAGE && read_args(["-d", "a", "b"]).cant == "-d"
+}
+
+test "a call reaches the window that's open, and waiting ends when its file closes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.txt", "one\ntwo\nthree\n")).is_ok()
+            a.kept.owner = "me"
+            let lock = claim(a.home, "me")
+            assert lock is .Some(_)
+            a.note_root()
+            assert (try std.sys.Fs.make_dir_all("${a.home}/windows/dead")).is_ok()
+            assert other_windows(a.home) == [Other { owner: "me", root: a.root.clone(), used: a.now }]
+            assert (try std.sys.Fs.stat("${a.home}/windows/dead")).is_err()
+
+            // Odd names survive the trip, and rubbish is thrown away.
+            let marker = "${a.home}/windows/1.wait"
+            assert (try write(marker, "")).is_ok()
+            let c = Call { marker: marker.clone(), files: [Target { path: "$dir/a.txt", line: 2, col: 3 }] }
+            assert call_of(c.text()) == .Some(c.clone())
+            assert call_of("") is .None && call_of("codered 1\0a") is .None
+            assert (try write("${a.home}/windows/me/x.call", "rubbish")).is_ok()
+            assert (try write("${a.home}/windows/me/y.call", c.text())).is_ok()
+            a.hear_calls()
+            let i = a.here() ?? 9
+            assert i < a.files.len() && a.files[i].name == "a.txt" && a.files[i].doc.cursor().head == 6
+            assert a.wants.any({ (w: Want) -> bool => w is .Raise })
+            assert (try std.sys.Fs.stat("${a.home}/windows/me/x.call")).is_err() && (try std.sys.Fs.stat("${a.home}/windows/me/y.call")).is_err()
+            assert (try std.sys.Fs.stat(marker)).is_ok()
+            a.close_tab(0, 0)
+            a.now += 1000 * MS
+            a.hear_calls()
+            assert (try std.sys.Fs.stat(marker)).is_err() && !a.quitting
+
+            // A call for another folder asks about unsaved text first.
+            assert (try std.sys.Fs.make_dir_all("$dir/sub/deep")).is_ok()
+            assert a.open("$dir/a.txt")
+            a.put("mine")
+            a.take_call(Call { folder: "$dir/sub/deep" })
+            assert a.question is .Some(_) && a.root == dir && a.files[a.here() ?? 0].doc.buf.all().contains("mine")
+            assert a.press_on(.Answer { at: 2 })
+            assert a.root == dir && a.files[a.here() ?? 0].doc.buf.all().contains("mine")
+
+            a.leave_windows()
+            assert other_windows(a.home).is_empty()
+            if move lock is .Some(l) { std.sys.Fs.Lock.release(move l) }
+        }?
+    }
+}
+
+test "a file that isn't there yet opens empty and is made by saving" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert a.open_or_new("$dir/new.rs") && a.files[0].unborn && a.files[0].paint.language == "Rust"
+            assert (try std.sys.Fs.stat("$dir/new.rs")).is_err()
+            a.check_disk()
+            assert !a.files[0].conflict
+            // What somebody else put there meanwhile isn't written over unasked.
+            assert a.open_or_new("$dir/new.rs") && a.files.len() == 1
+            a.put("mine")
+            assert (try write("$dir/new.rs", "theirs")).is_ok()
+            a.keys("cmd+s")
+            assert a.question is .Some(_) && (try std.sys.Fs.read_text("$dir/new.rs")).ok() == .Some("theirs")
+            a.question = .None
+            assert (try std.sys.Fs.remove("$dir/new.rs")).is_ok()
+            a.keys("cmd+s")
+            assert (try std.sys.Fs.read_text("$dir/new.rs")).ok() == .Some("mine") && !a.files[0].unborn && !a.files[0].doc.dirty()
+            assert !a.open_or_new("$dir/nowhere/new.rs")
+            // Opened for one file with --wait, the window goes when the file does.
+            a.take_call(Call { wait: true, files: [Target { path: "$dir/new.rs" }] })
+            a.close_tab(0, 0)
+            a.now += 1000 * MS
+            a.hear_calls()
+            assert a.quitting
+        }?
+    }
+}

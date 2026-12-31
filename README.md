@@ -89,6 +89,12 @@ Add `--keybindings` only for a keymap you trust. Manually installed manifests ca
 
 Set `workbench.iconTheme` to a contributed icon theme ID for Explorer and tab icons. Only single characters available in the UI font are supported. Themes that depend on SVG files or custom fonts will be missing icons.
 
+## From a terminal
+
+`codered file` opens it in the window whose folder holds it, or the one you used last. `codered folder` gets a window of its own. `-n`, `-r`, `-g file:line:column` and `--wait` mean what they do for `code`, so this makes it Git's editor:
+
+    git config --global core.editor "codered --wait"
+
 ## What's missing
 
 | | |
