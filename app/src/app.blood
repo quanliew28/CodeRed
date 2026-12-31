@@ -18,6 +18,8 @@ pub struct File {
     pub conflict: bool = false
     /// The version its language server has; 0 when it hasn't heard of the file.
     pub told: u64 = 0
+    /// How many lines there were after the last change, or 0 before anybody looked.
+    pub counted: u64 = 0
     pub problems: Vec<codered.lsp.Problem> = []
     pub folds: codered.core.Folds = codered.core.Folds.new()
     /// Wrapping switched here, over what the settings say.
@@ -38,9 +40,9 @@ pub struct Tab { pub file: u64, pub top: f64 = 0.0, pub left: f32 = 0.0, pub dif
 pub struct Group { pub tabs: Vec<Tab> = [], pub at: u64 = 0, pub laid: Vec<Laid> = [] }
 
 @derive(Copy, Eq, Show)
-pub enum Field { Palette, Find, Replace, Name, Look, Symbol, Message }
+pub enum Field { Palette, Find, Replace, Name, Look, Symbol, Message, Console }
 @derive(Copy, Eq)
-pub enum Focus { Editor, Tree, Dock, Scm, Term, In { field: Field } }
+pub enum Focus { Editor, Tree, Dock, Scm, Debug, Term, In { field: Field } }
 
 pub struct Row { pub path: str, pub name: str, pub depth: u64, pub dir: bool, pub open: bool }
 
@@ -61,13 +63,15 @@ pub struct Finder {
     priv seen: Seen = Seen {}
 }
 
-pub enum Choice { File { path: str }, Into { path: str }, Chosen { path: str }, Do { cmd: Cmd }, Line { line: u64, col: u64 }, Branch { name: str, remote: bool }, NewBranch { name: str }, RunTask { name: str } }
+pub enum Choice { File { path: str }, Into { path: str }, Chosen { path: str }, Do { cmd: Cmd }, Line { line: u64, col: u64 }, Branch { name: str, remote: bool }, NewBranch { name: str }, RunTask { name: str }, Launch { name: str, plain: bool }, Typed { what: str, text: str } }
 pub struct Pick { pub label: str, pub detail: str, pub key: str = "", pub choice: Choice }
 pub struct Picker { pub field: codered.core.Doc, pub browse: Option<Browse> = .None, pub picks: Vec<Pick> = [], pub at: u64 = 0, pub top: u64 = 0
     /// What's chosen from when it isn't files or commands.
     pub given: Vec<Pick> = [], pub fixed: bool = false
     /// What's typed can become a branch.
     pub new_branch: bool = false
+    /// What's typed is itself the answer, to this.
+    pub asking: str = ""
     pub hint: str = "" }
 
 /// Things that wait until unsaved files are dealt with.
@@ -164,6 +168,8 @@ pub struct App {
     pub kept: Kept = Kept {}
     pub trust: Trust = Trust {}
     pub git: Git
+    pub debug: Debug
+    pub retiring: Vec<(u64, codered.dap.Session, u64)> = []
     /// Programs to run, for the window's loop, and whether any is on its way.
     pub errands: Vec<Errand> = []
     pub errand_ids: u64 = 0
@@ -197,7 +203,7 @@ pub fn field(text: str) -> codered.core.Doc { let d = codered.core.Doc.from_str(
 pub fn App.new(home: str) -> App {
     let all = commands()
     let keys = bindings(all, "")
-    App { home: home.clone(), opened: Set.new(), git: Git.new(), finder: Finder { what: field(""), with: field("") }, look: Look { what: field("") }, theme: Theme.night(), commands: move all, keys: move keys }
+    App { home: home.clone(), opened: Set.new(), git: Git.new(), debug: Debug.new(), finder: Finder { what: field(""), with: field("") }, look: Look { what: field("") }, theme: Theme.night(), commands: move all, keys: move keys }
 }
 
 pub fn App.line_h(a: App) -> f32 {
@@ -228,7 +234,8 @@ pub fn App.show(mut a: App, id: u64) {
 
 pub fn App.add(mut a: App, path: str, name: str, move doc: codered.core.Doc) -> u64 {
     a.ids += 1
-    a.files.push(File { id: a.ids, path: path.clone(), name: name.clone(), doc: move doc, paint: Highlight.new(name) })
+    let counted = doc.buf.line_count()
+    a.files.push(File { id: a.ids, path: path.clone(), name: name.clone(), counted, doc: move doc, paint: Highlight.new(name) })
     a.files.len() - 1
 }
 
@@ -549,6 +556,10 @@ pub fn App.set_root(mut a: App, path: str) needs { std.sys.Fs } {
     a.stop_git()
     while !a.terms.is_empty() { let id = a.terms[0].id; a.drop_term(id) }
     a.git.message = field("")
+    a.retire_debug()
+    let gen = a.debug.gen
+    a.debug = Debug.new()
+    a.debug.gen = gen
     a.root = real_path(path)
     a.opened = Set.new()
     a.listing.clear()
@@ -674,6 +685,7 @@ pub fn App.refill(mut a: App) {
         let name = branch_name(want)
         let there = false
         for x in p.given { if x.label == name { there = true } }
+        if !p.asking.is_empty() { picks = [Pick { label: if want.is_empty() { if p.asking == "watch" { "Type an expression" } else { "None" } } else { want.clone() }, detail: "Enter to accept", choice: .Typed { what: p.asking.clone(), text: want.clone() } }] }
         if p.new_branch && !name.is_empty() && !there { picks.push(Pick { label: "Create new branch \"$name\"", detail: "", choice: .NewBranch { name } }) }
         a.set_picks(move picks)
         return
@@ -740,6 +752,8 @@ pub fn App.take_pick(mut a: App, n: u64) needs { std.sys.Fs, std.os.Libc } {
         .Line { line, col } => if line > 0 { a.go_to(line - 1, col) }
         .Branch { name, remote } => a.checkout(name, remote)
         .NewBranch { name } => a.create_branch(name)
+        .Launch { name, plain } => { a.focus = .Editor; a.start_debug(name, plain) }
+        .Typed { what, text } => a.answer_typed(what, text)
         .RunTask { name } => { a.focus = .Editor; a.run_task(name) }
     }
 }
@@ -824,6 +838,7 @@ pub fn App.edited(mut a: App, i: u64) {
     let from = a.files[i].doc.changed_from
     let line = a.files[i].doc.buf.line_of(std.num.min(from, a.files[i].doc.buf.len()))
     a.files[i].paint.edited(line)
+    a.move_halts(i)
     a.typed_at = a.now
     a.stale = true
 }
@@ -906,6 +921,12 @@ pub fn App.context(a: App) -> Context {
     on(mut facts, "terminalIsOpen", !a.terms.is_empty())
     if a.term() is .Some(i) { on(mut facts, "terminalTextSelected", a.terms[i].screen.selection() is .Some(_)); on(mut facts, "terminalAltBufferActive", a.terms[i].screen.is_alt_screen()) }
     on(mut facts, "problemsVisibility", a.dock.open && a.dock.tab is .Problems)
+    facts.push(("debugState", a.debug_state()))
+    if a.debugging() { facts.push(("debugType", a.debug.kind.clone())) }
+    on(mut facts, "inDebugMode", a.debugging())
+    on(mut facts, "inDebugRepl", a.focus == (Focus.In { field: .Console }))
+    on(mut facts, "breakpointsExist", !a.debug.halts.is_empty())
+    on(mut facts, "debuggersAvailable", true)
     on(mut facts, "renameInputVisible", a.symbol is .Some(_))
     on(mut facts, "multipleEditorGroups", a.groups.len() > 1)
     if a.here() is .Some(i) {
@@ -937,6 +958,7 @@ pub fn App.with_doc(mut a: App, f: (mut codered.core.Doc) -> ()) {
                 .Replace => f(mut a.finder.with)
                 .Look => { let v = a.look.what.version; f(mut a.look.what); if a.look.what.version != v { a.look_again(true) } }
                 .Message => f(mut a.git.message)
+                .Console => f(mut a.debug.typed)
                 .Name => {
                     let held = std.mem.take(mut a.naming)
                     let .Some(n) = move held else { return }
@@ -965,7 +987,7 @@ pub fn App.with_doc(mut a: App, f: (mut codered.core.Doc) -> ()) {
             a.typed_at = a.now
             a.stale = true
         }
-        .Tree | .Dock | .Scm | .Term => ()
+        .Tree | .Dock | .Scm | .Debug | .Term => ()
         .Editor => {
             let .Some(i) = a.here() else { return }
             let v = a.files[i].doc.version
@@ -1086,7 +1108,7 @@ pub fn App.run(mut a: App, cmd: Cmd) needs { std.sys.Fs, std.os.Libc } {
         .QuickOpen => a.open_picker("")
         .Palette => a.open_picker(">")
         .GoToLine => a.open_picker(":")
-        .Sidebar => { a.side_open = !a.side_open; if a.focus is .Tree | .Scm || a.focus == (Focus.In { field: .Look }) || a.focus == (Focus.In { field: .Message }) { a.focus = .Editor } }
+        .Sidebar => { a.side_open = !a.side_open; if a.focus is .Tree | .Scm | .Debug || a.focus == (Focus.In { field: .Look }) || a.focus == (Focus.In { field: .Message }) { a.focus = .Editor } }
         .FindInFiles => a.open_look()
         .NextResult => a.step_look(false)
         .PrevResult => a.step_look(true)
@@ -1125,6 +1147,7 @@ pub fn App.run(mut a: App, cmd: Cmd) needs { std.sys.Fs, std.os.Libc } {
         .FormatPart => a.format(true)
         .Hover | .Definition | .References => a.ask_server(cmd)
         .Scm => a.open_scm()
+        .Debug | .DebugStart | .DebugRun | .DebugPick | .DebugSetup | .DebugStop | .DebugAgain | .DebugOn | .DebugPause | .StepOver | .StepInto | .StepOut | .FrameUp | .FrameDown | .Halt | .HaltWhen | .HaltLog | .HaltsOn | .HaltsOff | .HaltsClear | .HaltNext | .HaltPrev | .RunHere | .AskConsole | .AddWatch | .Console => a.debug_do(cmd)
         .Trust => a.ask_trust(true)
         .GitInit => a.git_init()
         .GitRefresh => if a.git_ready() { a.git.due = a.now }
@@ -1242,6 +1265,7 @@ pub fn App.caret_on(a: App) -> bool {
 pub fn App.nap(a: App) -> u64 {
     if a.behind() || a.look.running { return 1 }
     if a.running { return 8 }
+    if !a.debug.talk.is_empty() { return if a.debug.stopped { 20 } else { 8 } }
     // A shell is listened to closely while there's something to hear.
     if a.shells > 0 || !a.terms.is_empty() { let hot = std.num.max(a.term_busy, a.typed_at); return if a.now < hot + 1000 * MS { 6 } else if a.focused { 30 } else { 100 } }
     let since = (a.now - std.num.min(a.typed_at, a.now)) / MS

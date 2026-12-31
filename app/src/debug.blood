@@ -1,0 +1,881 @@
+/// Debugging: breakpoints, `.vscode/launch.json`, and a conversation with one debugger at a time.
+/// The order of things follows VS Code's `debugService.ts` and `debugSession.ts` (MIT, Microsoft).
+namespace codered
+
+/// A breakpoint, on a line from 0. `good` is what the debugger made of it, and `real` the line it
+/// chose, both only while there's one.
+pub struct Halt { pub path: str, pub line: u64, pub on: bool = true, pub when: str = "", pub hits: str = "", pub log: str = "", pub good: Option<bool> = .None, pub real: Option<u64> = .None }
+
+/// A line among the variables: a scope, a variable or a part of one.
+pub struct Node { pub depth: u64, pub name: str, pub value: str = "", pub inside: u64 = 0, pub open: bool = false, pub filled: bool = false, pub scope: bool = false, pub path: str = "" }
+
+pub struct Watch { pub text: str, pub value: str = "", pub asked: u64 = 0, pub bad: bool = false }
+
+@derive(Copy, Eq, Show)
+pub enum Part4 { Variables, Watch, Calls, Halts }
+
+@derive(Copy, Eq)
+pub enum BugRow { Head { part: Part4 }, Node { at: u64 }, Watch { at: u64 }, Thread { at: u64 }, Frame { at: u64 }, Halt { at: u64 }, Hint { part: Part4 } }
+
+pub struct Debug {
+    pub halts: Vec<Halt> = []
+    /// The conversation, or nothing when none is going on.
+    pub talk: Vec<codered.dap.Session> = []
+    pub command: Vec<str> = []
+    pub dir: str = ""
+    /// Goes up with every session, so the window's loop knows which program belongs to it.
+    pub gen: u64 = 0
+    pub name: str = ""
+    pub kind: str = ""
+    pub plain: bool = false
+    pub last: str = ""
+    /// Start again once this one has ended.
+    again: bool = false
+    /// The task that has to go well first.
+    first: str = ""
+    after: str = ""
+    config: str = ""
+    how: str = "launch"
+    pub threads: Vec<(u64, str)> = []
+    pub thread: u64 = 0
+    pub stopped: bool = false
+    pub why: str = ""
+    pub frames: Vec<codered.dap.Frame> = []
+    pub frame: u64 = 0
+    pub nodes: Vec<Node> = []
+    /// What was open, by path, so it opens again after a step.
+    opened: Vec<str> = []
+    pub watches: Vec<Watch> = []
+    /// The console: what kind of output each line is, and its text.
+    pub lines: Vec<(str, str)> = []
+    /// The last line may go on.
+    partial: bool = false
+    pub typed: codered.core.Doc
+    past: Vec<str> = []
+    past_at: u64 = 0
+    asked: Vec<u64> = []
+    /// Lines the console is scrolled up from its end.
+    pub back: f32 = 0.0
+    pub at: Option<u64> = .None
+    pub top: f32 = 0.0
+    pub shut: Vec<Part4> = []
+    /// A breakpoint for one use, set by Run to Cursor.
+    pub once: Option<(str, u64)> = .None
+}
+
+priv const LINES_MAX: u64 = 5000
+
+pub fn Debug.new() -> Debug { Debug { typed: codered.core.Doc.from_str("") } }
+
+pub fn App.debugging(a: App) -> bool { !a.debug.talk.is_empty() || !a.debug.first.is_empty() }
+
+pub fn App.debug_state(a: App) -> str { if a.debug.talk.is_empty() { if a.debug.first.is_empty() { "inactive" } else { "initializing" } } else if a.debug.stopped { "stopped" } else if a.debug.talk[0].phase is .Starting { "initializing" } else { "running" } }
+
+// --- breakpoints ---------------------------------------------------------------------------------------
+
+pub fn App.halt_at(a: App, path: str, line: u64) -> Option<u64> {
+    for k in 0..a.debug.halts.len() { let h = a.debug.halts[k]; if h.path == path && (h.real ?? h.line) == line { return .Some(k) } }
+    .None
+}
+
+/// Tells the debugger about a file's breakpoints again.
+priv fn App.send_halts(mut a: App, path: str) {
+    a.stale = true
+    if a.debug.talk.is_empty() || a.debug.plain { return }
+    let points: Vec<codered.dap.Point> = []
+    for h in a.debug.halts { if h.path == path && h.on { points.push(codered.dap.Point { line: h.line + 1, condition: h.when.clone(), hits: h.hits.clone(), log: h.log.clone() }) } }
+    if a.debug.once is .Some(x) && x.0 == path { points.push(codered.dap.Point { line: x.1 + 1 }) }
+    a.debug.talk[0].points(path, points)
+}
+
+priv fn App.sort_halts(mut a: App) {
+    a.debug.halts.sort_by({ (x: Halt, y: Halt) -> Ordering => if x.path != y.path { x.path.cmp(y.path) } else { x.line.cmp(y.line) } })
+}
+
+pub fn App.flip_halt(mut a: App, i: u64, line: u64) {
+    let path = a.files[i].path.clone()
+    if path.is_empty() { a.say("Save the file before setting a breakpoint."); return }
+    if a.halt_at(path, line) is .Some(k) { let _ = try a.debug.halts.remove(k) } else { a.debug.halts.push(Halt { path: path.clone(), line }) }
+    a.sort_halts()
+    a.send_halts(path)
+}
+
+/// Keeps breakpoints on their lines while the text changes. `was` is how many lines there were.
+pub fn App.move_halts(mut a: App, i: u64) {
+    let now = a.files[i].doc.buf.line_count()
+    let was = a.files[i].counted
+    a.files[i].counted = now
+    if was == 0 || was == now { return }
+    let from = std.num.min(a.files[i].doc.changed_from, a.files[i].doc.buf.len())
+    let first = a.files[i].doc.buf.line_of(from)
+    let tail = now - 1 - a.files[i].doc.buf.line_of(a.files[i].doc.buf.len() - std.num.min(a.files[i].doc.changed_tail, a.files[i].doc.buf.len()))
+    // The last line the change touched, in the old text.
+    let last = if was > tail + 1 { was - 1 - tail } else { 0 }
+    let pushed = from == a.files[i].doc.buf.line_start(first)
+    for k in 0..a.debug.halts.len() {
+        if a.debug.halts[k].path != a.files[i].path { continue }
+        let line = a.debug.halts[k].line
+        // Moved down with its text, also when lines came in right before it.
+        if line > last || (line == last && last == first && pushed && now > was) { a.debug.halts[k].line = line + now - was } else if line > first { a.debug.halts[k].line = std.num.min(line, first) }
+        a.debug.halts[k].real = .None
+    }
+}
+
+/// Asks for a condition or a message, in the box at the top.
+pub fn App.ask_halt(mut a: App, what: str) {
+    let .Some(i) = a.here() else { return }
+    if a.files[i].path.is_empty() { a.say("Save the file before setting a breakpoint."); return }
+    let path = a.files[i].path.clone()
+    let line = a.files[i].doc.buf.line_of(a.files[i].doc.cursor().head)
+    let was = match a.halt_at(path, line) { .Some(k) => if what == "log" { a.debug.halts[k].log.clone() } else { a.debug.halts[k].when.clone() }, .None => "" }
+    a.picker = .Some(Picker { field: field(was), fixed: true, asking: what.clone(), hint: if what == "log" { "Message to log when the line is reached. {expressions} are filled in." } else { "Stop when this expression is true" } })
+    a.focus = .In { field: .Palette }
+    a.refill()
+}
+
+pub fn App.answer_typed(mut a: App, what: str, text: str) {
+    a.focus = .Editor
+    if what == "watch" { if !text.is_empty() { a.debug.watches.push(Watch { text: text.clone() }); a.ask_watches(); a.show_debug(false) }; return }
+    let .Some(i) = a.here() else { return }
+    let path = a.files[i].path.clone()
+    let line = a.files[i].doc.buf.line_of(a.files[i].doc.cursor().head)
+    let k = match a.halt_at(path, line) { .Some(k) => k, .None => { if text.is_empty() { return }; a.debug.halts.push(Halt { path: path.clone(), line }); a.debug.halts.len() - 1 } }
+    if what == "log" { a.debug.halts[k].log = text.clone() } else { a.debug.halts[k].when = text.clone() }
+    a.sort_halts()
+    a.send_halts(path)
+}
+
+/// A breakpoint in words, for the list, the pointer and screen readers.
+pub fn Halt.say(h: Halt) -> str {
+    let what = if !h.log.is_empty() { "Logpoint" } else if !h.when.is_empty() { "Conditional breakpoint" } else { "Breakpoint" }
+    if !h.on { "$what, off" } else if h.good == Option<bool>.Some(false) { "$what, not reached by the debugger" } else { what }
+}
+
+// --- launch.json ---------------------------------------------------------------------------------------
+
+priv fn quoted(s: str) -> str { let w = std.json.Writer.new(); w.str(s); std.json.Writer.finish(move w) }
+
+/// The configurations of a launch.json: their names and what's in them, and what's wrong with it.
+pub fn read_launch(text: str) -> (Vec<(str, std.json.Value)>, str) {
+    let out: Vec<(str, std.json.Value)> = []
+    if text.trim().is_empty() { return (out, "") }
+    let parsed = try std.json.Value.parse(plain_json(text))
+    let .Ok(all) = move parsed else { return (out, "launch.json has syntax errors. Correct them before debugging.") }
+    if all.get_view("configurations") is .Some(list) { for i in 0..list.len() { if list.at_view(i) is .Some(v) && !json_s(v, "name").is_empty() { out.push((json_s(v, "name"), v.to_owned())) } } }
+    (out, "")
+}
+
+/// A value as JSON again, with `$${...}` filled in everywhere.
+priv fn App.filled(a: App, v: std.json.Value, mut why: str) -> str {
+    if v.as_str() is .Some(s) { return quoted(a.fill_in(s, mut why)) }
+    if v.is_array() {
+        let all: Vec<str> = []
+        for i in 0..v.len() { if v.at_view(i) is .Some(x) { all.push(a.filled(x.to_owned(), mut why)) } }
+        return "[${std.text.join(all, ",")}]"
+    }
+    if v.is_object() {
+        let all: Vec<str> = []
+        for n in names(v) { if v.get_view(n) is .Some(x) { all.push("${quoted(n)}:${a.filled(x.to_owned(), mut why)}") } }
+        return "{${std.text.join(all, ",")}}"
+    }
+    v.encode()
+}
+
+/// The configuration as the debugger gets it: what's said for this system goes over the rest.
+pub fn App.launch_text(a: App, v: std.json.Value, kind: str, plain: bool, mut why: str) -> str {
+    let parts: Vec<str> = []
+    let own: Option<std.json.Value> = match v.get_view(os_name()) { .Some(o) => .Some(o.to_owned()), .None => .None }
+    let keys = names(v)
+    if own is .Some(o) { for n in names(o) { if !keys.contains(n) { keys.push(n.clone()) } } }
+    for n in keys {
+        if n is "osx" | "linux" | "windows" { continue }
+        let x = match own { .Some(o) => match o.get_view(n) { .Some(y) => y.to_owned(), .None => match v.get_view(n) { .Some(y) => y.to_owned(), .None => continue } }, .None => match v.get_view(n) { .Some(y) => y.to_owned(), .None => continue } }
+        // The C++ extension says a few things its own way.
+        if kind == "cppdbg" && n == "environment" {
+            let all: Vec<str> = []
+            for i in 0..x.len() { if x.at_view(i) is .Some(e) { all.push("${quoted(json_s(e, "name"))}:${quoted(a.fill_in(json_s(e, "value"), mut why))}") } }
+            parts.push("\"env\":{${std.text.join(all, ",")}}")
+            continue
+        }
+        let name = if kind == "cppdbg" && n == "stopAtEntry" { "stopOnEntry" } else { n.clone() }
+        parts.push("${quoted(name)}:${a.filled(x, mut why)}")
+    }
+    if plain { parts.push("\"noDebug\":true") }
+    "{${std.text.join(parts, ",")}}"
+}
+
+/// The program that speaks for a kind of debugger: the user's own choice, or one we know.
+priv fn App.debugger(a: App, kind: str) -> Vec<str> needs { std.sys.Fs } {
+    for (name, command) in a.settings.debuggers { if name == kind { return command.clone() } }
+    match kind {
+        "lldb" | "lldb-dap" | "cppdbg" => {
+            for p in ["/Library/Developer/CommandLineTools/usr/bin/lldb-dap", "/Applications/Xcode.app/Contents/Developer/usr/bin/lldb-dap"] { if (try std.sys.Fs.stat(p)).is_ok() { return [p.clone()] } }
+            ["lldb-dap"]
+        }
+        "debugpy" | "python" => ["python3", "-m", "debugpy.adapter"]
+        _ => []
+    }
+}
+
+priv fn App.launches(mut a: App) -> Vec<(str, std.json.Value)> needs { std.sys.Fs } {
+    if a.root.is_empty() { return [] }
+    let (all, wrong) = read_launch(small_text(join(a.root, ".vscode/launch.json")))
+    if !wrong.is_empty() { a.say(wrong) }
+    all
+}
+
+/// Starts debugging, or with `plain` only runs the program. Without a name, the one used last or
+/// the only one; else it's asked.
+pub fn App.start_debug(mut a: App, name: str, plain: bool) needs { std.sys.Fs, std.os.Libc } {
+    if a.debugging() { return }
+    if a.root.is_empty() { a.say("Open a folder first."); return }
+    if !a.trusted() { a.ask_trust(true); return }
+    let all = a.launches()
+    if all.is_empty() { a.say("There's nothing to debug yet. Debug: Open launch.json makes a configuration."); return }
+    let want = if name.is_empty() { a.debug.last.clone() } else { name.clone() }
+    let at: Option<u64> = if all.len() == 1 { .Some(0) } else { .None }
+    for k in 0..all.len() { if all[k].0 == want { at = .Some(k) } }
+    let .Some(k) = at else { a.pick_launch(plain); return }
+    for i in 0..a.files.len() { if a.files[i].doc.dirty() && !a.files[i].path.is_empty() && a.question is .None { let _ = a.save(i, false) } }
+    if a.question is .Some(_) { return }
+    let v = all[k].1.clone()
+    let kind = json_s(v, "type")
+    let command = a.debugger(kind)
+    if command.is_empty() { a.say("CodeRed doesn't know a debugger for \"$kind\". Name its program in the codered.debugAdapters setting."); return }
+    let why = ""
+    let text = a.launch_text(v, kind, plain, mut why)
+    if !why.is_empty() { a.say("\"${all[k].0}\" can't start: $why."); return }
+    a.debug.last = all[k].0.clone()
+    a.debug.name = all[k].0.clone()
+    a.debug.kind = kind
+    a.debug.plain = plain
+    a.debug.command = command
+    a.debug.how = if json_s(v, "request") == "attach" { "attach" } else { "launch" }
+    a.debug.config = text
+    a.debug.after = json_s(v, "postDebugTask")
+    a.debug.dir = a.root.clone()
+    a.debug.lines = []
+    a.debug.partial = false
+    a.debug.back = 0.0
+    let first = json_s(v, "preLaunchTask")
+    if first.is_empty() { a.open_talk(); return }
+    a.debug.first = first.clone()
+    a.run_task(first)
+    a.stale = true
+}
+
+priv fn App.open_talk(mut a: App) {
+    a.debug.first = ""
+    a.debug.gen += 1
+    a.debug.talk = [codered.dap.Session.new(a.debug.kind, a.debug.how, a.debug.config)]
+    let was = a.focus
+    a.open_dock(.Console)
+    a.focus = if was is .Dock | .Term { .Editor } else { was }
+    a.stale = true
+}
+
+pub fn App.pick_launch(mut a: App, plain: bool) needs { std.sys.Fs } {
+    let all = a.launches()
+    a.picker = .Some(Picker { field: field(""), given: [Pick { label: n.clone(), detail: json_s(v, "type"), choice: .Launch { name: n.clone(), plain } } for (n, v) in all], fixed: true, hint: "Select what to debug" })
+    a.focus = .In { field: .Palette }
+    a.refill()
+}
+
+priv const LAUNCH_START: str = "{\n    // See https://go.microsoft.com/fwlink/?linkid=830387\n    // for what can stand here.\n    \"version\": \"0.2.0\",\n    \"configurations\": [\n        {\n            \"name\": \"Debug\",\n            \"type\": \"lldb-dap\",\n            \"request\": \"launch\",\n            \"program\": \"$${workspaceFolder}/build/program\",\n            \"args\": [],\n            \"cwd\": \"$${workspaceFolder}\"\n        }\n    ]\n}\n"
+
+priv fn App.edit_launch(mut a: App) needs { std.sys.Fs } {
+    if a.root.is_empty() { a.say("Open a folder first."); return }
+    let path = join(a.root, ".vscode/launch.json")
+    if (try std.sys.Fs.stat(path)).is_err() {
+        let _ = try std.sys.Fs.make_dir_all(join(a.root, ".vscode"))
+        if (try std.sys.Fs.write_atomic(path, std.bytes.of_str(LAUNCH_START))) is .Err(e) { a.say("Couldn't create launch.json. ${explain(e)}"); return }
+        a.load_tree()
+    }
+    let _ = a.open(path)
+}
+
+// --- the conversation ----------------------------------------------------------------------------------
+
+/// Adds to the console, line by line.
+pub fn App.print(mut a: App, kind: str, text: str) {
+    let at = text.replace("\r\n", "\n").split("\n")
+    for k in 0..at.len() {
+        // What follows the last line end is the start of the next line.
+        if k + 1 == at.len() && at[k].is_empty() { a.debug.partial = false; break }
+        let line = plain_line(std.bytes.of_str(at[k]))
+        let n = a.debug.lines.len()
+        if k == 0 && a.debug.partial && n > 0 && a.debug.lines[n - 1].0 == kind { a.debug.lines[n - 1].1.push(line) } else { a.debug.lines.push((kind.clone(), line)) }
+        a.debug.partial = k + 1 == at.len()
+    }
+    if a.debug.lines.len() > LINES_MAX + 500 { let from = a.debug.lines.len() - LINES_MAX; a.debug.lines = a.debug.lines[from..].to_vec() }
+    a.stale = true
+}
+
+/// Goes on with whatever is due, and takes in what the debugger said.
+pub fn App.step_debug(mut a: App) needs { std.sys.Fs, std.os.Libc } {
+    if !a.debug.first.is_empty() {
+        let state: Option<StepState> = .None
+        for s in a.steps { if s.task.label == a.debug.first { state = .Some(if s.task.background && s.calm && s.state is .Running { .Good } else { s.state }) } }
+        match state {
+            .Some(.Good) => a.open_talk()
+            .Some(.Bad) | .None => if a.question is .None { let n = std.mem.take(mut a.debug.first); a.say("Debugging didn't start, because the task \"$n\" failed.") }
+            _ => ()
+        }
+    }
+    if a.debug.talk.is_empty() { return }
+    for e in std.mem.take(mut a.debug.talk[0].events) {
+        a.stale = true
+        match e {
+            .Ready => {
+                let paths: Vec<str> = []
+                for h in a.debug.halts { if !paths.contains(h.path) { paths.push(h.path.clone()) } }
+                for p in paths { a.send_halts(p) }
+                a.debug.talk[0].go()
+            }
+            .Points { path, points } => {
+                let k: u64 = 0
+                for n in 0..a.debug.halts.len() {
+                    if a.debug.halts[n].path != path || !a.debug.halts[n].on || k >= points.len() { continue }
+                    let (good, line) = points[k]
+                    a.debug.halts[n].good = .Some(good)
+                    a.debug.halts[n].real = if good && line > 0 && line - 1 != a.debug.halts[n].line { .Some(line - 1) } else { .None }
+                    k += 1
+                }
+            }
+            .Stopped { thread, why, text } => {
+                a.debug.stopped = true
+                a.debug.thread = thread
+                a.debug.why = if text.is_empty() { why.clone() } else { "$why: $text" }
+                if a.debug.once is .Some(x) { let p = x.0.clone(); a.debug.once = .None; a.send_halts(p) }
+                a.debug.talk[0].threads()
+                a.debug.talk[0].frames(thread)
+                a.show_debug(false)
+            }
+            .Running { thread } => if thread is .None || thread == Option<u64>.Some(a.debug.thread) { a.now_runs() }
+            .Threads { threads } => a.debug.threads = threads.clone()
+            .Frames { thread, frames } => if thread == a.debug.thread && a.debug.stopped {
+                a.debug.frames = frames.clone()
+                // The first with a text to show, as upstream picks it.
+                let at: u64 = 0
+                for k in 0..a.debug.frames.len() { let p = a.debug.frames[k].path.clone(); if !p.is_empty() && (try std.sys.Fs.stat(p)).is_ok() { at = k; break } }
+                if !a.debug.frames.is_empty() { a.take_frame(at) }
+            }
+            .Scopes { frame, scopes } => if a.debug.frame < a.debug.frames.len() && a.debug.frames[a.debug.frame].id == frame {
+                a.debug.nodes = [Node { depth: 0, name: s.name.clone(), inside: s.inside, scope: true, path: s.name.clone() } for s in scopes]
+                for k in 0..scopes.len() { if (k == 0 && !scopes[k].costly) || a.debug.opened.contains(scopes[k].name) { a.debug.nodes[k].open = true; a.debug.talk[0].variables(scopes[k].inside) } }
+            }
+            .Variables { of, variables } => a.take_variables(of, variables)
+            .Value { id, text, inside } => {
+                let _ = inside
+                for k in 0..a.debug.watches.len() { if a.debug.watches[k].asked == id { a.debug.watches[k].value = text.clone(); a.debug.watches[k].bad = false } }
+                if a.debug.asked.contains(id) { a.debug.asked = [x for x in a.debug.asked if x != id]; if !text.is_empty() { a.print("result", "$text\n") } }
+            }
+            .Refused { id, why } => {
+                let watch = false
+                for k in 0..a.debug.watches.len() { if a.debug.watches[k].asked == id { watch = true; a.debug.watches[k].value = "not available"; a.debug.watches[k].bad = true } }
+                if watch { continue }
+                a.print("stderr", "$why\n")
+                if a.debug.asked.contains(id) { a.debug.asked = [x for x in a.debug.asked if x != id] } else { a.say(why) }
+            }
+            .Output { kind, text } => a.print(kind, text)
+            .Terminal { id, title, dir, argv, env } => {
+                a.next_term += 1
+                a.step_ids += 1
+                let x = Term { id: a.next_term, name: if title.is_empty() { a.debug.name.clone() } else { title.clone() }, screen: vt.Terminal.with_config(vt.Config { size: a.term_grid(), scrollback: .Lines(a.settings.term_lines) }), dir: if dir.is_empty() { a.root.clone() } else { dir.clone() }, argv: argv.clone(), env: env.clone(), step: a.step_ids }
+                x.dress(a.theme.dark)
+                a.terms.push(move x)
+                a.term_at = a.next_term
+                a.dock.open = true
+                a.dock.tab = .Terminal
+                a.debug.talk[0].started(id, "")
+            }
+            .Down { why } => { a.end_debug(why.clone()); return }
+        }
+    }
+}
+
+priv fn App.now_runs(mut a: App) {
+    a.debug.stopped = false
+    a.debug.frames = []
+    a.debug.nodes = []
+    a.debug.why = ""
+    a.stale = true
+}
+
+priv fn App.end_debug(mut a: App, why: str) needs { std.sys.Fs, std.os.Libc } {
+    a.now_runs()
+    a.debug.talk = []
+    a.debug.threads = []
+    a.debug.once = .None
+    a.debug.asked = []
+    for k in 0..a.debug.halts.len() { a.debug.halts[k].good = .None; a.debug.halts[k].real = .None }
+    for k in 0..a.debug.watches.len() { a.debug.watches[k].value = ""; a.debug.watches[k].asked = 0 }
+    if !why.is_empty() { a.print("stderr", "$why\n"); a.say(why) }
+    let after = std.mem.take(mut a.debug.after)
+    if a.debug.again { a.debug.again = false; let (n, plain) = (a.debug.last.clone(), a.debug.plain); a.start_debug(n, plain); return }
+    if !after.is_empty() { a.run_task(after) }
+}
+
+/// Shows a place on the stack and asks what's in it.
+pub fn App.take_frame(mut a: App, k: u64) needs { std.sys.Fs } {
+    if k >= a.debug.frames.len() || a.debug.talk.is_empty() { return }
+    a.debug.frame = k
+    let f = a.debug.frames[k].clone()
+    a.debug.talk[0].scopes(f.id)
+    a.ask_watches()
+    if f.path.is_empty() || (try std.sys.Fs.stat(f.path)).is_err() || !a.open(f.path) { return }
+    a.focus = .Editor
+    if f.line > 0 { a.go_to(f.line - 1, std.num.max(f.col, 1)) }
+}
+
+priv fn App.ask_watches(mut a: App) {
+    if a.debug.talk.is_empty() || !a.debug.stopped || a.debug.frame >= a.debug.frames.len() { return }
+    let f = a.debug.frames[a.debug.frame].id
+    for k in 0..a.debug.watches.len() { let t = a.debug.watches[k].text.clone(); a.debug.watches[k].asked = a.debug.talk[0].evaluate(t, .Some(f), "watch") }
+}
+
+priv fn App.take_variables(mut a: App, of: u64, all: Vec<codered.dap.Variable>) {
+    for k in 0..a.debug.nodes.len() {
+        if a.debug.nodes[k].inside != of || !a.debug.nodes[k].open || a.debug.nodes[k].filled { continue }
+        a.debug.nodes[k].filled = true
+        let path = a.debug.nodes[k].path.clone()
+        let depth = a.debug.nodes[k].depth + 1
+        let out = a.debug.nodes[..k + 1].to_vec()
+        for v in all {
+            let p = "$path/${v.name}"
+            let open = v.inside > 0 && a.debug.opened.contains(p)
+            out.push(Node { depth, name: v.name.clone(), value: v.value.clone(), inside: v.inside, open, path: p })
+            if open { a.debug.talk[0].variables(v.inside) }
+        }
+        for n in a.debug.nodes[k + 1..] { out.push(n.clone()) }
+        a.debug.nodes = move out
+        return
+    }
+}
+
+/// Opens or closes a line among the variables.
+priv fn App.flip_node(mut a: App, k: u64) {
+    if k >= a.debug.nodes.len() || a.debug.nodes[k].inside == 0 || a.debug.talk.is_empty() { return }
+    let path = a.debug.nodes[k].path.clone()
+    a.debug.opened = [p.clone() for p in a.debug.opened if p != path]
+    if a.debug.nodes[k].open {
+        let end = k + 1
+        while end < a.debug.nodes.len() && a.debug.nodes[end].depth > a.debug.nodes[k].depth { end += 1 }
+        let out = a.debug.nodes[..k + 1].to_vec()
+        for n in a.debug.nodes[end..] { out.push(n.clone()) }
+        out[k].open = false
+        out[k].filled = false
+        a.debug.nodes = move out
+    } else {
+        a.debug.opened.push(path)
+        a.debug.nodes[k].open = true
+        let of = a.debug.nodes[k].inside
+        a.debug.talk[0].variables(of)
+    }
+    a.stale = true
+}
+
+/// Runs what's typed in the console.
+pub fn App.console_enter(mut a: App) {
+    let text = a.debug.typed.buf.all().trim().clone()
+    if text.is_empty() { return }
+    a.debug.typed = codered.core.Doc.from_str("")
+    a.debug.past.push(text.clone())
+    a.debug.past_at = a.debug.past.len()
+    a.console_ask(text)
+}
+
+pub fn App.console_ask(mut a: App, text: str) {
+    a.debug.back = 0.0
+    a.print("asked", "$text\n")
+    if a.debug.talk.is_empty() { a.print("stderr", "Start debugging to evaluate expressions.\n"); return }
+    let f: Option<u64> = if a.debug.stopped && a.debug.frame < a.debug.frames.len() { .Some(a.debug.frames[a.debug.frame].id) } else { .None }
+    let id = a.debug.talk[0].evaluate(text, f, "repl")
+    a.debug.asked.push(id)
+}
+
+pub fn App.console_key(mut a: App, c: str) -> bool {
+    match c {
+        "enter" => a.console_enter()
+        "escape" => a.focus = .Editor
+        "up" | "down" => {
+            let n = a.debug.past.len()
+            let to = if c == "up" { if a.debug.past_at > 0 { a.debug.past_at - 1 } else { 0 } } else { std.num.min(a.debug.past_at + 1, n) }
+            a.debug.past_at = to
+            a.debug.typed = codered.core.Doc.from_str(if to < n { a.debug.past[to].clone() } else { "" })
+            let end = a.debug.typed.buf.len()
+            a.debug.typed.set_cursor(end)
+        }
+        _ => return false
+    }
+    a.stale = true
+    true
+}
+
+// --- commands ------------------------------------------------------------------------------------------
+
+pub fn App.show_debug(mut a: App, focus: bool) { a.side_open = true; a.panel = .Debug; if focus { a.focus = .Debug; if a.debug.at is .None { a.debug.at = .Some(0) } }; a.stale = true }
+
+pub fn App.debug_do(mut a: App, cmd: Cmd) needs { std.sys.Fs, std.os.Libc } {
+    match cmd {
+        .Debug => a.show_debug(true)
+        .DebugStart => if a.debug.stopped { a.debug_do(.DebugOn) } else { a.start_debug("", false) }
+        .DebugRun => a.start_debug("", true)
+        .DebugPick => if !a.debugging() { if a.trusted() { a.pick_launch(false) } else { a.ask_trust(true) } }
+        .DebugSetup => a.edit_launch()
+        .Console => { a.open_dock(.Console) }
+        .DebugStop => {
+            a.debug.again = false
+            if !a.debug.first.is_empty() { a.debug.first = ""; a.stale = true }
+            if !a.debug.talk.is_empty() { a.debug.talk[0].stop() }
+        }
+        .DebugAgain => if !a.debug.talk.is_empty() { a.debug.again = true; a.debug.talk[0].stop() } else { let (n, plain) = (a.debug.last.clone(), a.debug.plain); a.start_debug(n, plain) }
+        .DebugOn | .StepOver | .StepInto | .StepOut => if !a.debug.talk.is_empty() && a.debug.stopped {
+            let t = a.debug.thread
+            a.debug.talk[0].step(match cmd { .DebugOn => "continue", .StepOver => "next", .StepInto => "stepIn", _ => "stepOut" }, t)
+            a.now_runs()
+        }
+        .DebugPause => if !a.debug.talk.is_empty() && !a.debug.stopped {
+            // Nothing has stopped yet, so the first thread has to do.
+            if a.debug.thread == 0 && !a.debug.threads.is_empty() { a.debug.thread = a.debug.threads[0].0 }
+            let t = a.debug.thread
+            a.debug.talk[0].step("pause", t)
+        }
+        .FrameUp => a.take_frame(a.debug.frame + 1)
+        .FrameDown => if a.debug.frame > 0 { a.take_frame(a.debug.frame - 1) }
+        .Halt => if a.focus is .Debug { let _ = a.debug_key("space") } else if a.here() is .Some(i) { let l = a.files[i].doc.buf.line_of(a.files[i].doc.cursor().head); a.flip_halt(i, l) }
+        .HaltWhen => a.ask_halt("when")
+        .HaltLog => a.ask_halt("log")
+        .HaltsOn | .HaltsOff | .HaltsClear => {
+            let paths = [h.path.clone() for h in a.debug.halts]
+            if cmd is .HaltsClear { a.debug.halts = [] } else { for k in 0..a.debug.halts.len() { a.debug.halts[k].on = cmd is .HaltsOn } }
+            for p in paths { a.send_halts(p) }
+        }
+        .HaltNext | .HaltPrev => {
+            if a.debug.halts.is_empty() { a.say("There are no breakpoints."); return }
+            let (path, line) = match a.here() { .Some(i) => (a.files[i].path.clone(), a.files[i].doc.buf.line_of(a.files[i].doc.cursor().head)), .None => ("", 0u64) }
+            let n = a.debug.halts.len()
+            let to: Option<u64> = .None
+            for k in 0..n {
+                let h = a.debug.halts[k]
+                if cmd is .HaltPrev { if h.path < path || (h.path == path && h.line < line) { to = .Some(k) } } else if to is .None && (h.path > path || (h.path == path && h.line > line)) { to = .Some(k) }
+            }
+            a.go_halt(to ?? (if cmd is .HaltPrev { n - 1 } else { 0 }))
+        }
+        .RunHere => if a.here() is .Some(i) && a.debug.stopped {
+            let path = a.files[i].path.clone()
+            a.debug.once = .Some((path.clone(), a.files[i].doc.buf.line_of(a.files[i].doc.cursor().head)))
+            a.send_halts(path)
+            a.debug_do(.DebugOn)
+        }
+        .AskConsole | .AddWatch => {
+            let text = match a.here() { .Some(i) => { let c = a.files[i].doc.cursor(); let (f, t) = if c.is_empty() { a.files[i].doc.word_at(c.head) } else { (c.from(), c.to()) }; a.files[i].doc.buf.text(f, t) }, .None => "" }
+            if cmd is .AskConsole { if !text.is_empty() { a.open_dock(.Console); a.focus = .Editor; a.console_ask(text) }; return }
+            if a.focus is .Editor && !text.is_empty() { a.answer_typed("watch", text); return }
+            a.picker = .Some(Picker { field: field(""), fixed: true, asking: "watch", hint: "Expression to watch" })
+            a.focus = .In { field: .Palette }
+            a.refill()
+        }
+        _ => ()
+    }
+}
+
+priv fn App.go_halt(mut a: App, k: u64) needs { std.sys.Fs } {
+    if k >= a.debug.halts.len() { return }
+    let h = a.debug.halts[k].clone()
+    if a.open(h.path) { a.focus = .Editor; a.go_to(h.real ?? h.line, 1) }
+}
+
+// --- the panel -----------------------------------------------------------------------------------------
+
+pub fn App.bug_rows(a: App) -> Vec<BugRow> {
+    let out: Vec<BugRow> = []
+    for part in [Part4.Variables, .Watch, .Calls, .Halts] {
+        out.push(.Head { part })
+        if a.debug.shut.contains(part) { continue }
+        match part {
+            .Variables => for k in 0..a.debug.nodes.len() { out.push(.Node { at: k }) }
+            .Watch => { for k in 0..a.debug.watches.len() { out.push(.Watch { at: k }) }; if a.debug.watches.is_empty() { out.push(.Hint { part }) } }
+            .Calls => for k in 0..a.debug.threads.len() {
+                if a.debug.threads.len() > 1 || !a.debug.stopped { out.push(.Thread { at: k }) }
+                if a.debug.stopped && a.debug.threads[k].0 == a.debug.thread { for f in 0..a.debug.frames.len() { out.push(.Frame { at: f }) } }
+            }
+            .Halts => { for k in 0..a.debug.halts.len() { out.push(.Halt { at: k }) }; if a.debug.halts.is_empty() { out.push(.Hint { part }) } }
+        }
+    }
+    out
+}
+
+/// A line of the panel: what it is, and what goes with it.
+pub fn App.bug_text(a: App, r: BugRow) -> (str, str) {
+    match r {
+        .Head { part } => (match part { .Variables => "VARIABLES", .Watch => "WATCH", .Calls => "CALL STACK", .Halts => "BREAKPOINTS" }, if part is .Calls && a.debug.stopped { "Paused: ${a.debug.why}" } else if part is .Calls && a.debugging() { "Running" } else { "" })
+        .Hint { part } => (if part is .Watch { "Add an expression with +" } else { "F9 sets one on the current line" }, "")
+        .Node { at } => (a.debug.nodes[at].name.clone(), a.debug.nodes[at].value.replace("\n", " "))
+        .Watch { at } => (a.debug.watches[at].text.clone(), a.debug.watches[at].value.replace("\n", " "))
+        .Thread { at } => (a.debug.threads[at].1.clone(), if a.debug.stopped && a.debug.threads[at].0 == a.debug.thread { "paused" } else if a.debug.stopped { "" } else { "running" })
+        .Frame { at } => { let f = a.debug.frames[at]; (f.name.clone(), if f.path.is_empty() { "" } else { "${base_name(f.path)}:${f.line}" }) }
+        .Halt { at } => { let h = a.debug.halts[at]; ("${base_name(h.path)}:${(h.real ?? h.line) + 1}", if !h.log.is_empty() { h.log.clone() } else { h.when.clone() }) }
+    }
+}
+
+pub fn App.say_bug(a: App, at: u64) -> str {
+    let rows = a.bug_rows()
+    if at >= rows.len() { return "" }
+    let (name, more) = a.bug_text(rows[at])
+    let what = match rows[at] { .Halt { at: k } => "${a.debug.halts[k].say()}, ", .Head { part } => if a.debug.shut.contains(part) { "closed, " } else { "" }, _ => "" }
+    "$what$name${if more.is_empty() { "" } else { ", $more" }}"
+}
+
+pub fn App.take_bug(mut a: App, at: u64) needs { std.sys.Fs } {
+    let rows = a.bug_rows()
+    if at >= rows.len() { return }
+    a.debug.at = .Some(at)
+    a.focus = .Debug
+    a.stale = true
+    match rows[at] {
+        .Head { part } => if a.debug.shut.contains(part) { a.debug.shut = [p for p in a.debug.shut if p != part] } else { a.debug.shut.push(part) }
+        .Node { at: k } => a.flip_node(k)
+        .Thread { at: k } => if a.debug.stopped && !a.debug.talk.is_empty() { let t = a.debug.threads[k].0; a.debug.thread = t; a.debug.frames = []; a.debug.nodes = []; a.debug.talk[0].frames(t) }
+        .Frame { at: k } => { a.take_frame(k); a.focus = .Debug }
+        .Halt { at: k } => { a.go_halt(k); a.focus = .Debug }
+        .Watch { .. } | .Hint { .. } => ()
+    }
+}
+
+/// Takes away the breakpoint or the watch on a line.
+pub fn App.drop_bug(mut a: App, at: u64) {
+    let rows = a.bug_rows()
+    if at >= rows.len() { return }
+    a.stale = true
+    match rows[at] {
+        .Halt { at: k } => { let path = a.debug.halts[k].path.clone(); let _ = try a.debug.halts.remove(k); a.send_halts(path) }
+        .Watch { at: k } => { let _ = try a.debug.watches.remove(k) }
+        _ => ()
+    }
+}
+
+pub fn App.debug_key(mut a: App, c: str) -> bool needs { std.sys.Fs } {
+    if c == "escape" { a.focus = .Editor; return true }
+    let rows = a.bug_rows()
+    let n = rows.len()
+    let at = std.num.min(a.debug.at ?? 0, n - 1)
+    let to = match c {
+        "down" => std.num.min(at + 1, n - 1)
+        "up" => if at > 0 { at - 1 } else { 0 }
+        "home" => 0
+        "end" => n - 1
+        "enter" => { a.take_bug(at); if rows[at] is .Frame { .. } | .Halt { .. } { a.focus = .Editor }; return true }
+        "space" => {
+            if rows[at] is .Halt { at: k } { a.debug.halts[k].on = !a.debug.halts[k].on; let path = a.debug.halts[k].path.clone(); a.send_halts(path) } else { a.take_bug(at) }
+            return true
+        }
+        "right" | "left" => {
+            let open = match rows[at] { .Head { part } => !a.debug.shut.contains(part), .Node { at: k } => a.debug.nodes[k].open || a.debug.nodes[k].inside == 0, _ => c == "right" }
+            if open != (c == "right") { a.take_bug(at) }
+            return true
+        }
+        "delete" | "cmd+backspace" | "backspace" => { a.drop_bug(at); return true }
+        _ => return false
+    }
+    a.debug.at = .Some(to)
+    let h = a.frame().side.h - TABS_H
+    let y = to.to_f32() * ROW_H
+    if y < a.debug.top { a.debug.top = y } else if y + ROW_H > a.debug.top + h { a.debug.top = y + ROW_H - h }
+    a.stale = true
+    true
+}
+
+pub fn App.paint_debug(mut a: App, at: ui.Rect) {
+    let t = a.theme
+    a.canvas.sheet(at, .Some(t.side))
+    let _ = a.canvas.label(rect(at.x + 14.0, at.y, at.w - 90.0, TABS_H), "RUN AND DEBUG", T_HEAD, t.dim)
+    for (k, icon, cmd) in [(0u64, "gearshape", Cmd.DebugSetup), (1, "play", Cmd.DebugStart)] {
+        let r = rect(at.x + at.w - 36.0 - k.to_f32() * 24.0, at.y + 6.0, 22.0, 22.0)
+        let hot = a.canvas.spot(r, .Run { cmd }, .Hand)
+        if hot { a.canvas.fill(r, t.active, 4.0) }
+        a.canvas.icon(r, icon, 12.0, if hot { t.text } else { t.dim })
+    }
+    let list = rect(at.x, at.y + TABS_H, at.w - 1.0, at.h - TABS_H)
+    let rows = a.bug_rows()
+    a.debug.top = std.f32.clamp(a.debug.top, 0.0, std.f32.max(rows.len().to_f32() * ROW_H - list.h + ROW_H, 0.0))
+    a.canvas.sheet(list, .None)
+    let first = (a.debug.top / ROW_H).to_u64()
+    for i in first..std.num.min(rows.len(), first + (list.h / ROW_H).to_u64() + 2) {
+        let r = rect(list.x, list.y + i.to_f32() * ROW_H - a.debug.top, list.w, ROW_H)
+        let hot = a.canvas.spot(r, .Bug { at: i }, .Hand)
+        if a.debug.at == Option<u64>.Some(i) { a.canvas.fill(r, if a.focus is .Debug { t.select } else { t.active }) } else if hot { a.canvas.fill(r, t.hover) }
+        let (name, more) = a.bug_text(rows[i])
+        let x = r.x + 26.0
+        let ink = t.text
+        let ty = T_UI
+        let gone = false
+        match rows[i] {
+            .Head { part } => {
+                ty = T_BOLD
+                a.canvas.icon(rect(r.x + 8.0, r.y, 14.0, ROW_H), if a.debug.shut.contains(part) { "chevron.right" } else { "chevron.down" }, 9.0, t.dim)
+                if part is .Watch {
+                    let b = rect(r.x + r.w - 28.0, r.y + 1.0, 20.0, 20.0)
+                    if a.canvas.spot(b, .BugAdd, .Hand) { a.canvas.fill(b, t.active, 4.0) }
+                    a.canvas.icon(b, "plus", 10.0, t.dim)
+                }
+            }
+            .Hint { .. } => ink = t.dim
+            .Node { at: k } => {
+                x += a.debug.nodes[k].depth.to_f32() * 12.0
+                if a.debug.nodes[k].inside > 0 { a.canvas.icon(rect(x - 16.0, r.y, 14.0, ROW_H), if a.debug.nodes[k].open { "chevron.down" } else { "chevron.right" }, 8.0, t.dim) }
+                if !a.debug.nodes[k].scope { ink = t.function }
+            }
+            .Watch { .. } => { ink = t.function; gone = true }
+            .Frame { at: k } => if k == a.debug.frame { ty = T_BOLD }
+            .Halt { at: k } => { let h = a.debug.halts[k].clone(); a.paint_halt(rect(r.x + 8.0, r.y, 14.0, ROW_H), h); if !a.debug.halts[k].on { ink = t.dim }; gone = true }
+            _ => ()
+        }
+        let edge = r.x + r.w - 8.0
+        if gone && hot {
+            edge -= 20.0
+            let b = rect(edge, r.y + 1.0, 20.0, 20.0)
+            if a.canvas.spot(b, .BugDrop { at: i }, .Hand) { a.canvas.fill(b, t.active, 4.0) }
+            a.canvas.icon(b, "xmark", 9.0, t.dim)
+        }
+        let used = a.canvas.label(rect(x, r.y, std.f32.max(edge - x, 0.0), ROW_H), name, ty, ink)
+        if !more.is_empty() && edge - x - used > 24.0 { let _ = a.canvas.label(rect(x + used + 10.0, r.y, edge - x - used - 10.0, ROW_H), more, T_SMALL, if rows[i] is .Node { .. } | .Watch { .. } { t.text } else { t.dim }) }
+    }
+    a.side_edge(at)
+}
+
+/// The dot of a breakpoint: a ring when it's off or can't work, a diamond for messages.
+pub fn App.paint_halt(mut a: App, at: ui.Rect, h: Halt) {
+    let t = a.theme
+    let d = 9.0f32
+    let r = rect(at.x + (at.w - d) / 2.0, at.y + (at.h - d) / 2.0, d, d)
+    let dim = !h.on || h.good == Option<bool>.Some(false)
+    let round = if h.log.is_empty() { d / 2.0 } else { 1.5 }
+    a.canvas.fill(r, if dim { t.dim } else { t.accent }, round)
+    if dim { a.canvas.fill(rect(r.x + 1.5, r.y + 1.5, d - 3.0, d - 3.0), t.bg, round) } else if !h.when.is_empty() { a.canvas.fill(rect(r.x + 2.0, r.y + 3.0, d - 4.0, 1.0), t.on_accent); a.canvas.fill(rect(r.x + 2.0, r.y + 5.0, d - 4.0, 1.0), t.on_accent) }
+}
+
+/// The line the program stands on, when it's in this file, and whether it's the top of the stack.
+pub fn App.paused_at(a: App, path: str) -> Option<(u64, bool)> {
+    if !a.debug.stopped || a.debug.frame >= a.debug.frames.len() { return .None }
+    let f = a.debug.frames[a.debug.frame]
+    if f.path != path || f.line == 0 { .None } else { .Some((f.line - 1, a.debug.frame == 0)) }
+}
+
+/// The buttons over the text while something is being debugged.
+pub fn App.paint_debug_bar(mut a: App, over: ui.Rect) {
+    let t = a.theme
+    let stopped = a.debug.stopped
+    let all = [(if stopped { "play" } else { "pause" }, if stopped { Cmd.DebugOn } else { Cmd.DebugPause }, true), ("arrow.turn.up.right", Cmd.StepOver, stopped), ("arrow.down.to.line", Cmd.StepInto, stopped), ("arrow.up.to.line", Cmd.StepOut, stopped), ("arrow.clockwise", Cmd.DebugAgain, true), ("stop", Cmd.DebugStop, true)]
+    let w = all.len().to_f32() * 28.0 + 12.0
+    let box = rect(over.x + std.f32.max((over.w - w) / 2.0, 0.0), over.y + 4.0, w, 30.0)
+    a.canvas.sheet(box, .None)
+    a.canvas.outline(box, t.panel, t.line, 6.0)
+    for k in 0..all.len() {
+        let (icon, cmd, on) = all[k]
+        let r = rect(box.x + 6.0 + k.to_f32() * 28.0, box.y + 2.0, 28.0, 26.0)
+        let hot = on && a.canvas.spot(r, .Run { cmd }, .Hand)
+        if hot { a.canvas.fill(r, t.active, 4.0) }
+        a.canvas.icon(r, icon, 12.0, if !on { t.faint } else if cmd is .DebugStop { t.accent } else { t.text })
+    }
+}
+
+/// The console in the panel below the text.
+pub fn App.paint_console(mut a: App, at: ui.Rect) {
+    let t = a.theme
+    let row = 18.0f32
+    let list = rect(at.x, at.y + DOCK_HEAD, at.w, std.f32.max(at.h - DOCK_HEAD - 34.0, 0.0))
+    let n = a.debug.lines.len()
+    a.debug.back = std.f32.clamp(a.debug.back, 0.0, std.f32.max(n.to_f32() * row - list.h, 0.0))
+    a.canvas.sheet(list, .None)
+    if n == 0 { let _ = a.canvas.label(rect(list.x + 24.0, list.y + 4.0, list.w - 30.0, ROW_H), "What a program prints shows here while it's debugged.", T_UI, t.dim) }
+    // The end stays in view, unless scrolled away from it.
+    let top = std.f32.max(n.to_f32() * row - list.h, 0.0) - a.debug.back
+    let first = (top / row).to_u64()
+    for i in first..std.num.min(n, first + (list.h / row).to_u64() + 2) {
+        let (kind, text) = a.debug.lines[i].clone()
+        let ink = match kind { "stderr" => t.accent, "asked" | "console" => t.dim, "result" => t.function, _ => t.text }
+        let y = list.y + i.to_f32() * row - top
+        if kind == "asked" { a.canvas.icon(rect(list.x + 8.0, y, 12.0, row), "chevron.right", 8.0, t.dim) }
+        let _ = a.canvas.label(rect(list.x + 24.0, y, list.w - 34.0, row), text.replace("\t", "    "), a.code_type(), ink)
+    }
+    a.canvas.sheet(rect(at.x, at.y + at.h - 34.0, at.w, 34.0), .None)
+    a.paint_field(rect(at.x + 12.0, at.y + at.h - 30.0, at.w - 24.0, 24.0), .Console, if a.debug.talk.is_empty() { "Start debugging to evaluate expressions" } else { "Evaluate an expression" })
+}
+
+// --- the debugger's program ----------------------------------------------------------------------------
+
+/// A running debugger and the session it belongs to.
+pub struct LiveBug { gen: u64, adapter: codered.dap.Adapter }
+
+/// Keep the old protocol session until disconnect is acknowledged. Its events
+/// must never reach the next folder, including requests to run a terminal.
+pub fn App.retire_debug(mut a: App) {
+    for s in std.mem.take(mut a.debug.talk) {
+        let old = s.clone()
+        old.stop()
+        a.retiring.push((a.debug.gen, move old, a.now))
+    }
+}
+
+pub fn App.close_debug(mut a: App, mut live: Vec<LiveBug>) needs { std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.Clock } {
+    a.retire_debug()
+    a.debug.first = ""
+    for _ in 0..500 {
+        if live.is_empty() { break }
+        a.now = std.sys.Clock.now()
+        a.pump_debug(mut live)
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+}
+
+/// Starts the debugger for a new session, carries the bytes both ways, and ends it after.
+pub fn App.pump_debug(mut a: App, mut live: Vec<LiveBug>) needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
+    a.step_debug()
+    if !a.debug.talk.is_empty() {
+        let gen = a.debug.gen
+        let at: Option<u64> = .None
+        for i in 0..live.len() { if live[i].gen == gen { at = .Some(i) } }
+        if at is .None && !(a.debug.talk[0].phase is .Down) {
+            match try codered.dap.Adapter.start(a.debug.command, a.debug.dir) {
+                .Ok(s) => { live.push(LiveBug { gen, adapter: move s }); at = .Some(live.len() - 1) }
+                .Err(e) => a.debug.talk[0].fail("Couldn't start the debugger ${a.debug.command[0]}. ${explain(e)}")
+            }
+        }
+        if at is .Some(i) { live[i].adapter.pump(mut a.debug.talk[0]) }
+        a.step_debug()
+    }
+    let i: u64 = 0
+    while i < live.len() {
+        if !a.debug.talk.is_empty() && live[i].gen == a.debug.gen { i += 1; continue }
+        let waiting = false
+        for k in 0..a.retiring.len() {
+            if a.retiring[k].0 != live[i].gen { continue }
+            live[i].adapter.pump(mut a.retiring[k].1)
+            waiting = !(a.retiring[k].1.phase is .Down) && a.now < a.retiring[k].2 + 1000 * MS
+            break
+        }
+        if waiting { i += 1; continue }
+        let got = try live.remove(i)
+        let .Ok(b) = move got else { break }
+        let LiveBug { adapter, .. } = move b
+        codered.dap.Adapter.end(move adapter)
+    }
+    if !a.retiring.is_empty() {
+        let ids = [b.gen for b in live]
+        a.retiring = [r.clone() for r in a.retiring if ids.contains(r.0)]
+    }
+}
+
+/// Ends every debugger, and with it what it debugs.
+pub fn end_bugs(move live: Vec<LiveBug>) needs { std.sys.Process } {
+    match std.Vec.into_empty(move live) {
+        .Ok(_) => ()
+        .Err(some) => {
+            let rest = move some
+            let got = try rest.pop()
+            match move got { .Ok(b) => { let LiveBug { adapter, .. } = move b; codered.dap.Adapter.end(move adapter) }, .Err(_) => () }
+            end_bugs(move rest)
+        }
+    }
+}

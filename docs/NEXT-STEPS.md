@@ -1,9 +1,13 @@
 # Next steps
 
+For 0.5, start with settings and profiles. Track themes, snippets, grammars and Open VSX in the roadmap.
+
 1. **By hand, in the window:** Cmd+O, Cmd+Shift+O and Cmd+Shift+S panels, a Japanese or Chinese input method, selecting by dragging, trackpad scrolling, full screen, rust-analyzer.
 2. **Accessibility.** Use it with VoiceOver on. What it's told is in `app/src/speech.blood`; look there first if something is silent or said twice.
 
 Known problems:
+
+- Debugging supports one configuration at a time and requires a standard I/O adapter. Test live adapters on Linux and Windows.
 
 - Once, in a scripted run of the real window, nothing after the first save arrived. Six repeats of the same steps passed. The cause isn't known; if keys or saves ever go missing, start here.
 - A shortcut on a shifted symbol, such as `shift+/`, isn't found when typed without Cmd, Option or Control.

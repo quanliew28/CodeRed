@@ -1,0 +1,79 @@
+namespace codered.dap
+
+/// What was said since the last time.
+priv fn said(mut s: Session) -> str { let t = std.text.from_utf8_lossy(s.out); s.out.clear(); t }
+priv fn Session.hears(mut s: Session, body: str) { s.receive(std.bytes.of_str("Content-Length: ${body.len()}\r\n\r\n$body")) }
+priv fn Session.told(mut s: Session, id: u64, body: str) { s.hears("{\"seq\":9,\"type\":\"response\",\"request_seq\":$id,\"success\":true,\"body\":$body}") }
+
+priv fn begun(can: str) -> Session {
+    let s = Session.new("lldb", "launch", "{\"program\":\"/a\"}")
+    let _ = said(mut s)
+    s.told(1, can)
+    s
+}
+
+test "a session introduces itself, launches, gives breakpoints and goes" {
+    let s = Session.new("lldb", "launch", "{\"program\":\"/a\"}")
+    let first = said(mut s)
+    assert first.contains("\"command\":\"initialize\"") && !first.contains("launch")
+    s.told(1, "{\"supportsConfigurationDoneRequest\":true,\"exceptionBreakpointFilters\":[{\"filter\":\"cpp\",\"default\":true},{\"filter\":\"swift\"}]}")
+    assert said(mut s).contains("\"command\":\"launch\",\"arguments\":{\"program\":\"/a\"}")
+    s.hears("{\"seq\":3,\"type\":\"event\",\"event\":\"initialized\"}")
+    assert s.events == [Event.Ready]
+    s.events.clear()
+    s.points("/w/a.c", [Point { line: 3 }, Point { line: 5, condition: "x == \"q\"" }])
+    s.go()
+    let t = said(mut s)
+    assert t.contains("{\"line\":3},{\"line\":5,\"condition\":\"x == \\\"q\\\"\"}") && t.contains("\"filters\":[\"cpp\"]") && t.contains("configurationDone")
+    s.told(3, "{\"breakpoints\":[{\"verified\":true,\"line\":4},{\"verified\":false}]}")
+    assert s.events[0] is .Points { path, points } && path == "/w/a.c" && points == [(true, 4u64), (false, 0u64)]
+}
+
+test "a stop is asked about, down to the variables" {
+    let s = begun("{}")
+    let _ = said(mut s)
+    let event = "{\"seq\":4,\"type\":\"event\",\"event\":\"stopped\",\"body\":{\"reason\":\"breakpoint\",\"threadId\":7,\"text\":\"é\"}}"
+    let stop = std.bytes.of_str("Content-Length: ${event.len()}\r\n\r\n$event")
+    // In two pieces, cut within a letter.
+    s.receive(stop.view_of()[..stop.len() - 4])
+    assert s.events.is_empty()
+    s.receive(stop.view_of()[stop.len() - 4..])
+    assert s.events[0] is .Stopped { thread, why, text } && thread == 7 && why == "breakpoint" && text == "é"
+    s.events.clear()
+    s.frames(7)
+    s.told(3, "{\"stackFrames\":[{\"id\":1,\"name\":\"main\",\"line\":4,\"column\":2,\"source\":{\"path\":\"/w/a.c\"}},{\"id\":2,\"name\":\"start\",\"line\":0,\"column\":0,\"source\":{\"path\":\"x\",\"sourceReference\":5}}]}")
+    assert s.events[0] is .Frames { thread, frames } && thread == 7 && frames[0].path == "/w/a.c" && frames[0].line == 4 && frames[1].path == ""
+    s.events.clear()
+    s.variables(9)
+    s.told(4, "{\"variables\":[{\"name\":\"x\",\"value\":\"3\",\"type\":\"int\",\"variablesReference\":0}]}")
+    assert s.events == [Event.Variables { of: 9, variables: [Variable { name: "x", value: "3", kind: "int" }] }]
+}
+
+test "stopping is polite once, then not" {
+    let s = begun("{\"supportsTerminateRequest\":true,\"supportTerminateDebuggee\":true}")
+    let _ = said(mut s)
+    s.stop()
+    assert said(mut s).contains("\"command\":\"terminate\"")
+    s.stop()
+    assert said(mut s).contains("\"command\":\"disconnect\",\"arguments\":{\"restart\":false,\"terminateDebuggee\":true}")
+    // The program ending meanwhile asks for nothing twice.
+    s.hears("{\"seq\":5,\"type\":\"event\",\"event\":\"terminated\"}")
+    assert said(mut s) == ""
+    s.told(4, "{}")
+    assert s.phase is .Down && s.events == [Event.Down { why: "" }]
+}
+
+test "a refusal says why, and other wishes of the adapter are answered" {
+    let s = begun("{}")
+    let _ = said(mut s)
+    s.hears("{\"seq\":6,\"type\":\"request\",\"command\":\"startDebugging\",\"arguments\":{}}")
+    assert said(mut s).contains("\"request_seq\":6,\"command\":\"startDebugging\",\"success\":false")
+    s.hears("{\"seq\":7,\"type\":\"request\",\"command\":\"runInTerminal\",\"arguments\":{\"cwd\":\"/w\",\"args\":[\"./a\",\"b c\"],\"env\":{\"K\":\"v\"}}}")
+    assert s.events[0] is .Terminal { id, argv, env, .. } && id == 7 && argv == ["./a", "b c"] && env.len() == 1
+    s.started(7, "")
+    assert said(mut s).contains("\"request_seq\":7,\"command\":\"runInTerminal\",\"success\":true")
+    s.events.clear()
+    s.hears("{\"seq\":8,\"type\":\"response\",\"request_seq\":2,\"success\":false,\"message\":\"x\",\"body\":{\"error\":{\"format\":\"no such {what}\",\"variables\":{\"what\":\"file\"}}}}")
+    assert s.events[0] is .Refused { why, .. } && why == "no such file"
+    assert said(mut s).contains("disconnect") && s.phase is .Closing
+}

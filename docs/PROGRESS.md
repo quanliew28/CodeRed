@@ -1,6 +1,6 @@
 # Progress
 
-31 December 2026. Phase: 0.3.0 developer preview.
+1 January 2027. Phase: 0.4.0 developer preview.
 
 | Phase | State |
 |---|---|
@@ -16,8 +16,11 @@
 | 13 Git | Status, staging, commits, branches, push, pull, change marks and side-by-side comparison work |
 | 14 Terminal | Works with zsh and sh on the Mac and sh on Linux |
 | 15 Tasks | `tasks.json` and package.json scripts run in the terminal, and their problems are listed and marked |
+| 16 Debugging | Launch configurations, breakpoints, variables, evaluation and stepping work with Xcode's lldb-dap on macOS |
 
-Tests: 47 in `core`, 7 in `lsp`, 86 in `app`. All pass.
+In the packaged Mac app, F9 and F5 stopped a C program at line 2. The accessibility tree exposed the local variable and both source frames. Quitting while paused left neither the program nor the adapter running.
+
+Tests on macOS and Linux Docker passed with 47 in `core`, 7 in `lsp`, 4 in `dap` and 88 in `app`. The live debugger test skips systems without a detected adapter.
 
 Tried in the real window: opening, typing with accents and Japanese, saving, closing a tab with changes, Quick Open, two-step shortcuts, copy, cut, paste, undo, redo. **Not tried there:** the open and save panels, a real input method, dragging, scrolling, full screen. The problems panel was, with clangd, and the terminal, with zsh.
 

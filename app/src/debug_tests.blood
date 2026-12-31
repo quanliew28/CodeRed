@@ -1,0 +1,99 @@
+namespace codered
+
+test "debug: launch overrides, breakpoints, restore and trust" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            let config = """
+                {"configurations":[{"name":"test","type":"cppdbg","program":"old",
+                "${os_name()}":{"program":"$${workspaceFolder}/run"},
+                "environment":[{"name":"ROOT","value":"$${workspaceFolder}"}],"stopAtEntry":true}]}
+                """
+            let (all, err) = read_launch(config)
+            assert err.is_empty() && all.len() == 1
+            let why = ""
+            let out = a.launch_text(all[0].1, "cppdbg", false, mut why)
+            assert why.is_empty() && out.contains("\"program\":\"$dir/run\"")
+            assert out.contains("\"env\":{\"ROOT\":\"$dir\"}") && out.contains("\"stopOnEntry\":true")
+            assert (try write("$dir/a.c", "one\ntwo\n")).is_ok()
+            assert a.open("$dir/a.c")
+            a.keys("down f9")
+            assert a.halt_at("$dir/a.c", 1) is .Some(_)
+            a.answer_typed("condition", "x > 2")
+            a.answer_typed("log", "value {x}")
+            a.keys("cmd+up enter")
+            assert a.halt_at("$dir/a.c", 2) is .Some(_)
+            a.keys("cmd+z")
+            assert a.halt_at("$dir/a.c", 1) is .Some(_)
+            a.kept.owner = "one"
+            assert a.keep(true)
+            let b = next_run(dir, "again")
+            assert b.debug.halts.len() == 1
+            assert b.debug.halts[0].when == "x > 2" && b.debug.halts[0].log == "value {x}"
+            let _ = try std.sys.Fs.make_dir_all("$dir/.vscode")
+            assert (try write("$dir/.vscode/launch.json", config)).is_ok()
+            a.trust.all = false
+            a.start_debug("", false)
+            assert !a.debugging() && a.question is .Some(_)
+        }?
+    }
+}
+
+priv fn App.wait_debug(mut a: App, mut live: Vec<LiveBug>, goal: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.Stdio } {
+    let end = std.sys.Clock.now() + 10_000 * MS
+    while std.sys.Clock.now() < end {
+        a.now = std.sys.Clock.now()
+        a.pump_debug(mut live)
+        if !a.debugging() && live.is_empty() { if goal == "done" { return true }; break }
+        if goal == "local" { for n in a.debug.nodes { if n.name == "x" && n.value == "41" { return true } } }
+        if goal == "result" { for (kind, line) in a.debug.lines { if kind == "result" && line.contains("42") { return true } } }
+        if goal == "main" && a.debug.stopped && !a.debug.frames.is_empty() && a.debug.frames[0].name.contains("main") { return true }
+        std.sys.Clock.sleep(std.time.millis(3))
+    }
+    let info = "$goal ${a.debug_state()} ${a.debug.why}\n"
+    for f in a.debug.frames { info.push("${f.name}\n") }
+    for n in a.debug.nodes { info.push("${n.name}=${n.value}\n") }
+    for (_, line) in a.debug.lines { info.push("$line\n") }
+    let _ = try std.sys.Stdio.write_out(info)
+    a.debug_do(.DebugStop)
+    for _ in 0..100 { a.pump_debug(mut live); std.sys.Clock.sleep(std.time.millis(3)) }
+    false
+}
+
+test "debug: lldb-dap stops, evaluates, steps out, continues and stops early" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            let tool = ""
+            for path in ["/usr/bin/lldb-dap", "/Applications/Xcode.app/Contents/Developer/usr/bin/lldb-dap", "/Library/Developer/CommandLineTools/usr/bin/lldb-dap"] {
+                if (try std.sys.Fs.stat(path)).is_ok() { tool = path.clone(); break }
+            }
+            if tool.is_empty() { let _ = try std.sys.Stdio.write_out("skipped: no lldb-dap\n"); return }
+            a.settings.debuggers = [("lldb", [tool])]
+            assert (try write("$dir/main.c", "int inc(int x) {\n return x+1;\n}\nint main(void) {\n return inc(41)-42;\n}\n")).is_ok()
+            let c = std.sys.argv_command(["cc", "-g", "-O0", "$dir/main.c", "-o", "$dir/run"])
+            assert (try std.sys.Process.run_status(c)).is_ok()
+            let _ = try std.sys.Fs.make_dir_all("$dir/.vscode")
+            assert (try write("$dir/.vscode/launch.json", """
+                {"configurations":[{"name":"run","type":"lldb","request":"launch","program":"$dir/run"}]}
+                """)).is_ok()
+            assert a.open("$dir/main.c")
+            a.keys("down f9")
+            let live: Vec<LiveBug> = []
+            for mode in ["finish", "stop", "quit", "folder"] {
+                a.start_debug("", false)
+                assert a.wait_debug(mut live, "local")
+                a.paint()
+                if mode == "quit" { a.close_debug(mut live) }
+                else if mode == "folder" { a.set_root("$dir/sub") }
+                else if mode == "stop" { a.debug_do(.DebugStop) } else {
+                    a.console_ask("x+1")
+                    assert a.wait_debug(mut live, "result")
+                    a.debug_do(.StepOut)
+                    assert a.wait_debug(mut live, "main")
+                    a.debug_do(.DebugOn)
+                }
+                assert a.wait_debug(mut live, "done")
+            }
+            end_bugs(move live)
+        }?
+    }
+}

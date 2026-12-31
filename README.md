@@ -27,7 +27,7 @@ No Electron, no browser engine, no JavaScript. For macOS and Linux, with Windows
 </div>
 
 > [!NOTE]
-> This is a developer preview (0.3.0). The goal is a drop-in replacement for VS Code on macOS, Linux and Windows. Today you can edit, search, build and commit with it. It can't debug or run VS Code extensions yet.
+> This is a developer preview (0.4.0). The goal is a drop-in replacement for VS Code on macOS, Linux and Windows. Today you can edit, search, build, debug and commit with it. It can't run VS Code extensions yet.
 
 ## Platforms
 
@@ -65,7 +65,7 @@ The first time you open a folder, CodeRed asks whether you trust it. Until you s
 
 | | |
 |---|---|
-| Debugging | Being built now |
+| Debugging | Open a trusted folder with a `.vscode/launch.json` configuration. F9 toggles a breakpoint and F5 starts or continues. Inspect variables and the call stack in Run and Debug. Tested with Xcode's `lldb-dap` on macOS. Only adapters over standard input and output are supported. |
 | All of VS Code's settings, themes, snippets, extensions that are only data | Next |
 | Extensions that run code, notebooks, remote work, settings sync | Before 1.0 |
 

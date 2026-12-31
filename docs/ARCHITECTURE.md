@@ -1,10 +1,12 @@
 # Architecture
 
-Three packages, each knowing only the ones before it:
+The workbench depends on these packages:
 
 ```
 core   text, documents, cursors, undo, search        no permissions
 lsp    language server protocol                      may start processes
+dap    debug adapter protocol                        may start processes
+menubar native Mac menus                             platform bindings
 app    workbench, painting, files, window            files, environment, clock, processes; no network
 ```
 
