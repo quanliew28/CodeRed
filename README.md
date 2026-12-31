@@ -6,14 +6,16 @@
 
 **Written in Blood. Built for Code.**
 
-A native code editor for macOS that works the way VS Code does, written in [Blood](https://github.com/anomalyco/blood).<br>
-No Electron, no browser engine, no JavaScript. The program is 3.7 MB.
+A native, cross-platform code editor that works the way VS Code does, written in [Blood](https://github.com/anomalyco/blood).<br>
+No Electron, no browser engine, no JavaScript. For macOS and Linux, with Windows on the way. The Mac program is 3.7 MB.
 
 [![Stars](https://img.shields.io/github/stars/quanliew28/CodeRed?style=flat-square&color=FF3347&labelColor=16181D)](https://github.com/quanliew28/CodeRed/stargazers)
 [![License: MIT](https://img.shields.io/github/license/quanliew28/CodeRed?style=flat-square&color=FF3347&labelColor=16181D)](LICENSE)
 [![Last commit](https://img.shields.io/github/last-commit/quanliew28/CodeRed?style=flat-square&color=FF3347&labelColor=16181D)](https://github.com/quanliew28/CodeRed/commits/main)
 [![Status: developer preview](https://img.shields.io/badge/status-developer_preview-FF3347?style=flat-square&labelColor=16181D)](docs/PROGRESS.md)
-[![macOS on Apple silicon](https://img.shields.io/badge/macOS-Apple_silicon-FF3347?style=flat-square&labelColor=16181D)](#build-and-run)
+[![macOS: works](https://img.shields.io/badge/macOS-works-FF3347?style=flat-square&labelColor=16181D)](#platforms)
+[![Linux: early](https://img.shields.io/badge/Linux-early-9198A6?style=flat-square&labelColor=16181D)](#platforms)
+[![Windows: in progress](https://img.shields.io/badge/Windows-in_progress-9198A6?style=flat-square&labelColor=16181D)](#platforms)
 
 [![Build it](https://img.shields.io/badge/Build_it-FF3347?style=for-the-badge)](#build-and-run)
 [![What works](https://img.shields.io/badge/What_works-16181D?style=for-the-badge)](docs/COMPATIBILITY-MATRIX.md)
@@ -25,7 +27,17 @@ No Electron, no browser engine, no JavaScript. The program is 3.7 MB.
 </div>
 
 > [!NOTE]
-> This is a developer preview (0.3.0). The goal is a drop-in replacement for VS Code. Today you can edit, search, build and commit with it. It can't debug or run VS Code extensions yet.
+> This is a developer preview (0.3.0). The goal is a drop-in replacement for VS Code on macOS, Linux and Windows. Today you can edit, search, build and commit with it. It can't debug or run VS Code extensions yet.
+
+## Platforms
+
+One codebase, with VS Code's own default keys for each system.
+
+| | Now | Before 1.0 |
+|---|---|---|
+| **macOS** | Works on Apple silicon, with a native menu bar | Signed downloads, Intel Macs |
+| **Linux** | Builds, passes the same tests and draws correctly; nobody has worked in a real window yet | Tried on real desktops, packages |
+| **Windows** | Doesn't run yet: it waits for a Blood release with a fix that's already made | The same features and tests as the others |
 
 ## What works
 
@@ -41,7 +53,7 @@ No Electron, no browser engine, no JavaScript. The program is 3.7 MB.
 - Saving that replaces a file only once the new contents are safely written, notices when another program changed it, and asks before anything is lost
 - VS Code's names and default keys for the commands it has, and its `keybindings.json`, with two-step keys and `when`
 - Unsaved text and open tabs that come back at the next start, after a crash too
-- A Mac menu bar, and names for screen readers
+- A menu bar and names for screen readers, on the Mac so far
 - Thirty-seven of VS Code's settings, for all files, one folder or one language, among them auto save, clean-up on save and hidden files
 - **Import Settings and Shortcuts from VS Code** in the command palette, which also lists what CodeRed can't use yet
 
@@ -114,7 +126,6 @@ Errors are read by VS Code's problem matchers: `$tsc`, `$eslint-stylish`, `$esli
 
 ## Good to know
 
-- macOS on Apple silicon is where it's used. On Linux it builds, passes the same tests and draws correctly, but nobody has worked in a real Linux window yet. Windows is being worked on.
 - On a Mac, screen readers get the text, the selection and a name for every control. That was checked through the system's accessibility interface, but nobody has used it with VoiceOver yet: reports are welcome.
 - Files that aren't UTF-8 open read-only.
 - The app is signed only for the Mac that built it.
