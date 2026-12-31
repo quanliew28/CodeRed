@@ -889,3 +889,144 @@ test "importing from VS Code keeps a copy, the servers, and tells no secrets" {
         }?
     }
 }
+
+/// Another start of CodeRed with the same settings folder.
+priv fn next_run(dir: str, owner: str) -> App needs { std.sys.Fs } {
+    let a = App.new("${parent_of(dir)}/home")
+    a.now = 1000 * MS
+    a.kept.owner = owner.clone()
+    a.set_root(dir)
+    a.take_up(true)
+    a
+}
+
+test "unsaved text and tabs come back after a crash" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.kept.owner = "one"
+            assert (try write("$dir/a.txt", "saved\n")).is_ok()
+            assert (try write("$dir/b.txt", "b\n")).is_ok()
+            assert a.open("$dir/a.txt")
+            a.types("new ")
+            assert a.open("$dir/b.txt")
+            a.new_file()
+            a.types("a note é")
+            a.keys("cmd+\\")
+            let t = a.now
+            a.tick(t + 10 * MS)
+            assert a.nap() <= 1001
+            a.tick(t + 1100 * MS)
+            // It dies here: nothing more is written. On disk the file is as it was.
+            assert (try got("$dir/a.txt")).ok() == .Some("saved\n")
+            let b = next_run(dir, "two")
+            assert b.files.len() == 3
+            assert b.groups.len() == 2
+            assert b.group == 1
+            assert b.text() == "a note é"
+            assert b.files[b.here() ?? 0].name == "Untitled-1"
+            assert b.files[b.here() ?? 0].path.is_empty()
+            assert b.open("$dir/a.txt")
+            assert b.text() == "new saved\n"
+            assert b.files[b.here() ?? 0].doc.dirty()
+            // The second run has it now, and only that one.
+            let c = next_run(dir, "three")
+            assert c.files.len() == 3
+            assert c.open("$dir/a.txt")
+            c.keys("cmd+s")
+            assert (try got("$dir/a.txt")).ok() == .Some("new saved\n")
+            let left = [e.name.clone() for e in (try std.sys.Fs.list("${parent_of(dir)}/home/sessions")).ok() ?? Vec.new<std.sys.DirEntry>() if !e.name.starts_with(".")]
+            assert left.len() == 1
+            assert left[0].ends_with("-three")
+        }?
+    }
+}
+
+test "quitting keeps unsaved text without asking, unless told to ask" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.kept.owner = "one"
+            assert (try write("$dir/a.txt", "saved\n")).is_ok()
+            assert a.open("$dir/a.txt")
+            a.types("x")
+            a.quit()
+            assert a.question is .None
+            assert a.quitting
+            assert (try got("$dir/a.txt")).ok() == .Some("saved\n")
+            let b = next_run(dir, "two")
+            assert b.last_root() == dir
+            assert b.text() == "xsaved\n"
+            b.settings.hot_exit = false
+            b.quit()
+            assert b.question is .Some(_)
+            b.keys("escape")
+            assert !b.quitting
+            b.quit()
+            // "Don't Save" means it: it doesn't come back.
+            b.answer(1)
+            assert b.quitting
+            let c = next_run(dir, "three")
+            assert c.text() == "saved\n"
+            assert !c.files[0].doc.dirty()
+        }?
+    }
+}
+
+test "what can't be kept is asked about, and nothing unread is thrown away" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            let home = "${parent_of(dir)}/home"
+            assert (try write("$dir/a.txt", "a\n")).is_ok()
+            // A file where the sessions should go.
+            assert (try std.sys.Fs.make_dir_all(home)).is_ok()
+            assert (try write("$home/sessions", "")).is_ok()
+            a.kept.owner = "one"
+            assert a.open("$dir/a.txt")
+            a.types("x")
+            a.quit()
+            assert !a.quitting
+            assert a.question is .Some(_)
+            a.keys("escape")
+            assert (try std.sys.Fs.remove("$home/sessions")).is_ok()
+            assert a.keep(true)
+            // The text is damaged on disk: the session stays for somebody to look at.
+            let id = a.files[0].id
+            let own = [e.name.clone() for e in (try std.sys.Fs.list("$home/sessions")).ok() ?? Vec.new<std.sys.DirEntry>() if e.name.ends_with("-one")]
+            assert own.len() == 1
+            assert (try std.sys.Fs.remove("$home/sessions/${own[0]}/b$id")).is_ok()
+            let b = next_run(dir, "two")
+            assert b.files.is_empty()
+            assert (try std.sys.Fs.stat("$home/sessions/${own[0]}/session.json")).is_ok()
+        }?
+    }
+}
+
+test "a running CodeRed's text is left alone, and two versions of one file both survive" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            let home = "${parent_of(dir)}/home"
+            assert (try write("$dir/a.txt", "a\n")).is_ok()
+            a.kept.owner = "one"
+            assert a.open("$dir/a.txt")
+            a.types("first ")
+            assert a.keep(true)
+            let lock = (try std.sys.Fs.try_lock_path("$home/sessions/one")).ok() ?? .None
+            assert lock is .Some(_)
+            let b = next_run(dir, "two")
+            assert b.files.is_empty()
+            assert b.open("$dir/a.txt")
+            b.types("second ")
+            assert b.keep(true)
+            // Meanwhile somebody else writes the file.
+            assert (try write("$dir/a.txt", "changed on disk\n")).is_ok()
+            if move lock is .Some(l) { std.sys.Fs.Lock.release(move l) }
+            let c = next_run(dir, "three")
+            let all = std.text.join([f.doc.buf.all() for f in c.files], "|")
+            assert all.contains("first a")
+            assert all.contains("second a")
+            assert c.files.len() == 2
+            for i in 0..2 { if !c.files[i].path.is_empty() { assert !c.save(i, false) } }
+            assert (try got("$dir/a.txt")).ok() == .Some("changed on disk\n")
+        }?
+    }
+}
+

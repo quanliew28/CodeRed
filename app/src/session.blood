@@ -1,0 +1,278 @@
+/// Keeps unsaved text and open tabs for the next start, after a crash too.
+///
+/// `sessions/<folder>-<owner>/` holds what one running CodeRed has open: session.json and a file
+/// `b<id>` for each unsaved text. The owner keeps a lock on `sessions/<owner>` while it lives, so
+/// whoever can take that lock may take over what's left. Something is only deleted once its new
+/// owner has written it down again.
+namespace codered
+
+/// Unsaved text is written this long after the last change; big ones less often.
+priv const PAUSE: u64 = 1000
+priv const PAUSE_BIG: u64 = 10_000
+priv const BIG: u64 = 20_000_000
+
+pub struct Kept {
+    /// This process's name among the sessions. Empty when nothing is to be kept.
+    pub owner: str = ""
+    /// The version of each file's text that's written down.
+    pub texts: Vec<(u64, u64)> = []
+    /// What session.json says, but for cursors and scrolling.
+    pub shape: str = ""
+    pub at: u64 = 0
+    pub failed: bool = false
+}
+
+priv fn App.sessions(a: App) -> str { std.path.join(a.home, "sessions") }
+priv fn key_of(root: str) -> str { let n = std.hash.fnv1a(std.bytes.of_str(root)); "f$n" }
+priv fn App.own_dir(a: App) -> str { std.path.join(a.sessions(), "${key_of(a.root)}-${a.kept.owner}") }
+
+priv fn App.kept_version(a: App, id: u64) -> u64 { for (f, v) in a.kept.texts { if f == id { return v } }; 0 }
+
+/// How long until some text ought to be written down, in ms.
+pub fn App.keep_wait(a: App) -> u64 {
+    let wait: u64 = 2000
+    if a.kept.owner.is_empty() || a.kept.failed { return wait }
+    for f in a.files {
+        if !f.doc.dirty() || a.kept_version(f.id) == f.doc.version { continue }
+        let gone = (a.now - std.num.min(f.since, a.now)) / MS
+        let pause = if f.doc.buf.len() > BIG { PAUSE_BIG } else { PAUSE }
+        wait = std.num.min(wait, pause - std.num.min(gone, pause) + 1)
+    }
+    wait
+}
+
+/// Writes down what has changed. With `all`, everything, without waiting for a pause. False when
+/// some unsaved text isn't safe.
+pub fn App.keep(mut a: App, all: bool) -> bool needs { std.sys.Fs } {
+    if a.kept.owner.is_empty() { return false }
+    let dir = a.own_dir()
+    let fresh = false
+    let good = true
+    for i in 0..a.files.len() {
+        let id = a.files[i].id
+        let v = a.files[i].doc.version
+        if !a.files[i].doc.dirty() || a.kept_version(id) == v { continue }
+        let gone = (a.now - std.num.min(a.files[i].since, a.now)) / MS
+        if !all && gone < (if a.files[i].doc.buf.len() > BIG { PAUSE_BIG } else { PAUSE }) { continue }
+        if (try std.sys.Fs.make_dir_all(dir)).is_err() || (try std.sys.Fs.write_atomic(std.path.join(dir, "b$id"), a.files[i].doc.buf.read(0, a.files[i].doc.buf.len()))).is_err() { good = false; continue }
+        a.kept.texts = [(f, w) for (f, w) in a.kept.texts if f != id]
+        a.kept.texts.push((id, v))
+        fresh = true
+    }
+    let shape = a.session_text(false)
+    if fresh || all || shape != a.kept.shape {
+        let none = a.files.is_empty()
+        if none && (try std.sys.Fs.stat(dir)).is_err() { a.kept.shape = shape } else if (try std.sys.Fs.make_dir_all(dir)).is_ok() && (try std.sys.Fs.write_atomic(std.path.join(dir, "session.json"), std.bytes.of_str(a.session_text(true)))).is_ok() {
+            a.kept.shape = shape
+            // Only now does nothing point at these any more.
+            for (id, _) in a.kept.texts { if !a.is_unsaved(id) { let _ = try std.sys.Fs.remove(std.path.join(dir, "b$id")) } }
+            a.kept.texts = [(f, w) for (f, w) in a.kept.texts if a.is_unsaved(f)]
+        } else { good = false }
+    }
+    if !good && !a.kept.failed { a.say("Unsaved text can't be backed up in ${a.home}.") }
+    a.kept.failed = !good
+    good
+}
+
+priv fn App.is_unsaved(a: App, id: u64) -> bool { match a.index(id) { .Some(i) => a.files[i].doc.dirty(), .None => false } }
+
+priv fn App.session_text(a: App, exact: bool) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("root")
+    w.str(a.root)
+    w.key("side")
+    w.bool(a.side_open)
+    w.key("width")
+    w.u64(if exact { a.side_w.to_u64() } else { 0 })
+    w.key("files")
+    w.begin_array()
+    for f in a.files {
+        let kept = f.doc.dirty() && a.kept_version(f.id) > 0
+        if f.path.is_empty() && !kept { continue }
+        w.begin_object()
+        w.key("id")
+        w.u64(f.id)
+        w.key("path")
+        w.str(f.path)
+        w.key("name")
+        w.str(f.name)
+        if kept {
+            w.key("text")
+            w.str("b${f.id}")
+            w.key("modified")
+            w.i64(f.stamp.modified)
+            w.key("len")
+            w.u64(f.stamp.len)
+            w.key("bom")
+            w.bool(f.bom)
+        }
+        if exact {
+            w.key("anchor")
+            w.u64(f.doc.cursor().anchor)
+            w.key("head")
+            w.u64(f.doc.cursor().head)
+        }
+        w.end_object()
+    }
+    w.end_array()
+    w.key("groups")
+    w.begin_array()
+    for g in a.groups {
+        w.begin_object()
+        w.key("at")
+        w.u64(g.at)
+        w.key("tabs")
+        w.begin_array()
+        for t in g.tabs {
+            w.begin_object()
+            w.key("file")
+            w.u64(t.file)
+            if exact { w.key("top"); w.f64(t.top) }
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    w.key("group")
+    w.u64(a.group)
+    w.end_object()
+    std.json.Writer.finish(move w)
+}
+
+/// Takes over what earlier runs left for this folder. Without `tabs`, only unsaved text.
+pub fn App.take_up(mut a: App, tabs: bool) needs { std.sys.Fs } {
+    if a.kept.owner.is_empty() { return }
+    let start = "${key_of(a.root)}-"
+    let recent = [r.clone() for r in a.recent]
+    let some = false
+    let dirs = [e.name.clone() for e in (try std.sys.Fs.list(a.sessions())).ok() ?? Vec.new<std.sys.DirEntry>() if e.name.starts_with(start)]
+    for name in dirs {
+        let owner = name[start.len()..].clone()
+        let dir = std.path.join(a.sessions(), name)
+        if owner == a.kept.owner { if a.restore(dir, tabs && a.files.is_empty()) is .Some(n) { some = some || n > 0; let _ = a.keep(true) }; continue }
+        let lock = (try std.sys.Fs.try_lock_path(std.path.join(a.sessions(), owner))).ok() ?? .None
+        // Still running: it's not ours to touch.
+        let .Some(held) = move lock else { continue }
+        if a.restore(dir, tabs && a.files.is_empty()) is .Some(n) {
+            some = some || n > 0
+            if a.keep(true) {
+                let _ = try std.sys.Fs.remove_tree(dir)
+                let more = false
+                for e in (try std.sys.Fs.list(a.sessions())).ok() ?? Vec.new<std.sys.DirEntry>() { if e.name.ends_with("-$owner") { more = true } }
+                if !more { let _ = try std.sys.Fs.remove(std.path.join(a.sessions(), ".$owner.lock")) }
+            }
+        }
+        std.sys.Fs.Lock.release(move held)
+    }
+    a.recent = move recent
+    if some { a.say("Your unsaved changes from last time are back.") }
+}
+
+/// Opens what a session describes, and says how many unsaved texts came back. `.None` when any of
+/// it couldn't be read: then it has to stay where it is.
+priv fn App.restore(mut a: App, dir: str, tabs: bool) -> Option<u64> needs { std.sys.Fs } {
+    let v = try { std.json.Value.parse(std.sys.Fs.read_text(std.path.join(dir, "session.json"))?)? } catch { _ => return .None }
+    if word(v, "root") != a.root { return .None }
+    let count: u64 = 0
+    let whole = true
+    let ids: Vec<(u64, u64)> = []
+    if v.get_view("files") is .Some(files) {
+        for n in 0..files.len() {
+            let .Some(f) = files.at_view(n) else { continue }
+            let path = word(f, "path")
+            let text = word(f, "text")
+            let was = num(f, "id")
+            if text.is_empty() {
+                // One that's gone since then isn't worth a message.
+                if !tabs || (try std.sys.Fs.stat(path)).is_err() || !a.open(path) { continue }
+                if a.here() is .Some(i) { ids.push((was, a.files[i].id)); a.place(i, f) }
+                continue
+            }
+            // Nothing but a name of our own making leads to a file here.
+            if !text.starts_with("b") || text.contains("/") { continue }
+            let got = try std.sys.Fs.read(std.path.join(dir, text))
+            let .Ok(raw) = move got else { whole = false; continue }
+            let doc = codered.core.Doc.new(move raw)
+            doc.mark_unsaved()
+            let taken = false
+            for o in a.files { if !path.is_empty() && o.path == path { taken = true } }
+            // Two runs had changes to one file. The second becomes a file of its own.
+            let name = if taken { "${word(f, "name")} (recovered)" } else { word(f, "name") }
+            let i = a.add(if taken { "" } else { path }, name, move doc)
+            if !taken {
+                // As it was when it was read, so a change made since then still shows.
+                a.files[i].stamp = Stamp { modified: match f.get_view("modified") { .Some(x) => x.as_i64() ?? 0, .None => 0 }, len: num(f, "len") }
+                a.files[i].bom = f.get_view("bom") is .Some(b) && (b.as_bool() ?? false)
+            }
+            a.place(i, f)
+            ids.push((was, a.files[i].id))
+            let id = a.files[i].id
+            a.show(id)
+            count += 1
+        }
+    }
+    if tabs { a.arrange(v, ids) }
+    if whole { .Some(count) } else { .None }
+}
+
+priv fn num(v: std.json.Value, name: str) -> u64 { match v.get_view(name) { .Some(x) => x.as_u64() ?? 0, .None => 0 } }
+
+priv fn App.place(mut a: App, i: u64, f: std.json.Value) {
+    let end = a.files[i].doc.buf.len()
+    a.files[i].doc.set_sel(std.num.min(num(f, "anchor"), end), std.num.min(num(f, "head"), end))
+}
+
+/// Puts the tabs back in their groups. Any file the session doesn't place goes to the first.
+priv fn App.arrange(mut a: App, v: std.json.Value, ids: Vec<(u64, u64)>) {
+    a.side_open = v.get_view("side") is .Some(s) && (s.as_bool() ?? true)
+    if num(v, "width") > 0 { a.side_w = num(v, "width").to_f32() }
+    let groups: Vec<Group> = []
+    let placed: Vec<u64> = []
+    if v.get_view("groups") is .Some(gs) {
+        for n in 0..std.num.min(gs.len(), 4) {
+            let .Some(g) = gs.at_view(n) else { continue }
+            let .Some(ts) = g.get_view("tabs") else { continue }
+            let out: Vec<Tab> = []
+            let at: u64 = 0
+            for k in 0..ts.len() {
+                let .Some(t) = ts.at_view(k) else { continue }
+                for (was, id) in ids {
+                    if was != num(t, "file") { continue }
+                    if k == num(g, "at") { at = out.len() }
+                    let top = match t.get_view("top") { .Some(x) => x.as_f64() ?? 0.0, .None => 0.0 }
+                    out.push(Tab { file: id, top })
+                    placed.push(id)
+                }
+            }
+            if !out.is_empty() { groups.push(Group { tabs: move out, at }) }
+        }
+    }
+    if groups.is_empty() { groups.push(Group {}) }
+    for f in a.files { if !placed.contains(f.id) { groups[0].tabs.push(Tab { file: f.id }) } }
+    a.group = std.num.min(num(v, "group"), groups.len() - 1)
+    a.groups = move groups
+    a.stale = true
+}
+
+/// Whether an earlier run left unsaved text for this folder.
+pub fn App.has_unsaved(a: App, root: str) -> bool needs { std.sys.Fs } {
+    for d in (try std.sys.Fs.list(a.sessions())).ok() ?? Vec.new<std.sys.DirEntry>() {
+        if !d.name.starts_with("${key_of(root)}-") { continue }
+        for e in (try std.sys.Fs.list(std.path.join(a.sessions(), d.name))).ok() ?? Vec.new<std.sys.DirEntry>() { if e.name.starts_with("b") { return true } }
+    }
+    false
+}
+
+/// The folder to open when none is named.
+pub fn App.last_root(a: App) -> str needs { std.sys.Fs } {
+    let path = (try std.sys.Fs.read_text(std.path.join(a.sessions(), "last"))).ok() ?? ""
+    match try std.sys.Fs.stat(path) { .Ok(s) => if s.kind is .Dir { path } else { "" }, .Err(_) => "" }
+}
+
+pub fn App.note_root(a: App) needs { std.sys.Fs } {
+    if a.kept.owner.is_empty() { return }
+    let _ = try std.sys.Fs.make_dir_all(a.sessions())
+    let _ = try std.sys.Fs.write_atomic(std.path.join(a.sessions(), "last"), std.bytes.of_str(a.root))
+}

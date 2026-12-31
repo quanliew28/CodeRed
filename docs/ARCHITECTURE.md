@@ -29,4 +29,6 @@ An idle window therefore draws nothing and uses no measurable CPU. With a langua
 
 Closing, quitting and opening another folder all go through `Leaving`, which asks about each unsaved file in turn. "Don't Save" is only remembered until everything really closes, so cancelling halfway loses nothing.
 
+`session.blood` writes unsaved text and the tabs to `sessions/` in the settings folder a second after a change. Each running CodeRed holds a lock; whatever has no live owner is taken over at the next start, and deleted only once the new owner has written it again. Quitting therefore doesn't ask, unless `files.hotExit` is `off`.
+
 Files are saved through `file.blood`: links are followed, a changed or read-only file is refused, and the new contents are written beside the old and moved into place.
