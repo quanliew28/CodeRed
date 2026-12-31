@@ -36,16 +36,17 @@ No Electron, no browser engine, no JavaScript. The program is 2.6 MB.
 - Colours for Blood, Rust, C, C++, Python, JavaScript, TypeScript, JSON, Markdown, Shell, HTML, CSS and others
 - Suggestions while you type, problems, hover, definitions, references, renaming and formatting (also on save) from language servers you choose
 - Git: what changed, staging, commits, branches, push and pull, marks beside changed lines, and each change side by side with what it was
+- A terminal: your own shell in the panel, several at once, with colours, scrolling back, selecting and programs that use the mouse
 - Saving that replaces a file only once the new contents are safely written, notices when another program changed it, and asks before anything is lost
 - VS Code's names and default keys for the commands it has, and its `keybindings.json`, with two-step keys and `when`
 - Unsaved text and open tabs that come back at the next start, after a crash too
 - A Mac menu bar, and names for screen readers
-- Thirty-one of VS Code's settings, for all files, one folder or one language, among them auto save, clean-up on save and hidden files
+- Thirty-six of VS Code's settings, for all files, one folder or one language, among them auto save, clean-up on save and hidden files
 - **Import Settings and Shortcuts from VS Code** in the command palette, which also lists what CodeRed can't use yet
 
 CodeRed has no network code of its own, and the compiler would refuse any: the app's package doesn't have that permission. Git reaches a server only when you push, pull, fetch or sync.
 
-The first time you open a folder, CodeRed asks whether you trust it. Until you say yes, Git and language servers stay off there, because a folder's own files can make them run programs.
+The first time you open a folder, CodeRed asks whether you trust it. Until you say yes, Git, language servers and the terminal stay off there, because a folder's own files can make them run programs.
 
 ## Screenshots
 
@@ -62,6 +63,10 @@ The first time you open a folder, CodeRed asks whether you trust it. Until you s
 **Git: every change beside what it was**
 
 ![The Source Control panel, and a file compared with its last version](docs/images/git.png)
+
+**The terminal**
+
+![A shell in the panel below the text](docs/images/terminal.png)
 
 ## Build and run
 

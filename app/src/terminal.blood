@@ -1,0 +1,588 @@
+/// The terminal in the panel. What's on a screen is plain data here, kept by Blood's `vt`; the
+/// shells themselves belong to the window's loop, which carries the bytes both ways.
+namespace codered
+
+pub struct Term {
+    pub id: u64
+    pub name: str
+    pub screen: vt.Terminal
+    /// What the shell is still to be sent.
+    pub out: Vec<u8> = []
+    pub dir: str = ""
+    /// The part of a line a turn of the wheel left over.
+    pub left: f32 = 0.0
+}
+
+/// A shell that runs. `hung` is when it was told to go.
+pub struct Shell { id: u64, pty: pty.Pty, rows: u64, cols: u64, born: u64, hung: u64 = 0 }
+
+priv const TERM_PAD: f32 = 12.0
+priv const TERM_LIST: f32 = 150.0
+/// What ends a word, as upstream has it.
+priv const TERM_ENDS: str = " ()[]{}',\"`─‘’“”|"
+
+// --- colours -------------------------------------------------------------------------------------------
+
+/// The sixteen colours of VS Code's terminal (MIT, Microsoft), dark and light.
+priv const ANSI_DARK: [u32; 16] = [0x000000, 0xCD3131, 0x0DBC79, 0xE5E510, 0x2472C8, 0xBC3FBC, 0x11A8CD, 0xE5E5E5, 0x666666, 0xF14C4C, 0x23D18B, 0xF5F543, 0x3B8EEA, 0xD670D6, 0x29B8DB, 0xE5E5E5]
+priv const ANSI_LIGHT: [u32; 16] = [0x000000, 0xCD3131, 0x107C10, 0x949800, 0x0451A5, 0xBC05BC, 0x0598BC, 0x555555, 0x666666, 0xF14C4C, 0x14CE14, 0xB5BA00, 0x3B8EEA, 0xD670D6, 0x29B8DB, 0xA5A5A5]
+
+priv fn term_ground(dark: bool) -> (u32, u32) { if dark { (0xE6E8ED, 0x101114) } else { (0x1D2026, 0xFFFFFF) } }
+priv fn parts_of(c: u32) -> vt.Rgb { vt.Rgb { r: (c >> 16 & 255).to_u8(), g: (c >> 8 & 255).to_u8(), b: (c & 255).to_u8() } }
+priv fn packed(c: vt.Rgb) -> u32 { c.r.to_u32() << 16 | c.g.to_u32() << 8 | c.b.to_u32() }
+
+pub fn Term.dress(mut t: Term, dark: bool) {
+    let p = vt.Palette.default_dark()
+    for i in 0..16 { p.set(.Palette(i.to_u8()), parts_of(if dark { ANSI_DARK[i] } else { ANSI_LIGHT[i] })) }
+    let (ink, ground) = term_ground(dark)
+    p.set(.Foreground, parts_of(ink))
+    p.set(.Background, parts_of(ground))
+    p.set(.Cursor, parts_of(ink))
+    t.screen.set_palette(move p)
+    t.screen.set_color_scheme(if dark { .Dark } else { .Light })
+}
+
+priv fn Term.colour(t: Term, c: vt.Color, other: vt.ColorTarget) -> u32 {
+    match c { .Default => packed(t.screen.palette_color(other)), .Indexed(i) => packed(t.screen.palette_color(.Palette(i))), .Rgb { r, g, b } => packed(vt.Rgb { r, g, b }) }
+}
+
+priv fn light_of(c: u32) -> f32 {
+    let out: f32 = 0.0
+    for (by, k) in [(16u32, 0.2126f32), (8, 0.7152), (0, 0.0722)] {
+        let v = (c >> by & 255).to_f32() / 255.0
+        out += k * if v <= 0.03928 { v / 12.92 } else { std.f32.pow((v + 0.055) / 1.055, 2.4) }
+    }
+    out
+}
+
+pub fn contrast(a: u32, b: u32) -> f32 {
+    let (x, y) = (light_of(a), light_of(b))
+    (std.f32.max(x, y) + 0.05) / (std.f32.min(x, y) + 0.05)
+}
+
+/// `ink`, moved towards white or black until it can be read on `ground`.
+pub fn readable(ink: u32, ground: u32, least: f32) -> u32 {
+    if least <= 1.0 || ink == ground || contrast(ink, ground) >= least { return ink }
+    let end: u32 = if light_of(ground) < 0.18 { 255 } else { 0 }
+    let best = ink
+    for step in 1..11 {
+        let out: u32 = 0
+        for by in [16u32, 8, 0] { let v = ink >> by & 255; out = out | (v * (10 - step.to_u32()) + end * step.to_u32()) / 10 << by }
+        best = out
+        if contrast(out, ground) >= least { break }
+    }
+    best
+}
+
+// --- opening and closing -------------------------------------------------------------------------------
+
+pub fn App.term(a: App) -> Option<u64> { for i in 0..a.terms.len() { if a.terms[i].id == a.term_at { return .Some(i) } }; .None }
+
+/// Starts another shell in the folder. A shell reads files from there, so the folder has to be trusted.
+pub fn App.new_term(mut a: App) {
+    if !a.trusted() { a.ask_trust(true); return }
+    a.next_term += 1
+    let t = Term { id: a.next_term, name: base_name(a.shell), screen: vt.Terminal.with_config(vt.Config { size: vt.GridSize.new(24, 80), scrollback: .Lines(a.settings.term_lines) }), dir: if a.root.is_empty() { a.user_home.clone() } else { a.root.clone() } }
+    t.dress(a.theme.dark)
+    a.terms.push(move t)
+    a.term_at = a.next_term
+    a.dock.open = true
+    a.dock.tab = .Terminal
+    a.focus = .Term
+    a.typed_at = a.now
+    a.stale = true
+}
+
+/// Shows the terminals, with a first one if there is none.
+pub fn App.show_term(mut a: App) {
+    if a.terms.is_empty() { a.new_term(); return }
+    a.dock.open = true
+    a.dock.tab = .Terminal
+    a.focus = .Term
+    a.typed_at = a.now
+    a.stale = true
+}
+
+pub fn App.drop_term(mut a: App, id: u64) {
+    let at: Option<u64> = .None
+    for i in 0..a.terms.len() { if a.terms[i].id == id { at = .Some(i) } }
+    let .Some(i) = at else { return }
+    let _ = try a.terms.remove(i)
+    a.stale = true
+    if a.term_at != id { return }
+    if a.terms.is_empty() { a.term_at = 0; if a.dock.tab is .Terminal { a.close_dock() } } else { a.term_at = a.terms[std.num.min(i, a.terms.len() - 1)].id }
+}
+
+pub fn App.theme_terms(mut a: App) { for i in 0..a.terms.len() { a.terms[i].dress(a.theme.dark) } }
+
+pub fn App.term_do(mut a: App, cmd: Cmd) {
+    match cmd {
+        .Terminal => { if a.focus is .Term { a.close_dock() } else { a.show_term() }; return }
+        .TermNew => { a.new_term(); return }
+        .TermFocus => { a.show_term(); return }
+        .TermRun => { a.run_selected(); return }
+        _ => ()
+    }
+    let .Some(i) = a.term() else { return }
+    let n = a.terms.len()
+    a.stale = true
+    match cmd {
+        // The loop ends a shell once its terminal is gone.
+        .TermKill => { let id = a.terms[i].id; a.drop_term(id) }
+        .TermClear => { a.terms[i].screen.clear_scrollback(); a.terms[i].send("\x0c") }
+        .TermNext => a.term_at = a.terms[(i + 1) % n].id
+        .TermPrev => a.term_at = a.terms[(i + n - 1) % n].id
+        .TermUp => a.terms[i].screen.scroll(.PageUp)
+        .TermDown => a.terms[i].screen.scroll(.PageDown)
+        .TermTop => a.terms[i].screen.scroll(.Top)
+        .TermBottom => a.terms[i].screen.scroll(.Bottom)
+        .TermCopy => { let text = a.terms[i].screen.selected_text(); if !text.is_empty() { a.wants.push(.ClipSet { text }) } }
+        .TermPaste => { a.focus = .Term; a.wants.push(.ClipGet) }
+        _ => ()
+    }
+}
+
+/// Sends what's selected in the editor, or the line the cursor is on, as upstream does.
+priv fn App.run_selected(mut a: App) {
+    let .Some(f) = a.here() else { return }
+    let s = a.files[f].doc.cursor()
+    let line = a.files[f].doc.buf.line_of(s.head)
+    let text = if s.is_empty() { a.files[f].doc.buf.line(line).trim().clone() } else { a.files[f].doc.buf.text(s.from(), s.to()) }
+    let was = a.focus
+    a.show_term()
+    let .Some(i) = a.term() else { return }
+    a.focus = was
+    a.terms[i].paste("${text.trim_end()}")
+    a.terms[i].send("\r")
+}
+
+// --- keys ----------------------------------------------------------------------------------------------
+
+pub fn Term.send(mut t: Term, text: str) { t.out.push_bytes(std.bytes.of_str(text)) }
+priv fn Term.paste(mut t: Term, text: str) { t.out.push_bytes(t.screen.encode_paste(text)) }
+
+/// Text typed at the shell shows it again, wherever it was scrolled to.
+pub fn App.term_type(mut a: App, text: str) {
+    let .Some(i) = a.term() else { return }
+    a.terms[i].send(text)
+    a.terms[i].screen.clear_selection()
+    a.terms[i].screen.scroll(.Bottom)
+    a.typed_at = a.now
+    a.stale = true
+}
+
+/// The commands that keep their keys in the terminal, from upstream's list.
+priv fn skips_shell(cmd: Cmd) -> bool {
+    match cmd {
+        .Terminal | .TermNew | .TermKill | .TermClear | .TermNext | .TermPrev | .TermUp | .TermDown | .TermTop | .TermBottom | .TermCopy | .TermPaste | .TermFocus | .TermRun => true
+        .QuickOpen | .Palette | .Panel | .FullScreen | .NextTab | .PrevTab | .ZoomIn | .ZoomOut | .ZoomReset => true
+        _ => false
+    }
+}
+
+/// Whether the workbench takes a key and not the shell.
+pub fn App.term_keeps(a: App, c: str, m: ui.Mods) -> bool {
+    let mac = std.os.target() is .MacOs
+    match a.keys.find(c, a.context()) { .Run { cmd } => (mac && m.cmd) || skips_shell(cmd), .More => true, .Nothing => false }
+}
+
+pub fn App.term_key(mut a: App, key: ui.KeyIn, m: ui.Mods, c: str) {
+    let .Some(i) = a.term() else { return }
+    let mac = std.os.target() is .MacOs
+    if key is .Escape && a.terms[i].screen.selection() is .Some(_) { a.terms[i].screen.clear_selection(); return }
+    // Keys that shells know by another name, from upstream.
+    let told = match c {
+        "alt+up" => "\x1b[1;5A", "alt+down" => "\x1b[1;5B"
+        "alt+right" => if mac { "\x1bf" } else { "\x1b[1;5C" }, "alt+left" => if mac { "\x1bb" } else { "\x1b[1;5D" }
+        "alt+backspace" => if mac { "\x17" } else { "" }, "alt+delete" => if mac { "\x1bd" } else { "" }
+        "ctrl+backspace" => if mac { "" } else { "\x17" }, "ctrl+delete" => if mac { "" } else { "\x1bd" }
+        "cmd+backspace" => "\x15", "cmd+left" => "\x01", "cmd+right" => "\x05"
+        _ => ""
+    }
+    if !told.is_empty() { a.term_type(told); return }
+    if m.cmd { return }
+    let k: vt.Key = match key {
+        .Enter => .Enter, .Tab => .Tab, .Backspace => .Backspace, .Escape => .Escape, .Insert => .Insert, .Delete => .Delete
+        .Left => .Left, .Right => .Right, .Up => .Up, .Down => .Down, .Home => .Home, .End => .End, .PageUp => .PageUp, .PageDown => .PageDown
+        .F { n } => .F(n), .Space => .Char(32)
+        // Without Control or Option it comes as text, and so does what Option types on a Mac.
+        .Char { ch } => { if !m.ctrl && !(m.opt && (!mac || a.settings.term_meta)) { return }; .Char(ch) }
+        _ => return
+    }
+    let text = if key is .Space && !m.ctrl { " " } else { "" }
+    let sent = a.terms[i].screen.encode_key(vt.KeyEvent { key: k, mods: vt.KeyMods { shift: m.shift, alt: m.opt, ctrl: m.ctrl }, text }, if mac && !a.settings.term_meta { .None } else { .Both })
+    if sent.len() == 0 { return }
+    a.term_type("")
+    a.terms[i].out.push_bytes(sent)
+}
+
+/// Lines pasted into a shell that can't tell pasting from typing run at once, so this asks first.
+pub fn App.term_pasted(mut a: App, text: str) {
+    let .Some(i) = a.term() else { return }
+    let lines = text.replace("\r\n", "\n").split("\n")
+    let how = a.settings.term_warn.clone()
+    let plain = text.clone()
+    if lines.len() > 1 && how != "never" && !(how == "auto" && a.terms[i].screen.modes().bracketed_paste) {
+        // A last line end goes, so that nothing runs before it's been read.
+        if how == "auto" && lines.len() == 2 && lines[1].trim().is_empty() { plain = lines[0].clone() } else {
+            let shown = std.text.join([a.canvas.elide(l, T_UI, 260.0) for l in lines[..std.num.min(lines.len(), 3)]], "  ⏎  ")
+            a.term_paste = text.clone()
+            a.question = .Some(Question { file: 0, title: "Are you sure you want to paste ${lines.len()} lines of text into the terminal?", detail: shown, answers: [("Paste", .TermPaste), ("Paste as One Line", .TermLine), ("Cancel", .Cancel)] })
+            a.stale = true
+            return
+        }
+    }
+    a.terms[i].paste(plain)
+    a.term_type("")
+}
+
+pub fn App.term_paste_now(mut a: App, one: bool) {
+    let text = std.mem.take(mut a.term_paste)
+    let .Some(i) = a.term() else { return }
+    a.terms[i].paste(if one { text.replace("\r", "").replace("\n", "") } else { text })
+    a.term_type("")
+}
+
+// --- the shells ----------------------------------------------------------------------------------------
+
+/// Starts shells for new terminals, carries the bytes both ways, and ends those whose terminal is gone.
+pub fn App.run_shells(mut a: App, mut live: Vec<Shell>) needs { std.sys.Env, pty.PtySys, std.os.Libc } {
+    for t in 0..a.terms.len() {
+        let id = a.terms[t].id
+        let known = false
+        for s in live { if s.id == id { known = true } }
+        if known { continue }
+        let size = a.terms[t].screen.size()
+        let more: Vec<(str, str)> = [("TERM", "xterm-256color"), ("COLORTERM", "truecolor"), ("TERM_PROGRAM", "CodeRed")]
+        // Programs started from the Finder have no language, and then shells take letters for bytes.
+        if std.sys.Env.var("LANG") is .None && std.sys.Env.var("LC_ALL") is .None { more.push(("LANG", "en_US.UTF-8")) }
+        let args: Vec<str> = if std.os.target() is .MacOs { ["-l"] } else { [] }
+        match try pty.Pty.spawn(a.shell, args, pty.SpawnOptions { cwd: a.terms[t].dir.clone(), env: .Overlay { set: move more, unset: [] }, size: pty.WinSize.new(size.rows.to_u16(), size.cols.to_u16()) }) {
+            .Ok(p) => live.push(Shell { id, pty: move p, rows: size.rows, cols: size.cols, born: a.now })
+            .Err(e) => { a.say("Couldn't start ${a.shell}. ${explain(e)}"); a.drop_term(id); return }
+        }
+    }
+    let i: u64 = 0
+    while i < live.len() {
+        let at: Option<u64> = .None
+        for t in 0..a.terms.len() { if a.terms[t].id == live[i].id { at = .Some(t) } }
+        let over = match at {
+            .Some(t) => a.serve_shell(mut live[i], t)
+            .None => {
+                // Told first, so that it can write down its history.
+                if live[i].hung == 0 { live[i].hung = a.now; let _ = try live[i].pty.signal(.Hangup) }
+                live[i].pty.try_wait() is .Some(_) || a.now > live[i].hung + 1000 * MS
+            }
+        }
+        if !over { i += 1; continue }
+        let got = try live.remove(i)
+        let .Ok(s) = move got else { break }
+        let Shell { id, pty: p, born, .. } = move s
+        let end = pty.Pty.kill_and_close(move p)
+        if at is .Some(_) {
+            // One that fails as it starts would otherwise just vanish.
+            if !end.is_success() && a.now < born + 1000 * MS { a.say("The terminal ended as soon as it started${match end.code() { .Some(n) => ", with exit code $n", .None => "" }}.") }
+            a.drop_term(id)
+        }
+    }
+    a.shells = live.len()
+}
+
+/// True once the shell has ended and all it wrote is on the screen.
+priv fn App.serve_shell(mut a: App, mut s: Shell, t: u64) -> bool needs { pty.PtySys, std.os.Libc } {
+    let size = a.terms[t].screen.size()
+    if size.rows != s.rows || size.cols != s.cols {
+        s.rows = size.rows
+        s.cols = size.cols
+        let _ = try s.pty.resize(pty.WinSize.new(size.rows.to_u16(), size.cols.to_u16()))
+    }
+    let sent: u64 = 0
+    while sent < a.terms[t].out.len() {
+        let n = try { s.pty.write_some(a.terms[t].out.view_of()[sent..])? } catch { _ => break }
+        if n == 0 { break }
+        sent += n
+    }
+    if sent > 0 { a.terms[t].out = a.terms[t].out[sent..].to_vec() }
+    // Asked before reading, so that nothing written before the end is missed.
+    let ended = s.pty.try_wait() is .Some(_)
+    let quiet = false
+    let shown = a.dock.open && a.dock.tab is .Terminal && a.term_at == a.terms[t].id
+    // Bounded, so that no program can hold up a frame.
+    for _ in 0..32 {
+        let got = std.bytes.Bytes.new()
+        let n = try { s.pty.read_within(mut got, std.time.millis(0))? } catch { _ => { quiet = true; break } }
+        if n == 0 { quiet = true; break }
+        a.terms[t].screen.feed(got)
+        a.term_busy = a.now
+        if shown { a.stale = true }
+    }
+    a.terms[t].heard()
+    s.pty.is_eof() || (ended && quiet)
+}
+
+/// What a screen has to say back. Requests to touch the clipboard and the like get no answer.
+pub fn Term.heard(mut t: Term) {
+    let news: Vec<vt.Event> = []
+    t.screen.drain_events(mut news)
+    for e in news { if e is .Reply(b) { t.out.push_bytes(b) } }
+}
+
+/// At the end. Each shell is told to go and gets a moment to do so.
+pub fn end_shells(move live: Vec<Shell>) needs { pty.PtySys, std.os.Libc } {
+    match std.Vec.into_empty(move live) {
+        .Ok(_) => ()
+        .Err(some) => {
+            let rest = move some
+            let got = try rest.pop()
+            match move got { .Ok(s) => { let Shell { pty: p, .. } = move s; let _ = try p.signal(.Hangup); let _ = pty.Pty.close(move p) }, .Err(_) => () }
+            end_shells(move rest)
+        }
+    }
+}
+
+// --- the mouse -----------------------------------------------------------------------------------------
+
+/// The line, counted from the oldest kept, and the column under a point.
+priv fn App.term_place(a: App, i: u64, x: f32, y: f32) -> (u64, u64) {
+    let f = a.term_area()
+    let s = a.terms[i].screen.size()
+    let row = std.num.min((std.f32.max(y - f.y, 0.0) / a.term_line()).to_u64(), s.rows - 1)
+    let col = std.num.min((std.f32.max(x - f.x, 0.0) / a.cell).to_u64(), s.cols - 1)
+    (a.terms[i].top() + row, col)
+}
+
+/// The line at the top of what's in view.
+priv fn Term.top(t: Term) -> u64 { t.screen.total_rows() - t.screen.rows() - t.screen.viewport_offset() }
+
+/// What stands in one cell. Only combined characters are kept as text.
+priv fn Term.letter(t: Term, row: u64, col: u64) -> str {
+    let g = t.screen.grapheme_at(row, col)
+    if !g.is_empty() { return g }
+    let c = t.screen.cell(row, col).codepoint()
+    if c < 32 { "" } else { std.text.from_scalar(c) }
+}
+
+priv fn Term.ends_word(t: Term, row: u64, col: u64) -> bool { let g = t.letter(row, col); g.trim().is_empty() || TERM_ENDS.contains(g) }
+
+priv fn Term.word(t: Term, line: u64, col: u64) -> (u64, u64) {
+    let row = line - t.top()
+    let it = t.ends_word(row, col)
+    let (from, to) = (col, col)
+    while from > 0 && !it && !t.ends_word(row, from - 1) { from -= 1 }
+    while to + 1 < t.screen.cols() && !it && !t.ends_word(row, to + 1) { to += 1 }
+    (from, to)
+}
+
+/// Programs that asked for the mouse get it, unless Shift is held.
+priv fn App.term_mouse(mut a: App, i: u64, x: f32, y: f32, m: ui.Mods, button: vt.MouseButton, action: vt.MouseAction) -> bool {
+    if m.shift || a.terms[i].screen.modes().mouse_tracking is .None { return false }
+    let (line, col) = a.term_place(i, x, y)
+    let row = line - a.terms[i].top()
+    a.terms[i].out.push_bytes(a.terms[i].screen.encode_mouse(vt.MouseEvent { button, action, mods: vt.KeyMods { alt: m.opt, ctrl: m.ctrl }, col, row }))
+    true
+}
+
+pub fn App.press_term(mut a: App, x: f32, y: f32, m: ui.Mods, clicks: u64) {
+    a.focus = .Term
+    let .Some(i) = a.term() else { return }
+    if a.term_mouse(i, x, y, m, .Left, .Press) { a.grab = .TermMouse; return }
+    let (line, col) = a.term_place(i, x, y)
+    let unit = (clicks + 2) % 3 + 1
+    a.terms[i].screen.clear_selection()
+    let (from, to) = if unit == 2 { a.terms[i].word(line, col) } else { (col, col) }
+    a.grab = .Term { unit, line, from, to }
+    if unit > 1 { a.pick_term(x, y) }
+}
+
+/// Selects from where the button went down to here.
+pub fn App.pick_term(mut a: App, x: f32, y: f32) {
+    let .Some(i) = a.term() else { return }
+    let .Term { unit, line, from, to } = a.grab else { return }
+    let f = a.term_area()
+    // Past an edge, the lines beyond come into view.
+    if y < f.y { a.terms[i].screen.scroll(.Delta(1)) } else if y > f.y + f.h { a.terms[i].screen.scroll(.Delta(-1)) }
+    let (l, c) = a.term_place(i, x, y)
+    let (lo, hi) = if unit == 2 { a.terms[i].word(l, c) } else { (c, c) }
+    let back = l < line || (l == line && lo < from)
+    let anchor = vt.AbsPoint.new(line, if back { to } else { from })
+    let focus = vt.AbsPoint.new(l, if back { lo } else { hi })
+    if unit == 1 && l == line && c == from { a.terms[i].screen.clear_selection() } else { a.terms[i].screen.set_selection(vt.Selection { anchor, focus, kind: if unit == 3 { .Line } else { .Char } }) }
+    a.stale = true
+}
+
+pub fn App.term_all(mut a: App) {
+    let .Some(i) = a.term() else { return }
+    let n = a.terms[i].screen.total_rows()
+    let cols = a.terms[i].screen.cols()
+    a.terms[i].screen.set_selection(vt.Selection { anchor: vt.AbsPoint.new(0, 0), focus: vt.AbsPoint.new(n - 1, cols - 1), kind: .Char })
+    a.stale = true
+}
+
+pub fn App.drop_mouse(mut a: App) {
+    let .Some(i) = a.term() else { return }
+    if a.grab is .TermMouse { let (x, y) = (a.canvas.mouse_x, a.canvas.mouse_y); let _ = a.term_mouse(i, x, y, ui.Mods {}, .Left, .Release) }
+    if a.grab is .Term { .. } && a.settings.term_copy { a.term_do(.TermCopy) }
+}
+
+pub fn App.drag_mouse(mut a: App, x: f32, y: f32) { if a.term() is .Some(i) { let _ = a.term_mouse(i, x, y, ui.Mods {}, .Left, .Move) } }
+
+pub fn App.wheel_term(mut a: App, x: f32, y: f32, dy: f32) {
+    let .Some(i) = a.term() else { return }
+    a.terms[i].left += dy / a.term_line()
+    let n = a.terms[i].left.to_i64()
+    if n == 0 { return }
+    a.terms[i].left -= n.to_f32()
+    a.stale = true
+    let modes = a.terms[i].screen.modes()
+    if modes.mouse_tracking is .None && !(a.terms[i].screen.is_alt_screen() && modes.alt_scroll) { a.terms[i].screen.scroll(.Delta(0 - n)); return }
+    let (line, col) = a.term_place(i, x, y)
+    let row = line - a.terms[i].top()
+    for _ in 0..std.num.min(if n < 0 { 0 - n } else { n }, 20) { a.terms[i].out.push_bytes(a.terms[i].screen.encode_mouse(vt.MouseEvent { button: if n < 0 { .WheelUp } else { .WheelDown }, col, row })) }
+}
+
+// --- painting ------------------------------------------------------------------------------------------
+
+pub fn App.term_line(a: App) -> f32 { std.f32.ceil(a.settings.font_size * 1.25) }
+
+/// Where the characters are.
+pub fn App.term_area(a: App) -> ui.Rect {
+    let d = a.frame().dock
+    let list = if a.terms.len() > 1 { TERM_LIST } else { 0.0 }
+    rect(d.x + TERM_PAD, d.y + DOCK_HEAD + 4.0, d.w - TERM_PAD * 2.0 - list, d.h - DOCK_HEAD - 8.0)
+}
+
+/// Makes the screen as large as its place. The loop tells the shell.
+pub fn App.fit_term(mut a: App) {
+    let .Some(i) = a.term() else { return }
+    let f = a.term_area()
+    let rows = std.num.max((f.h / a.term_line()).to_u64(), 1)
+    let cols = std.num.max((f.w / a.cell).to_u64(), 2)
+    let s = a.terms[i].screen.size()
+    if s.rows != rows || s.cols != cols { a.terms[i].screen.resize(rows, cols) }
+}
+
+pub fn App.paint_term(mut a: App) {
+    let t = a.theme
+    a.fit_term()
+    let .Some(i) = a.term() else { return }
+    let f = a.term_area()
+    let d = a.frame().dock
+    let all = rect(d.x, d.y + DOCK_HEAD, d.w, d.h - DOCK_HEAD)
+    a.canvas.sheet(all, .Some(t.bg))
+    let _ = a.canvas.spot(rect(all.x, all.y, f.x + f.w + TERM_PAD - all.x, all.h), .TermText, .Beam)
+    let lh = a.term_line()
+    let ty = Type { face: a.code_face(), pt: a.settings.font_size }
+    let drop = (lh - line_box(ty)) / 2.0
+    let snap = a.terms[i].screen.snapshot()
+    let (_, ground) = term_ground(t.dark)
+    let least = a.settings.term_contrast
+    let top = a.terms[i].top()
+    let cols = a.terms[i].screen.cols()
+    let chosen = a.terms[i].screen.selection()
+    let caret: Option<(u64, u64)> = if snap.cursor is .Visible { row, col, .. } { .Some((row, col)) } else { .None }
+    let block = caret is .Some(_) && a.focus is .Term && a.focused
+    for r in 0..snap.rows.len() {
+        let y = f.y + r.to_f32() * lh
+        for b in snap.rows[r].bg_spans { a.canvas.fill(rect(f.x + b.start_col.to_f32() * a.cell, y, (b.end_col - b.start_col).to_f32() * a.cell, lh), ui.Color.from_rgb(a.terms[i].colour(b.color, .Background), 1.0)) }
+        for run in snap.rows[r].runs {
+            let st = run.style
+            let swap = st.has_attr(vt.ATTR_REVERSE)
+            // Bold brightens the first eight colours, as upstream does by default.
+            let fore = match st.fg() { .Indexed(n) => if n < 8 && st.has_attr(vt.ATTR_BOLD) { vt.Color.Indexed(n + 8) } else { st.fg() }, x => x }
+            let ink = a.terms[i].colour(if swap { st.bg() } else { fore }, if swap { .Background } else { .Foreground })
+            let back = a.terms[i].colour(if swap { fore } else { st.bg() }, if swap { .Foreground } else { .Background })
+            let x = f.x + run.start_col.to_f32() * a.cell
+            let w = (run.end_col - run.start_col).to_f32() * a.cell
+            if swap { a.canvas.fill(rect(x, y, w, lh), ui.Color.from_rgb(back, 1.0)) }
+            if st.has_attr(vt.ATTR_HIDDEN) { continue }
+            let dim = st.has_attr(vt.ATTR_DIM)
+            let color = ui.Color.from_rgb(if dim { ink } else { readable(ink, back, least) }, if dim { 0.6 } else { 1.0 })
+            if !(st.underline() is .None) { a.canvas.fill(rect(x, y + lh - 2.0, w, 1.0), color) }
+            if st.has_attr(vt.ATTR_STRIKE) { a.canvas.fill(rect(x, y + lh / 2.0, w, 1.0), color) }
+            if !run.pinned { a.canvas.text(x, y + drop, run.text, ty, color); continue }
+            let col = run.start_col
+            let at: u64 = 0
+            while at < run.text.len() && col < run.end_col {
+                let next = std.text.next_grapheme(run.text, at)
+                let g = run.text[at..next].clone()
+                let cx = f.x + col.to_f32() * a.cell
+                if !a.box_part(rect(cx, y, a.cell, lh), g, color) { a.canvas.text(cx, y + drop, g, ty, color) }
+                col += std.num.max(std.text.grapheme_width(g), 1)
+                at = next
+            }
+        }
+        if chosen is .Some(sel) {
+            let (p, q) = sel.ordered()
+            let line = top + r
+            if line >= p.abs_row && line <= q.abs_row {
+                let whole = sel.kind is .Line
+                let from = if whole || line > p.abs_row { 0 } else { p.col }
+                let to = if whole || line < q.abs_row { cols } else { q.col + 1 }
+                a.canvas.fill(rect(f.x + from.to_f32() * a.cell, y, (to - from).to_f32() * a.cell, lh), t.accent.with_alpha(0.3))
+            }
+        }
+    }
+    if caret is .Some((row, col)) {
+        let at = rect(f.x + col.to_f32() * a.cell, f.y + row.to_f32() * lh, a.cell, lh)
+        a.canvas.caret = at
+        if !block { a.canvas.outline(at, ui.Color.clear(), t.dim, 0.0) } else if a.preedit.is_empty() {
+            // On a sheet of its own, over the letter it stands on.
+            a.canvas.sheet(at, .Some(t.text))
+            let g = a.terms[i].letter(row, col)
+            if !g.trim().is_empty() { a.canvas.text(at.x, at.y + drop, g, ty, ui.Color.from_rgb(ground, 1.0)) }
+        } else {
+            let w = a.canvas.width(a.preedit, ty)
+            let said = a.preedit.clone()
+            a.canvas.sheet(rect(at.x, at.y, w, lh), .Some(t.active))
+            a.canvas.text(at.x, at.y + drop, said, ty, t.text)
+            a.canvas.fill(rect(at.x, at.y + lh - 1.0, w, 1.0), t.text)
+        }
+    }
+    let scroll = snap.scroll
+    if scroll.scrollback_len > 0 {
+        a.canvas.sheet(all, .None)
+        let whole = (scroll.scrollback_len + scroll.viewport_rows).to_f32()
+        let h = std.f32.max(all.h * scroll.viewport_rows.to_f32() / whole, 20.0)
+        let y = (all.h - h) * (scroll.scrollback_len - scroll.viewport_offset).to_f32() / scroll.scrollback_len.to_f32()
+        a.canvas.fill(rect(f.x + f.w + 4.0, all.y + y, 6.0, h), t.active, 3.0)
+    }
+    if a.terms.len() < 2 { return }
+    let list = rect(all.x + all.w - TERM_LIST, all.y, TERM_LIST, all.h)
+    a.canvas.sheet(list, .Some(t.side))
+    a.canvas.fill(rect(list.x, list.y, 1.0, list.h), t.line)
+    for k in 0..a.terms.len() {
+        let r = rect(list.x + 1.0, list.y + k.to_f32() * ROW_H, list.w - 1.0, ROW_H)
+        let hot = a.canvas.spot(r, .TermPick { at: k }, .Hand)
+        if a.terms[k].id == a.term_at { a.canvas.fill(r, t.active) } else if hot { a.canvas.fill(r, t.hover) }
+        let name = a.terms[k].name.clone()
+        let _ = a.canvas.label(rect(r.x + 12.0, r.y, r.w - 40.0, ROW_H), name, T_UI, t.text)
+        let x = rect(r.x + r.w - 26.0, r.y + 1.0, 20.0, 20.0)
+        if hot || inside(x, a.canvas.mouse_x, a.canvas.mouse_y) { let _ = a.canvas.spot(x, .TermEnd { at: k }, .Hand); a.canvas.icon(x, "xmark", 9.0, t.dim) }
+    }
+}
+
+/// Lines and blocks fill their cell, which letters from a font don't quite.
+priv fn App.box_part(mut a: App, r: ui.Rect, g: str, color: ui.Color) -> bool {
+    // Left, right, up, down.
+    let arms = match g {
+        "─" | "━" | "═" => (true, true, false, false), "│" | "┃" | "║" => (false, false, true, true)
+        "┌" | "╭" | "┏" | "╔" => (false, true, false, true), "┐" | "╮" | "┓" | "╗" => (true, false, false, true)
+        "└" | "╰" | "┗" | "╚" => (false, true, true, false), "┘" | "╯" | "┛" | "╝" => (true, false, true, false)
+        "├" | "┣" | "╠" => (false, true, true, true), "┤" | "┫" | "╣" => (true, false, true, true)
+        "┬" | "┳" | "╦" => (true, true, false, true), "┴" | "┻" | "╩" => (true, true, true, false), "┼" | "╋" | "╬" => (true, true, true, true)
+        "█" => { a.canvas.fill(r, color); return true }
+        "▀" => { a.canvas.fill(rect(r.x, r.y, r.w, r.h / 2.0), color); return true }
+        "▄" => { a.canvas.fill(rect(r.x, r.y + r.h / 2.0, r.w, r.h / 2.0), color); return true }
+        "▌" => { a.canvas.fill(rect(r.x, r.y, r.w / 2.0, r.h), color); return true }
+        "▐" => { a.canvas.fill(rect(r.x + r.w / 2.0, r.y, r.w / 2.0, r.h), color); return true }
+        _ => return false
+    }
+    let thick: f32 = if "━┃┏┓┗┛┣┫┳┻╋".contains(g) { 2.0 } else { 1.0 }
+    let mx = std.f32.floor(r.x + r.w / 2.0)
+    let my = std.f32.floor(r.y + r.h / 2.0)
+    if arms.0 { a.canvas.fill(rect(r.x, my, mx - r.x + thick, thick), color) }
+    if arms.1 { a.canvas.fill(rect(mx, my, r.x + r.w - mx, thick), color) }
+    if arms.2 { a.canvas.fill(rect(mx, r.y, thick, my - r.y + thick), color) }
+    if arms.3 { a.canvas.fill(rect(mx, my, thick, r.y + r.h - my), color) }
+    true
+}

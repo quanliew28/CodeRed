@@ -2200,3 +2200,190 @@ test "git: a change opens beside what Git has, and can be edited there" {
         }?
     }
 }
+
+// --- the terminal ----------------------------------------------------------------------------------------
+
+/// Turns the loop's part for shells until the screen shows `want`, or ten seconds have gone.
+priv fn App.until(mut a: App, mut live: Vec<Shell>, want: str) -> bool needs { std.sys.Env, std.sys.Clock, pty.PtySys, std.os.Libc } {
+    let end = std.sys.Clock.now() + 10_000 * MS
+    while std.sys.Clock.now() < end {
+        a.now += MS
+        a.run_shells(mut live)
+        if a.term() is .Some(i) && a.terms[i].screen.format_plain(1000).contains(want) { return true }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    false
+}
+
+/// What waits to be sent to the shell, with control characters written out.
+priv fn App.sent(mut a: App) -> str {
+    let .Some(i) = a.term() else { return "none" }
+    let out = ""
+    for b in std.mem.take(mut a.terms[i].out) { if b == 27 { out.push("^[") } else if b < 32 { out.push("^"); out.push(std.text.from_scalar(b.to_u32() + 64)) } else { out.push(std.text.from_scalar(b.to_u32())) } }
+    out
+}
+
+test "terminal: a real shell runs what's typed, in the folder, and leaves when told" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc, pty.PtySys } {
+        at_work { mut a, dir =>
+            let live: Vec<Shell> = []
+            a.shell = "/bin/sh"
+            a.keys("ctrl+`")
+            assert a.focus is .Term && a.dock.open && a.terms.len() == 1
+            a.paint()
+            a.types("echo $$((6*7))-$$TERM; pwd")
+            a.keys("enter")
+            assert a.until(mut live, "42-xterm-256color")
+            assert a.until(mut live, base_name(dir))
+            a.paint()
+            assert a.canvas.words().contains("42-xterm-256color")
+            // The shell hears of a new size.
+            a.dock.h = 300.0
+            a.paint()
+            let size = a.terms[0].screen.size()
+            a.types("stty size")
+            a.keys("enter")
+            assert a.until(mut live, "${size.rows} ${size.cols}")
+            // Control+C ends what runs and not the terminal.
+            a.types("sleep 60; echo no")
+            a.keys("enter")
+            for _ in 0..40 { a.run_shells(mut live); std.sys.Clock.sleep(std.time.millis(5)) }
+            a.press_key(.Char { ch: 'c' }, ui.Mods { ctrl: true })
+            a.types("echo still-$$((1+1))")
+            a.keys("enter")
+            assert a.until(mut live, "still-2")
+            // The panel closes with its last terminal.
+            a.types("exit")
+            a.keys("enter")
+            let end = std.sys.Clock.now() + 5000 * MS
+            while !a.terms.is_empty() && std.sys.Clock.now() < end { a.now += MS; a.run_shells(mut live); std.sys.Clock.sleep(std.time.millis(2)) }
+            assert a.terms.is_empty() && live.is_empty() && !a.dock.open && a.focus is .Editor
+            // One that's killed takes its shell along.
+            a.run(.TermNew)
+            assert a.until(mut live, "$$") || a.until(mut live, "#")
+            a.run(.TermKill)
+            assert a.terms.is_empty()
+            for _ in 0..400 { a.now += 5 * MS; a.run_shells(mut live); if live.is_empty() { break }; std.sys.Clock.sleep(std.time.millis(5)) }
+            assert live.is_empty()
+            end_shells(move live)
+        }?
+    }
+}
+
+test "terminal: a folder without trust gets no shell" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, _dir =>
+            a.trust.all = false
+            a.run(.Terminal)
+            assert a.terms.is_empty() && a.question is .Some(_)
+            a.answer(1)
+            assert a.terms.is_empty()
+            a.run(.Terminal)
+            a.answer(0)
+            a.run(.Terminal)
+            assert a.terms.len() == 1
+        }?
+    }
+}
+
+test "terminal: which keys the shell gets" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.txt", "one\n")).is_ok()
+            assert a.open("$dir/a.txt")
+            a.run(.Terminal)
+            a.types("a b")
+            assert a.sent() == "a b"
+            a.play("up")
+            assert a.sent() == "^[[A"
+            a.play("ctrl+a tab enter escape")
+            assert a.sent() == "^A^I^M^["
+            a.terms[0].screen.feed_str("\x1b[?1h")
+            a.play("up")
+            assert a.sent() == "^[OA"
+            a.play("alt+left")
+            assert a.sent() == if std.os.target() is .MacOs { "^[b" } else { "^[[1;5D" }
+            // Nothing typed there reaches the file, and undo doesn't either.
+            a.keys("cmd+z")
+            assert a.text() == "one\n"
+            let _ = a.sent()
+            // The palette still opens.
+            a.keys("cmd+shift+p")
+            assert a.picker is .Some(_)
+            a.keys("escape")
+            a.run(.TermFocus)
+            // Scrolled back, typing returns to the end.
+            for n in 0..100 { a.terms[0].screen.feed_str("line $n\r\n") }
+            a.run(.TermUp)
+            assert a.terms[0].screen.viewport_offset() > 0
+            a.types("x")
+            assert a.terms[0].screen.viewport_offset() == 0
+        }?
+    }
+}
+
+test "terminal: pasted lines ask first unless the shell can take them" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, _dir =>
+            a.run(.Terminal)
+            a.pasted("ls")
+            assert a.sent() == "ls"
+            // A line end by itself goes, so nothing runs unread.
+            a.pasted("echo done\n")
+            assert a.sent() == "echo done" && a.question is .None
+            a.pasted("one\ntwo\n")
+            assert a.sent() == "" && a.question is .Some(_)
+            a.answer(2)
+            assert a.sent() == ""
+            a.pasted("one\ntwo")
+            a.answer(1)
+            assert a.sent() == "onetwo"
+            a.pasted("one\ntwo")
+            a.answer(0)
+            assert a.sent() == "one^Mtwo"
+            a.terms[0].screen.feed_str("\x1b[?2004h")
+            a.pasted("one\ntwo")
+            assert a.question is .None && a.sent().starts_with("^[[200~one")
+            // What's pasted can't end the pasting early.
+            a.pasted("a\x1b[201~b")
+            assert !a.sent().contains("a^[[201~b")
+        }?
+    }
+}
+
+test "terminal: selecting, colours and several of them" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, _dir =>
+            a.run(.Terminal)
+            a.paint()
+            a.terms[0].screen.feed_str("hello world-wide web\r\n\x1b[34mblue\x1b[0m ┌─┐\r\n")
+            a.paint()
+            let f = a.term_area()
+            let (x, y) = (f.x + a.cell * 8.2, f.y + 3.0)
+            a.input(ui.InputEvent { kind: .Down { button: .Left, clicks: 2 }, x, y, rect: f, mods: ui.Mods {}, time_ns: 0 })
+            assert a.terms[0].screen.selected_text() == "world-wide"
+            a.input(ui.InputEvent { kind: .Move, x: f.x + a.cell * 1.5, y, rect: f, mods: ui.Mods {}, time_ns: 0 })
+            assert a.terms[0].screen.selected_text() == "hello world-wide"
+            a.input(ui.InputEvent { kind: .Up { button: .Left }, x, y, rect: f, mods: ui.Mods {}, time_ns: 0 })
+            a.wants.clear()
+            a.run(.TermCopy)
+            assert a.wants[0] is .ClipSet { text } && text == "hello world-wide"
+            a.play("escape")
+            assert a.terms[0].screen.selection() is .None && a.sent() == ""
+            // Upstream's blue can't be read on our dark ground as it is.
+            assert contrast(0x2472C8, 0x101114) < 4.5 && contrast(readable(0x2472C8, 0x101114, 4.5), 0x101114) >= 4.5
+            assert readable(0xE5E510, 0x101114, 4.5) == 0xE5E510
+            a.run(.TermNew)
+            assert a.terms.len() == 2 && a.term() == .Some(1)
+            assert a.press_on(.TermPick { at: 0 }) && a.term() == .Some(0)
+            a.run(.TermKill)
+            assert a.terms.len() == 1 && a.dock.open
+            // A program that asks for the mouse gets the clicks.
+            a.terms[0].screen.feed_str("\x1b[?1000h\x1b[?1006h")
+            a.paint()
+            let g = a.term_area()
+            a.input(ui.InputEvent { kind: .Down { button: .Left, clicks: 1 }, x: g.x + a.cell * 2.5, y: g.y + 3.0, rect: g, mods: ui.Mods {}, time_ns: 0 })
+            assert a.sent() == "^[[<0;3;1M"
+        }?
+    }
+}

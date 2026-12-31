@@ -8,6 +8,7 @@ Known problems:
 - Once, in a scripted run of the real window, nothing after the first save arrived. Six repeats of the same steps passed. The cause isn't known; if keys or saves ever go missing, start here.
 - A shortcut on a shifted symbol, such as `shift+/`, isn't found when typed without Cmd, Option or Control.
 - Changes by other programs are found by asking Git every few seconds, not by watching files.
+- The terminal has no splits, no links to click and no search, always uses the editor's font, and starts afresh with CodeRed.
 - Discarding many new files moves them to the Trash one at a time and holds up the window meanwhile.
 - One language server per language; changing the setting needs a restart.
 - Underlines stay where they were until the server answers an edit.

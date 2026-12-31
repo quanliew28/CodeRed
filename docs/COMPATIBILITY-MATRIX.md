@@ -35,7 +35,7 @@ PY
 |---|---|---|---|
 | core | 61 | 41 | 67% |
 | ui | 22 | 7 | 31% |
-| workbench | 53 | 24 | 45% |
+| workbench | 53 | 25 | 47% |
 | extensions | 6 | 0 | 0% |
 | platform | 12 | 2 | 16% |
 | performance | 11 | 9 | 81% |
@@ -174,7 +174,7 @@ PY
 | `workbench.workspace.trust` | P2 | TESTED | Workspace trust | One answer for each folder; there's no page that lists them; Files opened without a folder are trusted |
 | `workbench.workspace.search` | P1 | PARTIAL | Search and replace across files | Searches only: no replacing, no include and exclude boxes, no .gitignore; files over 16 MB are left out and counted |
 | `workbench.workspace.ignore` | P1 | NOT STARTED | Respect gitignore and excludes |  |
-| `workbench.terminal.integrated` | P1 | NOT STARTED | Integrated terminal |  |
+| `workbench.terminal.integrated` | P1 | TESTED | Integrated terminal | No splits, links, search or profiles; Uses the editor's font and size; Shells don't come back after a restart; Not tried on Windows |
 | `workbench.tasks.run` | P2 | NOT STARTED | Tasks |  |
 | `workbench.debug.dap` | P3 | NOT STARTED | Debugger via DAP |  |
 | `workbench.scm.git-status` | P1 | TESTED | Git status, stage, commit | One repository per folder, and it has to begin at or below a trusted folder; No stash, amend, merge, rebase, tags or history view; Changes made by other programs show within about five seconds |

@@ -40,7 +40,7 @@ pub struct Group { pub tabs: Vec<Tab> = [], pub at: u64 = 0, pub laid: Vec<Laid>
 @derive(Copy, Eq, Show)
 pub enum Field { Palette, Find, Replace, Name, Look, Symbol, Message }
 @derive(Copy, Eq)
-pub enum Focus { Editor, Tree, Dock, Scm, In { field: Field } }
+pub enum Focus { Editor, Tree, Dock, Scm, Term, In { field: Field } }
 
 pub struct Row { pub path: str, pub name: str, pub depth: u64, pub dir: bool, pub open: bool }
 
@@ -78,14 +78,14 @@ pub enum Then { Close, Quit, Folder { path: str } }
 pub struct Leaving { pub files: Vec<u64>, pub dropped: Vec<u64> = [], pub then: Then }
 
 @derive(Copy, Eq)
-pub enum Answer { Save, Discard, Cancel, Overwrite, Reload, Import, Trash, Replace, Trust, Distrust, GitDiscard, GitSaveAll, GitCommit, GitCommitAll, GitPublish }
+pub enum Answer { Save, Discard, Cancel, Overwrite, Reload, Import, Trash, Replace, Trust, Distrust, GitDiscard, GitSaveAll, GitCommit, GitCommitAll, GitPublish, TermPaste, TermLine }
 pub struct Question { pub file: u64, pub title: str, pub detail: str, pub answers: Vec<(str, Answer)> }
 
 /// What only the window can do.
 pub enum Want { ClipSet { text: str }, ClipGet, OpenFile, OpenFolder, SaveAs { file: u64 }, FullScreen, Font, Trash { path: str }, Reveal { path: str } }
 
 @derive(Copy)
-pub enum Grab { None, Text { group: u64, unit: u64, from: u64, to: u64 }, Side, Dock, Thumb { group: u64, by: f32 } }
+pub enum Grab { None, Text { group: u64, unit: u64, from: u64, to: u64 }, Side, Dock, Thumb { group: u64, by: f32 }, Term { unit: u64, line: u64, from: u64, to: u64 }, TermMouse }
 
 pub struct App {
     pub root: str = ""
@@ -169,6 +169,15 @@ pub struct App {
     pub errand_ids: u64 = 0
     pub running: bool = false
     /// What a question about discarding is about: files Git has, and new ones.
+    pub terms: Vec<Term> = []
+    /// The terminal that shows, by its number.
+    pub term_at: u64 = 0
+    pub next_term: u64 = 0
+    /// How many shells run, and when one last wrote something.
+    pub shells: u64 = 0
+    pub term_busy: u64 = 0
+    pub term_paste: str = ""
+    pub shell: str = "/bin/sh"
     /// What stands on the left of the comparisons on screen.
     pub olds: Vec<Old> = []
     pub showing: Option<Showing> = .None
@@ -505,12 +514,13 @@ pub fn App.answer(mut a: App, n: u64) needs { std.sys.Fs, std.os.Libc } {
         .GitCommit | .GitCommitAll => { a.commit(q.answers[n].1 is .GitCommitAll, true); return }
         .GitSaveAll => { a.save_and_commit(); return }
         .GitPublish => { a.git_publish(); return }
+        .TermPaste | .TermLine => { a.term_paste_now(q.answers[n].1 is .TermLine); return }
         _ => ()
     }
     let .Some(i) = a.index(q.file) else { return }
     match q.answers[n].1 {
         .Replace => { let path = a.going.clone(); a.save_to(q.file, .Some(path)) }
-        .Cancel | .Import | .Trash | .Trust | .Distrust | .GitDiscard | .GitCommit | .GitCommitAll | .GitSaveAll | .GitPublish => a.leaving = .None
+        .Cancel | .Import | .Trash | .Trust | .Distrust | .GitDiscard | .GitCommit | .GitCommitAll | .GitSaveAll | .GitPublish | .TermPaste | .TermLine => a.leaving = .None
         // Only an untitled file, or one with a new question, still has a way on from here. Anything
         // else that couldn't be saved calls the leaving off, or it would happen much later.
         .Save => if a.save(i, false) { a.go_on() } else if !a.files[i].path.is_empty() && a.question is .None { a.leaving = .None }
@@ -529,6 +539,7 @@ pub fn App.answer(mut a: App, n: u64) needs { std.sys.Fs, std.os.Libc } {
 pub fn App.set_root(mut a: App, path: str) needs { std.sys.Fs } {
     a.drop_look()
     a.stop_git()
+    while !a.terms.is_empty() { let id = a.terms[0].id; a.drop_term(id) }
     a.git.message = field("")
     a.root = real_path(path)
     a.opened = Set.new()
@@ -881,7 +892,10 @@ pub fn App.context(a: App) -> Context {
     on(mut facts, "explorerViewletFocus", a.focus is .Tree)
     on(mut facts, "listFocus", a.focus is .Tree)
     on(mut facts, "panelVisible", a.dock.open)
-    on(mut facts, "panelFocus", a.focus is .Dock)
+    on(mut facts, "panelFocus", a.focus is .Dock | .Term)
+    on(mut facts, "terminalFocus", a.focus is .Term)
+    on(mut facts, "terminalIsOpen", !a.terms.is_empty())
+    if a.term() is .Some(i) { on(mut facts, "terminalTextSelected", a.terms[i].screen.selection() is .Some(_)); on(mut facts, "terminalAltBufferActive", a.terms[i].screen.is_alt_screen()) }
     on(mut facts, "problemsVisibility", a.dock.open && a.dock.tab is .Problems)
     on(mut facts, "renameInputVisible", a.symbol is .Some(_))
     on(mut facts, "multipleEditorGroups", a.groups.len() > 1)
@@ -942,7 +956,7 @@ pub fn App.with_doc(mut a: App, f: (mut codered.core.Doc) -> ()) {
             a.typed_at = a.now
             a.stale = true
         }
-        .Tree | .Dock | .Scm => ()
+        .Tree | .Dock | .Scm | .Term => ()
         .Editor => {
             let .Some(i) = a.here() else { return }
             let v = a.files[i].doc.version
@@ -955,6 +969,7 @@ pub fn App.with_doc(mut a: App, f: (mut codered.core.Doc) -> ()) {
 }
 
 pub fn App.pasted(mut a: App, text: str) {
+    if a.focus is .Term { a.term_pasted(text); return }
     let mine: Option<codered.core.Clip> = match a.clip { .Some(c) => if c.text == text { .Some(c.clone()) } else { .None }, .None => .None }
     let single = a.in_field() && a.focus != (Focus.In { field: .Message })
     let clip = mine ?? codered.core.Clip { text: text.clone(), whole_line: false, parts: [] }
@@ -973,6 +988,7 @@ pub fn App.load_config(mut a: App) needs { std.sys.Fs } {
     let problem = if a.settings.problem.is_empty() { a.keys.problem.clone() } else { a.settings.problem.clone() }
     if !problem.is_empty() { a.say(problem) }
     a.theme = if std.text.ascii_lower_str(a.settings.theme).contains("light") { Theme.day() } else { Theme.night() }
+    a.theme_terms()
     let known = (try std.sys.Fs.read_text(a.config("recent"))).ok() ?? ""
     if a.recent.is_empty() { a.recent = [l.clone() for l in known.lines() if !l.is_empty()] }
     if font.0 != a.settings.font_size || font.1 != a.settings.font_family { a.wants.push(.Font) }
@@ -1039,7 +1055,7 @@ pub fn App.run(mut a: App, cmd: Cmd) needs { std.sys.Fs, std.os.Libc } {
         .Redo => a.with_doc { mut d => { let _ = d.redo() } }
         .Copy | .Cut => a.copy_out(cmd is .Cut)
         .Paste => a.wants.push(.ClipGet)
-        .SelectAll => a.with_doc { mut d => d.select_all() }
+        .SelectAll => if a.focus is .Term { a.term_all() } else { a.with_doc { mut d => d.select_all() } }
         .SelectLine => a.with_doc { mut d => d.select_lines() }
         .Find | .Replace => a.open_find(cmd is .Replace)
         .FindNext | .FindPrev => { if !a.finder.open { a.open_find(false); a.focus = .Editor }; a.find_step(cmd is .FindPrev) }
@@ -1081,7 +1097,7 @@ pub fn App.run(mut a: App, cmd: Cmd) needs { std.sys.Fs, std.os.Libc } {
         .Unused => a.show_unused()
         .Settings => a.open_config("settings.json", SETTINGS_START)
         .Keys => a.open_config("keybindings.json", KEYS_START)
-        .ThemeSwap => a.theme = if a.theme.dark { Theme.day() } else { Theme.night() }
+        .ThemeSwap => { a.theme = if a.theme.dark { Theme.day() } else { Theme.night() }; a.theme_terms() }
         .ZoomIn => a.zoom(a.settings.font_size + 1.0)
         .ZoomOut => a.zoom(a.settings.font_size - 1.0)
         .ZoomReset => a.zoom(13.0)
@@ -1093,6 +1109,7 @@ pub fn App.run(mut a: App, cmd: Cmd) needs { std.sys.Fs, std.os.Libc } {
         .Problems => if a.focus is .Dock && a.dock.tab is .Problems { a.close_dock() } else { a.open_dock(.Problems) }
         .Panel => if a.dock.open { a.close_dock() } else { let tab = a.dock.tab; a.open_dock(tab) }
         .ClosePanel => a.close_dock()
+        .Terminal | .TermNew | .TermKill | .TermClear | .TermNext | .TermPrev | .TermUp | .TermDown | .TermTop | .TermBottom | .TermCopy | .TermPaste | .TermFocus | .TermRun => a.term_do(cmd)
         .RenameSymbol => a.rename_symbol()
         .Format => a.format(false)
         .FormatPart => a.format(true)
@@ -1214,6 +1231,8 @@ pub fn App.caret_on(a: App) -> bool {
 pub fn App.nap(a: App) -> u64 {
     if a.behind() || a.look.running { return 1 }
     if a.running { return 8 }
+    // A shell is listened to closely while there's something to hear.
+    if a.shells > 0 || !a.terms.is_empty() { let hot = std.num.max(a.term_busy, a.typed_at); return if a.now < hot + 1000 * MS { 6 } else if a.focused { 30 } else { 100 } }
     let since = (a.now - std.num.min(a.typed_at, a.now)) / MS
     let wait = std.num.min(if a.focused && since <= 20_000 { 530 - since % 530 + 1 } else { 2000 }, a.listen_wait() ?? 2000)
     for i in 0..a.files.len() { wait = std.num.min(wait, (a.rest(i) ?? 2000) + 1) }
