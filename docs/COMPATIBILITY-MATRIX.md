@@ -127,8 +127,8 @@ PY
 | `ui.view.unicode-width` | P1 | TESTED | Tabs, wide characters, emoji widths |  |
 | `ui.view.ligatures-fonts` | P2 | PARTIAL | Font family, size, ligatures | Font family can be set; ligatures aren't controlled |
 | `ui.view.zoom` | P2 | IMPLEMENTED | Zoom |  |
-| `ui.view.themes` | P1 | PARTIAL | Light and dark colour themes | One dark and one light theme; no custom colours |
-| `ui.view.theme-import` | P3 | NOT STARTED | Load VS Code theme JSON |  |
+| `ui.view.themes` | P1 | PARTIAL | Light and dark colour themes | Shared palette for some UI elements; Subset of workbench.colorCustomizations |
+| `ui.view.theme-import` | P3 | PARTIAL | Load VS Code theme JSON | Local profile JSON under 1 MB; Subset of colors and inline token scopes; No includes or semantic token overrides |
 | `ui.view.high-dpi` | P0 | VERIFIED | Sharp text on high-DPI displays |  |
 | `ui.view.accessibility` | P2 | PARTIAL | Screen reader support | macOS only; names, roles, focus, text, selection and presses were read back through the system's accessibility interface, not yet listened to with VoiceOver; The text comes 20 lines at a time; Pointing at things with VoiceOver finds the picture, not the control under it |
 | `ui.view.rtl` | P3 | PARTIAL | Right-to-left and bidi text | Joined scripts are shaped, but lines always run left to right |

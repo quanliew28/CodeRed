@@ -61,15 +61,19 @@ Use `build/codered --profile "Work" PATH` to create or reopen a named profile. E
 
 CodeRed has no network code of its own, and the compiler would refuse any: the app's package doesn't have that permission. Git reaches a server only when you push, pull, fetch or sync.
 
-The first time you open a folder, CodeRed asks whether you trust it. Until you say yes, Git, language servers, tasks and the terminal stay off there, because a folder's own files can make them run programs.
+The first time you open a folder, CodeRed asks whether you trust it. Until you say yes, Git, language servers, tasks, debuggers and the terminal stay off there, because a folder's own files can make them run programs.
+
+**Debugging** works with a trusted folder and a `.vscode/launch.json` configuration. F9 toggles a breakpoint and F5 starts or continues. Inspect variables and the call stack in Run and Debug. Tested with Xcode's `lldb-dap` on macOS. Only adapters over standard input and output are supported.
+
+**Appearance** uses `editor.lineNumbers` (`on`, `off`, `relative` or `interval`) and `editor.lineNumbersMinChars`. To try a local theme, put `themes/Paper.json` beside your profile's `settings.json` and set `"workbench.colorTheme": "Paper"`. The loader reads a subset of `colors` and inline `tokenColors`. You can override individual colors with `workbench.colorCustomizations`.
 
 ## What's missing
 
 | | |
 |---|---|
-| Debugging | Open a trusted folder with a `.vscode/launch.json` configuration. F9 toggles a breakpoint and F5 starts or continues. Inspect variables and the call stack in Run and Debug. Tested with Xcode's `lldb-dap` on macOS. Only adapters over standard input and output are supported. |
-| All of VS Code's settings, themes, snippets, extensions that are only data | Next |
-| Extensions that run code, notebooks, remote work, settings sync | Before 1.0 |
+| More settings, full theme support, snippets, declarative extensions | In progress |
+| Notebooks, testing, remote work, settings sync | Before 1.0 |
+| Extensions that run code | Deferred |
 
 [The roadmap](docs/ROADMAP.md) has the order, and [the compatibility matrix](docs/COMPATIBILITY-MATRIX.md) has every feature with its state and tests.
 
