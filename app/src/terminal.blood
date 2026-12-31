@@ -9,6 +9,15 @@ pub struct Term {
     /// What the shell is still to be sent.
     pub out: Vec<u8> = []
     pub dir: str = ""
+    /// The program and its arguments; the user's shell when there are none.
+    pub argv: Vec<str> = []
+    pub env: Vec<(str, str)> = []
+    /// The task that runs here, and whether other tasks may have this terminal after it.
+    pub step: u64 = 0
+    pub shared: bool = false
+    started: bool = false
+    /// Set once a task's program has ended: whether it went well.
+    pub over: Option<bool> = .None
     /// The part of a line a turn of the wheel left over.
     pub left: f32 = 0.0
 }
@@ -82,7 +91,7 @@ pub fn App.term(a: App) -> Option<u64> { for i in 0..a.terms.len() { if a.terms[
 pub fn App.new_term(mut a: App) {
     if !a.trusted() { a.ask_trust(true); return }
     a.next_term += 1
-    let t = Term { id: a.next_term, name: base_name(a.shell), screen: vt.Terminal.with_config(vt.Config { size: vt.GridSize.new(24, 80), scrollback: .Lines(a.settings.term_lines) }), dir: if a.root.is_empty() { a.user_home.clone() } else { a.root.clone() } }
+    let t = Term { id: a.next_term, name: base_name(a.shell), screen: vt.Terminal.with_config(vt.Config { size: a.term_grid(), scrollback: .Lines(a.settings.term_lines) }), dir: if a.root.is_empty() { a.user_home.clone() } else { a.root.clone() } }
     t.dress(a.theme.dark)
     a.terms.push(move t)
     a.term_at = a.next_term
@@ -107,10 +116,21 @@ pub fn App.drop_term(mut a: App, id: u64) {
     let at: Option<u64> = .None
     for i in 0..a.terms.len() { if a.terms[i].id == id { at = .Some(i) } }
     let .Some(i) = at else { return }
+    a.lose_term(i)
+    if a.terms.is_empty() && a.dock.tab is .Terminal { a.close_dock() }
+}
+
+/// The same, with the panel left as it is.
+pub fn App.shut_term(mut a: App, id: u64) { for i in 0..a.terms.len() { if a.terms[i].id == id { a.lose_term(i); return } } }
+
+priv fn App.lose_term(mut a: App, i: u64) {
+    let id = a.terms[i].id
+    let step = a.terms[i].step
+    if a.terms[i].started && a.terms[i].over is .None { a.dying.push(id) }
     let _ = try a.terms.remove(i)
+    if step > 0 { a.task_cut(step) }
     a.stale = true
-    if a.term_at != id { return }
-    if a.terms.is_empty() { a.term_at = 0; if a.dock.tab is .Terminal { a.close_dock() } } else { a.term_at = a.terms[std.num.min(i, a.terms.len() - 1)].id }
+    if a.term_at == id { a.term_at = if a.terms.is_empty() { 0 } else { a.terms[std.num.min(i, a.terms.len() - 1)].id } }
 }
 
 pub fn App.theme_terms(mut a: App) { for i in 0..a.terms.len() { a.terms[i].dress(a.theme.dark) } }
@@ -164,6 +184,7 @@ priv fn Term.paste(mut t: Term, text: str) { t.out.push_bytes(t.screen.encode_pa
 /// Text typed at the shell shows it again, wherever it was scrolled to.
 pub fn App.term_type(mut a: App, text: str) {
     let .Some(i) = a.term() else { return }
+    if a.terms[i].over is .Some(_) { let id = a.terms[i].id; a.drop_term(id); return }
     a.terms[i].send(text)
     a.terms[i].screen.clear_selection()
     a.terms[i].screen.scroll(.Bottom)
@@ -174,6 +195,7 @@ pub fn App.term_type(mut a: App, text: str) {
 /// The commands that keep their keys in the terminal, from upstream's list.
 priv fn skips_shell(cmd: Cmd) -> bool {
     match cmd {
+        .TaskRun | .TaskBuild | .TaskTest | .TaskAgain | .TaskEnd | .TaskRestart => true
         .Terminal | .TermNew | .TermKill | .TermClear | .TermNext | .TermPrev | .TermUp | .TermDown | .TermTop | .TermBottom | .TermCopy | .TermPaste | .TermFocus | .TermRun => true
         .QuickOpen | .Palette | .Panel | .FullScreen | .NextTab | .PrevTab | .ZoomIn | .ZoomOut | .ZoomReset => true
         _ => false
@@ -212,13 +234,16 @@ pub fn App.term_key(mut a: App, key: ui.KeyIn, m: ui.Mods, c: str) {
     let text = if key is .Space && !m.ctrl { " " } else { "" }
     let sent = a.terms[i].screen.encode_key(vt.KeyEvent { key: k, mods: vt.KeyMods { shift: m.shift, alt: m.opt, ctrl: m.ctrl }, text }, if mac && !a.settings.term_meta { .None } else { .Both })
     if sent.len() == 0 { return }
+    let over = a.terms[i].over is .Some(_)
     a.term_type("")
+    if over { return }
     a.terms[i].out.push_bytes(sent)
 }
 
 /// Lines pasted into a shell that can't tell pasting from typing run at once, so this asks first.
 pub fn App.term_pasted(mut a: App, text: str) {
     let .Some(i) = a.term() else { return }
+    if a.terms[i].over is .Some(_) { return }
     let lines = text.replace("\r\n", "\n").split("\n")
     let how = a.settings.term_warn.clone()
     let plain = text.clone()
@@ -249,17 +274,18 @@ pub fn App.term_paste_now(mut a: App, one: bool) {
 pub fn App.run_shells(mut a: App, mut live: Vec<Shell>) needs { std.sys.Env, pty.PtySys, std.os.Libc } {
     for t in 0..a.terms.len() {
         let id = a.terms[t].id
-        let known = false
-        for s in live { if s.id == id { known = true } }
-        if known { continue }
+        if a.terms[t].started { continue }
         let size = a.terms[t].screen.size()
         let more: Vec<(str, str)> = [("TERM", "xterm-256color"), ("COLORTERM", "truecolor"), ("TERM_PROGRAM", "CodeRed")]
         // Programs started from the Finder have no language, and then shells take letters for bytes.
         if std.sys.Env.var("LANG") is .None && std.sys.Env.var("LC_ALL") is .None { more.push(("LANG", "en_US.UTF-8")) }
+        for (k, v) in a.terms[t].env { more.push((k.clone(), v.clone())) }
         let args: Vec<str> = if std.os.target() is .MacOs { ["-l"] } else { [] }
-        match try pty.Pty.spawn(a.shell, args, pty.SpawnOptions { cwd: a.terms[t].dir.clone(), env: .Overlay { set: move more, unset: [] }, size: pty.WinSize.new(size.rows.to_u16(), size.cols.to_u16()) }) {
-            .Ok(p) => live.push(Shell { id, pty: move p, rows: size.rows, cols: size.cols, born: a.now })
-            .Err(e) => { a.say("Couldn't start ${a.shell}. ${explain(e)}"); a.drop_term(id); return }
+        let program = a.shell.clone()
+        if !a.terms[t].argv.is_empty() { program = a.terms[t].argv[0].clone(); args = a.terms[t].argv[1..].to_vec() }
+        match try pty.Pty.spawn(program, args, pty.SpawnOptions { cwd: a.terms[t].dir.clone(), env: .Overlay { set: move more, unset: [] }, size: pty.WinSize.new(size.rows.to_u16(), size.cols.to_u16()) }) {
+            .Ok(p) => { a.terms[t].started = true; live.push(Shell { id, pty: move p, rows: size.rows, cols: size.cols, born: a.now }) }
+            .Err(e) => { a.say("Couldn't start $program. ${explain(e)}"); a.drop_term(id); return }
         }
     }
     let i: u64 = 0
@@ -279,6 +305,7 @@ pub fn App.run_shells(mut a: App, mut live: Vec<Shell>) needs { std.sys.Env, pty
         let .Ok(s) = move got else { break }
         let Shell { id, pty: p, born, .. } = move s
         let end = pty.Pty.kill_and_close(move p)
+        if at is .Some(t) && a.terms[t].step > 0 { a.task_over(t, match end.code() { .Some(n) => .Some(n.to_u64()), .None => .None }); continue }
         if at is .Some(_) {
             // One that fails as it starts would otherwise just vanish.
             if !end.is_success() && a.now < born + 1000 * MS { a.say("The terminal ended as soon as it started${match end.code() { .Some(n) => ", with exit code $n", .None => "" }}.") }
@@ -286,6 +313,7 @@ pub fn App.run_shells(mut a: App, mut live: Vec<Shell>) needs { std.sys.Env, pty
         }
     }
     a.shells = live.len()
+    a.dying = [s.id for s in live if s.hung > 0]
 }
 
 /// True once the shell has ended and all it wrote is on the screen.
@@ -313,6 +341,7 @@ priv fn App.serve_shell(mut a: App, mut s: Shell, t: u64) -> bool needs { pty.Pt
         let n = try { s.pty.read_within(mut got, std.time.millis(0))? } catch { _ => { quiet = true; break } }
         if n == 0 { quiet = true; break }
         a.terms[t].screen.feed(got)
+        if a.terms[t].step > 0 { let step = a.terms[t].step; a.task_said(step, got) }
         a.term_busy = a.now
         if shown { a.stale = true }
     }
@@ -449,6 +478,13 @@ pub fn App.term_area(a: App) -> ui.Rect {
     let d = a.frame().dock
     let list = if a.terms.len() > 1 { TERM_LIST } else { 0.0 }
     rect(d.x + TERM_PAD, d.y + DOCK_HEAD + 4.0, d.w - TERM_PAD * 2.0 - list, d.h - DOCK_HEAD - 8.0)
+}
+
+/// How many letters fit, also while the panel is closed: programs break their lines by it.
+pub fn App.term_grid(a: App) -> vt.GridSize {
+    let f = a.term_area()
+    if a.cell <= 0.0 || f.w < a.cell * 20.0 { return vt.GridSize.new(24, 80) }
+    vt.GridSize.new(if f.h < a.term_line() { 24 } else { (f.h / a.term_line()).to_u64() }, (f.w / a.cell).to_u64())
 }
 
 /// Makes the screen as large as its place. The loop tells the shell.

@@ -35,7 +35,7 @@ PY
 |---|---|---|---|
 | core | 61 | 41 | 67% |
 | ui | 22 | 7 | 31% |
-| workbench | 53 | 25 | 47% |
+| workbench | 53 | 26 | 49% |
 | extensions | 6 | 0 | 0% |
 | platform | 12 | 2 | 16% |
 | performance | 11 | 9 | 81% |
@@ -175,7 +175,7 @@ PY
 | `workbench.workspace.search` | P1 | PARTIAL | Search and replace across files | Searches only: no replacing, no include and exclude boxes, no .gitignore; files over 16 MB are left out and counted |
 | `workbench.workspace.ignore` | P1 | NOT STARTED | Respect gitignore and excludes |  |
 | `workbench.terminal.integrated` | P1 | TESTED | Integrated terminal | No splits, links, search or profiles; Uses the editor's font and size; Shells don't come back after a restart; Not tried on Windows |
-| `workbench.tasks.run` | P2 | NOT STARTED | Tasks |  |
+| `workbench.tasks.run` | P2 | TESTED | Tasks | No input, config or command variables; Nothing runs by itself when a folder opens; Task types from extensions are refused; Quoting is for Unix shells only; Not tried on Windows |
 | `workbench.debug.dap` | P3 | NOT STARTED | Debugger via DAP |  |
 | `workbench.scm.git-status` | P1 | TESTED | Git status, stage, commit | One repository per folder, and it has to begin at or below a trusted folder; No stash, amend, merge, rebase, tags or history view; Changes made by other programs show within about five seconds |
 | `workbench.scm.diff-editor` | P2 | TESTED | Diff editor | Side by side only, and only for Git's changes; Whole lines are marked, not the words in them; The left side can't be selected or copied; A file and its comparison share one tab |

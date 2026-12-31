@@ -9,6 +9,8 @@ Known problems:
 - A shortcut on a shifted symbol, such as `shift+/`, isn't found when typed without Cmd, Option or Control.
 - Changes by other programs are found by asking Git every few seconds, not by watching files.
 - The terminal has no splits, no links to click and no search, always uses the editor's font, and starts afresh with CodeRed.
+- Tasks: no `${input:...}`, `${config:...}` or `${command:...}`, nothing runs by itself when a folder opens, task types that come from extensions are refused, and quoting is for Unix shells only. `task.saveBeforeRun: "prompt"` saves nothing instead of asking.
+- What a task found stays on its line while the text around it changes, until the task runs again.
 - Discarding many new files moves them to the Trash one at a time and holds up the window meanwhile.
 - One language server per language; changing the setting needs a restart.
 - Underlines stay where they were until the server answers an edit.

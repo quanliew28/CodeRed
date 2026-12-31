@@ -1,0 +1,734 @@
+/// Tasks from `.vscode/tasks.json` and package.json, run in the terminal. What they print is read
+/// for problems as VS Code reads it: the order of things here follows its `terminalTaskSystem.ts`
+/// and `problemMatcher.ts` (MIT, Microsoft).
+namespace codered
+
+/// One word of a command, with how it's to be quoted when that was said.
+pub struct TaskWord { pub text: str, pub quoting: str = "" }
+
+pub struct Task {
+    pub label: str
+    pub detail: str = ""
+    pub command: TaskWord = TaskWord { text: "" }
+    pub args: Vec<TaskWord> = []
+    /// Run as it is, without a shell.
+    pub bare: bool = false
+    pub shell: Vec<str> = []
+    pub cwd: str = ""
+    pub env: Vec<(str, str)> = []
+    pub group: str = ""
+    pub main: bool = false
+    pub background: bool = false
+    pub needs_first: Vec<str> = []
+    pub in_turn: bool = false
+    pub reveal: str = "always"
+    pub reveal_problems: str = "never"
+    pub focus: bool = false
+    pub echo: bool = true
+    pub close: bool = false
+    pub reuse_note: bool = true
+    pub panel: str = "shared"
+    pub hide: bool = false
+    pub readers: Vec<Spotter> = []
+    /// Why it can't run, when something in it isn't understood.
+    pub trouble: str = ""
+}
+
+// --- finding problems in what a task prints ------------------------------------------------------------
+
+/// A regular expression, and which of its groups says what.
+pub struct LineRule {
+    re: regex.PcreMatcher
+    file: Option<u64> = .None
+    place: Option<u64> = .None
+    line: Option<u64> = .None
+    col: Option<u64> = .None
+    end_line: Option<u64> = .None
+    end_col: Option<u64> = .None
+    severity: Option<u64> = .None
+    message: Option<u64> = .None
+    again: bool = false
+    whole: bool = false
+}
+
+@derive(Copy, Eq)
+priv enum PathKind { Absolute, Relative, Either }
+
+/// What the lines so far said about one problem.
+@derive(std.Default)
+pub struct Heard { file: str = "", place: str = "", line: str = "", col: str = "", end_line: str = "", end_col: str = "", severity: str = "", message: Option<str> = .None }
+
+pub struct Spotter {
+    owner: str = "external"
+    source: str = ""
+    severity: str = ""
+    paths: PathKind = PathKind.Relative
+    dir: str = "$${workspaceFolder}"
+    rules: Vec<LineRule> = []
+    begins: Option<regex.PcreMatcher> = .None
+    ends: Option<regex.PcreMatcher> = .None
+    lines: Vec<str> = []
+    open: Option<Heard> = .None
+}
+
+priv fn some_n(n: u64) -> Option<u64> { if n > 0 { .Some(n) } else { .None } }
+
+priv fn rule(re: str, file: u64, line: u64, col: u64, severity: u64, message: u64) -> Option<LineRule> {
+    let made = try regex.compile_pcre(re)
+    match move made { .Ok(re) => .Some(LineRule { re: move re, file: some_n(file), line: some_n(line), col: some_n(col), severity: some_n(severity), message: some_n(message) }), .Err(_) => .None }
+}
+
+/// The matchers that need only a name. The patterns are VS Code's and its TypeScript extension's,
+/// but for `$$gcc` and `$$rustc`, which come with extensions there and are our own here.
+priv fn known_reader(name: str) -> Option<Spotter> {
+    let r = Spotter {}
+    let rules: Vec<Option<LineRule>> = []
+    match name {
+        "$$tsc" | "$$tsc-watch" => {
+            r.owner = "typescript"
+            r.source = "ts"
+            rules.push(rule("^([^\\s].*)[\\(:](\\d+)[,:](\\d+)(?:\\):\\s+|\\s+-\\s+)(error|warning|info)\\s+TS(\\d+)\\s*:\\s*(.*)$$", 1, 2, 3, 4, 6))
+            if name == "$$tsc-watch" {
+                r.begins = (try regex.compile_pcre("(Starting compilation in watch mode|File change detected\\. Starting incremental compilation)\\.\\.\\.")).ok()
+                r.ends = (try regex.compile_pcre("Found \\d+ errors?\\. Watching for file changes\\.")).ok()
+            }
+        }
+        "$$gcc" => { r.owner = "cpp"; r.source = "gcc"; r.paths = .Either; rules.push(rule("^([^\\s:][^:]*):(\\d+):(?:(\\d+):)?\\s+(?:fatal\\s+)?(warning|error|note):\\s+(.*)$$", 1, 2, 3, 4, 5)) }
+        "$$rustc" => {
+            r.owner = "rustc"
+            r.source = "rustc"
+            r.paths = .Either
+            rules.push(rule("^(warning|error)(?:\\[\\w+\\])?: (.*)$$", 0, 0, 0, 1, 2))
+            rules.push(rule("^\\s*--> (.*?):(\\d+):(\\d+)$$", 1, 2, 3, 0, 0))
+        }
+        "$$go" => { r.owner = "go"; rules.push(rule("^([^:]*: )?((.:)?[^:]*):(\\d+)(:(\\d+))?: (.*)$$", 2, 4, 6, 0, 7)) }
+        "$$eslint-compact" => { r.owner = "eslint"; r.source = "eslint"; r.paths = .Either; rules.push(rule("^(.+):\\sline\\s(\\d+),\\scol\\s(\\d+),\\s(Error|Warning|Info)\\s-\\s(.+)\\s\\((.+)\\)$$", 1, 2, 3, 4, 5)) }
+        "$$eslint-stylish" => {
+            r.owner = "eslint"
+            r.source = "eslint"
+            r.paths = .Either
+            rules.push(rule("^((?:[a-zA-Z]:)*[./\\\\]+.*?)$$", 1, 0, 0, 0, 0))
+            rules.push(rule("^\\s+(\\d+):(\\d+)\\s+(error|warning|info)\\s+(.+?)(?:\\s\\s+(.*))?$$", 0, 1, 2, 3, 4))
+        }
+        "$$jshint" => { r.owner = "jshint"; r.source = "jshint"; r.paths = .Absolute; rules.push(rule("^(.*):\\s+line\\s+(\\d+),\\s+col\\s+(\\d+),\\s(.+?)(?:\\s+\\((\\w)(\\d+)\\))?$$", 1, 2, 3, 5, 4)) }
+        "$$lessCompile" => { r.owner = "lessCompile"; r.source = "less"; r.paths = .Absolute; r.severity = "error"; rules.push(rule("^\\s*(.*) in file (.*) line no. (\\d+)$$", 2, 3, 0, 0, 1)) }
+        "$$msCompile" => { r.owner = "msCompile"; r.source = "cpp"; r.paths = .Absolute; rules.push(rule("^\\s*(?:\\s*\\d+>)?(\\S.*?)(?:\\((\\d+|\\d+,\\d+|\\d+,\\d+,\\d+,\\d+)\\))?\\s*:\\s+(?:(\\S+)\\s+)?((?:fatal +)?error|warning|info)\\s+(\\w+\\d+)?\\s*:\\s*(.*)$$", 1, 0, 0, 4, 6)) }
+        _ => return .None
+    }
+    for x in rules { match x { .Some(one) => r.rules.push(one.clone()), .None => return .None } }
+    if name == "$$eslint-stylish" { r.rules[1].again = true }
+    if name == "$$msCompile" { r.rules[0].place = .Some(2) }
+    .Some(r)
+}
+
+priv fn json_n(v: std.json.Value, name: str) -> Option<u64> { match v.get_view(name) { .Some(x) => x.as_u64(), .None => .None } }
+priv fn json_s(v: std.json.Value, name: str) -> str { match v.get_view(name) { .Some(x) => x.as_str() ?? "", .None => "" } }
+
+priv fn rule_from(v: std.json.Value, first: bool, alone: bool) -> Option<LineRule> {
+    let made = try regex.compile_pcre(json_s(v, "regexp"))
+    let .Ok(re) = move made else { return .None }
+    let whole = json_s(v, "kind") == "file"
+    let l = LineRule { re: move re, file: json_n(v, "file"), place: json_n(v, "location"), line: json_n(v, "line"), col: json_n(v, "column"), end_line: json_n(v, "endLine"), end_col: json_n(v, "endColumn"), severity: json_n(v, "severity"), message: json_n(v, "message"), again: v.get_view("loop") is .Some(x) && (x.as_bool() ?? false), whole: first && whole }
+    // What upstream takes for granted when a pattern stands alone.
+    if alone {
+        if l.file is .None { l.file = .Some(1) }
+        if l.message is .None { l.message = .Some(0) }
+        if l.place is .None && !whole { if l.line is .None { l.line = .Some(2) }; if l.col is .None { l.col = .Some(3) } }
+    }
+    .Some(l)
+}
+
+priv fn watched(v: std.json.Value, name: str) -> Option<regex.PcreMatcher> {
+    let .Some(x) = v.get_view(name) else { return .None }
+    let re = x.as_str() ?? json_s(x, "regexp")
+    if re.is_empty() { .None } else { (try regex.compile_pcre(re)).ok() }
+}
+
+/// A matcher as tasks.json gives it: a name, or an object that may start from a named one.
+priv fn reader_from(v: std.json.Value) -> Result<Spotter, str> {
+    if v.as_str() is .Some(name) { return match known_reader(name) { .Some(r) => .Ok(r), .None => .Err("the problem matcher $name isn't known") } }
+    let r = Spotter {}
+    let base = json_s(v, "base")
+    if !base.is_empty() { match known_reader(base) { .Some(k) => r = k, .None => return .Err("the problem matcher $base isn't known") } }
+    if v.get_view("owner") is .Some(x) { r.owner = x.as_str() ?? "external" }
+    if v.get_view("source") is .Some(x) { r.source = x.as_str() ?? "" }
+    if v.get_view("severity") is .Some(x) { r.severity = x.as_str() ?? "" }
+    if v.get_view("fileLocation") is .Some(x) {
+        let how = x.as_str() ?? (match x.at_view(0) { .Some(f) => f.as_str() ?? "", .None => "" })
+        r.paths = match how { "absolute" => .Absolute, "autoDetect" | "search" => .Either, _ => .Relative }
+        if x.at_view(1) is .Some(d) && d.as_str() is .Some(dir) { r.dir = dir.clone() }
+    }
+    if v.get_view("pattern") is .Some(p) {
+        if p.as_str() is .Some(name) { match known_reader(name) { .Some(k) => r.rules = k.rules.clone(), .None => return .Err("the problem pattern $name isn't known") } } else {
+            r.rules = []
+            let several = !p.is_object()
+            for k in 0..if several { p.len() } else { 1 } {
+                let one = if several { rule_from(p.at_view(k) ?? p, k == 0, false) } else { rule_from(p, true, true) }
+                match one { .Some(l) => r.rules.push(l.clone()), .None => return .Err("a problem matcher's regular expression isn't valid here") }
+            }
+        }
+    }
+    let watch = v.get_view("background") ?? v
+    if watched(watch, "beginsPattern") is .Some(x) { r.begins = .Some(x.clone()) }
+    if watched(watch, "endsPattern") is .Some(x) { r.ends = .Some(x.clone()) }
+    if r.rules.is_empty() { return .Err("a problem matcher has no pattern") }
+    .Ok(r)
+}
+
+priv fn set_once(mut into: str, line: str, got: Vec<Option<regex.Span>>, n: Option<u64>) {
+    if !into.is_empty() { return }
+    if n is .Some(k) && k < got.len() && got[k] is .Some(s) { into = line[s.lo..s.hi].trim().clone() }
+}
+
+/// Adds what a line says. False when it doesn't match.
+priv fn LineRule.hear(l: LineRule, line: str, mut h: Heard) -> bool {
+    let .Some(got) = l.re.captures_at(std.bytes.of_str(line), 0) else { return false }
+    set_once(mut h.file, line, got, l.file)
+    set_once(mut h.place, line, got, l.place)
+    set_once(mut h.line, line, got, l.line)
+    set_once(mut h.col, line, got, l.col)
+    set_once(mut h.end_line, line, got, l.end_line)
+    set_once(mut h.end_col, line, got, l.end_col)
+    set_once(mut h.severity, line, got, l.severity)
+    if l.message is .Some(k) && k < got.len() && got[k] is .Some(s) {
+        let part = line[s.lo..s.hi].trim().clone()
+        h.message = .Some(match h.message { .Some(was) => "$was\n$part", .None => part })
+    }
+    true
+}
+
+priv fn number(s: str) -> Option<u64> { (try std.num.parse_u64(s.trim())).ok() }
+
+/// "a/./b/../c" as "a/c".
+pub fn flat_path(path: str) -> str {
+    let out: Vec<str> = []
+    for p in path.replace("\\", "/").split("/") {
+        if p == "." || (p.is_empty() && !out.is_empty()) { continue }
+        let n = out.len()
+        if p != ".." || n == 0 || out[n - 1] == ".." { out.push(p.clone()) } else if !out[n - 1].is_empty() { let _ = try out.pop() }
+    }
+    std.text.join(out, "/")
+}
+
+priv fn less(n: u64) -> u64 { if n > 0 { n - 1 } else { 0 } }
+
+priv fn Spotter.problem(r: Spotter, h: Heard) -> Option<(str, codered.lsp.Problem)> {
+    let message = match h.message { .Some(m) => m.clone(), .None => "" }
+    if h.file.is_empty() || message.is_empty() { return .None }
+    let whole = r.rules[0].whole || (r.rules.len() == 1 && h.place.is_empty() && h.line.is_empty())
+    let (l, c, el, ec) = (h.line.clone(), h.col.clone(), h.end_line.clone(), h.end_col.clone())
+    if !h.place.is_empty() {
+        let p = h.place.split(",")
+        l = p[0].clone()
+        if p.len() > 1 { c = p[1].clone() }
+        if p.len() > 3 { el = p[2].clone(); ec = p[3].clone() }
+    }
+    let line = number(l) ?? 0
+    if line == 0 && !whole { return .None }
+    // They count from 1, and language servers from 0.
+    let start = codered.lsp.Pos { line: less(line), ch: less(number(c) ?? 1) }
+    let end = if number(ec) is .Some(x) { codered.lsp.Pos { line: less(number(el) ?? line), ch: less(x) } } else { start }
+    let said = std.text.ascii_lower_str(if h.severity.is_empty() { r.severity.clone() } else { h.severity.clone() })
+    let severity: codered.lsp.Severity = match said { "warning" | "warn" | "w" => .Warning, "info" | "i" | "hint" | "note" => .Info, _ => .Error }
+    let path = if h.file.starts_with("/") || r.paths is .Absolute { h.file.clone() } else { join(r.dir, h.file) }
+    .Some((flat_path(path), codered.lsp.Problem { range: codered.lsp.Range { start, end }, severity, message, source: r.source.clone() }))
+}
+
+priv fn Spotter.read(mut r: Spotter, line: str) -> Option<(str, codered.lsp.Problem)> {
+    let last = r.rules.len() - 1
+    if r.open is .Some(so_far) {
+        let h = so_far.clone()
+        if r.rules[last].hear(line, mut h) { return r.problem(h) }
+        r.open = .None
+    }
+    r.lines.push(line.clone())
+    if r.lines.len() > last + 1 { let _ = try r.lines.remove(0) }
+    if r.lines.len() <= last { return .None }
+    let h = Heard {}
+    for k in 0..last + 1 {
+        let before = h.clone()
+        if !r.rules[k].hear(r.lines[k], mut h) { return .None }
+        // Each line after this one can be another problem in the same file.
+        if k == last && r.rules[k].again { r.open = .Some(before) }
+    }
+    r.lines.clear()
+    r.problem(h)
+}
+
+/// Text without the codes that colour it and move the cursor.
+pub fn plain_line(d: [u8]) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < d.len() {
+        let b = d[i]
+        i += 1
+        if b == 27 && i < d.len() {
+            let kind = d[i]
+            i += 1
+            if kind == '[' { while i < d.len() && !(d[i] >= 0x40 && d[i] <= 0x7E) { i += 1 }; i += 1 } else if kind == ']' { while i < d.len() && d[i] != 7 && d[i] != 27 { i += 1 }; if i < d.len() && d[i] == 27 { i += 1 }; i += 1 }
+        } else if b >= 32 || b == '\t' { out.push(b) }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+// --- reading tasks.json --------------------------------------------------------------------------------
+
+priv fn os_name() -> str { match std.os.target() { .MacOs => "osx", .Windows => "windows", _ => "linux" } }
+
+/// The first of `from` that has `name`, where what's said for this system goes first.
+priv fn task_part(from: Vec<std.json.Value>, name: str) -> Option<std.json.Value> {
+    for v in from {
+        if v.get_view(os_name()) is .Some(o) && o.get_view(name) is .Some(x) { return .Some(x.to_owned()) }
+        if v.get_view(name) is .Some(x) { return .Some(x.to_owned()) }
+    }
+    .None
+}
+
+priv fn task_word(v: std.json.Value) -> TaskWord {
+    if v.as_str() is .Some(s) { return TaskWord { text: s.clone() } }
+    let text = json_s(v, "value")
+    if v.get_view("value") is .Some(x) && x.as_str() is .None { text = std.text.join([(match x.at_view(k) { .Some(w) => w.as_str() ?? "", .None => "" }) for k in 0..x.len()], " ") }
+    TaskWord { text, quoting: json_s(v, "quoting") }
+}
+
+priv fn needed(d: std.json.Value) -> str { if d.as_str() is .Some(s) { s.clone() } else if json_s(d, "type") == "npm" { "npm: ${json_s(d, "script")}" } else { json_s(d, "task") } }
+
+priv fn json_yes(v: std.json.Value, name: str, was: bool) -> bool { match v.get_view(name) { .Some(x) => x.as_bool() ?? was, .None => was } }
+
+/// Every task in the text of a tasks.json, and what's wrong with it as a whole.
+pub fn read_tasks(text: str) -> (Vec<Task>, str) {
+    let out: Vec<Task> = []
+    if text.trim().is_empty() { return (out, "") }
+    let parsed = try std.json.Value.parse(plain_json(text))
+    let .Ok(all) = move parsed else { return (out, "tasks.json has syntax errors. Correct them before running a task.") }
+    let .Some(list) = all.get_view("tasks") else { return (out, "") }
+    for i in 0..list.len() {
+        let .Some(v) = list.at_view(i) else { continue }
+        let from: Vec<std.json.Value> = [v.to_owned(), all.clone()]
+        let t = Task { label: json_s(v, "label") }
+        if t.label.is_empty() { t.label = json_s(v, "taskName") }
+        let kind = match task_part(from, "type") { .Some(x) => x.as_str() ?? "", .None => "process" }
+        t.bare = kind == "process"
+        if kind == "npm" { t.bare = false; t.command = TaskWord { text: "npm run ${json_s(v, "script")}" }; if t.label.is_empty() { t.label = "npm: ${json_s(v, "script")}" } } else if !(kind is "shell" | "process") { t.trouble = "tasks of type \"$kind\" come from extensions, which CodeRed can't run yet" }
+        if task_part(from, "command") is .Some(x) && kind != "npm" { t.command = task_word(x) }
+        if t.label.is_empty() { t.label = t.command.text.clone() }
+        if t.label.is_empty() { continue }
+        if task_part(from, "args") is .Some(x) { for k in 0..x.len() { if x.at_view(k) is .Some(w) { t.args.push(task_word(w)) } } }
+        t.detail = json_s(v, "detail")
+        // The task's own options go over those for all.
+        let options: Vec<std.json.Value> = []
+        for f in from { if f.get_view(os_name()) is .Some(o) && o.get_view("options") is .Some(x) { options.push(x.to_owned()) }; if f.get_view("options") is .Some(x) { options.push(x.to_owned()) } }
+        for o in options {
+            if t.cwd.is_empty() { t.cwd = json_s(o, "cwd") }
+            if t.shell.is_empty() && o.get_view("shell") is .Some(s) && !json_s(s, "executable").is_empty() {
+                t.shell.push(json_s(s, "executable"))
+                if s.get_view("args") is .Some(xs) { for k in 0..xs.len() { if xs.at_view(k) is .Some(w) { t.shell.push(w.as_str() ?? "") } } }
+            }
+            if o.get_view("env") is .Some(e) { for name in names(e) { let had = false; for (n, _) in t.env { if n == name { had = true } }; if !had { t.env.push((name.clone(), json_s(e, name))) } } }
+        }
+        if v.get_view("group") is .Some(g) {
+            t.group = g.as_str() ?? json_s(g, "kind")
+            t.main = g.get_view("isDefault") is .Some(d) && (d.as_bool() ?? false)
+        }
+        if task_part(from, "isBackground") is .Some(x) { t.background = x.as_bool() ?? false }
+        t.hide = v.get_view("hide") is .Some(x) && (x.as_bool() ?? false)
+        if v.get_view("dependsOn") is .Some(x) {
+            if x.as_str() is .Some(_) || x.is_object() { t.needs_first.push(needed(x)) } else { for k in 0..x.len() { if x.at_view(k) is .Some(d) { t.needs_first.push(needed(d)) } } }
+        }
+        t.in_turn = json_s(v, "dependsOrder") == "sequence"
+        for name in ["presentation", "terminal"] {
+            for f in [all.clone(), v.to_owned()] {
+                let .Some(p) = f.get_view(name) else { continue }
+                if !json_s(p, "reveal").is_empty() { t.reveal = json_s(p, "reveal") }
+                if !json_s(p, "revealProblems").is_empty() { t.reveal_problems = json_s(p, "revealProblems") }
+                if !json_s(p, "panel").is_empty() { t.panel = json_s(p, "panel") }
+                t.focus = json_yes(p, "focus", t.focus)
+                t.echo = json_yes(p, "echo", t.echo)
+                t.close = json_yes(p, "close", t.close)
+                t.reuse_note = json_yes(p, "showReuseMessage", t.reuse_note)
+            }
+        }
+        if task_part(from, "problemMatcher") is .Some(x) {
+            let several = x.as_str() is .None && !x.is_object()
+            for k in 0..if several { x.len() } else { 1 } {
+                let one = if several { match x.at_view(k) { .Some(w) => w.to_owned(), .None => continue } } else { x.clone() }
+                match reader_from(one) { .Ok(r) => t.readers.push(r.clone()), .Err(why) => if t.detail.is_empty() { t.detail = "Problems aren't read: $why" } }
+            }
+        }
+        out.push(move t)
+    }
+    (out, "")
+}
+
+/// A file's text, or nothing when it's missing or too big to be what it should be.
+priv fn small_text(path: str) -> str needs { std.sys.Fs } {
+    match try std.sys.Fs.stat(path) { .Ok(s) => if s.kind is .File && s.len < 1_000_000 { (try std.sys.Fs.read_text(path)).ok() ?? "" } else { "" }, .Err(_) => "" }
+}
+
+/// Every task there is: the folder's, the user's, and package.json's scripts that aren't among them.
+pub fn App.all_tasks(mut a: App) -> Vec<Task> needs { std.sys.Fs } {
+    let out: Vec<Task> = []
+    for path in [join(a.root, ".vscode/tasks.json"), a.config_at("tasks.json")] {
+        if a.root.is_empty() && path != a.config_at("tasks.json") { continue }
+        let (some, wrong) = read_tasks(small_text(path))
+        if !wrong.is_empty() { a.say(wrong) }
+        for t in some { if !has_task(out, t.label) { out.push(t.clone()) } }
+    }
+    if a.root.is_empty() { return out }
+    let v = try std.json.Value.parse(small_text(join(a.root, "package.json")))
+    if move v is .Ok(p) && p.get_view("scripts") is .Some(s) {
+        let tool = "npm"
+        for (file, name) in [("pnpm-lock.yaml", "pnpm"), ("yarn.lock", "yarn"), ("bun.lock", "bun")] { if (try std.sys.Fs.stat(join(a.root, file))).is_ok() { tool = name.clone() } }
+        for n in names(s) { if !has_task(out, "npm: $n") { out.push(Task { label: "npm: $n", detail: json_s(s, n), command: TaskWord { text: tool.clone() }, args: [TaskWord { text: "run" }, TaskWord { text: n.clone() }] }) } }
+    }
+    out
+}
+
+priv fn has_task(all: Vec<Task>, label: str) -> bool { for t in all { if t.label == label { return true } }; false }
+
+// --- the command line ----------------------------------------------------------------------------------
+
+/// Puts in what `$${...}` stands for. What can't be known is said in `why`.
+pub fn App.fill_in(a: App, text: str, mut why: str) -> str {
+    let out = ""
+    let rest = text.clone()
+    while (try rest.find("$${")) is .Ok(k) {
+        out.push(rest[..k])
+        let after = rest[k + 2..].clone()
+        let .Ok(e) = try after.find("}") else { out.push("$${"); rest = after; continue }
+        let name = after[..e].clone()
+        out.push(a.variable(name, mut why))
+        rest = after[e + 1..].clone()
+    }
+    out.push(rest)
+    out
+}
+
+priv fn App.below(a: App, p: str) -> str { if a.root.is_empty() { p.clone() } else if p == a.root { "." } else if p.starts_with("${a.root}/") { a.inside(p) } else { p.clone() } }
+
+priv fn App.variable(a: App, name: str, mut why: str) -> str {
+    match name {
+        "workspaceFolder" | "workspaceRoot" | "cwd" | "fileWorkspaceFolder" => { if a.root.is_empty() { why = "$${$name} needs an open folder" }; return a.root.clone() }
+        "workspaceFolderBasename" | "workspaceRootFolderName" => { if a.root.is_empty() { why = "$${$name} needs an open folder" }; return base_name(a.root) }
+        "userHome" => return a.user_home.clone()
+        "pathSeparator" | "/" => return if std.os.target() is .Windows { "\\" } else { "/" }
+        _ => ()
+    }
+    if name.starts_with("env:") { for (k, v) in a.environ { if k == name[4..] { return v.clone() } }; return "" }
+    let known: Vec<str> = ["file", "relativeFile", "relativeFileDirname", "fileDirname", "fileExtname", "fileBasename", "fileBasenameNoExtension", "fileDirnameBasename", "lineNumber", "columnNumber", "selectedText"]
+    if !known.contains(name) { why = "$${$name} isn't something CodeRed can fill in yet"; return "" }
+    let i = a.here() ?? a.files.len()
+    if i >= a.files.len() || a.files[i].path.is_empty() { why = "$${$name} needs an open file"; return "" }
+    let path = a.files[i].path.clone()
+    let base = base_name(path)
+    let dir = if path.len() > base.len() + 1 { path[..path.len() - base.len() - 1].clone() } else { "/" }
+    let dot = match try base.rfind(".") { .Ok(k) => if k > 0 { k } else { base.len() }, .Err(_) => base.len() }
+    let c = a.files[i].doc.cursor()
+    match name {
+        "file" => path, "relativeFile" => a.below(path), "relativeFileDirname" => a.below(dir), "fileDirname" => dir
+        "fileExtname" => base[dot..].clone(), "fileBasename" => base, "fileBasenameNoExtension" => base[..dot].clone(), "fileDirnameBasename" => base_name(dir)
+        "lineNumber" => "${a.files[i].doc.buf.line_of(c.head) + 1}"
+        "columnNumber" => "${a.files[i].place().ch + 1}"
+        _ => a.files[i].doc.buf.text(c.from(), c.to())
+    }
+}
+
+/// Whether a word has a space outside quotes. As upstream decides it.
+priv fn wants_quotes(s: str) -> bool {
+    let d = std.bytes.of_str(s)
+    if d.len() >= 2 && d[0] == d[d.len() - 1] && (d[0] == '\'' || d[0] == '"') { return false }
+    let within: u8 = 0
+    let i: u64 = 0
+    while i < d.len() {
+        let b = d[i]
+        i += 1
+        if within != 0 { if b == within { within = 0 }; continue }
+        if b == '\\' { i += 1 } else if b == '\'' || b == '"' { within = b } else if b == ' ' { return true }
+    }
+    false
+}
+
+pub fn quoted_word(w: TaskWord) -> str {
+    let how = if !w.quoting.is_empty() { w.quoting.clone() } else if wants_quotes(w.text) { "strong" } else { "" }
+    match how {
+        "strong" => "'${w.text}'", "weak" => "\"${w.text}\""
+        "escape" => w.text.replace(" ", "\\ ").replace("\"", "\\\"").replace("'", "\\'")
+        _ => w.text.clone()
+    }
+}
+
+/// The words of a task as one line for a shell.
+priv fn App.task_line(a: App, t: Task, mut why: str) -> str {
+    let command = TaskWord { text: a.fill_in(t.command.text, mut why), quoting: t.command.quoting.clone() }
+    // A command by itself is a whole line already.
+    if t.args.is_empty() && t.command.quoting.is_empty() { return command.text }
+    let out: Vec<str> = [quoted_word(command)]
+    for x in t.args { out.push(quoted_word(TaskWord { text: a.fill_in(x.text, mut why), quoting: x.quoting.clone() })) }
+    std.text.join(out, " ")
+}
+
+// --- running -------------------------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum StepState { Waiting, Running, Good, Bad }
+
+/// A task on its way. It starts once those in `after` have gone well, and `hold` has really ended.
+pub struct Step { pub id: u64, pub task: Task, pub after: Vec<u64>, pub state: StepState = StepState.Waiting, pub term: u64 = 0, hold: u64 = 0, calm: bool = false, tail: Vec<u8> = [], found: Vec<(u64, str, codered.lsp.Problem)> = [], news: bool = false }
+
+pub fn App.run_task(mut a: App, label: str) needs { std.sys.Fs, std.os.Libc } { a.begin_task(label, 0) }
+
+/// `hold` is the terminal whose program has to be gone before the task starts.
+priv fn App.begin_task(mut a: App, label: str, hold: u64) needs { std.sys.Fs, std.os.Libc } {
+    if !a.trusted() { a.ask_trust(true); return }
+    for s in a.steps { if s.task.label == label && s.state is .Waiting | .Running { a.task_asked = label.clone(); a.question = .Some(Question { file: 0, title: "The task \"$label\" is already running.", detail: "It can be stopped, or stopped and started again.", answers: [("Restart Task", .TaskRestart), ("Terminate Task", .TaskEnd), ("Cancel", .Cancel)] }); a.stale = true; return } }
+    if a.settings.task_save { for i in 0..a.files.len() { if a.files[i].doc.dirty() && !a.files[i].path.is_empty() && a.question is .None { let _ = a.save(i, false) } } }
+    // Something about the saving has to be settled first.
+    if a.question is .Some(_) { return }
+    let all = a.all_tasks()
+    a.steps = [s.clone() for s in a.steps if s.state is .Waiting | .Running]
+    let made: Vec<Step> = []
+    let why = ""
+    let _ = a.plan(all, label, [], [], mut made, mut why)
+    if !why.is_empty() { a.say(why); return }
+    for s in made { let one = s.clone(); if one.task.label == label { one.hold = hold }; a.steps.push(move one) }
+    a.last_task = label.clone()
+    a.run_steps()
+}
+
+/// Lines up a task behind those it depends on.
+priv fn App.plan(mut a: App, all: Vec<Task>, label: str, path: Vec<str>, behind: Vec<u64>, mut made: Vec<Step>, mut why: str) -> u64 {
+    if path.contains(label) { why = "The tasks depend on each other in a circle: ${std.text.join(path, ", ")}, $label."; return 0 }
+    for s in made { if s.task.label == label { return s.id } }
+    for t in all {
+        if t.label != label { continue }
+        if !t.trouble.is_empty() { why = "The task \"$label\" can't run: ${t.trouble}."; return 0 }
+        let along = path.clone()
+        along.push(label.clone())
+        let after = behind.clone()
+        let first: Vec<u64> = behind.clone()
+        for d in t.needs_first {
+            let id = a.plan(all, d, along, first, mut made, mut why)
+            if !why.is_empty() { return 0 }
+            after.push(id)
+            if t.in_turn { first = [id] }
+        }
+        a.step_ids += 1
+        made.push(Step { id: a.step_ids, task: t.clone(), after: move after })
+        return a.step_ids
+    }
+    why = if path.is_empty() { "There is no task named \"$label\"." } else { "The task \"${path[path.len() - 1]}\" depends on \"$label\", which doesn't exist." }
+    0
+}
+
+/// Starts whatever is due, and hands on what running tasks have found.
+pub fn App.run_steps(mut a: App) {
+    for k in 0..a.steps.len() {
+        if a.steps[k].news { a.steps[k].news = false; a.show_found(k) }
+        if !(a.steps[k].state is .Waiting) || a.dying.contains(a.steps[k].hold) { continue }
+        let (ready, lost) = (true, false)
+        for s in a.steps {
+            if !a.steps[k].after.contains(s.id) { continue }
+            if s.state is .Bad { lost = true }
+            // One that runs on in the background counts once it says it's ready.
+            if !(s.state is .Good) && !(s.state is .Running && s.task.background && s.calm) { ready = false }
+        }
+        if lost { a.steps[k].state = .Bad; a.say("\"${a.steps[k].task.label}\" didn't run, because a task it depends on failed."); continue }
+        if ready { a.start_step(k) }
+    }
+}
+
+priv fn App.start_step(mut a: App, k: u64) {
+    let t = a.steps[k].task.clone()
+    // A task may only gather others.
+    if t.command.text.is_empty() { a.steps[k].state = .Good; return }
+    let why = ""
+    let cwd = if t.cwd.is_empty() { a.root.clone() } else { a.fill_in(t.cwd, mut why) }
+    if !cwd.starts_with("/") && !a.root.is_empty() { cwd = join(a.root, cwd) }
+    let line = a.task_line(t, mut why)
+    let env = [(n.clone(), a.fill_in(v, mut why)) for (n, v) in t.env]
+    for r in 0..a.steps[k].task.readers.len() {
+        let dir = a.steps[k].task.readers[r].dir.clone()
+        a.steps[k].task.readers[r].dir = if dir == "$${cwd}" { cwd.clone() } else { a.fill_in(dir, mut why) }
+        let owner = a.steps[k].task.readers[r].owner.clone()
+        a.drop_problems("task:$owner")
+    }
+    if !why.is_empty() { a.steps[k].state = .Bad; a.say("The task \"${t.label}\" can't run: $why."); return }
+    let argv: Vec<str> = []
+    if t.bare { argv.push(a.fill_in(t.command.text, mut why)); for x in t.args { argv.push(a.fill_in(x.text, mut why)) } } else {
+        argv = if t.shell.is_empty() { [a.shell.clone()] } else { t.shell.clone() }
+        if t.shell.is_empty() && std.os.target() is .MacOs { argv.push("-l") }
+        if t.shell.len() < 2 { argv.push("-c") }
+        argv.push(line.clone())
+    }
+    // One terminal does for all, as long as nothing runs in it any more.
+    if t.panel != "new" { let old: Vec<u64> = [x.id for x in a.terms if x.over is .Some(_) && (x.name == t.label || (t.panel == "shared" && x.shared))]; for id in old { a.shut_term(id) } }
+    a.next_term += 1
+    let id = a.next_term
+    let x = Term { id, name: t.label.clone(), screen: vt.Terminal.with_config(vt.Config { size: a.term_grid(), scrollback: .Lines(a.settings.term_lines) }), dir: cwd, argv: move argv, env: move env, step: a.steps[k].id, shared: t.panel == "shared" }
+    x.dress(a.theme.dark)
+    if t.echo { x.screen.feed_str("\x1b[7m * \x1b[0m Executing task: ${line.replace("\n", "\r\n")} \r\n\r\n") }
+    a.terms.push(move x)
+    a.steps[k].term = id
+    a.steps[k].state = .Running
+    if a.term() is .None { a.term_at = id }
+    if t.reveal_problems == "always" { let was = a.focus; a.open_dock(.Problems); a.focus = was } else if t.reveal == "always" || t.focus { a.reveal_task(id, t.focus) }
+    a.stale = true
+}
+
+/// Shows a task's terminal. The keyboard stays where it is unless the task asks for it.
+priv fn App.reveal_task(mut a: App, id: u64, focus: bool) {
+    if a.focus is .Dock { a.focus = .Editor }
+    a.term_at = id
+    a.dock.open = true
+    a.dock.tab = .Terminal
+    if focus { a.focus = .Term }
+    a.stale = true
+}
+
+/// Reads what a task has printed, line by line.
+pub fn App.task_said(mut a: App, step: u64, d: [u8]) {
+    for k in 0..a.steps.len() {
+        if a.steps[k].id != step { continue }
+        if a.steps[k].task.readers.is_empty() { return }
+        a.steps[k].tail.push_bytes(d)
+        let from: u64 = 0
+        for i in 0..a.steps[k].tail.len() { if a.steps[k].tail[i] == '\n' { let line = plain_line(a.steps[k].tail[from..i]); a.steps[k].take_line(line); from = i + 1 } }
+        a.steps[k].tail = a.steps[k].tail[from..].to_vec()
+        if a.steps[k].tail.len() > 65_536 { a.steps[k].tail.clear() }
+        return
+    }
+}
+
+pub fn Step.take_line(mut s: Step, line: str) {
+    // Nobody reports a problem in a line this long.
+    if line.len() > 4096 { return }
+    for r in 0..s.task.readers.len() {
+        if s.task.readers[r].begins is .Some(re) && re.is_match(std.bytes.of_str(line)) { let mine = r; s.found = [x.clone() for x in s.found if x.0 != mine]; s.news = true; s.calm = false }
+        if s.task.readers[r].read(line) is .Some(x) {
+            let one = (r, x.0.clone(), x.1.clone())
+            if s.found.len() < 1000 && !s.found.contains(one) { s.found.push(one); s.news = true }
+        }
+        if s.task.readers[r].ends is .Some(re) && re.is_match(std.bytes.of_str(line)) { s.calm = true }
+    }
+}
+
+/// What's marked in a file: what its server says, and what tasks found. A tool that names only the
+/// place where a problem starts means the word there.
+pub fn App.marked(a: App, i: u64) -> Vec<codered.lsp.Problem> {
+    let out = a.files[i].problems.clone()
+    for t in a.troubles {
+        if !t.language.starts_with("task:") || t.path != a.files[i].path { continue }
+        for p in t.items {
+            let one = p.clone()
+            if one.range.start == one.range.end && one.range.start.line < a.files[i].doc.buf.line_count() {
+                let text = std.bytes.of_str(a.files[i].doc.buf.line(one.range.start.line))
+                let k = codered.core.utf16_to_byte(a.files[i].doc.buf.line(one.range.start.line), one.range.start.ch)
+                while k < text.len() && ((text[k] >= 'a' && text[k] <= 'z') || (text[k] >= 'A' && text[k] <= 'Z') || (text[k] >= '0' && text[k] <= '9') || text[k] == '_') { k += 1; one.range.end.ch += 1 }
+            }
+            out.push(move one)
+        }
+    }
+    out
+}
+
+/// Puts what a task found among the problems.
+priv fn App.show_found(mut a: App, k: u64) {
+    let found = a.steps[k].found.clone()
+    for r in 0..a.steps[k].task.readers.len() {
+        let owner = "task:${a.steps[k].task.readers[r].owner}"
+        a.drop_problems(owner)
+        let done: Vec<str> = []
+        for x in found {
+            if x.0 != r || done.contains(x.1) { continue }
+            done.push(x.1.clone())
+            a.note_problems(owner, x.1, [y.2.clone() for y in found if y.0 == r && y.1 == x.1])
+        }
+    }
+    if !found.is_empty() && a.steps[k].task.reveal_problems == "onProblem" && !(a.dock.open && a.dock.tab is .Problems) { let was = a.focus; a.open_dock(.Problems); a.focus = was }
+    a.stale = true
+}
+
+/// A task's program has ended.
+pub fn App.task_over(mut a: App, i: u64, code: Option<u64>) {
+    let good = code == Option<u64>.Some(0)
+    let step = a.terms[i].step
+    let id = a.terms[i].id
+    a.terms[i].over = .Some(good)
+    a.stale = true
+    for k in 0..a.steps.len() {
+        if a.steps[k].id != step { continue }
+        // The last line may have no end.
+        let line = plain_line(a.steps[k].tail)
+        if !line.is_empty() { a.steps[k].take_line(line) }
+        a.steps[k].state = if good { .Good } else { .Bad }
+        a.steps[k].news = false
+        a.show_found(k)
+        let t = a.steps[k].task.clone()
+        if t.close { a.shut_term(id); return }
+        let failed = if good { "" } else { "\r\n\x1b[7m * \x1b[0m The terminal process terminated${match code { .Some(n) => " with exit code: $n", .None => "" }}. " }
+        let after = if t.panel == "new" { "Press any key to close the terminal." } else if t.reuse_note { "Terminal will be reused by tasks, press any key to close it." } else { "" }
+        a.terms[i].screen.feed_str("$failed\r\n\x1b[7m * \x1b[0m $after ")
+        if t.reveal == "silent" && (!good || !a.steps[k].found.is_empty()) { a.reveal_task(id, false) }
+    }
+}
+
+/// A terminal closed under its task: the task has ended, and not well.
+pub fn App.task_cut(mut a: App, step: u64) { for k in 0..a.steps.len() { if a.steps[k].id == step && a.steps[k].state is .Running { a.steps[k].state = .Bad } } }
+
+// --- commands ------------------------------------------------------------------------------------------
+
+priv fn App.pick_tasks(mut a: App, some: Vec<Task>, hint: str) {
+    a.picker = .Some(Picker { field: field(""), given: [Pick { label: t.label.clone(), detail: t.detail.clone(), choice: .RunTask { name: t.label.clone() } } for t in some], fixed: true, hint: hint.clone() })
+    a.focus = .In { field: .Palette }
+    a.refill()
+}
+
+pub fn App.task_do(mut a: App, cmd: Cmd) needs { std.sys.Fs, std.os.Libc } {
+    match cmd {
+        .TaskSetup => { a.edit_tasks(); return }
+        .TaskEnd | .TaskRestart => {
+            let on = [s.task.label.clone() for s in a.steps if s.state is .Running]
+            if on.is_empty() { a.say("No task is currently running."); return }
+            a.task_asked = on[on.len() - 1].clone()
+            a.end_task(cmd is .TaskRestart)
+            return
+        }
+        .TaskAgain => { if !a.last_task.is_empty() { let l = a.last_task.clone(); a.run_task(l); return } }
+        _ => ()
+    }
+    if !a.trusted() { a.ask_trust(true); return }
+    let all = [t.clone() for t in a.all_tasks() if !t.hide]
+    let kind = match cmd { .TaskBuild => "build", .TaskTest => "test", _ => "" }
+    if kind.is_empty() { if all.is_empty() { a.say("No tasks were found. Tasks: Configure Task makes a tasks.json.") } else { a.pick_tasks(all, "Select the task to run") }; return }
+    let some = [t.clone() for t in all if t.group == kind]
+    let main = [t.clone() for t in some if t.main]
+    if main.len() == 1 || (main.is_empty() && some.len() == 1) { let l = if main.is_empty() { some[0].label.clone() } else { main[0].label.clone() }; a.run_task(l); return }
+    if some.is_empty() { a.say("No $kind task to run was found. Give a task the group \"$kind\" in tasks.json."); if all.is_empty() { return } }
+    a.pick_tasks(if some.is_empty() { all } else { some }, "Select the $kind task to run")
+}
+
+/// Stops the task last asked about.
+pub fn App.end_task(mut a: App, again: bool) needs { std.sys.Fs, std.os.Libc } {
+    let label = std.mem.take(mut a.task_asked)
+    let held: u64 = 0
+    for k in 0..a.steps.len() {
+        if a.steps[k].task.label != label || !(a.steps[k].state is .Running | .Waiting) { continue }
+        held = a.steps[k].term
+        a.steps[k].state = .Bad
+        if held > 0 { a.shut_term(held) }
+    }
+    if again { a.begin_task(label, held) }
+}
+
+priv const TASKS_START: str = "{\n    // See https://go.microsoft.com/fwlink/?LinkId=733558\n    // for the documentation about the tasks.json format\n    \"version\": \"2.0.0\",\n    \"tasks\": [\n        {\n            \"label\": \"echo\",\n            \"type\": \"shell\",\n            \"command\": \"echo Hello\"\n        }\n    ]\n}\n"
+
+priv fn App.edit_tasks(mut a: App) needs { std.sys.Fs } {
+    if a.root.is_empty() { a.say("Open a folder first."); return }
+    let path = join(a.root, ".vscode/tasks.json")
+    if (try std.sys.Fs.stat(path)).is_err() {
+        let _ = try std.sys.Fs.make_dir_all(join(a.root, ".vscode"))
+        if (try std.sys.Fs.write_atomic(path, std.bytes.of_str(TASKS_START))) is .Err(e) { a.say("Couldn't create tasks.json. ${explain(e)}"); return }
+        a.load_tree()
+    }
+    let _ = a.open(path)
+}
