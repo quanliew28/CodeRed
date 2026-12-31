@@ -15,7 +15,20 @@ pub struct Problem { pub range: Range, pub severity: Severity, pub message: str,
 @derive(Eq, Show)
 pub struct Place { pub path: str, pub range: Range }
 @derive(Eq, Show)
-pub struct Choice { pub label: str, pub detail: str, pub insert: str }
+pub struct Choice {
+    pub label: str
+    pub detail: str
+    pub insert: str
+    /// The protocol's CompletionItemKind; 0 when unsaid.
+    pub kind: u64 = 0
+    /// What to order by and to match typing with, when that isn't the label.
+    pub sort: str = ""
+    pub filter: str = ""
+    /// What `insert` replaces. Without one, the word at the cursor.
+    pub range: Option<Range> = .None
+    /// Edits elsewhere that belong to it.
+    pub also: Vec<(Range, str)> = []
+}
 
 /// `id` is what the question returned.
 @derive(Eq, Show)
@@ -25,7 +38,8 @@ pub enum Event {
     Problems { path: str, items: Vec<Problem> }
     Hover { id: u64, text: str }
     Places { id: u64, places: Vec<Place> }
-    Choices { id: u64, items: Vec<Choice> }
+    /// `partial` when the server has more and wants to be asked again.
+    Choices { id: u64, items: Vec<Choice>, partial: bool }
     Refused { id: u64, why: str }
     /// The conversation is over; nothing more will come.
     Down { why: str }
@@ -45,6 +59,8 @@ pub struct Session {
     /// Bytes for the server, to be taken by whoever runs it.
     pub out: Vec<u8> = []
     pub events: Vec<Event> = []
+    /// Characters after which the server likes to be asked for completions.
+    pub triggers: Vec<str> = []
     priv inbox: Vec<u8> = []
     priv ids: u64 = 0
     priv asked: Vec<(u64, Ask)> = []
@@ -180,6 +196,9 @@ priv fn Session.take(mut s: Session, body: str) {
         .Start => {
             if s.phase is .Closing { return }
             s.phase = .Ready
+            if v.get_view("result") is .Some(r) && r.get_view("capabilities") is .Some(c) && c.get_view("completionProvider") is .Some(p) && p.get_view("triggerCharacters") is .Some(t) {
+                for i in 0..t.len() { if t.at_view(i) is .Some(x) && x.as_str() is .Some(one) { s.triggers.push(one.clone()) } }
+            }
             s.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}")
             for h in std.mem.take(mut s.held) { s.send(h) }
             s.events.push(.Ready)
@@ -187,7 +206,7 @@ priv fn Session.take(mut s: Session, body: str) {
         .Stop => s.leave()
         .Hover => s.events.push(.Hover { id: n, text: match v.get_view("result") { .Some(r) => match r.get_view("contents") { .Some(c) => marked(c), .None => "" }, .None => "" } })
         .Places => s.events.push(.Places { id: n, places: match v.get_view("result") { .Some(r) => places_of(r), .None => [] } })
-        .Choices => s.events.push(.Choices { id: n, items: match v.get_view("result") { .Some(r) => choices_of(r), .None => [] } })
+        .Choices => s.events.push(.Choices { id: n, items: match v.get_view("result") { .Some(r) => choices_of(r), .None => [] }, partial: match v.get_view("result") { .Some(r) => match r.get_view("isIncomplete") { .Some(x) => x.as_bool() ?? false, .None => false }, .None => false } })
     }
 }
 
@@ -264,9 +283,16 @@ priv fn choices_of(v: std.json.Value) -> Vec<Choice> {
     for i in 0..v.len() {
         let .Some(x) = v.at_view(i) else { continue }
         let label = text_of(x, "label")
-        let edit = match x.get_view("textEdit") { .Some(e) => text_of(e, "newText"), .None => "" }
+        let edit = ""
+        let range: Option<Range> = .None
+        if x.get_view("textEdit") is .Some(e) && e.is_object() {
+            edit = text_of(e, "newText")
+            range = .Some(range_of(e, if e.get_view("insert") is .Some(_) { "insert" } else { "range" }))
+        }
+        let also: Vec<(Range, str)> = []
+        if x.get_view("additionalTextEdits") is .Some(list) { for k in 0..list.len() { if list.at_view(k) is .Some(e) { also.push((range_of(e, "range"), text_of(e, "newText"))) } } }
         let plain = text_of(x, "insertText")
-        out.push(Choice { label: label.clone(), detail: text_of(x, "detail"), insert: if !edit.is_empty() { edit } else if !plain.is_empty() { plain } else { label } })
+        out.push(Choice { label: label.clone(), detail: text_of(x, "detail"), insert: if !edit.is_empty() { edit } else if !plain.is_empty() { plain } else { label }, kind: num_of(x, "kind"), sort: if text_of(x, "sortText").is_empty() { text_of(x, "label") } else { text_of(x, "sortText") }, filter: text_of(x, "filterText"), range, also: move also })
     }
     out
 }

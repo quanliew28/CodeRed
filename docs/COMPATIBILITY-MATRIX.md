@@ -35,7 +35,7 @@ PY
 |---|---|---|---|
 | core | 61 | 40 | 65% |
 | ui | 22 | 6 | 27% |
-| workbench | 53 | 18 | 33% |
+| workbench | 53 | 19 | 35% |
 | extensions | 6 | 0 | 0% |
 | platform | 12 | 1 | 8% |
 | performance | 11 | 9 | 81% |
@@ -157,7 +157,7 @@ PY
 | `workbench.command.user-keybindings` | P2 | TESTED | User keybindings.json with removals | Bindings for commands CodeRed doesn't have are ignored |
 | `workbench.command.context-keys` | P1 | PARTIAL | When-clause context keys | No =~, in, < or >; about 25 names are known, others count as false |
 | `workbench.command.menus` | P1 | NOT STARTED | Menu bar and context menus |  |
-| `workbench.config.layers` | P1 | PARTIAL | Default, user, workspace, folder settings | Seventeen settings; user, folder and language layers. No profiles, no multi-folder workspaces |
+| `workbench.config.layers` | P1 | PARTIAL | Default, user, workspace, folder settings | Twenty-one settings; user, folder and language layers. No profiles, no multi-folder workspaces |
 | `workbench.config.language-overrides` | P2 | TESTED | Per-language settings | Only the nine settings that may differ by language |
 | `workbench.config.settings-ui` | P3 | NOT STARTED | Settings editor |  |
 | `workbench.config.editorconfig` | P3 | NOT STARTED | EditorConfig files |  |
@@ -182,7 +182,7 @@ PY
 | `workbench.scm.gutter` | P2 | NOT STARTED | Gutter change marks |  |
 | `workbench.lang.lsp-client` | P1 | TESTED | Language server client | Sends whole texts; one server per language |
 | `workbench.lang.diagnostics` | P1 | TESTED | Diagnostics and Problems view | No problems list |
-| `workbench.lang.completion` | P1 | IN PROGRESS | Completion | The protocol part works; there's no list in the editor yet |
+| `workbench.lang.completion` | P1 | TESTED | Completion | No snippets, no documentation beside the list; without a server, words from the open file only |
 | `workbench.lang.hover-signature` | P2 | PARTIAL | Hover and signature help | Hover by key; no signature help |
 | `workbench.lang.navigation` | P2 | PARTIAL | Go to definition and references | Definition only |
 | `workbench.lang.rename-actions` | P2 | NOT STARTED | Rename and code actions |  |

@@ -1,0 +1,225 @@
+/// The list of completions at the cursor: from the language server, or from the words around.
+namespace codered
+
+pub const SUGGEST_ROWS: u64 = 12
+/// How far around the cursor words are looked for.
+priv const WORDS_NEAR: u64 = 100_000
+
+/// `from` is where the word being completed starts.
+pub struct Suggest {
+    pub file: u64
+    pub from: u64
+    pub typed: str
+    pub all: Vec<codered.lsp.Choice>
+    /// Which of `all` fit, the best first.
+    pub shown: Vec<u64> = []
+    pub at: u64 = 0
+    pub top: u64 = 0
+    /// The server left some out and wants to be asked again as the word grows.
+    pub partial: bool = false
+    /// Where the cursor was when the server was asked.
+    pub place: codered.lsp.Pos = codered.lsp.Pos {}
+}
+
+/// A list the server still owes.
+@derive(Copy)
+pub struct Awaited { pub id: u64 = 0, pub file: u64 = 0, pub from: u64 = 0, pub place: codered.lsp.Pos = codered.lsp.Pos {}, pub asked: bool = false }
+
+priv fn wordy(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b >= 0x80 }
+
+priv fn word_start(d: codered.core.Doc, at: u64) -> u64 { let i = at; while i > 0 && at - i < 200 && wordy(d.buf.byte_at(i - 1)) { i -= 1 }; i }
+
+/// After a character was typed.
+pub fn App.suggest_typed(mut a: App, text: str) {
+    let .Some(i) = a.here() else { return }
+    if !(a.focus is .Editor) || a.files[i].doc.read_only { return }
+    // An open list follows by itself.
+    if a.list is .Some(l) && !l.partial && wordy(text.byte(0)) { return }
+    let f = a.settings.of(language_id(a.files[i].paint.language))
+    let head = a.files[i].doc.cursor().head
+    if wordy(text.byte(0)) {
+        let from = word_start(a.files[i].doc, head)
+        let first = a.files[i].doc.buf.byte_at(from)
+        let going = a.list is .Some(_)
+        // Only as a word begins; one that was closed stays closed until the next word.
+        if !going && (!f.quick || head - from != text.len()) { return }
+        if (first >= '0' && first <= '9') || a.in_text(i, head) { return }
+        a.suggest(false)
+    } else if a.settings.suggest_on_trigger && a.talk_of(i) is .Some(t) && a.talks[t].session.triggers.contains(text) { a.suggest(false) }
+}
+
+/// Whether the place is inside a comment or a string, where suggestions only get in the way.
+priv fn App.in_text(mut a: App, i: u64, at: u64) -> bool {
+    let line = a.files[i].doc.buf.line_of(at)
+    let col = at - a.files[i].doc.buf.line_start(line)
+    for l in a.files[i].colours(line, line + 1) { for s in l { if s.start < col && s.end >= col && s.tone is .Comment | .StringLit { return true } } }
+    false
+}
+
+/// Asks for a list. `asked` when the user wanted one, and so wants to hear that there's none.
+pub fn App.suggest(mut a: App, asked: bool) {
+    let .Some(i) = a.here() else { return }
+    if a.files[i].doc.read_only { return }
+    let head = a.files[i].doc.cursor().head
+    let from = word_start(a.files[i].doc, head)
+    let place = a.files[i].place()
+    if a.talk_of(i) is .Some(t) {
+        a.send_now()
+        let path = a.files[i].path.clone()
+        a.awaited = Awaited { id: a.talks[t].session.completion(path, place), file: a.files[i].id, from, place, asked }
+        a.asked_at = a.now
+        return
+    }
+    a.awaited = Awaited { file: a.files[i].id, from, place, asked }
+    a.offer([], false)
+}
+
+/// Shows what came back, or the words around when that's nothing.
+pub fn App.offer(mut a: App, move items: Vec<codered.lsp.Choice>, partial: bool) {
+    let w = a.awaited
+    a.awaited = Awaited {}
+    let .Some(i) = a.here() else { return }
+    if a.files[i].id != w.file || !(a.focus is .Editor) { a.list = .None; return }
+    let all = if items.is_empty() && a.settings.word_suggestions { a.words_near(i, w.from) } else { move items }
+    // The one being typed isn't news.
+    a.list = .Some(Suggest { file: w.file, from: w.from, typed: "\0", all: move all, partial, place: w.place })
+    a.follow_list()
+    if a.list is .None && w.asked { a.say("No suggestions.") }
+}
+
+priv fn App.words_near(a: App, i: u64, from: u64) -> Vec<codered.lsp.Choice> {
+    let len = a.files[i].doc.buf.len()
+    let start = if from > WORDS_NEAR { from - WORDS_NEAR } else { 0 }
+    let d = a.files[i].doc.buf.read(start, std.num.min(from + WORDS_NEAR, len))
+    let seen: Set<str> = Set.new()
+    let out: Vec<codered.lsp.Choice> = []
+    let k: u64 = 0
+    while k < d.len() && out.len() < 2000 {
+        if !wordy(d[k]) { k += 1; continue }
+        let b = k
+        while k < d.len() && wordy(d[k]) { k += 1 }
+        // What the window cuts through isn't a whole word.
+        if k - b < 3 || k - b > 80 || start + b == from || (b == 0 && start > 0) || (d[b] >= '0' && d[b] <= '9') { continue }
+        let word = std.text.from_utf8_lossy(d.view_of()[b..k])
+        if seen.insert(word.clone()) { out.push(codered.lsp.Choice { label: word.clone(), detail: "", insert: word, kind: 1 }) }
+    }
+    out
+}
+
+/// Keeps the list in step with the cursor and the word, and closes it when they've parted.
+pub fn App.follow_list(mut a: App) {
+    let held = std.mem.take(mut a.list)
+    let .Some(l) = move held else { return }
+    let .Some(i) = a.here() else { return }
+    let c = a.files[i].doc.cursor()
+    if !(a.focus is .Editor) || a.files[i].id != l.file || !c.is_empty() || c.head < l.from || c.head - l.from > 200 { a.stale = true; return }
+    let word = a.files[i].doc.buf.text(l.from, c.head)
+    for k in 0..word.len() { if !wordy(word.byte(k)) { a.stale = true; return } }
+    if word == l.typed { a.list = .Some(move l); return }
+    a.stale = true
+    let q = move l
+    q.shown = rank(q.all, word)
+    q.typed = word.clone()
+    q.at = 0
+    q.top = 0
+    if q.shown.is_empty() || (q.shown.len() == 1 && q.all[q.shown[0]].insert == word) { return }
+    a.list = .Some(move q)
+}
+
+/// Those that start with the word, then those that have its letters in order. Within each, the
+/// server's own order.
+pub fn rank(all: Vec<codered.lsp.Choice>, word: str) -> Vec<u64> {
+    let low = std.text.ascii_lower_str(word)
+    let found: Vec<(u64, u64)> = []
+    for k in 0..all.len() {
+        let name = if all[k].filter.is_empty() { all[k].label.trim() } else { all[k].filter.clone() }
+        let small = std.text.ascii_lower_str(name)
+        let tier: u64 = if name.starts_with(word) { 0 } else if small.starts_with(low) { 1 } else if in_order(small, low) { 2 } else { continue }
+        found.push((tier, k))
+    }
+    found.sort_by({ (x: (u64, u64), y: (u64, u64)) -> Ordering => if x.0 != y.0 { x.0.cmp(y.0) } else {
+        let s = all[x.1].sort.cmp(all[y.1].sort)
+        if s is .Equal { x.1.cmp(y.1) } else { s }
+    } })
+    [k for (_, k) in found]
+}
+
+/// The first letter has to fit; upstream demands that as well.
+priv fn in_order(name: str, word: str) -> bool {
+    if word.is_empty() { return true }
+    if name.is_empty() || name.byte(0) != word.byte(0) { return false }
+    let k: u64 = 0
+    for n in 0..name.len() { if k < word.len() && name.byte(n) == word.byte(k) { k += 1 } }
+    k == word.len()
+}
+
+/// The list's own keys. True when it took one.
+pub fn App.suggest_key(mut a: App, c: str) -> bool {
+    let (n, at) = match a.list { .Some(l) => (l.shown.len(), l.at), .None => return false }
+    if !(a.focus is .Editor) { return false }
+    let to = match c {
+        "escape" => { a.list = .None; return true }
+        "enter" => { if !a.settings.accept_on_enter { a.list = .None; return false }; a.accept(at); return true }
+        "tab" => { a.accept(at); return true }
+        "down" | "ctrl+n" => (at + 1) % n
+        "up" | "ctrl+p" => (at + n - 1) % n
+        "pagedown" => std.num.min(at + SUGGEST_ROWS - 1, n - 1)
+        "pageup" => if at >= SUGGEST_ROWS { at + 1 - SUGGEST_ROWS } else { 0 }
+        _ => return false
+    }
+    let held = std.mem.take(mut a.list)
+    if move held is .Some(l) {
+        let q = move l
+        q.at = to
+        if to < q.top { q.top = to }
+        if to >= q.top + SUGGEST_ROWS { q.top = to + 1 - SUGGEST_ROWS }
+        a.list = .Some(move q)
+    }
+    true
+}
+
+/// Puts the choice in at every cursor that stands after the same text.
+pub fn App.accept(mut a: App, n: u64) {
+    let held = std.mem.take(mut a.list)
+    let .Some(l) = move held else { return }
+    a.awaited = Awaited {}
+    let .Some(i) = a.here() else { return }
+    if n >= l.shown.len() || a.files[i].id != l.file { return }
+    let c = l.all[l.shown[n]].clone()
+    let head = a.files[i].doc.cursor().head
+    let line = a.files[i].doc.buf.line_of(head)
+    let from = l.from
+    let end = head
+    if c.range is .Some(r) && r.start.line == line && r.end.line == line {
+        let start = a.files[i].offset(r.start)
+        if start <= head { from = start }
+        // The part behind the cursor that the server wants replaced as well.
+        if r.end.ch > l.place.ch { end = a.files[i].offset(codered.lsp.Pos { line, ch: a.files[i].place().ch + r.end.ch - l.place.ch }) }
+    }
+    if end > head { a.files[i].doc.set_cursor(end) }
+    let before = a.files[i].doc.buf.read(from, end)
+    let text = a.files[i].doc.with_eol(c.insert)
+    let changes: Vec<codered.core.Change> = []
+    for s in a.files[i].doc.sels {
+        let at = if s.head >= before.len() && a.files[i].doc.buf.read(s.head - before.len(), s.head) == before { s.head - before.len() } else { s.head }
+        changes.push(codered.core.Change { from: at, to: s.head, text: text.clone() })
+    }
+    // Such as the import a name needs. Typing since then has only moved what's on this line.
+    for (r, t) in c.also { if r.end.line < line || r.start.line > line { let x = a.files[i].offset(r.start); let y = a.files[i].offset(r.end); if x <= y { changes.push(codered.core.Change { from: x, to: y, text: a.files[i].doc.with_eol(t) }) } } }
+    changes.sort_by({ (x: codered.core.Change, y: codered.core.Change) -> Ordering => x.from.cmp(y.from) })
+    for k in 1..changes.len() { if changes[k].from < changes[k - 1].to { a.say("The suggestion doesn't fit the text any more."); return } }
+    a.with_doc { mut d => { d.seal(); let _ = d.apply_keeping(changes.clone(), .Other) } }
+}
+
+/// The byte a place from the server means.
+pub fn File.offset(f: File, p: codered.lsp.Pos) -> u64 {
+    if p.line >= f.doc.buf.line_count() { return f.doc.buf.len() }
+    f.doc.buf.line_start(p.line) + codered.core.utf16_to_byte(f.doc.buf.line(p.line), p.ch)
+}
+
+pub fn kind_icon(kind: u64) -> str {
+    match kind {
+        2 | 3 | 4 => "function", 5 | 10 => "wrench", 6 | 12 | 21 => "number", 7 | 22 | 8 => "cube", 9 | 17 | 19 => "folder"
+        13 | 20 => "list.bullet", 14 => "key", 15 => "curlybraces", 1 => "textformat.abc", _ => "circle"
+    }
+}
