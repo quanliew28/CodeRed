@@ -53,9 +53,9 @@ pub struct Finder {
     priv seen: Seen = Seen {}
 }
 
-pub enum Choice { File { path: str }, Do { cmd: Cmd }, Line { line: u64, col: u64 } }
+pub enum Choice { File { path: str }, Into { path: str }, Chosen { path: str }, Do { cmd: Cmd }, Line { line: u64, col: u64 } }
 pub struct Pick { pub label: str, pub detail: str, pub key: str = "", pub choice: Choice }
-pub struct Picker { pub field: codered.core.Doc, pub picks: Vec<Pick> = [], pub at: u64 = 0, pub top: u64 = 0 }
+pub struct Picker { pub field: codered.core.Doc, pub browse: Option<Browse> = .None, pub picks: Vec<Pick> = [], pub at: u64 = 0, pub top: u64 = 0 }
 
 /// Things that wait until unsaved files are dealt with.
 @derive(Eq)
@@ -65,7 +65,7 @@ pub enum Then { Close, Quit, Folder { path: str } }
 pub struct Leaving { pub files: Vec<u64>, pub dropped: Vec<u64> = [], pub then: Then }
 
 @derive(Copy, Eq)
-pub enum Answer { Save, Discard, Cancel, Overwrite, Reload, Import, Trash }
+pub enum Answer { Save, Discard, Cancel, Overwrite, Reload, Import, Trash, Replace }
 pub struct Question { pub file: u64, pub title: str, pub detail: str, pub answers: Vec<(str, Answer)> }
 
 /// What only the window can do.
@@ -128,6 +128,10 @@ pub struct App {
     pub menu: Option<Menu> = .None
     /// What the question about deleting is about.
     pub going: str = ""
+    /// The person's own folder.
+    pub user_home: str = ""
+    /// The file picker's list is behind what's typed.
+    pub browse_due: bool = false
     pub awaited: Awaited = Awaited {}
     priv clip: Option<codered.core.Clip> = .None
     priv ids: u64 = 0
@@ -458,6 +462,7 @@ pub fn App.answer(mut a: App, n: u64) needs { std.sys.Fs, std.os.Libc } {
     if q.answers[n].1 is .Trash { let path = a.going.clone(); a.wants.push(.Trash { path }); return }
     let .Some(i) = a.index(q.file) else { return }
     match q.answers[n].1 {
+        .Replace => { let path = a.going.clone(); a.save_to(q.file, .Some(path)) }
         .Cancel | .Import | .Trash => a.leaving = .None
         // Only an untitled file, or one with a new question, still has a way on from here. Anything
         // else that couldn't be saved calls the leaving off, or it would happen much later.
@@ -585,6 +590,7 @@ pub fn App.close_picker(mut a: App) { a.picker = .None; a.focus = .Editor; a.sta
 /// Fills the list for what's typed: `>` for commands, `:` for a line, else files.
 pub fn App.refill(mut a: App) {
     let .Some(p) = a.picker else { return }
+    if p.browse is .Some(_) { a.browse_due = true; return }
     let typed = p.field.buf.all()
     let picks: Vec<Pick> = []
     let m = fuzzy.Matcher.new(.Smart)
@@ -614,7 +620,7 @@ pub fn App.refill(mut a: App) {
     a.set_picks(move picks)
 }
 
-priv fn App.set_picks(mut a: App, move picks: Vec<Pick>) {
+pub fn App.set_picks(mut a: App, move picks: Vec<Pick>) {
     let held = std.mem.take(mut a.picker)
     if move held is .Some(p) { let q = move p; q.picks = move picks; q.at = 0; q.top = 0; a.picker = .Some(move q) }
     a.stale = true
@@ -632,12 +638,17 @@ priv fn App.file_pick(a: App, path: str) -> Pick {
 pub fn App.key_of(a: App, c: Command) -> str { a.keys.of(c.cmd) }
 
 pub fn App.take_pick(mut a: App, n: u64) needs { std.sys.Fs, std.os.Libc } {
+    if a.picker is .Some(p) && n < p.picks.len() && p.picks[n].choice is .Into { path } { let to = path.clone(); a.browse_into(to); return }
+    // Nothing to choose: the box stays, to be put right.
+    if a.picker is .Some(p) && p.browse is .Some(_) && n >= p.picks.len() { return }
     let held = std.mem.take(mut a.picker)
     a.close_picker()
     let .Some(p) = move held else { return }
     if n >= p.picks.len() { return }
     match p.picks[n].choice {
         .File { path } => { let _ = a.open(path) }
+        .Into { .. } => ()
+        .Chosen { path } => if p.browse is .Some(how) { a.browse_done(how, path) }
         .Do { cmd } => a.run(cmd)
         .Line { line, col } => if line > 0 { a.go_to(line - 1, col) }
     }
@@ -1046,6 +1057,7 @@ pub fn App.tick(mut a: App, now: u64) needs { std.sys.Fs, std.os.Libc } {
     a.now = now
     if a.caret_on() != was { a.stale = true }
     a.catch_up()
+    a.browse_now()
     a.auto_saves()
     if now >= a.kept.at { a.kept.at = now + 500 * MS; let _ = a.keep(false) }
     a.listen()
