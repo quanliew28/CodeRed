@@ -34,8 +34,8 @@ PY
 | Area | Features | TESTED or VERIFIED | Progress |
 |---|---|---|---|
 | core | 61 | 52 | 85% |
-| ui | 22 | 10 | 45% |
-| workbench | 53 | 27 | 50% |
+| ui | 22 | 11 | 50% |
+| workbench | 53 | 28 | 52% |
 | extensions | 6 | 0 | 0% |
 | platform | 12 | 2 | 16% |
 | performance | 11 | 9 | 81% |
@@ -113,7 +113,7 @@ PY
 | `ui.view.virtualized` | P0 | TESTED | Render only visible lines |  |
 | `ui.view.cursor-render` | P0 | VERIFIED | Caret and selection painting |  |
 | `ui.view.line-numbers` | P0 | TESTED | Absolute, relative, interval or hidden line numbers and configurable gutter width |  |
-| `ui.view.scrollbars` | P1 | PARTIAL | Scrollbars, smooth and horizontal scrolling | Vertical only |
+| `ui.view.scrollbars` | P1 | TESTED | Scrollbars, smooth and horizontal scrolling | `editor.smoothScrolling` isn't read; The bar along the bottom knows only the lines seen so far; No marks for matches or problems beside the text; `auto` and `visible` look the same |
 | `ui.view.word-wrap` | P1 | TESTED | Word wrap | Not in files over 20 MB or 300,000 lines, as upstream; No break characters or wordBreak settings |
 | `ui.view.current-line` | P2 | TESTED | Current line highlight |  |
 | `ui.view.whitespace` | P3 | PARTIAL | Render whitespace and control characters | Spaces and tabs by editor.renderWhitespace; control characters aren't shown |
@@ -139,7 +139,7 @@ PY
 |---|---|---|---|---|
 | `workbench.find.widget` | P0 | TESTED | Find and replace widget |  |
 | `workbench.tabs.basic` | P0 | VERIFIED | Editor tabs with dirty marks, close, reorder |  |
-| `workbench.tabs.preview` | P2 | NOT STARTED | Preview tabs |  |
+| `workbench.tabs.preview` | P2 | TESTED | Preview tabs | A preview's name is dimmer, not in italics |
 | `workbench.tabs.split` | P2 | PARTIAL | Editor groups and splits | Side by side only, four at most; both sides share one cursor |
 | `workbench.tabs.breadcrumbs` | P3 | NOT STARTED | Breadcrumbs |  |
 | `workbench.explorer.tree` | P0 | PARTIAL | File explorer tree | No preview tabs, multiple selection or file icons |

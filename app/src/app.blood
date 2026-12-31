@@ -35,8 +35,8 @@ pub struct File {
 }
 
 @derive(Copy)
-/// With `diff` the text Git has stands beside the file.
-pub struct Tab { pub file: u64, pub top: f64 = 0.0, pub left: f32 = 0.0, pub diff: bool = false }
+/// With `diff` the text Git has stands beside the file. A `preview` makes way for the next one.
+pub struct Tab { pub file: u64, pub top: f64 = 0.0, pub left: f32 = 0.0, pub diff: bool = false, pub preview: bool = false }
 pub struct Group { pub tabs: Vec<Tab> = [], pub at: u64 = 0, pub laid: Vec<Laid> = [] }
 
 @derive(Copy, Eq, Show)
@@ -72,7 +72,7 @@ pub struct Question { pub file: u64, pub title: str, pub detail: str, pub answer
 pub enum Want { ClipSet { text: str }, ClipGet, OpenFile, OpenFolder, SaveAs { file: u64 }, FullScreen, Font, Trash { path: str }, Reveal { path: str } }
 
 @derive(Copy)
-pub enum Grab { None, Text { group: u64, unit: u64, from: u64, to: u64 }, Side, Dock, Thumb { group: u64, by: f32 }, Term { unit: u64, line: u64, from: u64, to: u64 }, TermMouse }
+pub enum Grab { None, Text { group: u64, unit: u64, from: u64, to: u64 }, Side, Dock, Thumb { group: u64, by: f32 }, Across { group: u64, by: f32 }, Term { unit: u64, line: u64, from: u64, to: u64 }, TermMouse }
 
 pub struct App {
     pub root: str = ""
@@ -219,7 +219,7 @@ pub fn App.show(mut a: App, id: u64) {
     a.stale = true
     a.focus = .Editor
     let g = a.group
-    for i in 0..a.groups[g].tabs.len() { if a.groups[g].tabs[i].file == id { a.groups[g].at = i; return } }
+    for i in 0..a.groups[g].tabs.len() { if a.groups[g].tabs[i].file == id { a.groups[g].at = i; a.groups[g].tabs[i].preview = false; return } }
     let at = if a.groups[g].tabs.is_empty() { 0 } else { a.groups[g].at + 1 }
     let _ = try a.groups[g].tabs.insert(at, Tab { file: id })
     a.groups[g].at = at
@@ -260,6 +260,52 @@ pub fn App.open(mut a: App, given: str) -> bool needs { std.sys.Fs } {
     a.show(id)
     a.remember(path)
     true
+}
+
+/// Opens a file for a look: its tab makes way for the next one opened like this, until the file is
+/// changed or somebody asks to keep it.
+pub fn App.peek(mut a: App, given: str) -> bool needs { std.sys.Fs } {
+    if !a.settings.preview { return a.open(given) }
+    let path = real_path(given)
+    let g = a.group
+    let id: u64 = 0
+    for f in a.files { if f.path == path { id = f.id } }
+    if id == 0 {
+        let .Some(i) = a.load_file(path) else { return false }
+        id = a.files[i].id
+        a.remember(path)
+    }
+    a.stale = true
+    a.focus = .Editor
+    for k in 0..a.groups[g].tabs.len() { if a.groups[g].tabs[k].file == id { a.groups[g].at = k; return true } }
+    for k in 0..a.groups[g].tabs.len() {
+        if !a.groups[g].tabs[k].preview { continue }
+        let was = a.groups[g].tabs[k].file
+        // Unsaved text never makes way.
+        if a.index(was) is .Some(i) && a.files[i].doc.dirty() { a.groups[g].tabs[k].preview = false; continue }
+        a.groups[g].tabs[k] = Tab { file: id, preview: true }
+        a.groups[g].at = k
+        if !a.is_shown(was) && a.index(was) is .Some(i) { a.untell(i); let _ = try a.files.remove(i) }
+        return true
+    }
+    a.show(id)
+    let at = a.groups[g].at
+    a.groups[g].tabs[at].preview = true
+    true
+}
+
+/// The tab in front stays from now on.
+pub fn App.pin(mut a: App) {
+    let g = a.group
+    if a.groups[g].tabs.is_empty() { return }
+    let at = a.groups[g].at
+    if a.groups[g].tabs[at].preview { a.groups[g].tabs[at].preview = false; a.stale = true }
+}
+
+/// Going on to other code keeps the file it started from, unless the settings say otherwise.
+pub fn App.follow(mut a: App, path: str) -> bool needs { std.sys.Fs } {
+    if !a.settings.preview_code { a.pin() }
+    a.peek(path)
 }
 
 /// Reads a file that isn't open yet, without giving it a tab.
@@ -632,7 +678,7 @@ pub fn App.pick_row(mut a: App, i: u64) needs { std.sys.Fs } {
         if a.rows[i].open { let _ = a.opened.remove(path) } else { let _ = a.opened.insert(path) }
         a.load_tree()
         a.focus = .Tree
-    } else { let _ = a.open(path) }
+    } else { let _ = a.peek(path) }
 }
 
 /// Files under the folder for Quick Open, without the ones nobody looks for. Stops at 50,000.
@@ -749,7 +795,7 @@ pub fn App.take_pick(mut a: App, n: u64) needs { std.sys.Fs, std.os.Libc } {
     let .Some(p) = move held else { return }
     if n >= p.picks.len() { return }
     match p.picks[n].choice {
-        .File { path } => { let _ = a.open(path) }
+        .File { path } => { let _ = if a.settings.preview_quick { a.peek(path) } else { a.open(path) } }
         .Into { .. } => ()
         .Chosen { path } => if p.browse is .Some(how) { a.browse_done(how, path) }
         .Do { cmd } => a.run(cmd)
@@ -782,6 +828,8 @@ pub fn App.edited(mut a: App, i: u64) {
     a.move_halts(i)
     a.shift_stops(i)
     a.shift_scope(i)
+    let id = a.files[i].id
+    for g in 0..a.groups.len() { for k in 0..a.groups[g].tabs.len() { if a.groups[g].tabs[k].file == id { a.groups[g].tabs[k].preview = false } } }
     a.typed_at = a.now
     a.stale = true
 }
@@ -808,10 +856,14 @@ priv fn App.show_cursor(mut a: App, middle: bool) {
     if y < t.top || y + lh > t.top + tall {
         t.top = if middle { y - tall / 2.0 } else if y < t.top { y } else { y + lh - tall }
     }
+    a.groups[g].laid[k].wide = std.f32.max(a.groups[g].laid[k].wide, x)
     if x < t.left { t.left = std.f32.max(x - a.cell * 4.0, 0.0) } else if x + a.cell * 4.0 > t.left + area.w { t.left = x + a.cell * 4.0 - area.w }
     a.groups[g].tabs[n] = t
     a.clamp(g)
 }
+
+/// How far group `g` scrolls sideways: the longest line seen so far and a little more, as upstream.
+pub fn App.breadth(a: App, g: u64, k: u64) -> f32 { a.groups[g].laid[k].wide + a.cell * 5.0 }
 
 /// Keeps the view on the document. The last line may scroll up to the top, as upstream lets it.
 pub fn App.clamp(mut a: App, g: u64) {
@@ -821,7 +873,7 @@ pub fn App.clamp(mut a: App, g: u64) {
     let .Some((i, k)) = a.lay(g) else { return }
     let most = (a.groups[g].laid[k].rows.count(a.files[i].doc) - 1).to_f64() * a.line_h().to_f64()
     t.top = std.f64.clamp(t.top, 0.0, most)
-    t.left = if a.groups[g].laid[k].rows.shape.wrap > 0 { 0.0 } else { std.f32.max(t.left, 0.0) }
+    t.left = if a.groups[g].laid[k].rows.shape.wrap > 0 { 0.0 } else { std.f32.clamp(t.left, 0.0, std.f32.max(a.breadth(g, k) - a.frame().groups[g].text.w, 0.0)) }
     a.groups[g].tabs[n] = t
 }
 
@@ -1042,6 +1094,7 @@ pub fn App.run(mut a: App, cmd: Cmd) needs { std.sys.Fs, std.os.Libc } {
         .SaveAs => if a.here() is .Some(i) { a.wants.push(.SaveAs { file: a.files[i].id }) }
         .SaveAll => for i in 0..a.files.len() { if a.files[i].doc.dirty() && a.question is .None { let _ = a.save(i, false) } }
         .Revert => if a.here() is .Some(i) { a.reload(i) }
+        .KeepTab => a.pin()
         .CloseTab => { let g = a.group; let at = a.groups[g].at; a.close_tab(g, at) }
         .NextTab | .PrevTab => {
             let g = a.group
