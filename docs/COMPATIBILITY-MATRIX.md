@@ -35,7 +35,7 @@ PY
 |---|---|---|---|
 | core | 61 | 57 | 93% |
 | ui | 22 | 13 | 59% |
-| workbench | 53 | 31 | 58% |
+| workbench | 53 | 32 | 60% |
 | extensions | 6 | 0 | 0% |
 | platform | 12 | 3 | 25% |
 | performance | 11 | 10 | 90% |
@@ -143,7 +143,7 @@ PY
 | `workbench.tabs.split` | P2 | PARTIAL | Editor groups and splits | Side by side only, four at most; both sides share one cursor |
 | `workbench.tabs.breadcrumbs` | P3 | NOT STARTED | Breadcrumbs |  |
 | `workbench.explorer.tree` | P0 | TESTED | File explorer tree | Folders with one folder in them aren't drawn as one row; No typing to find a row; Ignored files are worked out from .gitignore files, not asked of Git |
-| `workbench.explorer.ops` | P1 | PARTIAL | Create, rename, delete, move files | Pasting to and from Finder and other programs is written but hasn't been tried by hand; A name that's taken stops a move instead of offering to replace; explorer.incrementalNaming isn't read; copies are named as with "simple"; A folder doesn't open by itself while something is dragged over it; No undo for what's done to files; Windows Reveal supports drive paths only and needs native UI testing; No Windows Recycle Bin integration yet |
+| `workbench.explorer.ops` | P1 | TESTED | Create, rename, delete, move files | Pasting to and from Finder and other programs is written but hasn't been tried by hand; What was replaced can't be brought back by undo, as upstream; Merging folders is offered when moving, not when copying; Windows Reveal supports drive paths only and needs native UI testing; On Windows only fixed drives have a Recycle Bin; elsewhere deleting is refused |
 | `workbench.explorer.decorations` | P3 | PARTIAL | Git and problem badges | Git only: problems aren't shown in the explorer |
 | `workbench.layout.sidebar-panel` | P1 | PARTIAL | Side bar, activity bar, panel layout | Side bar on the left and panel below; neither can be moved or maximised |
 | `workbench.layout.statusbar` | P1 | TESTED | Status bar with position, EOL, encoding, language |  |

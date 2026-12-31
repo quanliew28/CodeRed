@@ -1,0 +1,270 @@
+/// Undo for what the explorer does to files, and putting something where a name is taken. Follows
+/// upstream's bulkFileEdits.ts and fileImportExport.ts: doing a step gives the step that undoes it.
+namespace codered
+
+/// What's thrown away is remembered up to this size, as upstream's MAX_UNDO_FILE_SIZE.
+priv const KEEP_MOST: u64 = 5_000_000
+/// What all the steps together may hold in memory, and how many there are.
+priv const HOLD_MOST: u64 = 50_000_000
+priv const DEEDS_MOST: u64 = 100
+
+/// Something as it was: its place below what was thrown away, "" for that itself.
+pub struct Was { pub at: str, pub dir: bool = false, pub link: str = "", pub mode: u32 = 0, pub bytes: Vec<u8> = [] }
+
+pub enum FileStep { Move { from: str, to: str }, Drop { path: str }, Make { path: str, was: Vec<Was> } }
+
+/// One thing done in the explorer. The steps undo it, the last first.
+pub struct Deed { pub label: str, pub steps: Vec<FileStep>, pub asks: bool = false, pub too_big: bool = false }
+
+priv fn Deed.weight(d: Deed) -> u64 {
+    let n: u64 = 0
+    for s in d.steps { if s is .Make { was, .. } { for w in was { n += w.bytes.len() } } }
+    n
+}
+
+/// Remembers how to undo something. What was undone before can't be done again after it.
+pub fn App.did(mut a: App, move d: Deed) {
+    a.undone = []
+    a.deeds.push(move d)
+    let held: u64 = 0
+    let from = a.deeds.len()
+    while from > 0 && a.deeds.len() - from < DEEDS_MOST {
+        held += a.deeds[from - 1].weight()
+        if held > HOLD_MOST { break }
+        from -= 1
+    }
+    if from == 0 { return }
+    let kept: Vec<Deed> = []
+    let i: u64 = 0
+    for d in std.mem.take(mut a.deeds) { if i >= from { kept.push(Deed { label: d.label.clone(), steps: d.steps.clone(), asks: d.asks, too_big: d.too_big }) }; i += 1 }
+    a.deeds = move kept
+}
+
+/// Everything at `path`, or nothing when it's too much to hold.
+priv fn keep_of(path: str) -> Option<Vec<Was>> needs { std.sys.Fs } {
+    let out: Vec<Was> = []
+    let todo: Vec<str> = [""]
+    let left = KEEP_MOST
+    while !todo.is_empty() {
+        let .Ok(at) = try todo.pop() else { break }
+        let full = if at.is_empty() { path.clone() } else { join(path, at) }
+        let got = try {
+            let s = std.sys.Fs.lstat(full)?
+            let mode = s.mode.to_u32() & 0x1FF
+            match s.kind {
+                .Dir => {
+                    out.push(Was { at: at.clone(), dir: true, mode })
+                    for e in std.sys.Fs.list(full)? { todo.push(if at.is_empty() { e.name.clone() } else { join(at, e.name) }) }
+                }
+                .Symlink => out.push(Was { at: at.clone(), link: std.sys.Fs.read_link(full)?, mode })
+                .File => {
+                    if s.len > left || out.len() > 5000 { return .None }
+                    let bytes = std.sys.Fs.read(full)?
+                    if bytes.len() > left { return .None }
+                    left -= bytes.len()
+                    out.push(Was { at: at.clone(), mode, bytes: move bytes })
+                }
+                _ => { return .None }
+            }
+        }
+        if got is .Err(_) { return .None }
+    }
+    .Some(out)
+}
+
+priv fn put_back(path: str, was: Vec<Was>) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    for w in was {
+        let full = if w.at.is_empty() { path.clone() } else { join(path, w.at) }
+        if w.dir { std.sys.Fs.create_dir(full)? } else if !w.link.is_empty() { std.sys.Fs.symlink(w.link, full)? } else { new_file_with(full, w.bytes, w.mode)? }
+    }
+}
+
+/// Does a step, and gives the one that undoes it. `Err` says what was wrong.
+priv fn App.take_step(mut a: App, s: FileStep) -> Result<Option<FileStep>, str> needs { std.sys.Fs, std.os.Libc } {
+    match s {
+        .Move { from, to } => {
+            if a.is_other(to, from) { return .Err("There's already something called ${base_name(to)}.") }
+            if (try std.sys.Fs.rename(from, to)) is .Err(e) { return .Err("${base_name(from)}: ${explain(e)}") }
+            a.moved(from, to)
+            .Ok(.Some(.Move { from: to.clone(), to: from.clone() }))
+        }
+        .Drop { path } => {
+            if !is_there(path) { return .Err("${base_name(path)} isn't there any more.") }
+            let was = keep_of(path)
+            a.wants.push(.Trash { path: path.clone() })
+            .Ok(match move was { .Some(w) => .Some(.Make { path: path.clone(), was: move w }), .None => .None })
+        }
+        .Make { path, was } => {
+            if is_there(path) { return .Err("There's already something called ${base_name(path)}.") }
+            if (try std.sys.Fs.make_dir_all(parent_of(path))) is .Err(e) { return .Err("${base_name(path)}: ${explain(e)}") }
+            if (try put_back(path, was)) is .Err(e) { return .Err("${base_name(path)}: ${explain(e)}") }
+            .Ok(.Some(.Drop { path: path.clone() }))
+        }
+    }
+}
+
+/// Undo and redo while the explorer has the keyboard. False when it has nothing for them.
+pub fn App.undo_files(mut a: App, again: bool) -> bool needs { std.sys.Fs, std.os.Libc } {
+    if !a.settings.undo_files || !(a.focus is .Tree) { return false }
+    // What's being copied isn't done yet.
+    if !a.carry.todo.is_empty() { return true }
+    if again { if a.undone.is_empty() { return false }; a.reverse(true); return true }
+    if a.deeds.is_empty() { return false }
+    let d = a.deeds.len() - 1
+    if a.settings.ask_undo == "verbose" || (a.deeds[d].asks && a.settings.ask_undo != "light") {
+        a.question = .Some(Question { file: 0, title: "Would you like to undo '${a.deeds[d].label}'?", detail: "", answers: [("Yes", .UndoFiles), ("No", .Cancel)] })
+        a.stale = true
+        return true
+    }
+    a.reverse(false)
+    true
+}
+
+pub fn App.reverse(mut a: App, again: bool) needs { std.sys.Fs, std.os.Libc } {
+    let last = if again { try a.undone.pop() } else { try a.deeds.pop() }
+    let .Ok(d) = move last else { return }
+    a.stale = true
+    if d.too_big { a.say("${d.label} was too large to remember. It's in the Trash."); if d.steps.is_empty() { return } }
+    let back: Vec<FileStep> = []
+    let show: Vec<str> = []
+    let wrong = ""
+    let i = d.steps.len()
+    while i > 0 {
+        i -= 1
+        match a.take_step(d.steps[i]) {
+            .Ok(s) => { match d.steps[i] { .Move { to, .. } => show.push(to.clone()), .Make { path, .. } => show.push(path.clone()), .Drop { .. } => () }; if s is .Some(x) { back.push(x.clone()) } }
+            .Err(e) => if wrong.is_empty() { wrong = e.clone() }
+        }
+    }
+    if !wrong.is_empty() { a.say("${if again { "Redo" } else { "Undo" }} of '${d.label}' didn't work for everything. $wrong") }
+    if !back.is_empty() {
+        let n = Deed { label: d.label.clone(), steps: move back, asks: d.asks }
+        if again { a.deeds.push(move n) } else { a.undone.push(move n) }
+    }
+    a.load_tree()
+    if !show.is_empty() { a.open_dir(parent_of(show[0])); a.pick_these(show) }
+    a.check_disk()
+    a.git_soon()
+}
+
+/// The Trash didn't take it, so there's nothing to put back.
+pub fn App.undid_drop(mut a: App, path: str) {
+    for all in [true, false] {
+        let from = if all { std.mem.take(mut a.deeds) } else { std.mem.take(mut a.undone) }
+        let out: Vec<Deed> = []
+        for d in from {
+            let steps = [s.clone() for s in d.steps if !(s is .Make { path: p, .. } && p == path)]
+            if !steps.is_empty() || d.steps.is_empty() { out.push(Deed { label: d.label.clone(), steps: move steps, asks: d.asks, too_big: d.too_big }) }
+        }
+        if all { a.deeds = move out } else { a.undone = move out }
+    }
+}
+
+/// Remembers what's about to go to the Trash.
+pub fn App.did_drop(mut a: App, paths: Vec<str>) needs { std.sys.Fs } {
+    let steps: Vec<FileStep> = []
+    let big = false
+    for p in paths { match keep_of(p) { .Some(w) => steps.push(.Make { path: p.clone(), was: w.clone() }), .None => big = true } }
+    if !paths.is_empty() { a.did(Deed { label: "Delete ${if paths.len() == 1 { base_name(paths[0]) } else { "${paths.len()} files" }}", steps: move steps, too_big: big }) }
+}
+
+// --- when the name is taken ------------------------------------------------------------------------------
+
+/// A folder, and not a link to one.
+priv fn plain_dir(path: str) -> bool needs { std.sys.Fs } { match try std.sys.Fs.lstat(path) { .Ok(s) => s.kind is .Dir, .Err(_) => false } }
+
+/// Asks what to do about names that are taken in `to`. Nothing has been done yet.
+pub fn App.ask_taken(mut a: App, paths: Vec<str>, to: str, copying: bool) needs { std.sys.Fs } {
+    let taken = [join(to, base_name(p)) for p in paths if is_there(join(to, base_name(p)))]
+    if taken.is_empty() { return }
+    let merge = false
+    if !copying { for p in paths { if plain_dir(p) && plain_dir(join(to, base_name(p))) { merge = true } } }
+    let n = taken.len()
+    let what = if merge { "merge or replace" } else { "replace" }
+    let title = if n > 1 { "$n of these already exist in ${base_name(to)}. Do you want to $what them?" } else if merge { "A folder named ${base_name(taken[0])} already exists in ${base_name(to)}. Do you want to merge or replace it?" } else { "${base_name(taken[0])} already exists in ${base_name(to)}. Do you want to replace it?" }
+    let detail = some_names(taken)
+    if merge { detail = "$detail${if detail.is_empty() { "" } else { ". " }}Merging combines the folders and replaces files with the same name." }
+    let answers: Vec<(str, Answer)> = [("Replace", .ReplaceFiles), ("Cancel", .Cancel)]
+    if merge { answers = [("Merge", .MergeFiles), ("Replace", .ReplaceFiles), ("Cancel", .Cancel)] }
+    a.hand = paths.clone()
+    a.hand_to = to.clone()
+    a.hand_copy = copying
+    a.question = .Some(Question { file: 0, title, detail: "$detail${if detail.is_empty() { "" } else { " " }}What's replaced can't be brought back.", answers })
+    a.stale = true
+}
+
+/// The answer to that.
+pub fn App.place_taken(mut a: App, merge: bool) needs { std.sys.Fs, std.os.Libc } {
+    let what = std.mem.take(mut a.hand)
+    let to = a.hand_to.clone()
+    if a.hand_copy { a.copy_over(what, to) } else { a.move_over(what, to, merge) }
+}
+
+/// Puts what has that name aside, so that it's lost only once the new one is there. Gives where it
+/// is now, or "" when nothing was in the way.
+pub fn App.set_aside(mut a: App, path: str) -> Result<str, str> needs { std.sys.Fs } {
+    if !is_there(path) { return .Ok("") }
+    for f in a.files { if (f.path == path || within(f.path, path)) && f.doc.dirty() { return .Err("${f.name} is open with unsaved changes. Save or close it first.") } }
+    let n: u64 = 0
+    let aside = join(parent_of(path), ".codered-old-$n")
+    while is_there(aside) { n += 1; aside = join(parent_of(path), ".codered-old-$n") }
+    if (try std.sys.Fs.rename(path, aside)) is .Err(e) { return .Err(explain(e)) }
+    .Ok(aside)
+}
+
+/// Closes what showed the file that was replaced.
+pub fn App.close_replaced(mut a: App, path: str) {
+    let gone = [f.id for f in a.files if (f.path == path || within(f.path, path)) && !f.doc.dirty()]
+    for id in gone { a.forget(id) }
+}
+
+/// Moves one thing over whatever has its name. Gives what was wrong, or "".
+priv fn App.move_one(mut a: App, from: str, new: str, mut back: Vec<FileStep>) -> str needs { std.sys.Fs } {
+    if swallows(from, new) || swallows(new, parent_of(from)) { return "${base_name(from)}: One lies in the other." }
+    let aside = match a.set_aside(new) { .Ok(s) => s, .Err(e) => { return "${base_name(from)}: $e" } }
+    if (try std.sys.Fs.rename(from, new)) is .Err(e) {
+        if !aside.is_empty() { let _ = try std.sys.Fs.rename(aside, new) }
+        return "${base_name(from)}: ${explain(e)}"
+    }
+    if !aside.is_empty() { a.close_replaced(new); clear_away(aside) }
+    a.moved(from, new)
+    back.push(.Move { from: new.clone(), to: from.clone() })
+    ""
+}
+
+/// Removes what was replaced. A link goes, and not what it leads to.
+pub fn clear_away(path: str) needs { std.sys.Fs } { let _ = if plain_dir(path) { try std.sys.Fs.remove_tree(path) } else { try std.sys.Fs.remove(path) } }
+
+pub fn App.move_over(mut a: App, paths: Vec<str>, to: str, merge: bool) needs { std.sys.Fs, std.os.Libc } {
+    let back: Vec<FileStep> = []
+    let made: Vec<str> = []
+    let failed: u64 = 0
+    let why = ""
+    let empty: Vec<str> = []
+    let todo: Vec<(str, str)> = []
+    for p in paths { let new = join(to, base_name(p)); if new != p { todo.push((p.clone(), new)) } }
+    let i: u64 = 0
+    while i < todo.len() {
+        let (from, new) = (todo[i].0.clone(), todo[i].1.clone())
+        i += 1
+        if merge && plain_dir(from) && plain_dir(new) && !swallows(from, new) && !swallows(new, from) {
+            for e in (try std.sys.Fs.list(from)).ok() ?? Vec.new<std.sys.DirEntry>() { todo.push((join(from, e.name), join(new, e.name))) }
+            empty.push(from)
+            continue
+        }
+        let bad = a.move_one(from, new, mut back)
+        if !bad.is_empty() { failed += 1; if why.is_empty() { why = bad } }
+    }
+    // Folders that gave everything away go; the innermost come last.
+    while !empty.is_empty() {
+        let .Ok(d) = try empty.pop() else { break }
+        let bare = match try std.sys.Fs.list(d) { .Ok(l) => l.is_empty(), .Err(_) => false }
+        if bare && (try std.os.rmdir(d)).is_ok() { back.push(.Make { path: d.clone(), was: [Was { at: "", dir: true }] }) }
+    }
+    for p in paths { let new = join(to, base_name(p)); if new != p && is_there(new) { made.push(new) } }
+    if !back.is_empty() { a.did(Deed { label: "Move ${if paths.len() == 1 { base_name(paths[0]) } else { "${paths.len()} files" }}", steps: move back }) }
+    a.open_dir(to)
+    if !made.is_empty() { a.pick_these(made) }
+    if failed > 0 { a.say("${plural(failed, "item")} couldn't be moved. $why") }
+    a.git_soon()
+}

@@ -75,6 +75,7 @@ pub fn App.finish_name(mut a: App) needs { std.sys.Fs, std.os.Libc } {
     }
     if move done is .Err(e) { a.say("Couldn't do that. ${explain(e)}"); a.load_tree(); return }
     if !was.is_empty() { a.moved(was, path) }
+    if was.is_empty() { a.did(Deed { label: "Create $name", steps: [.Drop { path: path.clone() }], asks: true }) } else { a.did(Deed { label: "Rename ${base_name(was)} to $name", steps: [.Move { from: path.clone(), to: was.clone() }] }) }
     a.open_dir(parent_of(path))
     for i in 0..a.rows.len() { if a.rows[i].path == path { a.row = .Some(i) } }
     if n.what is .File { .. } { let _ = a.open(path) }
@@ -86,9 +87,18 @@ priv fn new_file_at(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.close(move fd)?
 }
 
+/// The same with something in it. Off Windows it can be run if `mode` says so.
+pub fn new_file_with(path: str, bytes: Vec<u8>, mode: u32) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    // Only what may be run needs more than the usual rights.
+    if (mode & 0x49) != 0 && !(std.os.target() is .Windows) {
+        match move (try std.os.open_bytes(std.bytes.of_str(path), std.sys.open_flags(.CreateNew), mode)) { .Ok(fd) => std.sys.Fs.close(move fd)?, .Err(_) => new_file_at(path)? }
+    } else { new_file_at(path)? }
+    std.sys.Fs.write(path, bytes.clone())?
+}
+
 /// Whether something else has that path. On most Macs "a" and "A" are one file, and changing
 /// the case has to work there.
-priv fn App.is_other(a: App, path: str, was: str) -> bool needs { std.sys.Fs } {
+pub fn App.is_other(a: App, path: str, was: str) -> bool needs { std.sys.Fs } {
     let there = try std.sys.Fs.stat(path)
     let .Ok(s) = there else { return false }
     if was.is_empty() || std.text.ascii_lower_str(path) != std.text.ascii_lower_str(was) { return true }
@@ -110,7 +120,7 @@ pub fn App.moved(mut a: App, was: str, now: str) {
     a.reopen_dirs(was, now)
 }
 
-pub fn App.ask_delete(mut a: App) {
+pub fn App.ask_delete(mut a: App) needs { std.sys.Fs } {
     let all = a.chosen_all()
     if all.is_empty() { return }
     let unsaved: u64 = 0
@@ -125,12 +135,27 @@ pub fn App.ask_delete(mut a: App) {
     a.question = .Some(Question { file: 0, title: "Move $what to the Trash?", detail, answers: [("Move to Trash", .Trash), ("Cancel", .Cancel)] })
 }
 
-pub fn App.trash_now(mut a: App) { for path in std.mem.take(mut a.doomed) { a.wants.push(.Trash { path: path.clone() }) }; a.pick_one() }
+pub fn App.trash_now(mut a: App) needs { std.sys.Fs } { a.did_drop(a.doomed.clone()); for path in std.mem.take(mut a.doomed) { a.wants.push(.Trash { path: path.clone() }) }; a.pick_one() }
+
+/// The system's own program that puts something in the Trash. On Windows it's named in full, since
+/// Windows would look in the current folder first, and the path goes as base64, so that nothing in
+/// a name can be taken for a command. A drive without a Recycle Bin would delete it for good.
+pub fn trash_command(path: str) -> Vec<str> needs { std.sys.Env } {
+    match std.os.target() {
+        .MacOs => ["/usr/bin/trash", path.clone()]
+        .Windows => {
+            let coded = std.enc.base64_str(std.bytes.of_str(path.replace("/", "\\")), .Standard)
+            let script = "$$ErrorActionPreference='Stop'; $$p=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$coded')); if (([IO.DriveInfo]$$p.Substring(0,2)).DriveType -ne 'Fixed') { throw 'That drive has no Recycle Bin.' }; Add-Type -AssemblyName Microsoft.VisualBasic; if (Test-Path -LiteralPath $$p -PathType Container) { [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory($$p,'OnlyErrorDialogs','SendToRecycleBin') } else { [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($$p,'OnlyErrorDialogs','SendToRecycleBin') }"
+            ["${clean(std.sys.Env.var("SystemRoot") ?? "C:/Windows")}/System32/WindowsPowerShell/v1.0/powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script]
+        }
+        _ => ["gio", "trash", "--", path.clone()]
+    }
+}
 
 /// After the system has, or hasn't, moved it.
 pub fn App.trashed(mut a: App, path: str, problem: str) needs { std.sys.Fs } {
     a.stale = true
-    if !problem.is_empty() { a.say("${base_name(path)} couldn't be moved to the Trash, so it's still there. $problem"); a.load_tree(); return }
+    if !problem.is_empty() { a.undid_drop(path); a.say("${base_name(path)} couldn't be moved to the Trash, so it's still there. $problem"); a.load_tree(); return }
     let gone = [f.id for f in a.files if (f.path == path || within(f.path, path)) && !f.doc.dirty()]
     for id in gone { a.forget(id) }
     a.check_disk()

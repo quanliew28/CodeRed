@@ -1,5 +1,6 @@
 /// Files in the explorer taken from one place to another: several rows chosen at once, cut, copy
-/// and paste, and dragging. Nothing that's already there is ever written over.
+/// and paste, and dragging. Nothing that's already there is written over
+/// unasked; `deeds.blood` has what happens when it's agreed to, and undoing.
 namespace codered
 
 /// What one turn of the loop copies at most, so that the window keeps moving.
@@ -12,13 +13,16 @@ pub struct Carry {
     pub todo: Vec<(str, str)> = []
     /// What was asked for, where it went.
     pub made: Vec<str> = []
+    /// What had the name of something copied, and where it is until that's there.
+    pub aside: Vec<(str, str)> = []
+    pub label: str = ""
     pub failed: u64 = 0
     /// What was wrong with the first that failed.
     pub why: str = ""
 }
 
 /// Rows being dragged: from where the button went down, and `on` once it has moved.
-pub struct Drag { pub at: u64, pub clicks: u64, pub x: f32, pub y: f32, pub on: bool = false, pub to: str = "" }
+pub struct Drag { pub at: u64, pub clicks: u64, pub x: f32, pub y: f32, pub on: bool = false, pub to: str = "", pub over: str = "", pub since: u64 = 0 }
 
 pub fn plural(n: u64, what: str) -> str { if n == 1 { "1 $what" } else { "$n ${what}s" } }
 
@@ -119,35 +123,118 @@ pub fn some_names(paths: Vec<str>) -> str {
     std.text.join(out, ", ")
 }
 
-/// A name for a copy, as upstream's `incrementFileName` has it: "a copy.txt", then "a copy 2.txt".
-pub fn next_name(name: str, dir: bool) -> str {
+/// Upstream's MAX_SAFE_SMALL_INTEGER. From there on a number isn't counted up any more.
+priv const COUNT_MOST: u64 = 1_073_741_824
+
+priv fn digit(s: str, i: u64) -> bool { i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' }
+priv fn mark(s: str, i: u64) -> bool { i < s.len() && (s.byte(i) == '.' || s.byte(i) == '-' || s.byte(i) == '_') }
+/// The number after this one with as many digits; none when it's too large.
+priv fn counted_up(s: str) -> Option<str> {
+    let n: Option<u64> = (try std.num.parse_u64(s)).ok()
+    let .Some(v) = n else { return .None }
+    if v >= COUNT_MOST { return .None }
+    let out = "${v + 1}"
+    while out.len() < s.len() { out = "0$out" }
+    .Some(out)
+}
+
+/// A name for a copy, as upstream's `incrementFileName` has it: "a copy.txt", then "a copy 2.txt",
+/// or with `smart` "a.1.txt", then "a.2.txt".
+pub fn next_name(name: str, dir: bool, smart: bool) -> str {
+    if smart { return smart_name(name, dir) }
     let dot = name.len()
     if !dir { for i in 1..name.len() { if name.byte(i) == '.' { dot = i } } }
     let (stem, end) = (name[..dot].clone(), name[dot..].clone())
     if stem.len() > 5 && stem.ends_with(" copy") { return "$stem 2$end" }
     let k = stem.len()
-    while k > 0 && stem.byte(k - 1) >= '0' && stem.byte(k - 1) <= '9' { k -= 1 }
+    while k > 0 && digit(stem, k - 1) { k -= 1 }
     if k < stem.len() && k > 6 && stem[..k].ends_with(" copy ") {
-        let n: Option<u64> = try std.num.parse_u64(stem[k..])
-        if n is .Some(v) && v < 1_000_000_000 { return "${stem[..k]}${if v == 0 { 1 } else { v + 1 }}$end" }
+        let head = stem[..k - 1].clone()
+        let n: Option<u64> = (try std.num.parse_u64(stem[k..])).ok()
+        return if n == .Some(0) { "$head$end" } else if n is .Some(v) && v < COUNT_MOST { "$head ${v + 1}$end" } else { "$stem copy$end" }
     }
     "$stem copy$end"
 }
 
-priv fn is_there(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.lstat(path)).is_ok() }
+priv fn smart_name(name: str, dir: bool) -> str {
+    let n = name.len()
+    if dir {
+        let k = n
+        while k > 0 && digit(name, k - 1) { k -= 1 }
+        if k < n { return "${name[..k]}${counted_up(name[k..]) ?? "${name[k..]}.1"}" }
+        let e: u64 = 0
+        while digit(name, e) { e += 1 }
+        return if e == 0 { "$name.1" } else if counted_up(name[..e]) is .Some(c) { "$c${name[e..]}" } else { "$name.1" }
+    }
+    let dot: Option<u64> = .None
+    for i in 0..n { if name.byte(i) == '.' { dot = .Some(i) } }
+    let .Some(last) = dot else {
+        let k = n
+        while k > 0 && digit(name, k - 1) { k -= 1 }
+        return if k == n { "${name}1" } else { "${name[..k]}${counted_up(name[k..]) ?? "${name[k..]}.1"}" }
+    }
+    // The last number between a mark and a dot, else the first before a mark, else the first before a dot.
+    let i = n
+    while i > 0 {
+        i -= 1
+        if !mark(name, i) || !digit(name, i + 1) { continue }
+        let e = i + 1
+        while digit(name, e) { e += 1 }
+        if e < n && name.byte(e) == '.' { return "${name[..i + 1]}${counted_up(name[i + 1..e]) ?? "${name[i + 1..e]}.1"}${name[e..]}" }
+    }
+    for wide in [true, false] {
+        let at: u64 = 0
+        while at < n {
+            if !digit(name, at) { at += 1; continue }
+            let e = at
+            while digit(name, e) { e += 1 }
+            let fits = if wide { mark(name, e) && last > e } else { e < n && name.byte(e) == '.' }
+            if fits {
+                if counted_up(name[at..e]) is .Some(c) { return "${name[..at]}$c${name[e..]}" }
+                let cut = if wide { last } else { e }
+                return "${name[..cut]}.1${name[cut..]}"
+            }
+            at = e
+        }
+    }
+    "${name[..last]}.1${name[last..]}"
+}
+
+pub fn is_there(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.lstat(path)).is_ok() }
 
 /// Whether something of that name can't go into `to`, because `to` is it or lies in it.
-priv fn swallows(path: str, to: str) -> bool needs { std.sys.Fs } { let (p, t) = (real_path(path), real_path(to)); t == p || within(t, p) }
+pub fn swallows(path: str, to: str) -> bool needs { std.sys.Fs } { let (p, t) = (real_path(path), real_path(to)); t == p || within(t, p) }
 
-/// Starts copying. A name that's taken gets another.
+/// Starts copying. A name that's taken gets another, or is asked about when that's the setting.
 pub fn App.copy_files(mut a: App, paths: Vec<str>, to: str) needs { std.sys.Fs } {
     a.stale = true
     for p in paths { if swallows(p, to) { a.say("${base_name(p)} can't be copied into itself."); return } }
+    if a.settings.copy_names == "disabled" {
+        for p in paths { if is_there(join(to, base_name(p))) { a.ask_taken(paths, to, true); return } }
+    }
+    a.start_copy(paths, to)
+}
+
+/// Copies over what has those names, once that's agreed to.
+pub fn App.copy_over(mut a: App, paths: Vec<str>, to: str) needs { std.sys.Fs } {
+    let go: Vec<str> = []
+    for p in paths {
+        let new = join(to, base_name(p))
+        if is_there(new) && (swallows(p, new) || swallows(new, p)) { a.carry_failed(p, "It can't replace itself."); continue }
+        match a.set_aside(new) {
+            .Ok(s) => { if !s.is_empty() { a.carry.aside.push((new, s)) }; go.push(p.clone()) }
+            .Err(e) => a.carry_failed(p, e)
+        }
+    }
+    a.start_copy(go, to)
+}
+
+priv fn App.start_copy(mut a: App, paths: Vec<str>, to: str) needs { std.sys.Fs } {
     let taken: Vec<str> = [d.clone() for (_, d) in a.carry.todo]
     for p in paths {
         let dir = match try std.sys.Fs.lstat(p) { .Ok(s) => s.kind is .Dir, .Err(e) => { a.carry_failed(p, explain(e)); continue } }
         let name = base_name(p)
-        while is_there(join(to, name)) || taken.contains(join(to, name)) { name = next_name(name, dir) }
+        while is_there(join(to, name)) || taken.contains(join(to, name)) { name = next_name(name, dir, a.settings.copy_names == "smart") }
         let new = join(to, name)
         taken.push(new.clone())
         a.carry.made.push(new.clone())
@@ -186,6 +273,14 @@ pub fn App.step_carry(mut a: App) needs { std.sys.Fs } {
     }
     if !a.carry.todo.is_empty() { return }
     let c = std.mem.take(mut a.carry)
+    for (new, aside) in c.aside {
+        if c.failed == 0 { a.close_replaced(new); clear_away(aside); continue }
+        // Something went wrong, so what was there comes back.
+        if is_there(new) { clear_away(new) }
+        let _ = try std.sys.Fs.rename(aside, new)
+    }
+    let there = [p.clone() for p in c.made if is_there(p) && !(c.failed > 0 && c.aside.any({ (x: (str, str)) -> bool => x.0 == p }))]
+    if !there.is_empty() { a.did(Deed { label: "Paste ${if there.len() == 1 { base_name(there[0]) } else { "${there.len()} files" }}", steps: [FileStep.Drop { path: p.clone() } for p in there], asks: true }) }
     a.load_tree()
     if c.failed > 0 { a.say("${plural(c.failed, "item")} couldn't be copied. ${c.why}") }
     a.pick_these(c.made)
@@ -194,7 +289,7 @@ pub fn App.step_carry(mut a: App) needs { std.sys.Fs } {
 }
 
 /// Chooses the rows of these paths, when they're in sight.
-priv fn App.pick_these(mut a: App, paths: Vec<str>) {
+pub fn App.pick_these(mut a: App, paths: Vec<str>) {
     a.pick_one()
     for i in 0..a.rows.len() { if paths.contains(a.rows[i].path) { a.row = .Some(i); if paths.len() > 1 { a.picked.push(a.rows[i].path.clone()) } } }
     a.stale = true
@@ -202,15 +297,18 @@ priv fn App.pick_these(mut a: App, paths: Vec<str>) {
 
 /// Moves what can be moved, and says what couldn't. Open files follow, unsaved text and all.
 pub fn App.move_files(mut a: App, paths: Vec<str>, to: str) needs { std.sys.Fs, std.os.Libc } {
+    for p in paths { let new = join(to, base_name(p)); if new != p && !swallows(p, to) && is_there(new) { a.ask_taken(paths, to, false); return } }
     let made: Vec<str> = []
     let failed: u64 = 0
     let why = ""
+    let back: Vec<FileStep> = []
     for p in paths {
         let new = join(to, base_name(p))
         if new == p { continue }
         let bad = if swallows(p, to) { "It can't go into itself." } else if is_there(new) { "There's already something of that name." } else { match try std.sys.Fs.rename(p, new) { .Ok(_) => "", .Err(e) => explain(e) } }
-        if bad.is_empty() { a.moved(p, new); made.push(new) } else { failed += 1; if why.is_empty() { why = "${base_name(p)}: $bad" } }
+        if bad.is_empty() { a.moved(p, new); back.push(.Move { from: new.clone(), to: p.clone() }); made.push(new) } else { failed += 1; if why.is_empty() { why = "${base_name(p)}: $bad" } }
     }
+    if !back.is_empty() { a.did(Deed { label: "Move ${if made.len() == 1 { base_name(made[0]) } else { "${made.len()} files" }}", steps: move back }) }
     a.open_dir(to)
     if !made.is_empty() { a.pick_these(made) }
     if failed > 0 { a.say("${plural(failed, "item")} couldn't be moved. $why") }
@@ -247,9 +345,21 @@ pub fn App.drag_rows(mut a: App, x: f32, y: f32) {
             }
             .None => ""
         }
+        let over = match a.canvas.hit(x, y) { .Some(s) => match s.act { .Row { at } => if at < a.rows.len() && a.rows[at].dir { a.rows[at].path.clone() } else { "" }, _ => "" }, .None => "" }
+        if over != q.over { q.over = over; q.since = a.now }
         a.stale = true
     }
     a.lift = .Some(move q)
+}
+
+/// A folder opens when something's held over it for half a second, as upstream's trees do.
+pub fn App.drag_opens(mut a: App) needs { std.sys.Fs } {
+    let .Some(d) = a.lift else { return }
+    if !d.on || d.over.is_empty() || a.now < d.since + 500 * MS { return }
+    let dir = d.over.clone()
+    let held = std.mem.take(mut a.lift)
+    if move held is .Some(d) { let q = move d; q.over = ""; a.lift = .Some(move q) }
+    if !a.opened.contains(dir) { a.open_dir(dir) }
 }
 
 pub fn App.drop_rows(mut a: App, x: f32, y: f32, m: ui.Mods) needs { std.sys.Fs, std.os.Libc } {
