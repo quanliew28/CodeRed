@@ -47,6 +47,7 @@ From `docs/targets.md` in the v0.0.28 source. Only the first and wasm were built
 - `blood pkg add|remove|update|lock|fetch|why|info|search` (`lock` and `update` run here). Cache: `~/.cache/blood/v1/pkgs`.
 - FFI is deny-by-default: a package lists C symbols in `ffi.symbols`; a dependency with native code needs `allow_ffi: true`, and `ui` also `allow_callbacks: ["blood_ui_live_relayout_cb"]`.
 - `toolchain: "0.0.28"` pins the compiler. After changing it run `blood pkg update`.
+- `app/package.blood` pins just `ui.desktop` to the merge of [Blood #13413](https://github.com/anomalyco/blood/pull/13413). This removes a Windows header that led to an inline assembly refusal during linking. Return it to `.Blood` when the pinned compiler release contains the fix.
 
 ## Compile time
 

@@ -210,7 +210,7 @@ PY
 | `platform.macos.menus-dialogs` | P1 | PARTIAL | Native menu bar and file dialogs | Open and save panels are written but weren't tried by hand |
 | `platform.macos.signing` | P2 | NOT STARTED | Signing and notarisation |  |
 | `platform.linux.app` | P1 | PARTIAL | Linux Wayland and X11 | Builds, passes the tests and renders headless on arm64; never used in a real window |
-| `platform.windows.app` | P2 | NOT STARTED | Windows 11 | Never built there |
+| `platform.windows.app` | P2 | IN PROGRESS | Windows 11 | App link failed with the stock Blood 0.0.28 desktop package; Native window unverified |
 | `platform.cli.open` | P1 | PARTIAL | Command line open files, folders, line:column | Opens files and folders; starts a new window each time |
 | `platform.url.protocol` | P3 | NOT STARTED | URL protocol and file associations |  |
 | `platform.update.auto` | P3 | NOT STARTED | Auto update |  |

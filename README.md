@@ -27,7 +27,7 @@ No Electron, no browser engine, no JavaScript. For macOS and Linux, with Windows
 </div>
 
 > [!NOTE]
-> This is a developer preview (0.4.0). The goal is a drop-in replacement for VS Code on macOS, Linux and Windows. Today you can edit, search, build, debug and commit with it. It can't run VS Code extensions yet.
+> This is a developer preview (0.4.0). The goal is a drop-in replacement for VS Code on macOS, Linux and Windows. Today you can edit, search, build, debug and commit with it. Some declarative extension features work. Extension code stays disabled.
 
 ## Platforms
 
@@ -37,7 +37,7 @@ One codebase, with VS Code's own default keys for each system.
 |---|---|---|
 | **macOS** | Works on Apple silicon, with a native menu bar | Signed downloads, Intel Macs |
 | **Linux** | Builds, passes the same tests and draws correctly; nobody has worked in a real window yet | Tried on real desktops, packages |
-| **Windows** | Doesn't run yet: it waits for a Blood release with a fix that's already made | The same features and tests as the others |
+| **Windows** | Core and protocol tests pass. The app is experimental. | The same features and tests as the others |
 
 ## What works
 

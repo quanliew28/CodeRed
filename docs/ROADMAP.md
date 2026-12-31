@@ -14,7 +14,7 @@ All three systems count the same: 1.0 isn't done until each has the same feature
 
 - **macOS.** In use on Apple silicon. To do: signed downloads, Intel Macs.
 - **Linux.** Builds and passes every test, on x86-64 and ARM. To do: work in real X11 and Wayland windows, input methods, screen readers, packages.
-- **Windows.** Waits for a Blood release with a fix that's already made. To do after that: build, shells and tasks the Windows way, the Recycle Bin, an installer.
+- **Windows.** The core and protocol tests pass. Verify the app with the pinned desktop fix, then address Windows shells, tasks, the Recycle Bin and an installer.
 
 ## Extensions
 
