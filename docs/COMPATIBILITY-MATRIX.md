@@ -37,7 +37,7 @@ PY
 | ui | 22 | 6 | 27% |
 | workbench | 53 | 19 | 35% |
 | extensions | 6 | 0 | 0% |
-| platform | 12 | 1 | 8% |
+| platform | 12 | 2 | 16% |
 | performance | 11 | 9 | 81% |
 
 ## core
@@ -209,7 +209,7 @@ PY
 | `platform.macos.app` | P0 | PARTIAL | macOS app bundle and window | Bundle is signed for this Mac only, and has no icon |
 | `platform.macos.menus-dialogs` | P1 | PARTIAL | Native menu bar and file dialogs | Open and save panels are written but weren't tried by hand; menus are the toolkit's |
 | `platform.macos.signing` | P2 | NOT STARTED | Signing and notarisation |  |
-| `platform.linux.app` | P1 | NOT STARTED | Linux Wayland and X11 | Never built there |
+| `platform.linux.app` | P1 | PARTIAL | Linux Wayland and X11 | Builds, passes the tests and renders headless on arm64; never used in a real window |
 | `platform.windows.app` | P2 | NOT STARTED | Windows 11 | Never built there |
 | `platform.cli.open` | P1 | PARTIAL | Command line open files, folders, line:column | Opens files and folders; starts a new window each time |
 | `platform.url.protocol` | P3 | NOT STARTED | URL protocol and file associations |  |
@@ -217,7 +217,7 @@ PY
 | `platform.remote.ssh` | P3 | NOT STARTED | Remote development |  |
 | `platform.i18n` | P3 | NOT STARTED | Localisation |  |
 | `platform.telemetry.none` | P1 | VERIFIED | No telemetry or unrequested network calls |  |
-| `platform.crash.recovery` | P1 | NOT STARTED | No data loss on crash |  |
+| `platform.crash.recovery` | P1 | TESTED | No data loss on crash | Up to half a second of typing can be lost |
 
 ## performance
 

@@ -8,6 +8,7 @@ Blood 0.0.28, pinned in `workspace.blood`. `scripts/dev` lists every command; it
 | Core and protocol tests | `scripts/dev unit` | 10 s |
 | Workbench tests on real files | `scripts/dev integration` | 15 s |
 | One test | `blood test app --release 'find and replace'` | |
+| Every test on Linux, in Docker | `scripts/dev linux` | 1 min |
 | Measure | `scripts/dev bench`, with nothing else running | 40 s |
 | See a state without a window | `build/codered --shot out.png --keys "cmd+f =word" FILE` | 1 s |
 
@@ -47,5 +48,8 @@ Blood 0.0.28, pinned in `workspace.blood`. `scripts/dev` lists every command; it
 - A letter without Cmd, Option or Control reaches the app only as `.Text`, never as `.Key`. `--keys` does the same.
 - On a Mac the window's buttons lie over what we paint, so the layout starts at `title_h()`.
 - The window needs `tabbed: true`, or the system's Close item takes Cmd+W.
+
+- Shortcuts are written for the Mac in `command.blood`; `away_keys` has where Linux and Windows differ. Tests name the Mac's keys and `here_key` translates.
+- Icons off the Mac are our own strokes in `icons.blood`.
 
 State of things: `docs/PROGRESS.md`. What to do next: `docs/NEXT-STEPS.md`.

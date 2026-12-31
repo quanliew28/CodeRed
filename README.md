@@ -50,7 +50,7 @@ It has no network code, and the compiler would refuse any: the app's package doe
 
 ## Build and run
 
-You need an Apple silicon Mac, Xcode's command line tools and Blood 0.0.28 ([how](docs/TOOLCHAIN.md)).
+On a Mac you need Apple silicon, Xcode's command line tools and Blood 0.0.28 ([how](docs/TOOLCHAIN.md)). For Linux, [the Dockerfile](scripts/linux.Dockerfile) lists what to install, and `scripts/dev linux` runs every test in it.
 
 ```sh
 git clone https://github.com/quanliew28/CodeRed.git
@@ -73,7 +73,7 @@ F8 goes to the next problem, Cmd+K Cmd+I explains what's at the cursor, F12 goes
 
 ## Good to know
 
-- Only macOS on Apple silicon has been built and tested.
+- macOS on Apple silicon is where it's used. On Linux it builds, passes the same tests and draws correctly, but nobody has worked in a real Linux window yet. Windows is being worked on.
 - Screen readers can't read the editor yet.
 - Files that aren't UTF-8 open read-only.
 - The app is signed only for the Mac that built it.
