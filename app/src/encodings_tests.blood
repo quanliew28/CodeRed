@@ -1,0 +1,100 @@
+/// Files that aren't UTF-8, from the disk and back to it.
+namespace codered
+
+priv fn raw_at(path: str) -> Vec<u8> needs { std.sys.Fs } { (try std.sys.Fs.read(path)).ok() ?? [] }
+priv fn put_raw(path: str, raw: [u8]) needs { std.sys.Fs } { let _ = try std.sys.Fs.write_atomic(path, raw) }
+
+test "a file stays in the encoding it was read in" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            // "é" in Windows 1252 isn't UTF-8, so nothing can be written until somebody says what it is.
+            put_raw("$dir/a.txt", b"caf\xE9\n")
+            assert a.open("$dir/a.txt")
+            assert a.files[0].damaged && a.files[0].doc.read_only
+            a.run(.Encoding)
+            assert a.picker is .Some(p) && p.picks.len() == 1 && p.picks[0].label == "Reopen with Encoding"
+            a.keys("enter =1252 enter")
+            assert "${a.files[0].encoding} ${a.files[0].doc.buf.all()}" == "windows1252 café\n"
+            assert !a.files[0].damaged && !a.files[0].doc.read_only && a.files[0].told == 0
+            a.focus = .Editor
+            a.keys("cmd+up =ü cmd+s")
+            assert raw_at("$dir/a.txt") == b"\xFCcaf\xE9\n".to_vec()
+
+            // Somebody else writes it: it's read the same way again.
+            put_raw("$dir/a.txt", b"\xE8!\n")
+            a.check_disk()
+            assert a.files[0].doc.buf.all() == "è!\n" && !a.files[0].damaged
+
+            // A character with no place there stops the save, and the file is as it was.
+            a.focus = .Editor
+            a.keys("cmd+down =→ cmd+s")
+            assert a.files[0].doc.dirty() && raw_at("$dir/a.txt") == b"\xE8!\n".to_vec()
+            assert a.toast.contains("\"→\"") && a.toast.contains("line 2")
+            // Reading it again now would lose that.
+            a.take_encoding(false, "utf8")
+            assert a.files[0].doc.dirty() && a.files[0].encoding == "windows1252"
+            a.take_encoding(true, "shiftjis")
+            assert a.files[0].doc.dirty() && a.files[0].encoding == "windows1252" && raw_at("$dir/a.txt") == b"\xE8!\n".to_vec()
+            a.take_encoding(true, "utf16be")
+            assert !a.files[0].doc.dirty() && raw_at("$dir/a.txt") == b"\xFE\xFF\x00\xE8\x00!\x00\n\x21\x92".to_vec()
+        }?
+    }
+}
+
+test "marks and UTF-16 are noticed, and the settings say the rest" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.settings = Settings.parse("{ \"files.encoding\": \"iso88591\", \"[c]\": { \"files.encoding\": \"windows1251\" } }")
+            put_raw("$dir/w.txt", b"\xFF\xFEa\x00\n\x00")
+            put_raw("$dir/b.txt", b"\xEF\xBB\xBFa\n")
+            put_raw("$dir/l.txt", b"\xE9\n")
+            put_raw("$dir/c.c", b"\xE9\n")
+            put_raw("$dir/z.bin", b"\x00\x01\x02\xFF\x00")
+            for (name, enc, text) in [("w.txt", "utf16le", "a\n"), ("b.txt", "utf8bom", "a\n"), ("l.txt", "iso88591", "é\n"), ("c.c", "windows1251", "й\n")] {
+                assert a.open("$dir/$name")
+                a.pin()
+                let i = a.here() ?? 0
+                assert "$name ${a.files[i].encoding} ${a.files[i].doc.buf.all()}" == "$name $enc $text"
+                let was = raw_at("$dir/$name")
+                a.files[i].doc.set_cursor(0)
+                a.files[i].doc.insert("x")
+                assert a.save(i, false)
+                let _ = a.files[i].doc.undo()
+                assert a.save(i, false) && raw_at("$dir/$name") == was
+            }
+            assert a.open("$dir/z.bin")
+            assert a.files[a.here() ?? 0].damaged
+            a.new_file()
+            assert a.files[a.here() ?? 0].encoding == "iso88591"
+        }?
+    }
+}
+
+test "unsaved text comes back in its file's encoding, and searching reads it too" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            put_raw("$dir/a.txt", b"\xE9t\xE9\n")
+            assert a.open("$dir/a.txt")
+            a.take_encoding(false, "windows1252")
+            a.files[0].doc.set_cursor(0)
+            a.files[0].doc.insert("ç")
+            a.home = "$dir/home"
+            a.kept.owner = "one"
+            assert a.keep(true)
+
+            let b = App.new("$dir/home")
+            b.root = a.root.clone()
+            b.trust.all = true
+            b.kept.owner = "one"
+            b.take_up(true)
+            let i = b.here() ?? 9
+            assert "${b.files[i].encoding} ${b.files[i].doc.buf.all()}" == "windows1252 çété\n"
+            assert b.save(i, false) && raw_at("$dir/a.txt") == b"\xE7\xE9t\xE9\n".to_vec()
+
+            // Read as the file is open, and as the settings say when it isn't.
+            assert std.text.from_utf8_lossy(b.readable(b.files[i].path, b"\xE9".to_vec())) == "é"
+            assert b.readable("$dir/other", b"\xE9".to_vec()) == b"\xE9".to_vec()
+            assert std.text.from_utf8_lossy(b.readable("$dir/other", b"\xFF\xFEa\x00".to_vec())) == "a"
+        }?
+    }
+}

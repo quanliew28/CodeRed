@@ -11,7 +11,9 @@ pub struct File {
     pub name: str
     pub doc: codered.core.Doc
     pub paint: Highlight
-    pub bom: bool = false
+    /// One of `codered.core.ENCODINGS`; `chosen` when somebody picked it, so that it stays.
+    pub encoding: str = "utf8"
+    pub chosen: bool = false
     pub stamp: Stamp = Stamp {}
     pub damaged: bool = false
     /// Somebody else wrote the file while it has changes here.
@@ -46,7 +48,7 @@ pub enum Focus { Editor, Tree, Dock, Scm, Debug, Term, In { field: Field } }
 
 pub struct Row { pub path: str, pub name: str, pub depth: u64, pub dir: bool, pub open: bool, pub ignored: bool = false }
 
-pub enum Choice { File { path: str }, Into { path: str }, Chosen { path: str }, Do { cmd: Cmd }, Line { line: u64, col: u64 }, Symbol { path: str, line: u64, ch: u64 }, Branch { name: str, remote: bool }, NewBranch { name: str }, RunTask { name: str }, Launch { name: str, plain: bool }, Fix { at: u64 }, Typed { what: str, text: str } }
+pub enum Choice { File { path: str }, Into { path: str }, Chosen { path: str }, Do { cmd: Cmd }, Line { line: u64, col: u64 }, Symbol { path: str, line: u64, ch: u64 }, Branch { name: str, remote: bool }, NewBranch { name: str }, RunTask { name: str }, Launch { name: str, plain: bool }, Fix { at: u64 }, Encoding { save: bool, to: str }, Typed { what: str, text: str } }
 pub struct Pick { pub label: str, pub detail: str, pub key: str = "", pub choice: Choice }
 pub struct Picker { pub field: codered.core.Doc, pub browse: Option<Browse> = .None, pub picks: Vec<Pick> = [], pub at: u64 = 0, pub top: u64 = 0
     /// What's chosen from when it isn't files or commands.
@@ -267,6 +269,7 @@ pub fn App.new_file(mut a: App) {
     a.settings.of("plaintext").start(mut doc)
     let n = a.untitled
     let i = a.add("", "Untitled-$n", move doc)
+    a.files[i].encoding = a.settings.of("plaintext").encoding
     let id = a.files[i].id
     a.show(id)
 }
@@ -330,17 +333,18 @@ pub fn App.follow(mut a: App, path: str) -> bool needs { std.sys.Fs } {
 
 /// Reads a file that isn't open yet, without giving it a tab.
 pub fn App.load_file(mut a: App, path: str) -> Option<u64> needs { std.sys.Fs } {
-    let l = try { load(path)? } catch { e => { a.say("Can't open ${base_name(path)}. ${explain(e)}"); return .None } }
+    let usual = a.settings.of(language_id(a.highlighter(base_name(path), path, "").language)).encoding
+    let l = try { load(path, "", usual)? } catch { e => { a.say("Can't open ${base_name(path)}. ${explain(e)}"); return .None } }
     let doc = codered.core.Doc.new(move l.text)
     doc.read_only = l.read_only
     let f = a.settings.of(language_id(a.highlighter(base_name(path), path, first_line(doc.buf)).language))
     if doc.buf.len() == 0 { f.start(mut doc) } else if !f.detect_indentation { doc.indent = f.indent() } else if f.indent() != (codered.core.Indent {}) { doc.guess_indent(f.indent()) }
     let i = a.add(path, base_name(path), move doc)
     a.read_grammars()
-    a.files[i].bom = l.bom
+    a.files[i].encoding = l.encoding.clone()
     a.files[i].stamp = l.stamp
     a.files[i].damaged = l.damaged
-    if l.damaged { a.say("${base_name(path)} isn't UTF-8. It's open read-only, with the unreadable parts shown as \u{FFFD}.") }
+    if l.damaged { a.say("${base_name(path)} isn't ${encoding_name(l.encoding)}. It's open read-only, with the unreadable parts shown as \u{FFFD}. Click the encoding below to read it as something else.") }
     .Some(i)
 }
 
@@ -412,9 +416,10 @@ priv fn App.put_away(mut a: App, i: u64, force: bool, spare: bool) -> bool needs
     let text = a.files[i].doc.buf.read(0, a.files[i].doc.buf.len())
     let path = a.files[i].path.clone()
     let name = a.files[i].name.clone()
-    if a.files[i].damaged { a.say("$name isn't UTF-8, so saving it would damage it."); return false }
+    if a.files[i].damaged { a.say("$name isn't ${encoding_name(a.files[i].encoding)}, so saving it would damage it."); return false }
+    let raw = match codered.core.encode(a.files[i].encoding, text) { .Ok(r) => r, .Err(at) => { a.unwritable(i, at); return false } }
     let expect: Option<Stamp> = if force { .None } else { .Some(a.files[i].stamp) }
-    let done = try save(path, text, a.files[i].bom, expect)
+    let done = try save(path, raw, expect)
     a.stale = true
     match move done {
         .Ok(stamp) => {
@@ -467,7 +472,9 @@ pub fn App.save_to(mut a: App, id: u64, path: Option<str>) needs { std.sys.Fs, s
 pub fn App.reload(mut a: App, i: u64) needs { std.sys.Fs } {
     let path = a.files[i].path.clone()
     if path.is_empty() { return }
-    let l = try { load(path)? } catch { e => { a.say("Can't read ${base_name(path)}. ${explain(e)}"); return } }
+    let usual = a.settings.of(language_id(a.files[i].paint.language)).encoding
+    let want = if a.files[i].chosen { a.files[i].encoding.clone() } else { "" }
+    let l = try { load(path, want, usual)? } catch { e => { a.say("Can't read ${base_name(path)}. ${explain(e)}"); return } }
     let doc = codered.core.Doc.new(move l.text)
     doc.read_only = l.read_only
     doc.indent = a.files[i].doc.indent
@@ -477,7 +484,7 @@ pub fn App.reload(mut a: App, i: u64) needs { std.sys.Fs } {
     doc.set_cursor(head)
     a.files[i].doc = move doc
     a.files[i].paint = a.highlighter(base_name(path), path, first_line(a.files[i].doc.buf))
-    a.files[i].bom = l.bom
+    a.files[i].encoding = l.encoding.clone()
     a.files[i].stamp = l.stamp
     a.files[i].damaged = l.damaged
     a.files[i].conflict = false
@@ -837,6 +844,7 @@ pub fn App.take_pick(mut a: App, n: u64) needs { std.sys.Fs, std.os.Libc } {
         .Branch { name, remote } => a.checkout(name, remote)
         .NewBranch { name } => a.create_branch(name)
         .Fix { at } => a.take_action(at)
+        .Encoding { save: put, to } => a.take_encoding(put, to)
         .Launch { name, plain } => { a.focus = .Editor; a.start_debug(name, plain) }
         .Typed { what, text } => a.answer_typed(what, text)
         .RunTask { name } => { a.focus = .Editor; a.run_task(name) }
@@ -1230,6 +1238,7 @@ pub fn App.run(mut a: App, cmd: Cmd) needs { std.sys.Fs, std.os.Libc } {
         .ZoomOut => a.zoom(a.settings.font_size - 1.0)
         .ZoomReset => a.zoom(13.0)
         .FullScreen => a.wants.push(.FullScreen)
+        .Encoding => a.pick_encoding()
         .EolSwap => if a.here() is .Some(i) { a.swap_eol(i) }
         .IndentSpaces => a.edit { mut d => d.indent.tabs = false }
         .NextProblem | .PrevProblem => a.go_problem(cmd is .PrevProblem, true)

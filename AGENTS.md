@@ -22,6 +22,7 @@ Blood 0.0.28, pinned in `workspace.blood`. `scripts/dev` lists every command; it
 - `dap/` the debug adapter protocol and child process. `app/src/debug.blood` handles launch configurations, breakpoints, session state, console and debugger views. Check folder trust before starting any adapter.
 - `app/` the workbench. `app.blood` state and commands, `input.blood` keys and mouse, `paint.blood` layout and drawing, `canvas.blood` the display list, `main.blood` the window's loop, `file.blood` loading and saving, `servers.blood` language servers, `symbols.blood` Go to Symbol, `hints.blood` parameter hints, `actions.blood` code actions, `saves.blood` what runs before a file is written, `refactor.blood` their renames and formatting, `dock.blood` the panel below the text.
 - `app/src/explorer.blood` naming, deleting and the right-click menus; `carry.blood` several files at once: choosing, copying, moving, dragging.
+- `core/src/encoding/` text that isn't UTF-8; `tables.blood` is made by `scripts/encodings.py`, not by hand. `app/src/encodings.blood` choosing one.
 - `app/src/around.blood` what's drawn around the text: guides, rulers, marks for blanks, matching text.
 - `app/src/tint.blood` bracket colours, worked out with the text's own in `highlight.blood`.
 - `app/src/finder.blood` the find box; `look.blood` searching the folder, and `swap.blood` replacing in it. An expression runs on PCRE in `core/src/doc/search.blood`, with the other engine only to find where to try.

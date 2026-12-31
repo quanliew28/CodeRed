@@ -33,7 +33,7 @@ PY
 
 | Area | Features | TESTED or VERIFIED | Progress |
 |---|---|---|---|
-| core | 61 | 55 | 90% |
+| core | 61 | 56 | 91% |
 | ui | 22 | 11 | 50% |
 | workbench | 53 | 30 | 56% |
 | extensions | 6 | 0 | 0% |
@@ -53,7 +53,7 @@ PY
 | `core.document.edits` | P0 | TESTED | Atomic multi-range edits with inverse edits |  |
 | `core.document.eol-change` | P2 | TESTED | Change EOL sequence, undoable |  |
 | `core.document.indent-guess` | P1 | TESTED | Detect tabs or spaces and tab size | Reads no more than the first megabyte |
-| `core.document.encodings` | P2 | PARTIAL | Open and save non-UTF-8 encodings | UTF-8 only; anything else opens read-only and is never written |
+| `core.document.encodings` | P2 | TESTED | Open and save non-UTF-8 encodings | files.autoGuessEncoding isn't read; without a mark or UTF-16's zeros, files.encoding decides; Checked against Python's codecs, not against the library upstream uses, which may differ in a few rare characters; Big5-HKSCS's four letters made of two code points can't be read; A character the encoding doesn't have stops the save; upstream writes a question mark |
 | `core.document.large-file` | P2 | TESTED | Large file mode limits expensive features | 100 MB measured; 1 GB not tried |
 | `core.cursor.move-char` | P0 | TESTED | Character movement with surrogate and grapheme safety |  |
 | `core.cursor.move-vertical` | P0 | TESTED | Up and down keep the visible column |  |
