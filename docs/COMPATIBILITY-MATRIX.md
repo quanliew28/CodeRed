@@ -35,7 +35,7 @@ PY
 |---|---|---|---|
 | core | 61 | 57 | 93% |
 | ui | 22 | 13 | 59% |
-| workbench | 53 | 35 | 66% |
+| workbench | 53 | 36 | 67% |
 | extensions | 6 | 0 | 0% |
 | platform | 12 | 3 | 25% |
 | performance | 11 | 10 | 90% |
@@ -155,7 +155,7 @@ PY
 | `workbench.command.registry` | P0 | TESTED | Command registry |  |
 | `workbench.command.keybindings` | P0 | VERIFIED | Keybinding resolution and chords |  |
 | `workbench.command.user-keybindings` | P2 | TESTED | User keybindings.json with removals | Bindings for commands CodeRed doesn't have are ignored |
-| `workbench.command.context-keys` | P1 | PARTIAL | When-clause context keys | Membership checks only selected configuration collections; Unknown names count as false |
+| `workbench.command.context-keys` | P1 | TESTED | When-clause context keys | Names for features CodeRed doesn't have, such as notebooks and chat, are never set; config. knows the defaults of 44 common settings; for the rest, only what's written in a settings file; 'in' doesn't see the names in a setting's defaults, such as those of files.exclude |
 | `workbench.command.menus` | P1 | TESTED | Menu bar and context menus | No menus from settings or extensions; Off the Mac, pressing Alt alone doesn't go to the menu bar; Alt with a menu's letter and Alt+F10 do; window.menuBarVisibility: compact shows the bar as classic does |
 | `workbench.config.layers` | P1 | PARTIAL | Default, user, workspace, folder settings | Named profiles via --profile only; User, folder and language layers with a subset of settings; No multi-folder workspaces |
 | `workbench.config.language-overrides` | P2 | TESTED | Per-language settings | Only the nine settings that may differ by language |
