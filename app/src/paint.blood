@@ -16,23 +16,30 @@ pub struct GroupFrame { pub all: ui.Rect, pub tabs: ui.Rect, pub gutter: ui.Rect
     pub was: ui.Rect
     /// The file in small, and where the scroll bar runs: the text's edge, or that of what's beside it.
     pub map: ui.Rect, pub bar: ui.Rect }
-pub struct Frame { pub title: ui.Rect, pub activity: ui.Rect, pub side: ui.Rect, pub groups: Vec<GroupFrame>, pub dock: ui.Rect, pub status: ui.Rect }
+pub struct Frame { pub title: ui.Rect, pub activity: ui.Rect, pub side: ui.Rect, pub groups: Vec<GroupFrame>, pub dock: ui.Rect, pub status: ui.Rect,
+    /// What the editors and the panel share, and whether the panel has all of it.
+    pub main: ui.Rect, pub full: bool }
 
 /// On a Mac the window's own buttons lie over the top of what we paint.
 pub fn title_h() -> f32 { match std.os.target() { .MacOs => 32.0, _ => 0.0 } }
 
+pub fn App.status_h(a: App) -> f32 { if a.settings.status_bar != a.status_flipped { STATUS_H } else { 0.0 } }
+
 pub fn App.frame(a: App) -> Frame {
-    let body = a.h - STATUS_H
+    let body = a.h - a.status_h()
     let top = title_h()
+    let right = a.side_is_right()
     let side_w = if a.side_open { std.f32.clamp(a.side_w, 150.0, std.f32.max(a.w * 0.6, 150.0)) } else { 0.0 }
-    let x = ACTIVITY_W + side_w
-    let each = std.f32.max(a.w - x, 50.0) / a.groups.len().to_f32()
-    // The text keeps at least a few lines.
-    let dock_h = if a.dock.open { std.f32.clamp(a.dock.h, 80.0, std.f32.max(body - top - 140.0, 80.0)) } else { 0.0 }
-    let below = body - dock_h
+    let main = rect(if right { 0.0 } else { ACTIVITY_W + side_w }, top, std.f32.max(a.w - ACTIVITY_W - side_w, 50.0), std.f32.max(body - top, 0.0))
+    // The text keeps at least a few lines, or a few words.
+    let (dock, edit) = share_out(main, a.dock_at(), a.dock.open, a.dock.h, a.dock.w)
+    let full = a.dock_full()
+    let x = edit.x
+    let each = std.f32.max(edit.w, 50.0) / a.groups.len().to_f32()
+    let below = edit.y + edit.h
     let groups: Vec<GroupFrame> = []
     for g in 0..a.groups.len() {
-        let all = rect(x + each * g.to_f32(), top, each, below - top)
+        let all = rect(x + each * g.to_f32(), edit.y, each, edit.h)
         let active: Option<u64> = if a.groups[g].tabs.is_empty() { .None } else { a.index(a.groups[g].tabs[a.groups[g].at].file) }
         let (lines, fmt) = match active {
             .Some(i) => (a.files[i].doc.buf.line_count(), a.settings.of(language_id(a.files[i].paint.language)))
@@ -55,7 +62,7 @@ pub fn App.frame(a: App) -> Frame {
             map: rect(if fmt.map_left { all.x } else { x0 + tw }, y, map_w, below - y), bar: rect(x0, y, text_w - left, below - y)
         })
     }
-    Frame { title: rect(0.0, 0.0, a.w, top), activity: rect(0.0, top, ACTIVITY_W, body - top), side: rect(ACTIVITY_W, top, side_w, body - top), groups: move groups, dock: rect(x, below, a.w - x, dock_h), status: rect(0.0, body, a.w, STATUS_H) }
+    Frame { title: rect(0.0, 0.0, a.w, top), activity: rect(if right { a.w - ACTIVITY_W } else { 0.0 }, top, ACTIVITY_W, body - top), side: rect(if right { main.w } else { ACTIVITY_W }, top, side_w, body - top), groups: move groups, main, full, dock: if full { main } else { dock }, status: rect(0.0, body, a.w, a.status_h()) }
 }
 
 pub fn App.paint(mut a: App) {
@@ -66,15 +73,17 @@ pub fn App.paint(mut a: App) {
     a.canvas.begin()
     // The text may have got shorter under any of the views.
     for g in 0..a.groups.len() { a.clamp(g) }
+    // The text comes back when it gets the keyboard.
+    if a.dock.open && a.dock.max && !a.dock_full() { a.dock.max = false }
     let f = a.frame()
     if f.title.h > 0.0 { a.paint_title(f.title) }
     a.paint_activity(f.activity)
     if a.side_open { match a.panel { .Search => a.paint_look(f.side), .Scm => a.paint_scm(f.side), .Debug => a.paint_debug(f.side), .Files => a.paint_side(f.side) } }
-    for g in 0..f.groups.len() { a.paint_group(g, f.groups[g]) }
+    if !f.full { for g in 0..f.groups.len() { a.paint_group(g, f.groups[g]) } }
     if a.dock.open { a.paint_dock(f.dock) }
-    a.paint_status(f.status)
+    if f.status.h > 0.0 { a.paint_status(f.status) }
     if a.symbol is .Some(_) { a.paint_symbol() }
-    if a.finder.open && a.here() is .Some(_) { a.paint_find(f.groups[a.group]) }
+    if a.finder.open && !f.full && a.here() is .Some(_) { a.paint_find(f.groups[a.group]) }
     if a.debugging() { a.paint_debug_bar(f.groups[a.group].text) }
     if !a.tip.is_empty() { a.paint_tip() }
     if a.hinting() { a.paint_hints() }
@@ -100,7 +109,8 @@ priv fn App.paint_title(mut a: App, at: ui.Rect) {
 priv fn App.paint_activity(mut a: App, at: ui.Rect) {
     let t = a.theme
     a.canvas.sheet(at, .Some(t.side))
-    a.canvas.fill(rect(at.x + at.w - 1.0, at.y, 1.0, at.h), t.line)
+    let right = a.side_is_right()
+    a.canvas.fill(rect(if right { at.x } else { at.x + at.w - 1.0 }, at.y, 1.0, at.h), t.line)
     let files = a.side_open && a.panel is .Files
     let search = a.side_open && a.panel is .Search
     let scm = a.side_open && a.panel is .Scm
@@ -108,7 +118,7 @@ priv fn App.paint_activity(mut a: App, at: ui.Rect) {
     for (y, icon, cmd, lit) in [(4.0f32, "doc.on.doc", if files { Cmd.Sidebar } else { Cmd.Explorer }, files), (48.0, "magnifyingglass", if search { Cmd.Sidebar } else { Cmd.FindInFiles }, search), (92.0, "arrow.triangle.branch", if scm { Cmd.Sidebar } else { Cmd.Scm }, scm), (136.0, "ladybug", if bugs { Cmd.Sidebar } else { Cmd.Debug }, bugs), (at.h - 46.0, "gearshape", Cmd.Settings, false)] {
         let r = rect(at.x, at.y + y, at.w - 1.0, 42.0)
         let hot = a.canvas.spot(r, .Run { cmd }, .Hand)
-        if lit { a.canvas.fill(rect(at.x, r.y + 6.0, 2.0, 30.0), t.accent) }
+        if lit { a.canvas.fill(rect(if right { at.x + at.w - 2.0 } else { at.x }, r.y + 6.0, 2.0, 30.0), t.accent) }
         a.canvas.icon(r, icon, 17.0, if hot || lit { t.text } else { t.dim })
     }
     let n = a.git.now.changes.len()
@@ -179,9 +189,10 @@ priv fn App.paint_side(mut a: App, at: ui.Rect) {
 
 pub fn App.side_edge(mut a: App, at: ui.Rect) {
     let t = a.theme
-    a.canvas.sheet(rect(at.x + at.w - 4.0, at.y, 8.0, at.h), .None)
-    a.canvas.fill(rect(at.x + at.w - 1.0, at.y, 1.0, at.h), if a.grab is .Side { t.accent } else { t.line })
-    let _ = a.canvas.spot(rect(at.x + at.w - 4.0, at.y, 8.0, at.h), .SideEdge, .Across)
+    let x = if a.side_is_right() { at.x } else { at.x + at.w - 1.0 }
+    a.canvas.sheet(rect(x - 3.0, at.y, 8.0, at.h), .None)
+    a.canvas.fill(rect(x, at.y, 1.0, at.h), if a.grab is .Side { t.accent } else { t.line })
+    let _ = a.canvas.spot(rect(x - 3.0, at.y, 8.0, at.h), .SideEdge, .Across)
 }
 
 /// The search panel: the box, what came of it, and the matches under their files.
@@ -961,7 +972,7 @@ priv fn App.paint_tip(mut a: App) {
     w = std.f32.min(w, std.f32.min(640.0, a.w - 20.0))
     let h = lines.len().to_f32() * 18.0 + 14.0
     let c = a.canvas.caret
-    let y = if c.y + c.h + h + 4.0 < a.h - STATUS_H { c.y + c.h + 4.0 } else { std.f32.max(c.y - h - 4.0, 4.0) }
+    let y = if c.y + c.h + h + 4.0 < a.h - a.status_h() { c.y + c.h + 4.0 } else { std.f32.max(c.y - h - 4.0, 4.0) }
     let at = rect(std.f32.max(std.f32.min(c.x, a.w - w - 10.0), 4.0), y, w, h)
     a.canvas.float(at, t.panel)
     let _ = a.canvas.spot(at, .None, .Arrow)
@@ -982,7 +993,7 @@ priv fn App.paint_list(mut a: App) {
     let c = a.canvas.caret
     let back: f32 = 26.0
     for _ in l.typed.chars() { back += a.cell }
-    let y = if c.y + c.h + h + 4.0 < a.h - STATUS_H { c.y + c.h + 2.0 } else { std.f32.max(c.y - h - 2.0, 4.0) }
+    let y = if c.y + c.h + h + 4.0 < a.h - a.status_h() { c.y + c.h + 2.0 } else { std.f32.max(c.y - h - 2.0, 4.0) }
     let at = rect(std.f32.max(std.f32.min(c.x - back, a.w - w - 10.0), 4.0), y, w, h)
     a.canvas.float(at, t.panel)
     let _ = a.canvas.spot(at, .None, .Arrow)
@@ -1033,7 +1044,7 @@ priv fn App.paint_toast(mut a: App) {
     let t = a.theme
     let text = a.toast.clone()
     let w = std.f32.min(a.canvas.width(text, T_UI) + 32.0, a.w - 32.0)
-    let at = rect(a.w - w - 14.0, a.h - STATUS_H - 50.0, w, 36.0)
+    let at = rect(a.w - w - 14.0, a.h - a.status_h() - 50.0, w, 36.0)
     a.canvas.float(at, t.panel)
     a.canvas.fill(rect(at.x, at.y, 3.0, at.h), t.accent)
     let _ = a.canvas.label(rect(at.x + 16.0, at.y, w - 26.0, at.h), text, T_UI, t.text)

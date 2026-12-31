@@ -35,7 +35,7 @@ PY
 |---|---|---|---|
 | core | 61 | 57 | 93% |
 | ui | 22 | 13 | 59% |
-| workbench | 53 | 32 | 60% |
+| workbench | 53 | 33 | 62% |
 | extensions | 6 | 0 | 0% |
 | platform | 12 | 3 | 25% |
 | performance | 11 | 10 | 90% |
@@ -145,7 +145,7 @@ PY
 | `workbench.explorer.tree` | P0 | TESTED | File explorer tree | Folders with one folder in them aren't drawn as one row; No typing to find a row; Ignored files are worked out from .gitignore files, not asked of Git |
 | `workbench.explorer.ops` | P1 | TESTED | Create, rename, delete, move files | Pasting to and from Finder and other programs is written but hasn't been tried by hand; What was replaced can't be brought back by undo, as upstream; Merging folders is offered when moving, not when copying; Windows Reveal supports drive paths only and needs native UI testing; On Windows only fixed drives have a Recycle Bin; elsewhere deleting is refused |
 | `workbench.explorer.decorations` | P3 | PARTIAL | Git and problem badges | Git only: problems aren't shown in the explorer |
-| `workbench.layout.sidebar-panel` | P1 | PARTIAL | Side bar, activity bar, panel layout | Side bar on the left and panel below; neither can be moved or maximised |
+| `workbench.layout.sidebar-panel` | P1 | TESTED | Side bar, activity bar, panel layout | No secondary side bar, and the panel is always centre aligned; Views can't be dragged between the side bar and the panel; Commands that move the side bar or hide the status bar are remembered with the session instead of written to the settings |
 | `workbench.layout.statusbar` | P1 | TESTED | Status bar with position, EOL, encoding, language |  |
 | `workbench.layout.zen-fullscreen` | P3 | IMPLEMENTED | Zen mode and full screen | Full screen only |
 | `workbench.palette.commands` | P0 | TESTED | Command palette |  |

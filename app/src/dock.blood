@@ -10,10 +10,19 @@ pub enum DockTab { Problems, Places, Console, Terminal }
 /// What one server says is wrong with one file, hints left out.
 pub struct Trouble { pub path: str, pub language: str, pub items: Vec<codered.lsp.Problem>, pub open: bool = true }
 
+/// Where the panel is.
+@derive(Copy, Eq, Show)
+pub enum DockSide { Bottom, Top, Left, Right }
+
 pub struct Dock {
     pub open: bool = false
     pub tab: DockTab = .Problems
     pub h: f32 = 220.0
+    pub w: f32 = 360.0
+    /// Where it was moved to; without that, where the settings have it.
+    pub side: Option<DockSide> = .None
+    /// Over the editors, or so when it was last open.
+    pub max: bool = false
     pub at: Option<u64> = .None
     pub top: f32 = 0.0
     pub places: Vec<LookFile> = []
@@ -80,7 +89,7 @@ priv fn App.dock_fit(mut a: App) { let n = a.dock_lines(); if a.dock.at is .Some
 pub fn App.open_dock(mut a: App, tab: DockTab) {
     if tab is .Terminal { a.show_term(); return }
     if a.dock.tab != tab || !a.dock.open { a.dock.at = .None; a.dock.top = 0.0 }
-    a.dock.open = true
+    a.dock_opens()
     a.dock.tab = tab
     if tab is .Console { a.focus = .In { field: .Console }; a.stale = true; return }
     a.focus = .Dock
@@ -152,7 +161,7 @@ pub fn App.dock_key(mut a: App, c: str) -> bool needs { std.sys.Fs } {
     if c == "escape" { a.focus = .Editor; return true }
     if n == 0 { return false }
     let at = a.dock.at ?? 0
-    let page = std.num.max(((a.dock.h - DOCK_HEAD) / ROW_H).to_u64(), 2) - 1
+    let page = std.num.max((std.f32.max(a.frame().dock.h - DOCK_HEAD, 0.0) / ROW_H).to_u64(), 2) - 1
     let folded = match a.dock_line(at) { .Some(x) => x.1 is .None && a.dock_under(x.0) == 0, .None => false }
     let on_file = match a.dock_line(at) { .Some(x) => x.1 is .None, .None => false }
     let to = match c {
@@ -205,34 +214,52 @@ pub fn App.go_problem(mut a: App, back: bool, everywhere: bool) needs { std.sys.
 pub fn App.paint_dock(mut a: App, at: ui.Rect) {
     let t = a.theme
     a.canvas.sheet(at, .Some(t.side))
-    a.canvas.fill(rect(at.x, at.y, at.w, 1.0), t.line)
+    let side = a.dock_at()
+    if a.dock_full() { () } else {
+        match side { .Bottom => a.canvas.fill(rect(at.x, at.y, at.w, 1.0), t.line), .Top => a.canvas.fill(rect(at.x, at.y + at.h - 1.0, at.w, 1.0), t.line), .Left => a.canvas.fill(rect(at.x + at.w - 1.0, at.y, 1.0, at.h), t.line), .Right => a.canvas.fill(rect(at.x, at.y, 1.0, at.h), t.line) }
+    }
     let (bad, warned) = a.counts()
-    let x = at.x + 14.0
     let total = bad + warned
-    for (tab, name) in [(DockTab.Problems, if total > 0 { "PROBLEMS  $total" } else { "PROBLEMS" }), (DockTab.Places, "REFERENCES"), (DockTab.Console, "DEBUG CONSOLE"), (DockTab.Terminal, "TERMINAL")] {
-        let w = a.canvas.width(name, T_HEAD) + 20.0
-        let r = rect(x, at.y + 1.0, w, DOCK_HEAD - 1.0)
+    let names: Vec<(DockTab, str)> = [(DockTab.Problems, if total > 0 { "PROBLEMS  $total" } else { "PROBLEMS" }), (DockTab.Places, "REFERENCES"), (DockTab.Console, "DEBUG CONSOLE"), (DockTab.Terminal, "TERMINAL")]
+    let close = rect(at.x + at.w - 30.0, at.y + 6.0, 20.0, 20.0)
+    let left = close.x
+    let tools: Vec<(str, Cmd)> = [("xmark", Cmd.ClosePanel), (if a.dock_full() { "chevron.down" } else { "chevron.up" }, Cmd.PanelMax)]
+    if a.dock.tab is .Terminal { tools.push(("trash", Cmd.TermKill)); tools.push(("plus", Cmd.TermNew)) }
+    let widths = [a.canvas.width(n.1, T_HEAD) + 20.0 for n in names]
+    let all = at.x + 14.0
+    for w in widths { all += w }
+    // Where there's no room for every name, a button goes on to the next one.
+    if all > close.x - 26.0 * tools.len().to_f32() { tools.push(("chevron.right", Cmd.PanelNext)) }
+    for (icon, cmd) in tools {
+        let r = rect(left, close.y, 20.0, 20.0)
+        if a.canvas.spot(r, .Run { cmd }, .Hand) { a.canvas.fill(r, t.active, 4.0) }
+        a.canvas.icon(r, icon, 10.0, t.dim)
+        left -= 26.0
+    }
+    let room = left + 20.0 - at.x - 14.0
+    let from: u64 = 0
+    let on_at: u64 = 0
+    for i in 0..names.len() { if names[i].0 == a.dock.tab { on_at = i } }
+    while from < on_at { let need: f32 = 0.0; for i in from..on_at + 1 { need += widths[i] }; if need <= room { break }; from += 1 }
+    let x = at.x + 14.0
+    for i in from..names.len() {
+        let (tab, name) = (names[i].0, names[i].1.clone())
+        let w = widths[i]
+        if x + w > at.x + 14.0 + room && i != on_at { break }
+        let r = rect(x, at.y + 1.0, std.f32.min(w, std.f32.max(room, 0.0)), DOCK_HEAD - 1.0)
         let hot = a.canvas.spot(r, .DockTab { tab }, .Hand)
         let on = a.dock.tab == tab
-        let _ = a.canvas.label(rect(r.x + 10.0, r.y, w, r.h), name, T_HEAD, if on || hot { t.text } else { t.dim })
-        if on { a.canvas.fill(rect(r.x + 10.0, r.y + r.h - 3.0, w - 20.0, 1.0), t.accent) }
+        let _ = a.canvas.label(rect(r.x + 10.0, r.y, r.w, r.h), name, T_HEAD, if on || hot { t.text } else { t.dim })
+        if on { a.canvas.fill(rect(r.x + 10.0, r.y + r.h - 3.0, std.f32.max(r.w - 20.0, 0.0), 1.0), t.accent) }
         x += w
     }
-    let close = rect(at.x + at.w - 30.0, at.y + 6.0, 20.0, 20.0)
-    if a.canvas.spot(close, .Run { cmd: .ClosePanel }, .Hand) { a.canvas.fill(close, t.active, 4.0) }
-    a.canvas.icon(close, "xmark", 10.0, t.dim)
     if a.dock.tab is .Terminal {
-        for (k, icon, cmd) in [(1u64, "trash", Cmd.TermKill), (2, "plus", Cmd.TermNew)] {
-            let r = rect(close.x - 26.0 * k.to_f32(), close.y, 20.0, 20.0)
-            if a.canvas.spot(r, .Run { cmd }, .Hand) { a.canvas.fill(r, t.active, 4.0) }
-            a.canvas.icon(r, icon, 11.0, t.dim)
-        }
         a.paint_term()
         a.dock_edge(at)
         return
     }
     if a.dock.tab is .Console { a.paint_console(at); a.dock_edge(at); return }
-    if a.dock.tab is .Places && !a.dock.places.is_empty() { let title = a.dock.title.clone(); let _ = a.canvas.label(rect(x + 10.0, at.y + 1.0, std.f32.max(close.x - x - 20.0, 0.0), DOCK_HEAD - 1.0), title, T_SMALL, t.dim) }
+    if a.dock.tab is .Places && !a.dock.places.is_empty() { let title = a.dock.title.clone(); let _ = a.canvas.label(rect(x + 10.0, at.y + 1.0, std.f32.max(left + 10.0 - x, 0.0), DOCK_HEAD - 1.0), title, T_SMALL, t.dim) }
     let list = rect(at.x, at.y + DOCK_HEAD, at.w, std.f32.max(at.h - DOCK_HEAD, 0.0))
     let n = a.dock_lines()
     a.dock.top = std.f32.clamp(a.dock.top, 0.0, std.f32.max(n.to_f32() * ROW_H - list.h, 0.0))
@@ -267,6 +294,71 @@ pub fn App.paint_dock(mut a: App, at: ui.Rect) {
 }
 
 priv fn App.dock_edge(mut a: App, at: ui.Rect) {
-    a.canvas.sheet(rect(at.x, at.y - 3.0, at.w, 6.0), .None)
-    let _ = a.canvas.spot(rect(at.x, at.y - 3.0, at.w, 6.0), .DockEdge, .Down)
+    if a.dock_full() { return }
+    let side = a.dock_at()
+    let r = match side { .Bottom => rect(at.x, at.y - 3.0, at.w, 6.0), .Top => rect(at.x, at.y + at.h - 3.0, at.w, 6.0), .Left => rect(at.x + at.w - 3.0, at.y, 6.0, at.h), .Right => rect(at.x - 3.0, at.y, 6.0, at.h) }
+    a.canvas.sheet(r, .None)
+    let _ = a.canvas.spot(r, .DockEdge, if side is .Left | .Right { .Across } else { .Down })
+}
+
+// --- where things are ------------------------------------------------------------------------------------
+
+pub fn App.side_is_right(a: App) -> bool { a.settings.side_right != a.side_flipped }
+
+pub fn dock_side_of(name: str) -> DockSide { match name { "left" => .Left, "right" => .Right, "top" => .Top, _ => .Bottom } }
+pub fn DockSide.name(s: DockSide) -> str { match s { .Left => "left", .Right => "right", .Top => "top", .Bottom => "bottom" } }
+pub fn App.dock_at(a: App) -> DockSide { a.dock.side ?? dock_side_of(a.settings.dock_side) }
+
+/// Whether the panel hides the editors. It doesn't while they have the keyboard.
+pub fn App.dock_full(a: App) -> bool {
+    a.dock.open && a.dock.max && !(a.focus is .Editor) && a.focus != (Focus.In { field: .Find }) && a.focus != (Focus.In { field: .Replace })
+}
+
+/// The panel's part of `main`, and what the editors keep.
+pub fn share_out(main: ui.Rect, side: DockSide, open: bool, h: f32, w: f32) -> (ui.Rect, ui.Rect) {
+    if !open { return (rect(main.x, main.y + main.h, main.w, 0.0), main) }
+    let high = std.f32.min(std.f32.clamp(h, 80.0, std.f32.max(main.h - 140.0, 80.0)), main.h)
+    let wide = std.f32.min(std.f32.clamp(w, 180.0, std.f32.max(main.w - 200.0, 180.0)), std.f32.max(main.w - 50.0, 0.0))
+    match side {
+        .Bottom => (rect(main.x, main.y + main.h - high, main.w, high), rect(main.x, main.y, main.w, main.h - high))
+        .Top => (rect(main.x, main.y, main.w, high), rect(main.x, main.y + high, main.w, main.h - high))
+        .Left => (rect(main.x, main.y, wide, main.h), rect(main.x + wide, main.y, main.w - wide, main.h))
+        .Right => (rect(main.x + main.w - wide, main.y, wide, main.h), rect(main.x, main.y, main.w - wide, main.h))
+    }
+}
+
+/// Its edge was dragged to there.
+pub fn App.size_dock(mut a: App, x: f32, y: f32) {
+    let m = a.frame().main
+    match a.dock_at() {
+        .Bottom => a.dock.h = m.y + m.h - y
+        .Top => a.dock.h = y - m.y
+        .Left => a.dock.w = x - m.x
+        .Right => a.dock.w = m.x + m.w - x
+    }
+    a.dock.h = std.f32.clamp(a.dock.h, 80.0, std.f32.max(m.h - 140.0, 80.0))
+    a.dock.w = std.f32.clamp(a.dock.w, 180.0, std.f32.max(m.w - 200.0, 180.0))
+    a.stale = true
+}
+
+/// Shows the panel, over the editors when that's how it should open.
+pub fn App.dock_opens(mut a: App) {
+    if a.dock.open { return }
+    a.dock.open = true
+    match a.settings.dock_opens { "always" => a.dock.max = true, "never" => a.dock.max = false, _ => () }
+}
+
+pub fn App.max_dock(mut a: App) {
+    let on = !a.dock_full()
+    if on { let tab = a.dock.tab; a.open_dock(tab) }
+    a.dock.max = on
+    a.stale = true
+}
+
+pub fn App.turn_dock(mut a: App, back: bool) {
+    let all: Vec<DockTab> = [.Problems, .Places, .Console, .Terminal]
+    let at: u64 = 0
+    for i in 0..all.len() { if all[i] == a.dock.tab { at = i } }
+    let to = all[(at + if back { all.len() - 1 } else { 1 }) % all.len()]
+    a.open_dock(to)
 }
