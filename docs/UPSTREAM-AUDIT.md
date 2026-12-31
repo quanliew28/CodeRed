@@ -4,6 +4,10 @@ Source: `microsoft/vscode` at `2b340e82846db589c2575b1aee8aa9edb49c1479` (MIT). 
 
 Positions in VS Code are 1-based `(lineNumber, column)` where column counts **UTF-16 code units**. CodeRed's buffer (`core/src/buffer/buffer.blood`) stores **UTF-8 byte offsets** and counts UTF-16 units per piece. Every rule below that says "column" must be converted at the model boundary (LSP and extension APIs need UTF-16).
 
+## Shortcut conditions
+
+`platform/contextkey/common/contextkey.ts` parses slash-delimited regular expressions, compares numeric values and tests array membership or object keys for `in`. CodeRed uses Blood regular expressions, string arrays and the keys of selected configuration objects.
+
 ## Saving before tasks
 
 `workbench/contrib/tasks/browser/abstractTaskService.ts` asks whether to save dirty editors in prompt mode. Declining still executes the task. CodeRed prompts for dirty named files and leaves untitled documents alone.

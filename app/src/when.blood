@@ -1,9 +1,8 @@
 /// `when` conditions from keybindings.json, such as "editorTextFocus && !editorReadonly".
 namespace codered
 
-/// What's true just now. A name that isn't listed is false, which is right for things CodeRed
-/// doesn't have: the terminal never has the focus here.
-pub struct Context { pub facts: Vec<(str, str)> = [] }
+/// What's true just now. A name that isn't listed is false.
+pub struct Context { pub facts: Vec<(str, str)> = [], pub collections: Vec<(str, Vec<str>)> = [] }
 
 pub fn Context.get(c: Context, name: str) -> str { for (k, v) in c.facts { if k == name { return v.clone() } }; "" }
 
@@ -24,6 +23,39 @@ priv fn words_of(text: str) -> Vec<str> {
     while i < text.len() {
         let b = text.byte(i)
         if b == ' ' || b == '\t' || b == '\n' { i += 1; continue }
+        if b == '<' || b == '>' {
+            let start = i
+            i += 1
+            if i < text.len() && text.byte(i) == '=' { i += 1 }
+            out.push(text[start..i].clone())
+            continue
+        }
+        if b == '=' && i + 1 < text.len() && text.byte(i + 1) == '~' {
+            out.push("=~")
+            i += 2
+            while i < text.len() && (text.byte(i) == ' ' || text.byte(i) == '\t') { i += 1 }
+            if i >= text.len() || text.byte(i) != '/' { return out }
+            i += 1
+            let start = i
+            let bracket = false
+            while i < text.len() {
+                if text.byte(i) == 92 && i + 1 < text.len() { i += 2; continue }
+                if text.byte(i) == '/' && !bracket { break }
+                if text.byte(i) == '[' { bracket = true }
+                if text.byte(i) == ']' { bracket = false }
+                i += 1
+            }
+            if i == text.len() { return out }
+            let pattern = text[start..i].clone().replace("\\/", "/")
+            i += 1
+            let flags = ""
+            while i < text.len() && (text.byte(i) is 'i' | 'm' | 's' | 'u' | 'g' | 'y') {
+                if text.byte(i) is 'i' | 'm' | 's' { flags.push(text[i..i + 1]) }
+                i += 1
+            }
+            out.push(if flags.is_empty() { pattern } else { "(?$flags)$pattern" })
+            continue
+        }
         let two = i + 1 < text.len() && ((b == '&' || b == '|' || b == '=') && text.byte(i + 1) == b || b == '!' && text.byte(i + 1) == '=')
         if two { out.push(if b == '&' { "&&" } else if b == '|' { "||" } else if b == '=' { "==" } else { "!=" }); i += 2; continue }
         if b == '!' || b == '(' || b == ')' { out.push(if b == '!' { "!" } else if b == '(' { "(" } else { ")" }); i += 1; continue }
@@ -33,7 +65,7 @@ priv fn words_of(text: str) -> Vec<str> {
             while i < text.len() && text.byte(i) != '\'' { i += 1 }
             i = std.num.min(i + 1, text.len())
         } else {
-            while i < text.len() { let d = text.byte(i); if d == ' ' || d == '\t' || d == '\n' || d == '!' || d == '(' || d == ')' || d == '&' || d == '|' || d == '=' { break }; i += 1 }
+            while i < text.len() { let d = text.byte(i); if d == ' ' || d == '\t' || d == '\n' || d == '!' || d == '(' || d == ')' || d == '&' || d == '|' || d == '=' || d == '<' || d == '>' { break }; i += 1 }
             // Something like a lone `&`: kept, so that reading fails on it.
             if i == start { i += 1 }
         }
@@ -69,6 +101,41 @@ priv fn Reader.one(mut r: Reader, c: Context) -> bool {
     }
     if !named(word) { r.bad = true; return false }
     let has = c.get(word)
+    if r.next("in") || r.next("not") {
+        let negate = r.next("not")
+        if negate { r.at += 1 }
+        if !r.next("in") || r.at + 1 >= r.words.len() { r.bad = true; return false }
+        let source = r.words[r.at + 1].clone()
+        r.at += 2
+        if source.is_empty() || !named(source) { r.bad = true; return false }
+        for (key, values) in c.collections {
+            if key != source { continue }
+            if values.contains(has) { return !negate }
+            if std.os.target() is .Windows && has.starts_with("file:///") {
+                for item in values { if std.text.ascii_lower_str(item) == std.text.ascii_lower_str(has) { return !negate } }
+            }
+        }
+        return negate
+    }
+    if r.next("=~") {
+        r.at += 1
+        if r.at >= r.words.len() { r.bad = true; return false }
+        let pattern = r.words[r.at].clone()
+        r.at += 1
+        let made = try regex.Matcher.compile(pattern, regex.CompileOptions { budget: .Runtime })
+        let .Ok(m) = move made else { r.bad = true; return false }
+        return m.find_bytes_at(std.bytes.of_str(has), 0) is .Some(_)
+    }
+    if r.next(">") || r.next("<") || r.next(">=") || r.next("<=") {
+        let op = r.words[r.at].clone()
+        r.at += 1
+        if r.at >= r.words.len() { r.bad = true; return false }
+        let want = r.words[r.at].clone()
+        r.at += 1
+        let .Some(right) = (try std.num.parse_f64(want)).ok() else { r.bad = true; return false }
+        let .Some(left) = (try std.num.parse_f64(has)).ok() else { return false }
+        return match op { ">" => left > right, "<" => left < right, ">=" => left >= right, _ => left <= right }
+    }
     if r.next("==") || r.next("!=") {
         let same = r.next("==")
         r.at += 1
@@ -77,7 +144,7 @@ priv fn Reader.one(mut r: Reader, c: Context) -> bool {
         r.at += 1
         return (has == want || (want == "false" && has.is_empty())) == same
     }
-    if word == "true" { true } else { !has.is_empty() && has != "false" }
+    if word == "true" { true } else { !has.is_empty() && has != "false" && has != "0" }
 }
 
 priv fn named(word: str) -> bool {
