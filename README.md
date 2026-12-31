@@ -1,12 +1,29 @@
+<div align="center">
+
 # CodeRed
 
 **Written in Blood. Built for Code.**
 
-A native code editor for macOS that works the way VS Code does, written in [Blood](https://github.com/anomalyco/blood). No Electron, no browser engine, no JavaScript. The program is 2.5 MB.
+A native code editor for macOS that works the way VS Code does, written in [Blood](https://github.com/anomalyco/blood).<br>
+No Electron, no browser engine, no JavaScript. The program is 2.6 MB.
 
-![The editor](docs/images/servers.png)
+[![Stars](https://img.shields.io/github/stars/quanliew28/CodeRed?style=flat-square&color=FF3347&labelColor=16181D)](https://github.com/quanliew28/CodeRed/stargazers)
+[![License: MIT](https://img.shields.io/github/license/quanliew28/CodeRed?style=flat-square&color=FF3347&labelColor=16181D)](LICENSE)
+[![Last commit](https://img.shields.io/github/last-commit/quanliew28/CodeRed?style=flat-square&color=FF3347&labelColor=16181D)](https://github.com/quanliew28/CodeRed/commits/main)
+[![Status: developer preview](https://img.shields.io/badge/status-developer_preview-FF3347?style=flat-square&labelColor=16181D)](docs/PROGRESS.md)
+[![macOS on Apple silicon](https://img.shields.io/badge/macOS-Apple_silicon-FF3347?style=flat-square&labelColor=16181D)](#build-and-run)
 
-This is a developer preview (0.1.0). The goal is a drop-in replacement for VS Code. Today it's usable for editing text and code, and it's far from everything VS Code does: see [what works](docs/COMPATIBILITY-MATRIX.md) and [what's next](docs/ROADMAP.md).
+[![Build it](https://img.shields.io/badge/Build_it-FF3347?style=for-the-badge)](#build-and-run)
+[![What works](https://img.shields.io/badge/What_works-16181D?style=for-the-badge)](docs/COMPATIBILITY-MATRIX.md)
+[![Roadmap](https://img.shields.io/badge/Roadmap-16181D?style=for-the-badge)](docs/ROADMAP.md)
+[![Report a bug](https://img.shields.io/badge/Report_a_bug-16181D?style=for-the-badge)](https://github.com/quanliew28/CodeRed/issues/new)
+
+![The editor, with a problem found by a language server](docs/images/servers.png)
+
+</div>
+
+> [!NOTE]
+> This is a developer preview (0.1.0), and there's no download yet: you build it yourself. The goal is a drop-in replacement for VS Code. Today it's usable for editing text and code, and it's far from everything VS Code does.
 
 ## What works
 
@@ -23,11 +40,21 @@ This is a developer preview (0.1.0). The goal is a drop-in replacement for VS Co
 
 It has no network code, and the compiler would refuse any: the app's package doesn't have that permission.
 
+## Screenshots
+
+| Command palette | Editors side by side |
+|---|---|
+| ![Command palette](docs/images/palette.png) | ![Two editors side by side](docs/images/split.png) |
+| **Find and replace** | **Welcome** |
+| ![Find and replace](docs/images/find.png) | ![The welcome screen](docs/images/welcome.png) |
+
 ## Build and run
 
 You need an Apple silicon Mac, Xcode's command line tools and Blood 0.0.28 ([how](docs/TOOLCHAIN.md)).
 
 ```sh
+git clone https://github.com/quanliew28/CodeRed.git
+cd CodeRed
 scripts/dev run .     # build and open this folder
 scripts/dev app       # build/CodeRed.app
 scripts/dev test      # every test
@@ -51,6 +78,21 @@ F8 goes to the next problem, Cmd+K Cmd+I explains what's at the cursor, F12 goes
 - Files that aren't UTF-8 open read-only.
 - The app is signed only for the Mac that built it.
 
-[Architecture](docs/ARCHITECTURE.md) · [Measurements](docs/BENCHMARKS.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
+## Contributing
+
+Bug reports and pull requests are welcome: start with [CONTRIBUTING.md](CONTRIBUTING.md). Report security problems as [SECURITY.md](SECURITY.md) describes, not in an issue.
+
+More to read: [Architecture](docs/ARCHITECTURE.md) · [Measurements](docs/BENCHMARKS.md) · [Progress](docs/PROGRESS.md)
+
+## Star history
+
+<a href="https://www.star-history.com/#quanliew28/CodeRed&Date">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=quanliew28/CodeRed&type=date&theme=dark">
+    <img alt="Stars over time" src="https://api.star-history.com/chart?repos=quanliew28/CodeRed&type=date" width="600">
+  </picture>
+</a>
+
+## License
 
 MIT licensed. Some behaviour and test cases come from Microsoft's Code - OSS, also MIT: see [the notices](THIRD_PARTY_NOTICES.md). CodeRed isn't affiliated with Microsoft or Anomaly.
