@@ -34,7 +34,7 @@ PY
 | Area | Features | TESTED or VERIFIED | Progress |
 |---|---|---|---|
 | core | 61 | 47 | 77% |
-| ui | 22 | 7 | 31% |
+| ui | 22 | 10 | 45% |
 | workbench | 53 | 26 | 49% |
 | extensions | 6 | 0 | 0% |
 | platform | 12 | 2 | 16% |
@@ -116,14 +116,14 @@ PY
 | `ui.view.scrollbars` | P1 | PARTIAL | Scrollbars, smooth and horizontal scrolling | Vertical only |
 | `ui.view.word-wrap` | P1 | TESTED | Word wrap | Not in files over 20 MB or 300,000 lines, as upstream; No break characters or wordBreak settings |
 | `ui.view.current-line` | P2 | TESTED | Current line highlight |  |
-| `ui.view.whitespace` | P3 | NOT STARTED | Render whitespace and control characters |  |
-| `ui.view.indent-guides` | P2 | NOT STARTED | Indent guides |  |
-| `ui.view.rulers` | P3 | NOT STARTED | Rulers |  |
+| `ui.view.whitespace` | P3 | PARTIAL | Render whitespace and control characters | Spaces and tabs by editor.renderWhitespace; control characters aren't shown |
+| `ui.view.indent-guides` | P2 | TESTED | Indent guides | No guides for bracket pairs; a block that starts over 1,000 lines out of view isn't highlighted |
+| `ui.view.rulers` | P3 | TESTED | Rulers |  |
 | `ui.view.minimap` | P2 | NOT STARTED | Minimap |  |
 | `ui.view.overview-ruler` | P3 | NOT STARTED | Overview ruler |  |
 | `ui.view.sticky-scroll` | P3 | NOT STARTED | Sticky scroll |  |
 | `ui.view.decorations` | P1 | PARTIAL | Range decorations tracked through edits | Matches, brackets and problems |
-| `ui.view.selection-highlight` | P2 | NOT STARTED | Highlight occurrences of selection |  |
+| `ui.view.selection-highlight` | P2 | TESTED | Highlight occurrences of selection | Either case only for plain Latin letters; The word at the cursor goes by its text, not by the language server |
 | `ui.view.unicode-width` | P1 | TESTED | Tabs, wide characters, emoji widths |  |
 | `ui.view.ligatures-fonts` | P2 | PARTIAL | Font family, size, ligatures | Font family can be set; ligatures aren't controlled |
 | `ui.view.zoom` | P2 | IMPLEMENTED | Zoom |  |

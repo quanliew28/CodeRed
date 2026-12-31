@@ -20,43 +20,43 @@ No other editor was measured, so nothing here says CodeRed is faster than one.
 
 | File | Work | Median ms | p95 ms | p99 ms | Worst ms |
 |---|---|---|---|---|---|
-| 10 KB | Open and first paint | 0.126 | 0.575 | 0.575 | 0.575 |
-| 10 KB | Type a character and repaint, mid-file | 0.242 | 0.331 | 0.411 | 0.992 |
-| 10 KB | Repaint after a jump to a random line | 0.178 | 0.318 | 0.346 | 0.467 |
-| 10 KB | Edit at a random place | 0.000 | 0.001 | 0.001 | 0.012 |
-| 10 KB | Undo one of those | 0.000 | 0.000 | 0.001 | 0.007 |
-| 10 KB | Find up to 19,999 matches | 0.011 | 0.032 | 0.032 | 0.032 |
-| 10 KB | Save, flushed to disk | 8.049 | 10.889 | 10.889 | 10.889 |
-| 10 KB | Type a character and repaint, wrapped | 0.212 | 0.326 | 0.429 | 1.574 |
-| 10 KB | Repaint at a new width, wrapped | 0.179 | 0.199 | 0.199 | 0.199 |
-| 10 KB | Work out what folds | 0.003 | 0.007 | 0.007 | 0.007 |
-| 1 MB | Open and first paint | 0.586 | 0.638 | 0.638 | 0.638 |
-| 1 MB | Type a character and repaint, mid-file | 2.042 | 2.118 | 2.707 | 2.896 |
-| 1 MB | Repaint after a jump to a random line | 2.358 | 4.641 | 5.313 | 8.170 |
-| 1 MB | Edit at a random place | 0.001 | 0.004 | 0.015 | 0.078 |
+| 10 KB | Open and first paint | 0.077 | 0.416 | 0.416 | 0.416 |
+| 10 KB | Type a character and repaint, mid-file | 0.298 | 0.322 | 0.382 | 0.756 |
+| 10 KB | Repaint after a jump to a random line | 0.213 | 0.379 | 0.413 | 0.539 |
+| 10 KB | Edit at a random place | 0.000 | 0.001 | 0.002 | 0.007 |
+| 10 KB | Undo one of those | 0.000 | 0.000 | 0.001 | 0.018 |
+| 10 KB | Find up to 19,999 matches | 0.012 | 0.033 | 0.033 | 0.033 |
+| 10 KB | Save, flushed to disk | 8.062 | 11.484 | 11.484 | 11.484 |
+| 10 KB | Type a character and repaint, wrapped | 0.220 | 0.348 | 0.455 | 1.584 |
+| 10 KB | Repaint at a new width, wrapped | 0.047 | 0.203 | 0.203 | 0.203 |
+| 10 KB | Work out what folds | 0.004 | 0.006 | 0.006 | 0.006 |
+| 1 MB | Open and first paint | 0.695 | 0.811 | 0.811 | 0.811 |
+| 1 MB | Type a character and repaint, mid-file | 2.396 | 2.530 | 3.120 | 3.285 |
+| 1 MB | Repaint after a jump to a random line | 2.860 | 5.597 | 6.302 | 8.742 |
+| 1 MB | Edit at a random place | 0.001 | 0.004 | 0.014 | 0.080 |
 | 1 MB | Undo one of those | 0.000 | 0.000 | 0.001 | 0.004 |
-| 1 MB | Find up to 19,999 matches | 0.354 | 0.437 | 0.437 | 0.437 |
-| 1 MB | Save, flushed to disk | 8.013 | 9.874 | 9.874 | 9.874 |
-| 1 MB | Type a character and repaint, wrapped | 1.520 | 1.754 | 2.133 | 3.520 |
-| 1 MB | Repaint at a new width, wrapped | 4.334 | 5.298 | 5.298 | 5.298 |
-| 1 MB | Work out what folds | 0.906 | 0.934 | 0.934 | 0.934 |
-| 10 MB | Open and first paint | 5.194 | 5.477 | 5.477 | 5.477 |
-| 10 MB | Type a character and repaint, mid-file | 0.721 | 0.757 | 1.035 | 1.470 |
-| 10 MB | Repaint after a jump to a random line | 2.464 | 4.831 | 5.312 | 5.476 |
-| 10 MB | Edit at a random place | 0.003 | 0.020 | 0.040 | 0.084 |
-| 10 MB | Undo one of those | 0.000 | 0.000 | 0.001 | 0.005 |
-| 10 MB | Find up to 19,999 matches | 1.314 | 1.407 | 1.407 | 1.407 |
-| 10 MB | Save, flushed to disk | 14.304 | 17.977 | 17.977 | 17.977 |
-| 100 MB | Open and first paint | 56.505 | 58.229 | 58.229 | 58.229 |
-| 100 MB | Type a character and repaint, mid-file | 2.922 | 3.119 | 3.609 | 3.973 |
-| 100 MB | Repaint after a jump to a random line | 2.487 | 4.780 | 5.244 | 5.560 |
-| 100 MB | Edit at a random place | 0.007 | 0.040 | 0.062 | 0.083 |
-| 100 MB | Undo one of those | 0.000 | 0.000 | 0.001 | 0.001 |
-| 100 MB | Find up to 19,999 matches | 3.350 | 3.740 | 3.740 | 3.740 |
-| 100 MB | Save, flushed to disk | 67.948 | 74.989 | 74.989 | 74.989 |
-| 7 MB | Type a character and repaint, wrapped | 1.090 | 1.203 | 1.788 | 2.337 |
-| 7 MB | Repaint at a new width, wrapped | 7.051 | 14.488 | 14.488 | 14.488 |
-| 7 MB | Work out what folds | 6.666 | 6.837 | 6.837 | 6.837 |
+| 1 MB | Find up to 19,999 matches | 0.355 | 0.463 | 0.463 | 0.463 |
+| 1 MB | Save, flushed to disk | 8.024 | 15.849 | 15.849 | 15.849 |
+| 1 MB | Type a character and repaint, wrapped | 1.661 | 1.881 | 2.711 | 5.275 |
+| 1 MB | Repaint at a new width, wrapped | 5.124 | 6.216 | 6.216 | 6.216 |
+| 1 MB | Work out what folds | 0.952 | 0.993 | 0.993 | 0.993 |
+| 10 MB | Open and first paint | 5.965 | 6.435 | 6.435 | 6.435 |
+| 10 MB | Type a character and repaint, mid-file | 0.833 | 0.890 | 1.170 | 1.575 |
+| 10 MB | Repaint after a jump to a random line | 3.025 | 5.874 | 6.536 | 7.300 |
+| 10 MB | Edit at a random place | 0.003 | 0.020 | 0.041 | 0.086 |
+| 10 MB | Undo one of those | 0.000 | 0.000 | 0.001 | 0.003 |
+| 10 MB | Find up to 19,999 matches | 1.355 | 1.416 | 1.416 | 1.416 |
+| 10 MB | Save, flushed to disk | 14.881 | 21.003 | 21.003 | 21.003 |
+| 100 MB | Open and first paint | 56.970 | 66.034 | 66.034 | 66.034 |
+| 100 MB | Type a character and repaint, mid-file | 3.292 | 3.435 | 4.012 | 4.279 |
+| 100 MB | Repaint after a jump to a random line | 2.922 | 5.657 | 6.157 | 6.442 |
+| 100 MB | Edit at a random place | 0.007 | 0.040 | 0.063 | 0.087 |
+| 100 MB | Undo one of those | 0.000 | 0.001 | 0.001 | 0.008 |
+| 100 MB | Find up to 19,999 matches | 3.335 | 3.872 | 3.872 | 3.872 |
+| 100 MB | Save, flushed to disk | 66.908 | 70.383 | 70.383 | 70.383 |
+| 7 MB | Type a character and repaint, wrapped | 1.354 | 1.475 | 2.069 | 2.820 |
+| 7 MB | Repaint at a new width, wrapped | 7.483 | 15.569 | 15.569 | 15.569 |
+| 7 MB | Work out what folds | 7.027 | 7.277 | 7.277 | 7.277 |
 
 Finding stops at 19,999 matches, as VS Code does, so in large files it didn't read to the end. Typing is dearest where the colours have to be worked out again from the last kept state, which explains why 1 MB can cost more than 10 MB.
 

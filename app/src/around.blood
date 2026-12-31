@@ -1,0 +1,111 @@
+/// What's drawn around the text: indentation guides, marks for blanks, and text that's the same as
+/// what's selected.
+namespace codered
+
+/// What the rows of one editor have in common.
+pub struct Around {
+    /// How many guides each line in view has, by line.
+    guides: Vec<(u64, u64)>
+    /// The block the cursor is in: first line, line after the last, and which guide.
+    block: Option<(u64, u64, u64)>
+    blanks: codered.core.Blanks
+    /// What's looked for on each line, and whether it's the word at the cursor.
+    same: str
+    fold: bool
+    whole: bool
+    is_word: bool
+    busy: Vec<codered.core.Sel>
+}
+
+pub fn Around.of(a: App, g: u64, i: u64, fmt: Format, sels: Vec<codered.core.Sel>, texts: Vec<(u64, str)>) -> Around {
+    let out = Around { guides: [], block: .None, blanks: fmt.blanks, same: "", fold: false, whole: false, is_word: false, busy: [s for s in sels if !s.is_empty()] }
+    if fmt.guides {
+        let off = a.files[i].fold_style().off_side
+        out.guides = a.files[i].doc.guides_of(texts, off)
+        if fmt.guide_on { out.block = a.files[i].doc.active_in(out.guides, a.files[i].doc.buf.line_of(a.files[i].doc.cursor().head), off) }
+    }
+    if g != a.group || a.files[i].big() { return out }
+    let first = a.files[i].doc.sels[0]
+    if first.is_empty() {
+        if !fmt.show_word || sels.len() > 1 || !(a.focus is .Editor) { return out }
+        if a.files[i].doc.word_there(first.head) is .Some(w) { out.same = w.clone(); out.whole = true; out.is_word = true }
+        return out
+    }
+    // Upstream leaves out text over several lines, blanks alone and anything past 200 characters.
+    if !fmt.show_same || first.to() - first.from() > 800 || a.files[i].doc.buf.line_of(first.from()) != a.files[i].doc.buf.line_of(first.to()) { return out }
+    let text = a.files[i].doc.buf.text(first.from(), first.to())
+    if text.trim().is_empty() || a.files[i].doc.buf.measure_to(first.to()).utf16 - a.files[i].doc.buf.measure_to(first.from()).utf16 > 200 { return out }
+    out.fold = !a.finder.case
+    out.whole = a.finder.word
+    for s in sels {
+        let other = a.files[i].doc.buf.text(s.from(), std.num.min(s.to(), s.from() + 801))
+        if !(if out.fold { std.text.eq_fold(other, text) } else { other == text }) { return out }
+    }
+    // What the find box marks already isn't marked twice.
+    if a.finder.open && !a.finder.regex && std.text.eq_fold(a.finder.what.buf.all(), text) { return out }
+    out.same = text.clone()
+    out
+}
+
+pub fn App.paint_same(mut a: App, l: Around, text: str, r: Strip, x0: f32, y: f32, size: u64) {
+    if l.same.is_empty() { return }
+    let ink = if l.is_word { a.theme.word } else { a.theme.same }
+    let lh = a.line_h()
+    for h in codered.core.places_of(text, l.same, l.fold, l.whole) {
+        if h.to <= r.lo || h.from >= r.hi { continue }
+        let under = false
+        for s in l.busy { if s.from() < r.start + h.to && s.to() > r.start + h.from { under = true } }
+        if under { continue }
+        let (x, w) = a.stretch(text, r, r.start + h.from, r.start + h.to, size)
+        a.canvas.fill(rect(x0 + x, y, w, lh), ink, 2.0)
+    }
+}
+
+/// `n` is the line's place among those in view.
+pub fn App.paint_guides(mut a: App, l: Around, n: u64, r: Strip, x: f32, y: f32, size: u64) {
+    if n >= l.guides.len() { return }
+    let lh = a.line_h()
+    for k in 0..l.guides[n].1 {
+        // A wrapped line's later rows may start further left than its text.
+        if !r.first && k * size >= r.indent { break }
+        let on = if l.block is .Some((from, to, level)) { r.line >= from && r.line < to && level == k + 1 } else { false }
+        a.canvas.fill(rect(x + (k * size).to_f32() * a.cell, y, 1.0, lh), if on { a.theme.guide_on } else { a.theme.guide })
+    }
+}
+
+/// Dots for spaces and arrows for tabs, between the columns `view`.
+pub fn App.paint_blanks(mut a: App, l: Around, text: str, r: Strip, x0: f32, y: f32, ty: Type, view: (u64, u64), size: u64) {
+    if l.blanks is .None || (l.blanks is .Selection && l.busy.is_empty()) { return }
+    let col = r.col
+    let at = r.lo
+    let ink = a.theme.blank
+    let dots = ""
+    let from: u64 = 0
+    while at < r.hi && col <= r.col + view.1 {
+        let b = text.byte(at)
+        if b != ' ' && b != '\t' {
+            let next = if b < 0x80 && (at + 1 == text.len() || text.byte(at + 1) < 0x80) { at + 1 } else { std.text.next_grapheme(text, at) }
+            col += if next == at + 1 { 1 } else { std.text.grapheme_width(text[at..next]) }
+            at = next
+            continue
+        }
+        let wide = if b == '\t' { size - col % size } else { 1 }
+        let picked = !(l.blanks is .Selection)
+        if !picked { for s in l.busy { if s.from() <= r.start + at && r.start + at < s.to() { picked = true; break } } }
+        if picked && col >= r.col + view.0 && l.blanks.at(text, at) {
+            if b == '\t' { a.canvas.text(x0 + col.to_f32() * a.cell, y, "→", ty, ink) } else { if dots.is_empty() { from = col }; dots.push("·") }
+        }
+        // Neighbouring dots go out together.
+        if !dots.is_empty() && (at + 1 >= r.hi || text.byte(at + 1) != ' ' || col >= r.col + view.1 || from + dots.len() / 2 != col + 1) { a.canvas.text(x0 + from.to_f32() * a.cell, y, dots, ty, ink); dots = "" }
+        col += wide
+        at += 1
+    }
+}
+
+/// Lines down `at` where the rulers are.
+pub fn App.paint_rulers(mut a: App, all: Vec<(u64, Option<ui.Color>)>, at: ui.Rect, left: f32) {
+    for (n, ink) in all {
+        let x = at.x - left + n.to_f32() * a.cell
+        if x >= at.x { a.canvas.fill(rect(x, at.y, 1.0, at.h), ink ?? a.theme.ruler) }
+    }
+}
