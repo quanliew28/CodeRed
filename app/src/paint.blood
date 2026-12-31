@@ -12,7 +12,7 @@ priv const OVERSCAN: u64 = 1
 
 @derive(Copy)
 pub struct GroupFrame { pub all: ui.Rect, pub tabs: ui.Rect, pub gutter: ui.Rect, pub text: ui.Rect }
-pub struct Frame { pub title: ui.Rect, pub activity: ui.Rect, pub side: ui.Rect, pub groups: Vec<GroupFrame>, pub status: ui.Rect }
+pub struct Frame { pub title: ui.Rect, pub activity: ui.Rect, pub side: ui.Rect, pub groups: Vec<GroupFrame>, pub dock: ui.Rect, pub status: ui.Rect }
 
 /// On a Mac the window's own buttons lie over the top of what we paint.
 pub fn title_h() -> f32 { match std.os.target() { .MacOs => 32.0, _ => 0.0 } }
@@ -23,18 +23,21 @@ pub fn App.frame(a: App) -> Frame {
     let side_w = if a.side_open { std.f32.clamp(a.side_w, 150.0, std.f32.max(a.w * 0.6, 150.0)) } else { 0.0 }
     let x = ACTIVITY_W + side_w
     let each = std.f32.max(a.w - x, 50.0) / a.groups.len().to_f32()
+    // The text keeps at least a few lines.
+    let dock_h = if a.dock.open { std.f32.clamp(a.dock.h, 80.0, std.f32.max(body - top - 140.0, 80.0)) } else { 0.0 }
+    let below = body - dock_h
     let groups: Vec<GroupFrame> = []
     for g in 0..a.groups.len() {
-        let all = rect(x + each * g.to_f32(), top, each, body - top)
+        let all = rect(x + each * g.to_f32(), top, each, below - top)
         let lines = if a.groups[g].tabs.is_empty() { 1 } else { match a.index(a.groups[g].tabs[a.groups[g].at].file) { .Some(i) => a.files[i].doc.buf.line_count(), .None => 1 } }
         let digits: u64 = 3
         let n = lines
         while n >= 1000 { digits += 1; n /= 10 }
         let gutter_w = std.f32.round((digits.to_f32() + 3.0) * a.cell)
         let y = all.y + TABS_H
-        groups.push(GroupFrame { all, tabs: rect(all.x, all.y, each, TABS_H), gutter: rect(all.x, y, gutter_w, body - y), text: rect(all.x + gutter_w, y, each - gutter_w, body - y) })
+        groups.push(GroupFrame { all, tabs: rect(all.x, all.y, each, TABS_H), gutter: rect(all.x, y, gutter_w, below - y), text: rect(all.x + gutter_w, y, each - gutter_w, below - y) })
     }
-    Frame { title: rect(0.0, 0.0, a.w, top), activity: rect(0.0, top, ACTIVITY_W, body - top), side: rect(ACTIVITY_W, top, side_w, body - top), groups: move groups, status: rect(0.0, body, a.w, STATUS_H) }
+    Frame { title: rect(0.0, 0.0, a.w, top), activity: rect(0.0, top, ACTIVITY_W, body - top), side: rect(ACTIVITY_W, top, side_w, body - top), groups: move groups, dock: rect(x, below, a.w - x, dock_h), status: rect(0.0, body, a.w, STATUS_H) }
 }
 
 pub fn App.paint(mut a: App) {
@@ -50,7 +53,9 @@ pub fn App.paint(mut a: App) {
     a.paint_activity(f.activity)
     if a.side_open { if a.panel is .Search { a.paint_look(f.side) } else { a.paint_side(f.side) } }
     for g in 0..f.groups.len() { a.paint_group(g, f.groups[g]) }
+    if a.dock.open { a.paint_dock(f.dock) }
     a.paint_status(f.status)
+    if a.symbol is .Some(_) { a.paint_symbol() }
     if a.finder.open && a.here() is .Some(_) { a.paint_find(f.groups[a.group]) }
     if !a.tip.is_empty() { a.paint_tip() }
     if a.list is .Some(_) { a.paint_list() }
@@ -172,29 +177,38 @@ priv fn App.paint_look(mut a: App, at: ui.Rect) {
         match m {
             .Some(j) => {
                 let h = a.look.found[k].hits[j].clone()
-                let lx = r.x + 32.0
-                let line = h.shown.replace("\t", " ")
-                let to = std.num.min(h.lead + h.text.len(), line.len())
-                // Text the box is too narrow for ends at its edge.
-                let before = a.canvas.width(line[..h.lead], T_UI)
-                let room = r.w - 42.0
-                if before < room { a.canvas.fill(rect(lx + before, r.y + 3.0, std.f32.min(a.canvas.width(line[h.lead..to], T_UI), room - before), ROW_H - 6.0), t.select, 2.0) }
-                let _ = a.canvas.label(rect(lx, r.y, room, ROW_H), line, T_UI, t.property)
+                a.paint_hit(r, h)
             }
-            .None => {
-                let path = a.look.found[k].path.clone()
-                let count = "${a.look.found[k].hits.len()}"
-                let cw = a.canvas.width(count, T_SMALL)
-                a.canvas.icon(rect(r.x + 8.0, r.y, 14.0, ROW_H), if a.look.found[k].open { "chevron.down" } else { "chevron.right" }, 9.0, t.dim)
-                let used = a.canvas.label(rect(r.x + 26.0, r.y, r.w - cw - 44.0, ROW_H), base_name(path), T_UI, t.text)
-                let left = r.w - used - cw - 58.0
-                let dir = a.inside(parent_of(path))
-                if left > 24.0 && within(path, a.root) && parent_of(path) != a.root { let _ = a.canvas.label(rect(r.x + 34.0 + used, r.y, left, ROW_H), dir, T_SMALL, t.dim) }
-                let _ = a.canvas.label(rect(r.x + r.w - cw - 12.0, r.y, cw + 1.0, ROW_H), count, T_SMALL, t.dim)
-            }
+            .None => { let path = a.look.found[k].path.clone(); let n = a.look.found[k].hits.len(); let open = a.look.found[k].open; a.paint_found_file(r, path, n, open) }
         }
     }
     a.side_edge(at)
+}
+
+/// A line where something was found, with that part marked.
+pub fn App.paint_hit(mut a: App, r: ui.Rect, h: LookHit) {
+    let t = a.theme
+    let lx = r.x + 32.0
+    let line = h.shown.replace("\t", " ")
+    let to = std.num.min(h.lead + h.text.len(), line.len())
+    // Text the box is too narrow for ends at its edge.
+    let before = a.canvas.width(line[..h.lead], T_UI)
+    let room = r.w - 42.0
+    if before < room { a.canvas.fill(rect(lx + before, r.y + 3.0, std.f32.min(a.canvas.width(line[h.lead..to], T_UI), room - before), ROW_H - 6.0), t.select, 2.0) }
+    let _ = a.canvas.label(rect(lx, r.y, room, ROW_H), line, T_UI, t.property)
+}
+
+/// A file in a list of what was found, with how much there is under it.
+pub fn App.paint_found_file(mut a: App, r: ui.Rect, path: str, n: u64, open: bool) {
+    let t = a.theme
+    let count = "$n"
+    let cw = a.canvas.width(count, T_SMALL)
+    a.canvas.icon(rect(r.x + 8.0, r.y, 14.0, ROW_H), if open { "chevron.down" } else { "chevron.right" }, 9.0, t.dim)
+    let used = a.canvas.label(rect(r.x + 26.0, r.y, r.w - cw - 44.0, ROW_H), base_name(path), T_UI, t.text)
+    let left = r.w - used - cw - 58.0
+    let dir = a.inside(parent_of(path))
+    if left > 24.0 && within(path, a.root) && parent_of(path) != a.root { let _ = a.canvas.label(rect(r.x + 34.0 + used, r.y, left, ROW_H), dir, T_SMALL, t.dim) }
+    let _ = a.canvas.label(rect(r.x + r.w - cw - 12.0, r.y, cw + 1.0, ROW_H), count, T_SMALL, t.dim)
 }
 
 priv fn App.button(mut a: App, at: ui.Rect, text: str, act: Act, main: bool) {
@@ -427,7 +441,8 @@ priv fn App.paint_text(mut a: App, g: u64, i: u64, tab: Tab, f: GroupFrame) {
             if head < start || head > end || (head == end && !r.last) { continue }
             let x = x0 + codered.core.visual_len(text[..head - r.start], size).to_f32() * a.cell
             let main = k == a.files[i].doc.main
-            if active && main { a.canvas.caret = rect(x, y, 1.0, lh) }
+            // The box for a new name stands at the cursor too, though it has the keyboard.
+            if main && g == a.group && (active || a.symbol is .Some(_)) { a.canvas.caret = rect(x, y, 1.0, lh) }
             if active && main && !a.preedit.is_empty() {
                 // What the input method is still making up, over the text.
                 let w = codered.core.visual_len(a.preedit, size).to_f32() * a.cell
@@ -557,13 +572,11 @@ priv fn App.paint_status(mut a: App, at: ui.Rect) {
         if cmd is .Some(c) && a.canvas.spot(r, .Run { cmd: c }, .Hand) { a.canvas.fill(r, t.active) }
         let _ = a.canvas.label(rect(x + 8.0, at.y + 1.0, w, at.h - 1.0), text, T_SMALL, t.dim)
     }
-    let bad: u64 = 0
-    let warned: u64 = 0
-    for p in a.files[i].problems { match p.severity { .Error => bad += 1, .Warning => warned += 1, _ => () } }
-    let under = a.problem(false)
+    let (bad, warned) = a.counts()
+    let under = a.problem()
     if a.files[i].told > 0 {
         let r = rect(ACTIVITY_W + 6.0, at.y + 1.0, 76.0, at.h - 1.0)
-        if a.canvas.spot(r, .Run { cmd: .NextProblem }, .Hand) { a.canvas.fill(r, t.active) }
+        if a.canvas.spot(r, .Run { cmd: .Problems }, .Hand) { a.canvas.fill(r, t.active) }
         a.canvas.icon(rect(r.x + 2.0, r.y, 18.0, r.h), "xmark.circle", 10.0, if bad > 0 { t.accent } else { t.dim })
         let _ = a.canvas.label(rect(r.x + 21.0, r.y, 20.0, r.h), "$bad", T_SMALL, t.dim)
         a.canvas.icon(rect(r.x + 38.0, r.y, 18.0, r.h), "exclamationmark.triangle", 10.0, if warned > 0 { t.tone(.Number) } else { t.dim })
@@ -583,6 +596,7 @@ pub fn App.field_text(a: App, which: Field) -> (str, codered.core.Sel) {
         .Replace => (a.finder.with.buf.all(), a.finder.with.cursor())
         .Look => (a.look.what.buf.all(), a.look.what.cursor())
         .Name => match a.naming { .Some(n) => (n.field.buf.all(), n.field.cursor()), .None => ("", codered.core.Sel {}) }
+        .Symbol => match a.symbol { .Some(n) => (n.field.buf.all(), n.field.cursor()), .None => ("", codered.core.Sel {}) }
         .Palette => match a.picker { .Some(p) => (p.field.buf.all(), p.field.cursor()), .None => ("", codered.core.Sel {}) }
     }
 }
@@ -618,6 +632,16 @@ priv fn App.paint_field(mut a: App, at: ui.Rect, which: Field, hint: str) {
             a.canvas.text(cx + 2.0, at.y + (at.h - line_box(T_UI)) / 2.0, making, T_UI, t.text)
         } else if a.caret_on() { a.canvas.fill(rect(cx, at.y + 5.0, 1.5, at.h - 10.0), t.accent) }
     }
+}
+
+/// The box for a symbol's new name, below where the symbol is.
+priv fn App.paint_symbol(mut a: App) {
+    let c = a.canvas.caret
+    let w = std.f32.min(260.0, a.w - 20.0)
+    let at = rect(std.f32.clamp(c.x - 10.0, 4.0, std.f32.max(a.w - w - 10.0, 4.0)), if c.y + c.h + 40.0 < a.h { c.y + c.h + 3.0 } else { c.y - 41.0 }, w, 38.0)
+    a.canvas.float(at, a.theme.panel)
+    let _ = a.canvas.spot(at, .None, .Arrow)
+    a.paint_field(rect(at.x + 6.0, at.y + 6.0, w - 12.0, 26.0), .Symbol, "New name")
 }
 
 priv fn App.paint_find(mut a: App, f: GroupFrame) {
@@ -706,7 +730,7 @@ priv fn App.paint_question(mut a: App) {
     a.question = .Some(move q)
 }
 
-priv fn App.problem_ink(a: App, s: codered.lsp.Severity) -> ui.Color { match s { .Error => a.theme.accent, .Warning => a.theme.tone(.Number), _ => a.theme.dim } }
+pub fn App.problem_ink(a: App, s: codered.lsp.Severity) -> ui.Color { match s { .Error => a.theme.accent, .Warning => a.theme.tone(.Number), _ => a.theme.dim } }
 
 /// A box by the cursor, below its line, or above when there's no room.
 priv fn App.paint_tip(mut a: App) {

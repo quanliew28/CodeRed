@@ -33,9 +33,9 @@ pub struct Tab { pub file: u64, pub top: f64 = 0.0, pub left: f32 = 0.0 }
 pub struct Group { pub tabs: Vec<Tab> = [], pub at: u64 = 0, pub laid: Vec<Laid> = [] }
 
 @derive(Copy, Eq, Show)
-pub enum Field { Palette, Find, Replace, Name, Look }
+pub enum Field { Palette, Find, Replace, Name, Look, Symbol }
 @derive(Copy, Eq)
-pub enum Focus { Editor, Tree, In { field: Field } }
+pub enum Focus { Editor, Tree, Dock, In { field: Field } }
 
 pub struct Row { pub path: str, pub name: str, pub depth: u64, pub dir: bool, pub open: bool }
 
@@ -75,7 +75,7 @@ pub struct Question { pub file: u64, pub title: str, pub detail: str, pub answer
 pub enum Want { ClipSet { text: str }, ClipGet, OpenFile, OpenFolder, SaveAs { file: u64 }, FullScreen, Font, Trash { path: str }, Reveal { path: str } }
 
 @derive(Copy)
-pub enum Grab { None, Text { group: u64, unit: u64, from: u64, to: u64 }, Side, Thumb { group: u64, by: f32 } }
+pub enum Grab { None, Text { group: u64, unit: u64, from: u64, to: u64 }, Side, Dock, Thumb { group: u64, by: f32 } }
 
 pub struct App {
     pub root: str = ""
@@ -120,8 +120,15 @@ pub struct App {
     pub toast_until: u64 = 0
     pub stale: bool = true
     pub talks: Vec<Talk> = []
+    pub troubles: Vec<Trouble> = []
+    pub dock: Dock = Dock {}
+    pub work: Option<Work> = .None
+    pub symbol: Option<NewName> = .None
     /// The question to a server whose answer is still wanted.
     pub question_id: u64 = 0
+    /// Whose it is, and what the places it brings are called.
+    pub question_to: str = ""
+    pub question_for: str = ""
     pub asked_at: u64 = 0
     /// What a server said about the thing at the cursor, shown until the next key or click.
     pub tip: str = ""
@@ -209,7 +216,16 @@ pub fn App.new_file(mut a: App) {
 pub fn App.open(mut a: App, given: str) -> bool needs { std.sys.Fs } {
     let path = real_path(given)
     for f in a.files { if f.path == path { let id = f.id; a.show(id); return true } }
-    let l = try { load(path)? } catch { e => { a.say("Can't open ${base_name(path)}. ${explain(e)}"); return false } }
+    let .Some(i) = a.load_file(path) else { return false }
+    let id = a.files[i].id
+    a.show(id)
+    a.remember(path)
+    true
+}
+
+/// Reads a file that isn't open yet, without giving it a tab.
+pub fn App.load_file(mut a: App, path: str) -> Option<u64> needs { std.sys.Fs } {
+    let l = try { load(path)? } catch { e => { a.say("Can't open ${base_name(path)}. ${explain(e)}"); return .None } }
     let doc = codered.core.Doc.new(move l.text)
     doc.read_only = l.read_only
     let f = a.settings.of(language_id(Highlight.new(base_name(path)).language))
@@ -219,10 +235,7 @@ pub fn App.open(mut a: App, given: str) -> bool needs { std.sys.Fs } {
     a.files[i].stamp = l.stamp
     a.files[i].damaged = l.damaged
     if l.damaged { a.say("${base_name(path)} isn't UTF-8. It's open read-only, with the unreadable parts shown as \u{FFFD}.") }
-    let id = a.files[i].id
-    a.show(id)
-    a.remember(path)
-    true
+    .Some(i)
 }
 
 priv fn App.remember(mut a: App, path: str) {
@@ -812,6 +825,10 @@ pub fn App.context(a: App) -> Context {
     on(mut facts, "hasSearchResult", a.look.total > 0)
     on(mut facts, "explorerViewletFocus", a.focus is .Tree)
     on(mut facts, "listFocus", a.focus is .Tree)
+    on(mut facts, "panelVisible", a.dock.open)
+    on(mut facts, "panelFocus", a.focus is .Dock)
+    on(mut facts, "problemsVisibility", a.dock.open && a.dock.tab is .Problems)
+    on(mut facts, "renameInputVisible", a.symbol is .Some(_))
     on(mut facts, "multipleEditorGroups", a.groups.len() > 1)
     if a.here() is .Some(i) {
         on(mut facts, "editorIsOpen", true)
@@ -820,6 +837,7 @@ pub fn App.context(a: App) -> Context {
         on(mut facts, "editorHasMultipleSelections", a.files[i].doc.sels.len() > 1)
         on(mut facts, "editorHasDefinitionProvider", a.files[i].told > 0)
         on(mut facts, "editorHasHoverProvider", a.files[i].told > 0)
+        for (name, what) in [("editorHasRenameProvider", "renameProvider"), ("editorHasReferenceProvider", "referencesProvider"), ("editorHasDocumentFormattingProvider", "documentFormattingProvider"), ("editorHasDocumentSelectionFormattingProvider", "documentRangeFormattingProvider")] { on(mut facts, name, match a.talk_of(i) { .Some(t) => a.talks[t].session.can.contains(what), .None => false }) }
         let language = language_id(a.files[i].paint.language)
         facts.push(("editorLangId", language.clone()))
         facts.push(("resourceLangId", language))
@@ -847,6 +865,13 @@ pub fn App.with_doc(mut a: App, f: (mut codered.core.Doc) -> ()) {
                     f(mut q.field)
                     a.naming = .Some(move q)
                 }
+                .Symbol => {
+                    let held = std.mem.take(mut a.symbol)
+                    let .Some(n) = move held else { return }
+                    let q = move n
+                    f(mut q.field)
+                    a.symbol = .Some(move q)
+                }
                 .Palette => {
                     let held = std.mem.take(mut a.picker)
                     let .Some(p) = move held else { return }
@@ -861,7 +886,7 @@ pub fn App.with_doc(mut a: App, f: (mut codered.core.Doc) -> ()) {
             a.typed_at = a.now
             a.stale = true
         }
-        .Tree => ()
+        .Tree | .Dock => ()
         .Editor => {
             let .Some(i) = a.here() else { return }
             let v = a.files[i].doc.version
@@ -940,7 +965,7 @@ pub fn App.run(mut a: App, cmd: Cmd) needs { std.sys.Fs, std.os.Libc } {
         .NewFile => a.new_file()
         .Open => a.wants.push(.OpenFile)
         .OpenFolder => a.wants.push(.OpenFolder)
-        .Save => if a.here() is .Some(i) { let saved = a.save(i, false); if saved { a.after_save(i) } }
+        .Save => if a.here() is .Some(i) { a.save_formatted(i) }
         .SaveAs => if a.here() is .Some(i) { a.wants.push(.SaveAs { file: a.files[i].id }) }
         .SaveAll => for i in 0..a.files.len() { if a.files[i].doc.dirty() && a.question is .None { let _ = a.save(i, false) } }
         .Revert => if a.here() is .Some(i) { a.reload(i) }
@@ -1004,8 +1029,15 @@ pub fn App.run(mut a: App, cmd: Cmd) needs { std.sys.Fs, std.os.Libc } {
         .FullScreen => a.wants.push(.FullScreen)
         .EolSwap => if a.here() is .Some(i) { a.swap_eol(i) }
         .IndentSpaces => a.edit { mut d => d.indent.tabs = false }
-        .NextProblem => if a.problem(true) is .Some(p) { a.go_to(p.range.start.line, p.range.start.ch + 1); a.focus = .Editor; a.say(p.message) } else { a.say("No problems are known in this file.") }
-        .Hover | .Definition => a.ask_server(cmd is .Definition)
+        .NextProblem | .PrevProblem => a.go_problem(cmd is .PrevProblem, true)
+        .NextHere | .PrevHere => a.go_problem(cmd is .PrevHere, false)
+        .Problems => if a.focus is .Dock && a.dock.tab is .Problems { a.close_dock() } else { a.open_dock(.Problems) }
+        .Panel => if a.dock.open { a.close_dock() } else { let tab = a.dock.tab; a.open_dock(tab) }
+        .ClosePanel => a.close_dock()
+        .RenameSymbol => a.rename_symbol()
+        .Format => a.format(false)
+        .FormatPart => a.format(true)
+        .Hover | .Definition | .References => a.ask_server(cmd)
         .IndentTabs => a.edit { mut d => d.indent.tabs = true }
     }
 }
@@ -1014,7 +1046,7 @@ pub fn App.run(mut a: App, cmd: Cmd) needs { std.sys.Fs, std.os.Libc } {
 priv fn App.edit(mut a: App, f: (mut codered.core.Doc) -> ()) { if a.focus is .Editor { a.with_doc(f) } }
 
 /// Settings take effect when they're saved.
-priv fn App.after_save(mut a: App, i: u64) needs { std.sys.Fs } {
+pub fn App.after_save(mut a: App, i: u64) needs { std.sys.Fs } {
     let path = a.files[i].path.clone()
     if parent_of(path) == (real_path(a.home)) || path == a.folder_config() { a.load_config() }
 }
@@ -1072,6 +1104,7 @@ pub fn App.tick(mut a: App, now: u64) needs { std.sys.Fs, std.os.Libc } {
     a.auto_saves()
     if now >= a.kept.at { a.kept.at = now + 500 * MS; let _ = a.keep(false) }
     a.listen()
+    a.check_work()
     a.talk()
     if a.toast_until > 0 && now >= a.toast_until { a.toast = ""; a.toast_until = 0; a.stale = true }
     if now >= a.check_at { a.check_at = now + 2000 * MS; if a.focused { a.check_disk() } }

@@ -35,7 +35,7 @@ PY
 |---|---|---|---|
 | core | 61 | 41 | 67% |
 | ui | 22 | 7 | 31% |
-| workbench | 53 | 19 | 35% |
+| workbench | 53 | 20 | 37% |
 | extensions | 6 | 0 | 0% |
 | platform | 12 | 2 | 16% |
 | performance | 11 | 9 | 81% |
@@ -145,7 +145,7 @@ PY
 | `workbench.explorer.tree` | P0 | PARTIAL | File explorer tree | No preview tabs, multiple selection or file icons |
 | `workbench.explorer.ops` | P1 | PARTIAL | Create, rename, delete, move files | No dragging, copying or pasting files; Trash and Reveal in Finder on macOS only |
 | `workbench.explorer.decorations` | P3 | NOT STARTED | Git and problem badges |  |
-| `workbench.layout.sidebar-panel` | P1 | PARTIAL | Side bar, activity bar, panel layout | Side bar only |
+| `workbench.layout.sidebar-panel` | P1 | PARTIAL | Side bar, activity bar, panel layout | Side bar on the left and panel below; neither can be moved or maximised |
 | `workbench.layout.statusbar` | P1 | TESTED | Status bar with position, EOL, encoding, language |  |
 | `workbench.layout.zen-fullscreen` | P3 | IMPLEMENTED | Zen mode and full screen | Full screen only |
 | `workbench.palette.commands` | P0 | TESTED | Command palette |  |
@@ -167,7 +167,7 @@ PY
 | `workbench.file.watch` | P1 | PARTIAL | File watching and reload | Looks every two seconds and on focus |
 | `workbench.file.hot-exit` | P1 | VERIFIED | Backup dirty buffers and restore | Undo history isn't kept; one window |
 | `workbench.file.auto-save` | P2 | TESTED | Auto save | A file closed while unsaved still asks, even with onFocusChange |
-| `workbench.file.save-participants` | P2 | PARTIAL | Trim whitespace, final newline, format on save | Trailing spaces and final newlines; no formatting or code actions on save |
+| `workbench.file.save-participants` | P2 | PARTIAL | Trim whitespace, final newline, format on save | Trailing spaces, final newlines and formatting; no code actions on save, and Save All doesn't format |
 | `workbench.workspace.folder` | P0 | TESTED | Open folder |  |
 | `workbench.workspace.multi-root` | P3 | NOT STARTED | Multi-root workspaces |  |
 | `workbench.workspace.session` | P1 | VERIFIED | Restore open editors and window state | Undo history isn't kept; one window |
@@ -181,12 +181,12 @@ PY
 | `workbench.scm.diff-editor` | P2 | NOT STARTED | Diff editor |  |
 | `workbench.scm.gutter` | P2 | NOT STARTED | Gutter change marks |  |
 | `workbench.lang.lsp-client` | P1 | TESTED | Language server client | Sends whole texts; one server per language |
-| `workbench.lang.diagnostics` | P1 | TESTED | Diagnostics and Problems view | No problems list |
+| `workbench.lang.diagnostics` | P1 | TESTED | Diagnostics and Problems view | No filter in the list; underlines don't move while you type |
 | `workbench.lang.completion` | P1 | TESTED | Completion | No snippets, no documentation beside the list; without a server, words from the open file only |
 | `workbench.lang.hover-signature` | P2 | PARTIAL | Hover and signature help | Hover by key; no signature help |
-| `workbench.lang.navigation` | P2 | PARTIAL | Go to definition and references | Definition only |
-| `workbench.lang.rename-actions` | P2 | NOT STARTED | Rename and code actions |  |
-| `workbench.lang.format` | P2 | NOT STARTED | Format document and selection |  |
+| `workbench.lang.navigation` | P2 | PARTIAL | Go to definition and references | Definition and references; no type definition, implementation or symbols; references are listed in the panel, not in a peek view |
+| `workbench.lang.rename-actions` | P2 | PARTIAL | Rename and code actions | Rename without preview or a server's own choice of name to start from; no code actions |
+| `workbench.lang.format` | P2 | TESTED | Format document and selection | One formatter per language, from its language server |
 | `workbench.lang.snippets` | P2 | NOT STARTED | Snippets |  |
 | `workbench.output.notifications` | P2 | PARTIAL | Notifications and output channels | One short message at a time |
 | `workbench.window.multi` | P2 | NOT STARTED | Multiple windows |  |

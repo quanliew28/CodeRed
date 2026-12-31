@@ -40,6 +40,9 @@ pub enum Event {
     Places { id: u64, places: Vec<Place> }
     /// `partial` when the server has more and wants to be asked again.
     Choices { id: u64, items: Vec<Choice>, partial: bool }
+    /// Changes to files, for a rename or for formatting; with an empty path, to the file asked about.
+    /// Not `whole` when the server also wants files made, moved or deleted, which isn't supported.
+    Edits { id: u64, files: Vec<(str, Vec<(Range, str)>)>, whole: bool }
     Refused { id: u64, why: str }
     /// The conversation is over; nothing more will come.
     Down { why: str }
@@ -49,7 +52,7 @@ pub enum Event {
 pub enum Phase { Starting, Ready, Closing, Down }
 
 @derive(Copy, Eq)
-priv enum Ask { Start, Hover, Places, Choices, Stop }
+priv enum Ask { Start, Hover, Places, Choices, Rename, Format, Stop }
 
 /// Larger messages than this end the conversation, since the length can't be trusted.
 priv const MESSAGE_MAX: u64 = 64_000_000
@@ -61,6 +64,8 @@ pub struct Session {
     pub events: Vec<Event> = []
     /// Characters after which the server likes to be asked for completions.
     pub triggers: Vec<str> = []
+    /// What the server says it can do, by the protocol's names such as "renameProvider".
+    pub can: Vec<str> = []
     priv inbox: Vec<u8> = []
     priv ids: u64 = 0
     priv asked: Vec<(u64, Ask)> = []
@@ -99,7 +104,7 @@ pub fn Session.new(root: str, pid: u64) -> Session {
     let s = Session {}
     let uri = quote(to_uri(root))
     let name = quote(root)
-    let _ = s.ask(.Start, "initialize", "{\"processId\":${if pid == 0 { "null" } else { "$pid" }},\"clientInfo\":{\"name\":\"CodeRed\"},\"rootUri\":$uri,\"workspaceFolders\":[{\"uri\":$uri,\"name\":$name}],\"capabilities\":{\"general\":{\"positionEncodings\":[\"utf-16\"]},\"workspace\":{\"configuration\":true,\"workspaceFolders\":true},\"textDocument\":{\"synchronization\":{\"didSave\":true},\"publishDiagnostics\":{},\"hover\":{\"contentFormat\":[\"plaintext\"]},\"definition\":{},\"completion\":{\"completionItem\":{\"snippetSupport\":false}}}}}")
+    let _ = s.ask(.Start, "initialize", "{\"processId\":${if pid == 0 { "null" } else { "$pid" }},\"clientInfo\":{\"name\":\"CodeRed\"},\"rootUri\":$uri,\"workspaceFolders\":[{\"uri\":$uri,\"name\":$name}],\"capabilities\":{\"general\":{\"positionEncodings\":[\"utf-16\"]},\"workspace\":{\"configuration\":true,\"workspaceFolders\":true,\"workspaceEdit\":{\"documentChanges\":true}},\"textDocument\":{\"synchronization\":{\"didSave\":true},\"publishDiagnostics\":{},\"hover\":{\"contentFormat\":[\"plaintext\"]},\"definition\":{},\"references\":{},\"rename\":{},\"formatting\":{},\"rangeFormatting\":{},\"completion\":{\"completionItem\":{\"snippetSupport\":false}}}}}")
     s
 }
 
@@ -136,6 +141,24 @@ priv fn at(path: str, p: Pos) -> str { "{\"textDocument\":{\"uri\":${quote(to_ur
 pub fn Session.hover(mut s: Session, path: str, p: Pos) -> u64 { s.ask(.Hover, "textDocument/hover", at(path, p)) }
 pub fn Session.definition(mut s: Session, path: str, p: Pos) -> u64 { s.ask(.Places, "textDocument/definition", at(path, p)) }
 pub fn Session.completion(mut s: Session, path: str, p: Pos) -> u64 { s.ask(.Choices, "textDocument/completion", at(path, p)) }
+
+pub fn Session.references(mut s: Session, path: str, p: Pos) -> u64 {
+    let place = at(path, p)
+    s.ask(.Places, "textDocument/references", "${place[..place.len() - 1]},\"context\":{\"includeDeclaration\":true}}")
+}
+pub fn Session.rename(mut s: Session, path: str, p: Pos, name: str) -> u64 {
+    let place = at(path, p)
+    s.ask(.Rename, "textDocument/rename", "${place[..place.len() - 1]},\"newName\":${quote(name)}}")
+}
+/// Formats the file, or only `part` of it.
+pub fn Session.format(mut s: Session, path: str, part: Option<Range>, tab: u64, spaces: bool) -> u64 {
+    let file = "{\"textDocument\":{\"uri\":${quote(to_uri(path))}}"
+    let how = "\"options\":{\"tabSize\":$tab,\"insertSpaces\":$spaces}}"
+    match part {
+        .Some(r) => s.ask(.Format, "textDocument/rangeFormatting", "$file,\"range\":{\"start\":{\"line\":${r.start.line},\"character\":${r.start.ch}},\"end\":{\"line\":${r.end.line},\"character\":${r.end.ch}}},$how")
+        .None => s.ask(.Format, "textDocument/formatting", "$file,$how")
+    }
+}
 
 /// Asks the server to stop; it's told to exit once it agrees.
 pub fn Session.stop(mut s: Session) {
@@ -201,12 +224,22 @@ priv fn Session.take(mut s: Session, body: str) {
             if v.get_view("result") is .Some(r) && r.get_view("capabilities") is .Some(c) && c.get_view("completionProvider") is .Some(p) && p.get_view("triggerCharacters") is .Some(t) {
                 for i in 0..t.len() { if t.at_view(i) is .Some(x) && x.as_str() is .Some(one) { s.triggers.push(one.clone()) } }
             }
+            if v.get_view("result") is .Some(r) && r.get_view("capabilities") is .Some(c) && c is .Object { keys, .. } {
+                for i in 0..keys.len() { if c.get_view(keys[i]) is .Some(x) && !x.is_null() && x.as_bool() != Option<bool>.Some(false) { s.can.push(keys[i].clone()) } }
+            }
             s.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}")
             for h in std.mem.take(mut s.held) { s.send(h) }
             s.events.push(.Ready)
         }
         .Stop => s.leave()
         .Hover => s.events.push(.Hover { id: n, text: match v.get_view("result") { .Some(r) => match r.get_view("contents") { .Some(c) => marked(c), .None => "" }, .None => "" } })
+        .Rename => {
+            let files: Vec<(str, Vec<(Range, str)>)> = []
+            let whole = true
+            if v.get_view("result") is .Some(r) { whole = workspace_edit(r, mut files) }
+            s.events.push(.Edits { id: n, files: move files, whole })
+        }
+        .Format => { let all = match v.get_view("result") { .Some(r) => edits_of(r), .None => [] }; s.events.push(.Edits { id: n, files: [("", move all)], whole: true }) }
         .Places => s.events.push(.Places { id: n, places: match v.get_view("result") { .Some(r) => places_of(r), .None => [] } })
         .Choices => s.events.push(.Choices { id: n, items: match v.get_view("result") { .Some(r) => choices_of(r), .None => [] }, partial: match v.get_view("result") { .Some(r) => match r.get_view("isIncomplete") { .Some(x) => x.as_bool() ?? false, .None => false }, .None => false } })
     }
@@ -253,6 +286,33 @@ priv fn Session.problems(mut s: Session, p: std.json.Value) {
         }
     }
     s.events.push(.Problems { path, items: move items })
+}
+
+priv fn edits_of(v: std.json.Value) -> Vec<(Range, str)> {
+    let out: Vec<(Range, str)> = []
+    if v.is_array() { for i in 0..v.len() { if v.at_view(i) is .Some(e) { out.push((range_of(e, "range"), text_of(e, "newText"))) } } }
+    out
+}
+
+/// The files of a WorkspaceEdit, in either of its two forms. False when there's more to it than text.
+priv fn workspace_edit(v: std.json.Value, mut out: Vec<(str, Vec<(Range, str)>)>) -> bool {
+    let whole = true
+    if v.get_view("documentChanges") is .Some(list) && list.is_array() {
+        for i in 0..list.len() {
+            let .Some(x) = list.at_view(i) else { continue }
+            let .Some(d) = x.get_view("textDocument") else { whole = false; continue }
+            let .Some(path) = from_uri(text_of(d, "uri")) else { whole = false; continue }
+            if x.get_view("edits") is .Some(e) { out.push((path, edits_of(e))) }
+        }
+        return whole
+    }
+    if v.get_view("changes") is .Some(c) && c is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            let .Some(path) = from_uri(keys[i]) else { whole = false; continue }
+            if c.get_view(keys[i]) is .Some(e) { out.push((path, edits_of(e))) }
+        }
+    }
+    whole
 }
 
 /// Hover text comes as a string, a `{ value }`, or a list of either.

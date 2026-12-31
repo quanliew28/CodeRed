@@ -1,0 +1,255 @@
+/// The panel below the text: every problem the language servers know of, and the places a search
+/// for references found.
+namespace codered
+
+pub const DOCK_HEAD: f32 = 30.0
+
+@derive(Copy, Eq, Show)
+pub enum DockTab { Problems, Places }
+
+/// What one server says is wrong with one file, hints left out.
+pub struct Trouble { pub path: str, pub language: str, pub items: Vec<codered.lsp.Problem>, pub open: bool = true }
+
+pub struct Dock {
+    pub open: bool = false
+    pub tab: DockTab = .Problems
+    pub h: f32 = 220.0
+    pub at: Option<u64> = .None
+    pub top: f32 = 0.0
+    pub places: Vec<LookFile> = []
+    /// What the places are, such as "References to twice".
+    pub title: str = "References"
+}
+
+priv fn App.dock_files(a: App) -> u64 { if a.dock.tab is .Problems { a.troubles.len() } else { a.dock.places.len() } }
+priv fn App.dock_under(a: App, k: u64) -> u64 {
+    if a.dock.tab is .Problems { if a.troubles[k].open { a.troubles[k].items.len() } else { 0 } } else if a.dock.places[k].open { a.dock.places[k].hits.len() } else { 0 }
+}
+
+/// How many lines the list has, and what's on one: a file, and one of its items unless it's the
+/// file's own line.
+pub fn App.dock_lines(a: App) -> u64 { let n: u64 = 0; for k in 0..a.dock_files() { n += 1 + a.dock_under(k) }; n }
+pub fn App.dock_line(a: App, n: u64) -> Option<(u64, Option<u64>)> {
+    let left = n
+    for k in 0..a.dock_files() {
+        if left == 0 { return .Some((k, .None)) }
+        left -= 1
+        let m = a.dock_under(k)
+        if left < m { return .Some((k, .Some(left))) }
+        left -= m
+    }
+    .None
+}
+
+/// How many errors and warnings there are in all.
+pub fn App.counts(a: App) -> (u64, u64) {
+    let bad: u64 = 0
+    let warned: u64 = 0
+    for t in a.troubles { for p in t.items { match p.severity { .Error => bad += 1, .Warning => warned += 1, _ => () } } }
+    (bad, warned)
+}
+
+/// Keeps what a server said about a file, worst first as upstream lists them.
+pub fn App.note_problems(mut a: App, language: str, path: str, items: Vec<codered.lsp.Problem>) {
+    let open = true
+    for t in a.troubles { if t.path == path && t.language == language { open = t.open } }
+    a.troubles = [t.clone() for t in a.troubles if !(t.path == path && t.language == language)]
+    let kept = [p.clone() for p in items if !(p.severity is .Hint)]
+    kept.sort_by({ (x: codered.lsp.Problem, y: codered.lsp.Problem) -> Ordering =>
+        let (p, q) = (weight(x.severity), weight(y.severity))
+        if p != q { p.cmp(q) } else if x.range.start.line != y.range.start.line { x.range.start.line.cmp(y.range.start.line) } else { x.range.start.ch.cmp(y.range.start.ch) }
+    })
+    if kept.is_empty() { a.dock_fit(); return }
+    let at = a.troubles.len()
+    for k in 0..a.troubles.len() { if a.troubles[k].path > path { at = k; break } }
+    let _ = try a.troubles.insert(at, Trouble { path: path.clone(), language: language.clone(), items: move kept, open })
+    a.dock_fit()
+}
+
+priv fn weight(s: codered.lsp.Severity) -> u64 { match s { .Error => 0, .Warning => 1, .Info => 2, .Hint => 3 } }
+
+/// A server that's gone has nothing more to say about anything.
+pub fn App.drop_problems(mut a: App, language: str) {
+    a.troubles = [t.clone() for t in a.troubles if t.language != language]
+    for i in 0..a.files.len() { if language_id(a.files[i].paint.language) == language { a.files[i].problems.clear() } }
+    a.dock_fit()
+}
+
+priv fn App.dock_fit(mut a: App) { let n = a.dock_lines(); if a.dock.at is .Some(k) && k >= n { a.dock.at = if n == 0 { .None } else { .Some(n - 1) } } }
+
+pub fn App.open_dock(mut a: App, tab: DockTab) {
+    if a.dock.tab != tab || !a.dock.open { a.dock.at = .None; a.dock.top = 0.0 }
+    a.dock.open = true
+    a.dock.tab = tab
+    a.focus = .Dock
+    if a.dock.at is .None && a.dock_lines() > 0 { a.dock.at = .Some(0) }
+    a.stale = true
+}
+
+pub fn App.close_dock(mut a: App) { a.dock.open = false; if a.focus is .Dock { a.focus = .Editor }; a.stale = true }
+
+/// Lists places from a server, with the lines they're on.
+pub fn App.show_places(mut a: App, title: str, places: Vec<codered.lsp.Place>) needs { std.sys.Fs } {
+    let out: Vec<LookFile> = []
+    for p in places {
+        let path = real_path(p.path)
+        let known = false
+        for f in out { if f.path == path { known = true } }
+        if known { continue }
+        let d: Vec<u8> = []
+        let open: Option<u64> = .None
+        for i in 0..a.files.len() { if a.files[i].path == path { open = .Some(i) } }
+        if open is .Some(i) { d = a.files[i].doc.buf.read(0, a.files[i].doc.buf.len()) } else if (try std.sys.Fs.stat(path)) is .Ok(st) && st.len <= 16 * 1024 * 1024 { d = (try std.sys.Fs.read(path)).ok() ?? Vec.new<u8>() }
+        let starts: Vec<u64> = [0]
+        for k in 0..d.len() { if d[k] == '\n' { starts.push(k + 1) } }
+        let hits: Vec<LookHit> = []
+        for q in places {
+            if q.path != p.path || q.range.start.line >= starts.len() { continue }
+            let l = q.range.start.line
+            let from = starts[l] + codered.core.utf16_to_byte(line_at(d, starts, l), q.range.start.ch)
+            let last = std.num.min(q.range.end.line, starts.len() - 1)
+            let to = starts[last] + codered.core.utf16_to_byte(line_at(d, starts, last), q.range.end.ch)
+            hits.push(look_hit(d, l, starts[l], codered.core.Hit { from, to: std.num.max(from, to) }))
+        }
+        hits.sort_by({ (x: LookHit, y: LookHit) -> Ordering => if x.line != y.line { x.line.cmp(y.line) } else { x.col.cmp(y.col) } })
+        out.push(LookFile { path, hits: move hits })
+    }
+    out.sort_by({ (x: LookFile, y: LookFile) -> Ordering => x.path.cmp(y.path) })
+    a.dock.places = move out
+    a.dock.title = title.clone()
+    a.dock.open = false
+    a.open_dock(.Places)
+}
+
+priv fn line_at(d: [u8], starts: Vec<u64>, l: u64) -> [u8] { d[starts[l]..if l + 1 < starts.len() { starts[l + 1] } else { d.len() }] }
+
+/// Opens line `n` of the list, or folds the file there. `stay` leaves the keyboard on the list.
+pub fn App.take_dock(mut a: App, n: u64, stay: bool) needs { std.sys.Fs } {
+    let .Some(x) = a.dock_line(n) else { return }
+    let (k, m) = x
+    a.dock.at = .Some(n)
+    a.focus = .Dock
+    a.stale = true
+    let problems = a.dock.tab is .Problems
+    let .Some(j) = m else { if problems { a.troubles[k].open = !a.troubles[k].open } else { a.dock.places[k].open = !a.dock.places[k].open }; return }
+    if problems {
+        let path = a.troubles[k].path.clone()
+        let p = a.troubles[k].items[j].range.start
+        if !a.open(path) { return }
+        a.go_to(p.line, p.ch + 1)
+    } else {
+        let path = a.dock.places[k].path.clone()
+        let h = a.dock.places[k].hits[j].clone()
+        a.show_hit(path, h)
+    }
+    if stay { a.focus = .Dock }
+}
+
+pub fn App.dock_key(mut a: App, c: str) -> bool needs { std.sys.Fs } {
+    let n = a.dock_lines()
+    if c == "escape" { a.focus = .Editor; return true }
+    if n == 0 { return false }
+    let at = a.dock.at ?? 0
+    let page = std.num.max(((a.dock.h - DOCK_HEAD) / ROW_H).to_u64(), 2) - 1
+    let folded = match a.dock_line(at) { .Some(x) => x.1 is .None && a.dock_under(x.0) == 0, .None => false }
+    let on_file = match a.dock_line(at) { .Some(x) => x.1 is .None, .None => false }
+    let to = match c {
+        "down" => std.num.min(at + 1, n - 1)
+        "up" => if at > 0 { at - 1 } else { 0 }
+        "pagedown" => std.num.min(at + page, n - 1)
+        "pageup" => at - std.num.min(at, page)
+        "home" => 0
+        "end" => n - 1
+        "enter" => { a.take_dock(at, false); return true }
+        "space" => { a.take_dock(at, true); return true }
+        "right" => { if folded { a.take_dock(at, true); return true }; std.num.min(at + 1, n - 1) }
+        "left" => {
+            if on_file { if !folded { a.take_dock(at, true) }; return true }
+            let up = at
+            while up > 0 && match a.dock_line(up) { .Some(x) => x.1 is .Some(_), .None => false } { up -= 1 }
+            up
+        }
+        _ => return false
+    }
+    a.dock.at = .Some(to)
+    let y = to.to_f32() * ROW_H
+    let h = std.f32.max(a.frame().dock.h - DOCK_HEAD, ROW_H)
+    if y < a.dock.top { a.dock.top = y } else if y + ROW_H > a.dock.top + h { a.dock.top = y + ROW_H - h }
+    true
+}
+
+/// To the next problem or the one before, in this file or going on through all of them.
+pub fn App.go_problem(mut a: App, back: bool, everywhere: bool) needs { std.sys.Fs } {
+    let here = match a.here() { .Some(i) => a.files[i].path.clone(), .None => "" }
+    let p = match a.here() { .Some(i) => a.files[i].place(), .None => codered.lsp.Pos {} }
+    let all: Vec<(str, codered.lsp.Pos, str)> = []
+    for t in a.troubles { if everywhere || t.path == here { for x in t.items { all.push((t.path.clone(), x.range.start, x.message.clone())) } } }
+    if all.is_empty() { a.say(if everywhere { "No problems are known." } else { "No problems are known in this file." }); return }
+    all.sort_by({ (x: (str, codered.lsp.Pos, str), y: (str, codered.lsp.Pos, str)) -> Ordering => if x.0 != y.0 { x.0.cmp(y.0) } else if x.1.line != y.1.line { x.1.line.cmp(y.1.line) } else { x.1.ch.cmp(y.1.ch) } })
+    let to: Option<u64> = .None
+    for k in 0..all.len() {
+        let after = all[k].0 > here || (all[k].0 == here && before(p, all[k].1))
+        let earlier = all[k].0 < here || (all[k].0 == here && before(all[k].1, p))
+        if back && earlier { to = .Some(k) }
+        if !back && after { to = .Some(k); break }
+    }
+    let (path, place, message) = all[to ?? (if back { all.len() - 1 } else { 0 })].clone()
+    if path != here && !a.open(path) { return }
+    a.focus = .Editor
+    a.go_to(place.line, place.ch + 1)
+    a.say(message)
+}
+
+pub fn App.paint_dock(mut a: App, at: ui.Rect) {
+    let t = a.theme
+    a.canvas.sheet(at, .Some(t.side))
+    a.canvas.fill(rect(at.x, at.y, at.w, 1.0), t.line)
+    let (bad, warned) = a.counts()
+    let x = at.x + 14.0
+    let total = bad + warned
+    for (tab, name) in [(DockTab.Problems, if total > 0 { "PROBLEMS  $total" } else { "PROBLEMS" }), (DockTab.Places, "REFERENCES")] {
+        let w = a.canvas.width(name, T_HEAD) + 20.0
+        let r = rect(x, at.y + 1.0, w, DOCK_HEAD - 1.0)
+        let hot = a.canvas.spot(r, .DockTab { tab }, .Hand)
+        let on = a.dock.tab == tab
+        let _ = a.canvas.label(rect(r.x + 10.0, r.y, w, r.h), name, T_HEAD, if on || hot { t.text } else { t.dim })
+        if on { a.canvas.fill(rect(r.x + 10.0, r.y + r.h - 3.0, w - 20.0, 1.0), t.accent) }
+        x += w
+    }
+    let close = rect(at.x + at.w - 30.0, at.y + 6.0, 20.0, 20.0)
+    if a.canvas.spot(close, .Run { cmd: .ClosePanel }, .Hand) { a.canvas.fill(close, t.active, 4.0) }
+    a.canvas.icon(close, "xmark", 10.0, t.dim)
+    if a.dock.tab is .Places && !a.dock.places.is_empty() { let title = a.dock.title.clone(); let _ = a.canvas.label(rect(x + 10.0, at.y + 1.0, std.f32.max(close.x - x - 20.0, 0.0), DOCK_HEAD - 1.0), title, T_SMALL, t.dim) }
+    let list = rect(at.x, at.y + DOCK_HEAD, at.w, std.f32.max(at.h - DOCK_HEAD, 0.0))
+    let n = a.dock_lines()
+    a.dock.top = std.f32.clamp(a.dock.top, 0.0, std.f32.max(n.to_f32() * ROW_H - list.h, 0.0))
+    a.canvas.sheet(list, .None)
+    if n == 0 { let _ = a.canvas.label(rect(list.x + 24.0, list.y + 4.0, list.w - 30.0, ROW_H), if a.dock.tab is .Problems { "No problems have been found." } else { "Nothing has been looked up. Shift+F12 lists the references to what's at the cursor." }, T_UI, t.dim) }
+    let first = (a.dock.top / ROW_H).to_u64()
+    for i in first..std.num.min(n, first + (list.h / ROW_H).to_u64() + 2) {
+        let .Some(one) = a.dock_line(i) else { break }
+        let (k, m) = one
+        let r = rect(list.x, list.y + i.to_f32() * ROW_H - a.dock.top, list.w, ROW_H)
+        let hot = a.canvas.spot(r, .DockLine { at: i }, .Hand)
+        if a.dock.at == Option<u64>.Some(i) { a.canvas.fill(r, if a.focus is .Dock { t.select } else { t.active }) } else if hot { a.canvas.fill(r, t.hover) }
+        let problems = a.dock.tab is .Problems
+        match m {
+            .None => {
+                let path = if problems { a.troubles[k].path.clone() } else { a.dock.places[k].path.clone() }
+                let count = if problems { a.troubles[k].items.len() } else { a.dock.places[k].hits.len() }
+                let open = if problems { a.troubles[k].open } else { a.dock.places[k].open }
+                a.paint_found_file(r, path, count, open)
+            }
+            .Some(j) => if problems {
+                let p = a.troubles[k].items[j].clone()
+                a.canvas.icon(rect(r.x + 26.0, r.y, 18.0, ROW_H), match p.severity { .Error => "xmark.circle", .Warning => "exclamationmark.triangle", _ => "info.circle" }, 10.0, a.problem_ink(p.severity))
+                let place = "${p.source}  [Ln ${p.range.start.line + 1}, Col ${p.range.start.ch + 1}]"
+                let w = a.canvas.width(place, T_SMALL)
+                let used = a.canvas.label(rect(r.x + 48.0, r.y, std.f32.max(r.w - w - 76.0, 40.0), ROW_H), p.message.replace("\n", " "), T_UI, t.text)
+                let _ = a.canvas.label(rect(r.x + 58.0 + used, r.y, std.f32.max(r.w - used - 66.0, 0.0), ROW_H), place, T_SMALL, t.dim)
+            } else { let h = a.dock.places[k].hits[j].clone(); a.paint_hit(r, h) }
+        }
+    }
+    a.canvas.sheet(rect(at.x, at.y - 3.0, at.w, 6.0), .None)
+    let _ = a.canvas.spot(rect(at.x, at.y - 3.0, at.w, 6.0), .DockEdge, .Down)
+}

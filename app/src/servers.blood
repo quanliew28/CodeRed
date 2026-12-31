@@ -64,8 +64,9 @@ pub fn App.untell(mut a: App, i: u64) {
 pub fn App.tell_saved(mut a: App, i: u64) { if a.talk_of(i) is .Some(t) { let path = a.files[i].path.clone(); a.talks[t].session.saved(path) } }
 
 /// Where the cursor is, as the protocol counts.
-pub fn File.place(f: File) -> codered.lsp.Pos {
-    let head = f.doc.cursor().head
+pub fn File.place(f: File) -> codered.lsp.Pos { f.place_of(f.doc.cursor().head) }
+
+pub fn File.place_of(f: File, head: u64) -> codered.lsp.Pos {
     let line = f.doc.buf.line_of(head)
     codered.lsp.Pos { line, ch: f.doc.buf.measure_to(head).utf16 - f.doc.buf.measure_to(f.doc.buf.line_start(line)).utf16 }
 }
@@ -78,19 +79,25 @@ pub fn App.send_now(mut a: App) {
     a.typed_at = was
 }
 
-pub fn App.ask_server(mut a: App, definition: bool) {
+pub fn App.ask_server(mut a: App, cmd: Cmd) {
     let .Some(i) = a.here() else { return }
     let .Some(t) = a.talk_of(i) else { a.say("No language server is running for ${a.files[i].paint.language}. Name one in settings.json under \"codered.languageServers\"."); return }
     a.send_now()
     let path = a.files[i].path.clone()
     let p = a.files[i].place()
-    a.question_id = if definition { a.talks[t].session.definition(path, p) } else { a.talks[t].session.hover(path, p) }
+    a.question_to = a.talks[t].language.clone()
+    let (from, to) = a.files[i].doc.word_at(a.files[i].doc.cursor().head)
+    let name = a.files[i].doc.buf.text(from, to)
+    a.question_for = "${if cmd is .References { "References to" } else { "Definitions of" }} ${name.trim()}"
+    a.question_id = match cmd { .References => a.talks[t].session.references(path, p), .Definition => a.talks[t].session.definition(path, p), _ => a.talks[t].session.hover(path, p) }
     a.asked_at = a.now
 }
 
 /// Takes in what the servers said.
-pub fn App.listen(mut a: App) needs { std.sys.Fs } {
+pub fn App.listen(mut a: App) needs { std.sys.Fs, std.os.Libc } {
     for t in 0..a.talks.len() {
+        let language = a.talks[t].language.clone()
+        let ours = a.question_to == language
         for e in std.mem.take(mut a.talks[t].session.events) {
             a.stale = true
             match e {
@@ -98,18 +105,21 @@ pub fn App.listen(mut a: App) needs { std.sys.Fs } {
                 .Problems { path, items } => {
                     let real = real_path(path)
                     for i in 0..a.files.len() { if a.files[i].path == real { a.files[i].problems = items.clone() } }
+                    a.note_problems(language, real, items)
                 }
-                .Hover { id, text } => if id == a.question_id { a.question_id = 0; a.tip = text.trim().clone(); if a.tip.is_empty() { a.say("Nothing is known about this.") } }
-                .Places { id, places } => if id == a.question_id {
+                .Hover { id, text } => if ours && id == a.question_id { a.question_id = 0; a.tip = text.trim().clone(); if a.tip.is_empty() { a.say("Nothing is known about this.") } }
+                .Places { id, places } => if ours && id == a.question_id {
                     a.question_id = 0
-                    if places.is_empty() { a.say("No definition was found.") } else {
+                    let title = a.question_for.clone()
+                    if places.is_empty() { a.say(if title.starts_with("References") { "No references were found." } else { "No definition was found." }) } else if places.len() > 1 { a.show_places(title, places) } else {
                         let p = places[0].range.start
                         if a.open(places[0].path) { a.go_to(p.line, p.ch + 1) }
                     }
                 }
-                .Refused { id, why } => if id == a.awaited.id { a.offer([], false) } else if id == a.question_id { a.question_id = 0; a.say("The language server refused. $why") }
+                .Refused { id, why } => if id == a.awaited.id { a.offer([], false) } else if ours && id == a.question_id { a.question_id = 0; a.say("The language server refused. $why") } else if a.waits(language, id) { a.end_work(); a.say("The language server refused. $why") }
+                .Edits { id, files, whole } => if a.waits(language, id) { a.take_edits(files, whole) }
                 .Choices { id, items, partial } => if id == a.awaited.id { a.offer(items.clone(), partial) }
-                .Down { why } => if !why.is_empty() { a.say("$why (${a.talks[t].command[0]})") }
+                .Down { why } => { a.drop_problems(language); if a.waits(language, 0) { a.end_work() }; if !why.is_empty() { a.say("$why (${a.talks[t].command[0]})") } }
             }
         }
     }
@@ -124,19 +134,15 @@ pub fn App.listen_wait(a: App) -> Option<u64> {
     .Some(if since < 10_000 { 30 } else { 500 })
 }
 
-/// The problem under the cursor, or the next one after it when `next`.
-pub fn App.problem(a: App, next: bool) -> Option<codered.lsp.Problem> {
+/// Whether the changes being waited for come from this server, by this answer or, with 0, by any.
+priv fn App.waits(a: App, language: str, id: u64) -> bool { match a.work { .Some(w) => w.language == language && (id == 0 || w.id == id), .None => false } }
+
+/// The problem under the cursor.
+pub fn App.problem(a: App) -> Option<codered.lsp.Problem> {
     let .Some(i) = a.here() else { return .None }
     let p = a.files[i].place()
-    let first: Option<codered.lsp.Problem> = .None
-    let after: Option<codered.lsp.Problem> = .None
-    for x in a.files[i].problems {
-        let s = x.range.start
-        if !next { if !before(p, s) && !before(x.range.end, p) { return .Some(x.clone()) }; continue }
-        if match first { .Some(f) => before(s, f.range.start), .None => true } { first = .Some(x.clone()) }
-        if before(p, s) && match after { .Some(f) => before(s, f.range.start), .None => true } { after = .Some(x.clone()) }
-    }
-    if after is .Some(_) { after } else { first }
+    for x in a.files[i].problems { if !before(p, x.range.start) && !before(x.range.end, p) { return .Some(x.clone()) } }
+    .None
 }
 
 priv fn before(x: codered.lsp.Pos, y: codered.lsp.Pos) -> bool { x.line < y.line || (x.line == y.line && x.ch < y.ch) }

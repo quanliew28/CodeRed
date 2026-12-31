@@ -1,0 +1,230 @@
+/// Changes a language server works out: a new name for a symbol everywhere, and formatting.
+namespace codered
+
+/// How long a save waits for the formatter.
+priv const FORMAT_WAIT: u64 = 5_000 * MS
+
+@derive(Copy, Eq)
+pub enum Job { Rename, Format }
+
+/// Changes that were asked for. They only fit the text as it was then.
+pub struct Work {
+    pub id: u64
+    /// The language of the server that was asked, since every server counts its questions from 1.
+    pub language: str
+    pub job: Job
+    pub file: u64
+    /// Every open file and its version when asked.
+    pub versions: Vec<(u64, u64)>
+    /// The file is to be saved once it's formatted, or at this time whatever happens. 0 when not.
+    pub save_by: u64 = 0
+}
+
+/// The box for a symbol's new name.
+pub struct NewName { pub field: codered.core.Doc, pub file: u64, pub place: codered.lsp.Pos, pub was: str }
+
+/// The talk for file `i` if its server can do `what`; says why when not.
+priv fn App.able(mut a: App, i: u64, what: str, words: str) -> Option<u64> {
+    let language = a.files[i].paint.language.clone()
+    let .Some(t) = a.talk_of(i) else { a.say("No language server is running for $language. Name one in settings.json under \"codered.languageServers\"."); return .None }
+    if !a.talks[t].session.can.contains(what) { a.say(if a.talks[t].session.phase is .Starting { "The language server for $language is still starting." } else { "The language server for $language can't $words." }); return .None }
+    .Some(t)
+}
+
+priv fn App.begin(mut a: App, t: u64, id: u64, job: Job, file: u64, save_by: u64) {
+    a.work = .Some(Work { id, language: a.talks[t].language.clone(), job, file, versions: [(f.id, f.doc.version) for f in a.files], save_by })
+    a.asked_at = a.now
+}
+
+/// F2 in the text: asks for a new name, starting from the old one.
+pub fn App.rename_symbol(mut a: App) {
+    let .Some(i) = a.here() else { return }
+    if a.files[i].doc.read_only { a.say("${a.files[i].name} is read-only."); return }
+    let .Some(_) = a.able(i, "renameProvider", "rename") else { return }
+    let head = a.files[i].doc.cursor().head
+    let (from, to) = a.files[i].doc.word_at(head)
+    let name = a.files[i].doc.buf.text(from, to)
+    let named = false
+    for b in std.bytes.of_str(name) { if wordy(b) { named = true } }
+    if !named { a.say("There's no name at the cursor."); return }
+    let place = a.files[i].place()
+    a.files[i].doc.set_cursor(head)
+    a.symbol = .Some(NewName { field: field(name), file: a.files[i].id, place, was: name })
+    a.focus = .In { field: .Symbol }
+    a.reveal()
+}
+
+pub fn App.stop_symbol(mut a: App) { if a.symbol is .Some(_) { a.symbol = .None; if a.focus == (Focus.In { field: .Symbol }) { a.focus = .Editor }; a.stale = true } }
+
+pub fn App.finish_symbol(mut a: App) needs { std.sys.Fs, std.os.Libc } {
+    let held = std.mem.take(mut a.symbol)
+    a.focus = .Editor
+    a.stale = true
+    let .Some(n) = move held else { return }
+    let name = n.field.buf.all()
+    let .Some(i) = a.index(n.file) else { return }
+    if name.trim().is_empty() || name == n.was { return }
+    let .Some(t) = a.able(i, "renameProvider", "rename") else { return }
+    a.end_work()
+    a.send_now()
+    let path = a.files[i].path.clone()
+    let id = a.talks[t].session.rename(path, n.place, name)
+    a.begin(t, id, .Rename, n.file, 0)
+}
+
+/// Formats the file, or what's selected.
+pub fn App.format(mut a: App, part: bool) needs { std.sys.Fs, std.os.Libc } {
+    let .Some(i) = a.here() else { return }
+    if a.files[i].doc.read_only { a.say("${a.files[i].name} is read-only."); return }
+    let .Some(t) = a.able(i, if part { "documentRangeFormattingProvider" } else { "documentFormattingProvider" }, "format") else { return }
+    a.end_work()
+    a.ask_format(i, t, part, 0)
+}
+
+priv fn App.ask_format(mut a: App, i: u64, t: u64, part: bool, save_by: u64) {
+    a.send_now()
+    let path = a.files[i].path.clone()
+    let s = a.files[i].doc.cursor()
+    let range: Option<codered.lsp.Range> = if part { .Some(codered.lsp.Range { start: a.files[i].place_of(s.from()), end: a.files[i].place_of(s.to()) }) } else { .None }
+    let ind = a.files[i].doc.indent
+    let id = a.talks[t].session.format(path, range, ind.size, !ind.tabs)
+    let file = a.files[i].id
+    a.begin(t, id, .Format, file, save_by)
+}
+
+/// Saves as Cmd+S does: formatted first, when the settings ask for that and a server can do it.
+pub fn App.save_formatted(mut a: App, i: u64) needs { std.sys.Fs, std.os.Libc } {
+    a.end_work()
+    let f = a.settings.of(language_id(a.files[i].paint.language))
+    if f.format_on_save && !a.files[i].path.is_empty() && !a.files[i].doc.read_only && !a.files[i].conflict && a.talk_of(i) is .Some(t) && a.talks[t].session.can.contains("documentFormattingProvider") && a.talks[t].session.phase is .Ready {
+        a.ask_format(i, t, false, a.now + FORMAT_WAIT)
+        return
+    }
+    if a.save(i, false) { a.after_save(i) }
+}
+
+/// Gives up on changes still to come. A save that waited for them happens now.
+pub fn App.end_work(mut a: App) needs { std.sys.Fs, std.os.Libc } {
+    let held = std.mem.take(mut a.work)
+    if move held is .Some(w) && w.save_by > 0 && a.index(w.file) is .Some(i) { if a.save(i, false) { a.after_save(i) } }
+}
+
+/// A formatter that doesn't answer mustn't keep a file from being saved.
+pub fn App.check_work(mut a: App) needs { std.sys.Fs, std.os.Libc } {
+    if a.work is .Some(w) && w.save_by > 0 && a.now >= w.save_by { a.end_work(); a.say("The formatter took too long, so the file was saved as it is.") }
+}
+
+/// The answer to `begin`: puts the changes in, all of them or none.
+pub fn App.take_edits(mut a: App, files: Vec<(str, Vec<(codered.lsp.Range, str)>)>, whole: bool) needs { std.sys.Fs, std.os.Libc } {
+    let held = std.mem.take(mut a.work)
+    let .Some(w) = move held else { return }
+    a.stale = true
+    let done: Option<str> = if whole { a.put_edits(w, files) } else { .Some("The language server also wants to make, move or delete files, which CodeRed can't do yet. Nothing was changed.") }
+    if done is .Some(why) { a.say(why) }
+    if w.save_by > 0 && a.index(w.file) is .Some(i) { if a.save(i, false) { a.after_save(i) } }
+}
+
+/// Says why when nothing was changed.
+priv fn App.put_edits(mut a: App, w: Work, files: Vec<(str, Vec<(codered.lsp.Range, str)>)>) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
+    // First everything that could go wrong, so nothing is left half done.
+    let plan: Vec<(u64, Vec<codered.core.Change>)> = []
+    let clean_ones: Vec<u64> = []
+    for (given, edits) in files {
+        if edits.is_empty() { continue }
+        let at: Option<u64> = .None
+        if given.is_empty() { at = a.index(w.file) } else {
+            let path = real_path(given)
+            for i in 0..a.files.len() { if a.files[i].path == path { at = .Some(i) } }
+            if at is .None { at = a.open_behind(path); if at is .None { return .Some("Can't open ${base_name(path)}, so nothing was changed.") } }
+        }
+        let .Some(i) = at else { return .None }
+        let id = a.files[i].id
+        for (file, version) in w.versions { if file == id && version != a.files[i].doc.version { return .Some("${a.files[i].name} has changed since, so ${if w.job is .Rename { "nothing was renamed" } else { "it wasn't formatted" }}.") } }
+        if a.files[i].doc.read_only || a.files[i].damaged { return .Some("${a.files[i].name} is read-only, so nothing was changed.") }
+        let changes = a.files[i].changes(edits)
+        for k in 1..changes.len() { if changes[k].from < changes[k - 1].to { return .Some("The language server's changes don't fit together. Nothing was changed.") } }
+        if !a.files[i].doc.dirty() { clean_ones.push(id) }
+        let known: Option<u64> = .None
+        for k in 0..plan.len() { if plan[k].0 == id { known = .Some(k) } }
+        if known is .Some(_) { return .Some("The language server changed one file twice. Nothing was changed.") }
+        plan.push((id, move changes))
+    }
+    let several = plan.len() > 1
+    for (id, changes) in plan {
+        let .Some(i) = a.index(id) else { continue }
+        a.files[i].doc.seal()
+        if a.files[i].doc.apply_keeping(changes.clone(), .Other) { a.edited(i) }
+        a.files[i].doc.seal()
+    }
+    if a.focus is .Editor { a.reveal() }
+    // As upstream: a change to several files is saved, except where there was unsaved work already.
+    if w.job is .Rename && several {
+        if a.settings.refactor_save { for id in clean_ones { if a.index(id) is .Some(i) && a.question is .None { let _ = a.save(i, false) } } }
+        a.say("Renamed in ${plan.len()} files.")
+    }
+    .None
+}
+
+/// Opens a file in a tab at the end, without showing it.
+priv fn App.open_behind(mut a: App, path: str) -> Option<u64> needs { std.sys.Fs } {
+    let .Some(i) = a.load_file(path) else { return .None }
+    let id = a.files[i].id
+    let g = a.group
+    a.groups[g].tabs.push(Tab { file: id })
+    .Some(i)
+}
+
+/// The server's edits as changes to the text, in order. Parts that stay the same are left out, so
+/// that cursors stay where they are when a formatter sends the whole file.
+priv fn File.changes(f: File, edits: Vec<(codered.lsp.Range, str)>) -> Vec<codered.core.Change> {
+    let all: Vec<(u64, u64, u64)> = []
+    for k in 0..edits.len() { let from = f.offset(edits[k].0.start); all.push((from, std.num.max(f.offset(edits[k].0.end), from), k)) }
+    // Insertions at one place go in in the order given.
+    all.sort_by({ (x: (u64, u64, u64), y: (u64, u64, u64)) -> Ordering => if x.0 != y.0 { x.0.cmp(y.0) } else if (x.1 == x.0) != (y.1 == y.0) { x.1.cmp(y.1) } else { x.2.cmp(y.2) } })
+    let out: Vec<codered.core.Change> = []
+    for (from, to, k) in all {
+        let new = f.doc.with_eol(edits[k].1)
+        if from == to && !out.is_empty() && out[out.len() - 1].from == from && out[out.len() - 1].to == from { let last = out.len() - 1; out[last].text.push_bytes(new); continue }
+        f.shrink(from, to, new, mut out)
+    }
+    out
+}
+
+/// One change as the smaller ones it's made of: line by line when the lines still match up in
+/// number, and without what's the same at its two ends.
+priv fn File.shrink(f: File, from: u64, to: u64, new: [u8], mut out: Vec<codered.core.Change>) {
+    let old = f.doc.buf.read(from, to)
+    if line_ends(old) > 0 && line_ends(old) == line_ends(new) {
+        let i: u64 = 0
+        let j: u64 = 0
+        while i < old.len() || j < new.len() {
+            let x = i
+            let y = j
+            while x < old.len() && old[x] != '\n' { x += 1 }
+            while y < new.len() && new[y] != '\n' { y += 1 }
+            if x < old.len() { x += 1 }
+            if y < new.len() { y += 1 }
+            trim_change(from + i, old.view_of()[i..x], new[j..y], mut out)
+            i = x
+            j = y
+        }
+        return
+    }
+    trim_change(from, old, new, mut out)
+}
+
+priv fn line_ends(d: [u8]) -> u64 { let n: u64 = 0; for b in d { if b == '\n' { n += 1 } }; n }
+
+priv fn trim_change(at: u64, old: [u8], new: [u8], mut out: Vec<codered.core.Change>) {
+    if old == new && !old.is_empty() { return }
+    let lo: u64 = 0
+    let most = std.num.min(old.len(), new.len())
+    while lo < most && old[lo] == new[lo] { lo += 1 }
+    // Not through the middle of a character, nor of a line's end.
+    while lo > 0 && ((lo < old.len() && old[lo] >= 0x80 && old[lo] < 0xC0) || (lo < new.len() && new[lo] >= 0x80 && new[lo] < 0xC0) || old[lo - 1] == '\r') { lo -= 1 }
+    let hi: u64 = 0
+    while hi < most - lo && old[old.len() - 1 - hi] == new[new.len() - 1 - hi] { hi += 1 }
+    while hi > 0 && { let b = old[old.len() - hi]; (b >= 0x80 && b < 0xC0) || b == '\n' } { hi -= 1 }
+    if lo == old.len() - hi && lo == new.len() - hi { return }
+    out.push(codered.core.Change { from: at + lo, to: at + old.len() - hi, text: new[lo..new.len() - hi].to_vec() })
+}

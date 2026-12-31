@@ -1592,3 +1592,194 @@ test "the menu bar names commands that exist and follows the state" {
         }?
     }
 }
+
+test "clangd renames, lists references and formats" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        if (try std.sys.Fs.stat("/usr/bin/clangd")).is_err() { let _ = try std.sys.Stdio.write_out("skipped: no clangd\n"); return }
+        at_work { mut a, dir =>
+            assert (try write("$dir/h.h", "int twice(int n);\n")).is_ok()
+            assert (try write("$dir/a.c", "#include \"h.h\"\nint twice(int n) { return n * 2; }\nint main(void) {   return twice(4)  ; }\n")).is_ok()
+            a.settings.servers = [("c", ["/usr/bin/clangd"])]
+            let live: Vec<Live> = []
+            assert (try write("$dir/b.c", "#include \"h.h\"\nint use(void) { return twice(1) + wrong; }\n")).is_ok()
+            for n in ["a.c", "b.c"] { assert a.open("$dir/$n") }
+            // It has read the other file once it finds the mistake there.
+            a.turn(mut live) { a => a.files[1].problems.len() > 0 }
+            a.keys("cmd+shift+[")
+            a.files[0].doc.set_cursor(20)
+            a.keys("shift+f12")
+            a.turn(mut live) { a => a.question_id == 0 }
+            assert a.dock.open && a.dock.tab is .Places && a.dock.title == "References to twice"
+            a.paint()
+            assert a.canvas.words().contains("REFERENCES")
+            let n = a.dock_lines()
+            assert n >= 3
+            // The call in this file: its third line.
+            a.keys("down down enter")
+            assert a.focus is .Editor && a.files[0].doc.buf.line_of(a.files[0].doc.cursor().head) == 2
+            a.keys("f2")
+            assert a.typing().label.contains("New name") && a.typing().value == "twice"
+            a.keys("=double_it enter")
+            a.turn(mut live) { a => a.work is .None }
+            assert a.files[0].doc.buf.all().contains("return double_it(4)") && a.files[0].doc.buf.all().contains("int double_it(int n) {")
+            // Newer versions of clangd find the other file as well. Changes to several files are
+            // saved, and those to one aren't, as upstream.
+            let both = a.files[1].doc.buf.all().contains("return double_it(1)")
+            for (n, call) in [("a.c", "(4)"), ("b.c", "(1)")] { assert ((try got("$dir/$n")).ok() ?? "").contains("return ${if both { "double_it" } else { "twice" }}$call") }
+            assert a.files[0].doc.dirty() != both
+            a.keys("cmd+z")
+            assert a.files[0].doc.buf.all().contains("return twice(4)")
+            a.keys("cmd+shift+z shift+alt+f")
+            a.turn(mut live) { a => a.work is .None }
+            assert a.files[0].doc.buf.all().contains("int main(void) { return double_it(4); }")
+            end_all(move live)
+        }?
+    }
+}
+
+/// A server that's ready and says what the test makes it say.
+priv fn App.pretend(mut a: App, language: str, can: Vec<str>) {
+    let s = codered.lsp.Session.new("/", 0)
+    s.phase = .Ready
+    s.can = can.clone()
+    a.talks.push(Talk { language: language.clone(), command: ["pretend"], dir: "/", session: move s })
+}
+priv fn bad_at(l: u64, severity: codered.lsp.Severity, m: str) -> codered.lsp.Problem { codered.lsp.Problem { range: span(l, 1, 2), severity, message: m.clone(), source: "cc" } }
+priv fn span(l: u64, from: u64, to: u64) -> codered.lsp.Range { codered.lsp.Range { start: codered.lsp.Pos { line: l, ch: from }, end: codered.lsp.Pos { line: l, ch: to } } }
+
+test "changes from a server go in whole or not at all" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.c", "one two\nthree\n")).is_ok()
+            assert (try write("$dir/b.c", "one\n")).is_ok()
+            a.pretend("c", ["renameProvider", "documentFormattingProvider"])
+            assert a.open("$dir/a.c")
+            a.tick(a.now + 1000 * MS)
+            assert a.files[0].told > 0
+            a.keys("cmd+up f2 =uno enter")
+            assert a.work is .Some(_)
+            a.take_edits([("$dir/a.c", [(span(0, 0, 3), "uno")]), ("$dir/none.c", [(span(0, 0, 3), "uno")])], true)
+            assert a.text() == "one two\nthree\n" && a.toast.contains("nothing was changed")
+            a.keys("cmd+up f2 =uno enter")
+            assert a.work is .Some(_)
+            a.take_edits([("$dir/a.c", [(span(0, 0, 3), "uno")])], false)
+            assert a.text() == "one two\nthree\n"
+            a.keys("cmd+up f2 =uno enter")
+            assert a.work is .Some(_)
+            a.take_edits([("$dir/a.c", [(span(0, 0, 3), "uno"), (span(0, 2, 5), "x")])], true)
+            assert a.text() == "one two\nthree\n" && a.toast.contains("don't fit")
+            // Typed in the meantime.
+            a.keys("cmd+up f2 =uno enter")
+            assert a.work is .Some(_)
+            a.types("x")
+            a.take_edits([("$dir/a.c", [(span(0, 0, 3), "uno")])], true)
+            assert a.text() == "xone two\nthree\n" && a.toast.contains("has changed since")
+            a.keys("cmd+z")
+            a.keys("cmd+up f2 =uno enter")
+            assert a.work is .Some(_)
+            a.take_edits([("$dir/a.c", [(span(0, 0, 3), "uno")])], true)
+            assert a.text() == "uno two\nthree\n"
+            // One file isn't saved, as upstream; several are, except where there was unsaved work.
+            assert a.files[0].doc.dirty()
+            a.keys("cmd+up f2 =eins enter")
+            assert a.work is .Some(_)
+            a.take_edits([("$dir/a.c", [(span(0, 0, 3), "eins")]), ("$dir/b.c", [(span(0, 0, 3), "eins")])], true)
+            assert (try got("$dir/b.c")).ok() == .Some("eins\n") && (try got("$dir/a.c")).ok() == .Some("one two\nthree\n")
+            // A formatter that sends the whole file moves no cursor that it needn't.
+            assert a.open("$dir/a.c")
+            a.keys("cmd+up down right right")
+            a.keys("shift+alt+f")
+            a.take_edits([("", [(codered.lsp.Range { start: codered.lsp.Pos {}, end: codered.lsp.Pos { line: 2, ch: 0 } }, "eins  two\nthree\n")])], true)
+            assert a.text() == "eins  two\nthree\n" && a.files[0].doc.cursor().head == 12
+            a.keys("cmd+z")
+            assert a.text() == "eins two\nthree\n"
+            // Calling the box off, and a name that stays as it was, ask nothing.
+            a.work = .None
+            a.keys("cmd+up f2")
+            a.paint()
+            let text = a.frame().groups[0].text
+            for s in a.canvas.spots { if s.act == (Act.Field { field: .Symbol }) { assert s.at.y > text.y && s.at.y < text.y + a.line_h() * 3.0 } }
+            a.keys("escape f2 enter")
+            assert a.work is .None && a.focus is .Editor && a.symbol is .None
+        }?
+    }
+}
+
+test "saving waits for the formatter, but not for ever" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.c", "a\n")).is_ok()
+            a.settings = Settings.parse("{ \"[c]\": { \"editor.formatOnSave\": true } }")
+            a.pretend("c", ["documentFormattingProvider"])
+            assert a.open("$dir/a.c")
+            a.tick(a.now + 1000 * MS)
+            a.types("x")
+            a.keys("cmd+s")
+            assert a.work is .Some(_) && (try got("$dir/a.c")).ok() == .Some("a\n")
+            a.take_edits([("", [(span(0, 0, 0), "/**/ ")])], true)
+            assert (try got("$dir/a.c")).ok() == .Some("/**/ xa\n") && !a.files[0].doc.dirty()
+            a.types("y")
+            a.keys("cmd+s")
+            a.tick(a.now + 6000 * MS)
+            assert a.work is .None && (try got("$dir/a.c")).ok() == .Some("/**/ xya\n")
+            // Typing meanwhile: what's there now is saved, unformatted.
+            a.types("z")
+            a.keys("cmd+s")
+            a.types("w")
+            a.take_edits([("", [(span(0, 0, 4), "")])], true)
+            assert (try got("$dir/a.c")).ok() == .Some("/**/ xyzwa\n")
+            // A server that goes away, or refuses, doesn't stop it either.
+            a.types("v")
+            a.keys("cmd+s")
+            a.talks[0].session.fail("gone")
+            a.tick(a.now + 10 * MS)
+            assert (try got("$dir/a.c")).ok() == .Some("/**/ xyzwva\n")
+        }?
+    }
+}
+
+test "the panel lists every file's problems and walks through them" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            for n in ["a.c", "b.c"] { assert (try write("$dir/$n", "one\ntwo\nthree\n")).is_ok() }
+            assert a.open("$dir/a.c")
+            a.note_problems("c", "$dir/b.c", [bad_at(1, .Warning, "b-warn")])
+            a.note_problems("c", "$dir/a.c", [bad_at(2, .Warning, "a-warn"), bad_at(0, .Hint, "a-hint"), bad_at(1, .Error, "a-err")])
+            assert a.counts() == (1, 2)
+            a.keys("cmd+shift+m")
+            a.paint()
+            let words = a.canvas.words()
+            assert a.focus is .Dock && words.contains("a-err") && words.contains("b-warn") && !words.contains("a-hint")
+            assert a.dock_lines() == 5
+            // The worst comes first; Enter goes there, Space only shows it.
+            a.keys("down space")
+            assert a.focus is .Dock && a.files[0].doc.buf.line_of(a.files[0].doc.cursor().head) == 1
+            a.keys("up left")
+            assert a.dock_lines() == 3
+            a.keys("right end enter")
+            assert a.focus is .Editor && a.files[a.here() ?? 9].name == "b.c"
+            // F8 goes on into the next file and round; with Option it stays in this one.
+            a.keys("f8")
+            assert a.files[a.here() ?? 9].name == "a.c" && a.toast == "a-err"
+            a.keys("f8")
+            assert a.toast == "a-warn"
+            a.keys("alt+f8")
+            assert a.toast == "a-err"
+            a.keys("shift+f8")
+            assert a.toast == "b-warn"
+            // The text above gets less room, never none.
+            let f = a.frame()
+            assert f.dock.h > 0.0 && f.groups[0].text.h > 100.0
+            assert a.typing().lines
+            a.note_problems("c", "$dir/b.c", [])
+            a.drop_problems("c")
+            assert a.dock_lines() == 0
+            a.paint()
+            assert a.canvas.words().contains("No problems")
+            a.keys("cmd+j")
+            assert !a.dock.open
+            a.keys("cmd+j escape")
+            assert a.dock.open && a.focus is .Editor
+        }?
+    }
+}
