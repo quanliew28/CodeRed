@@ -33,7 +33,7 @@ PY
 
 | Area | Features | TESTED or VERIFIED | Progress |
 |---|---|---|---|
-| core | 61 | 47 | 77% |
+| core | 61 | 50 | 81% |
 | ui | 22 | 10 | 45% |
 | workbench | 53 | 26 | 49% |
 | extensions | 6 | 0 | 0% |
@@ -94,10 +94,10 @@ PY
 | `core.undo.multi-file` | P3 | NOT STARTED | Workspace-wide undo element |  |
 | `core.search.find` | P0 | TESTED | Literal find with case option, next and previous, wrap |  |
 | `core.search.whole-word` | P1 | TESTED | Whole word matching |  |
-| `core.search.regex` | P1 | PARTIAL | Regular expression and multiline find | Longest alternative wins, where JavaScript takes the first; no lookaround or backreferences |
+| `core.search.regex` | P1 | TESTED | Regular expression and multiline find | \w and \b take in letters beyond ASCII, where JavaScript's don't; [^] isn't known; A place where an expression takes too many steps is passed over |
 | `core.search.replace` | P0 | TESTED | Replace and replace all as one undo step |  |
-| `core.search.replace-patterns` | P2 | RESEARCHED | Capture groups, case modifiers, preserve case |  |
-| `core.search.in-selection` | P2 | RESEARCHED | Find in selection |  |
+| `core.search.replace-patterns` | P2 | TESTED | Capture groups, case modifiers, preserve case |  |
+| `core.search.in-selection` | P2 | TESTED | Find in selection |  |
 | `core.syntax.highlight` | P0 | TESTED | Incremental syntax highlighting | Lexers, not TextMate grammars. Markdown, HTML and CSS are basic |
 | `core.syntax.textmate` | P3 | PARTIAL | TextMate grammar compatibility | JSON grammars only, not .tmLanguage plists; No injections, and conditionals in expressions are refused; Recursive groups are unrolled three deep; Only for files without a native lexer; Scopes come down to twelve colours, so a theme's finer rules are lost |
 | `core.syntax.semantic-tokens` | P3 | NOT STARTED | Semantic highlighting |  |

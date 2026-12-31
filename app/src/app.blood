@@ -46,23 +46,6 @@ pub enum Focus { Editor, Tree, Dock, Scm, Debug, Term, In { field: Field } }
 
 pub struct Row { pub path: str, pub name: str, pub depth: u64, pub dir: bool, pub open: bool }
 
-/// What was searched last.
-@derive(Copy, Eq)
-priv struct Seen { file: u64 = 0, text: u64 = 0, query: u64 = 0 }
-
-pub struct Finder {
-    pub open: bool = false
-    pub replacing: bool = false
-    pub what: codered.core.Doc
-    pub with: codered.core.Doc
-    pub case: bool = false
-    pub word: bool = false
-    pub regex: bool = false
-    pub hits: Vec<codered.core.Hit> = []
-    pub problem: str = ""
-    priv seen: Seen = Seen {}
-}
-
 pub enum Choice { File { path: str }, Into { path: str }, Chosen { path: str }, Do { cmd: Cmd }, Line { line: u64, col: u64 }, Branch { name: str, remote: bool }, NewBranch { name: str }, RunTask { name: str }, Launch { name: str, plain: bool }, Typed { what: str, text: str } }
 pub struct Pick { pub label: str, pub detail: str, pub key: str = "", pub choice: Choice }
 pub struct Picker { pub field: codered.core.Doc, pub browse: Option<Browse> = .None, pub picks: Vec<Pick> = [], pub at: u64 = 0, pub top: u64 = 0
@@ -788,69 +771,6 @@ pub fn App.go_to(mut a: App, line: u64, col: u64) {
     a.center()
 }
 
-// --- finding -----------------------------------------------------------------------------------------
-
-/// Searches again when the text, the query or the file isn't the one searched last.
-pub fn App.refind(mut a: App) {
-    if !a.finder.open { return }
-    let .Some(i) = a.here() else { a.finder.hits.clear(); a.finder.seen = Seen {}; return }
-    let flags: u64 = (if a.finder.case { 1 } else { 0 }) + (if a.finder.word { 2 } else { 0 }) + if a.finder.regex { 4 } else { 0 }
-    let now = Seen { file: a.files[i].id, text: a.files[i].doc.version, query: a.finder.what.version * 8 + flags }
-    if now == a.finder.seen { return }
-    a.finder.seen = now
-    let q = codered.core.Query { text: a.finder.what.buf.all(), match_case: a.finder.case, whole_word: a.finder.word, regex: a.finder.regex }
-    let s = q.compile()
-    a.finder.problem = match s { .Bad { why } => why.clone(), _ => "" }
-    // Upstream's MATCHES_LIMIT.
-    a.finder.hits = s.find_all(a.files[i].doc.buf.read(0, a.files[i].doc.buf.len()), 19_999)
-}
-
-/// Selects the next match after the cursor, or the one before it.
-pub fn App.find_step(mut a: App, back: bool) {
-    a.refind()
-    let .Some(i) = a.here() else { return }
-    let n = a.finder.hits.len()
-    if n == 0 { return }
-    let s = a.files[i].doc.cursor()
-    let at: u64 = 0
-    if back { at = n - 1; for k in 0..n { if a.finder.hits[k].to <= s.from() { at = k } } } else { while at < n && a.finder.hits[at].from < s.to() { at += 1 }; at = at % n }
-    let h = a.finder.hits[at]
-    a.files[i].doc.set_sel(h.from, h.to)
-    a.center()
-}
-
-/// While the query is being typed: the first match from the start of the selection.
-pub fn App.find_typed(mut a: App) {
-    a.refind()
-    let .Some(i) = a.here() else { return }
-    let from = a.files[i].doc.cursor().from()
-    if a.finder.hits.is_empty() { a.files[i].doc.set_cursor(from); return }
-    for h in a.finder.hits { if h.from >= from { a.files[i].doc.set_sel(h.from, h.to); a.center(); return } }
-    let h = a.finder.hits[0]
-    a.files[i].doc.set_sel(h.from, h.to)
-    a.center()
-}
-
-pub fn App.replace_one(mut a: App) {
-    a.refind()
-    let .Some(i) = a.here() else { return }
-    let s = a.files[i].doc.cursor()
-    for h in a.finder.hits {
-        if h.from == s.from() && h.to == s.to() { let with = a.finder.with.buf.all(); let _ = a.files[i].doc.replace_hits([h], with); a.edited(i); break }
-    }
-    a.find_step(false)
-}
-
-pub fn App.replace_all(mut a: App) {
-    a.refind()
-    let .Some(i) = a.here() else { return }
-    let hits = a.finder.hits.clone()
-    if hits.is_empty() { return }
-    let with = a.finder.with.buf.all()
-    if a.files[i].doc.replace_hits(hits, with) { a.say("Replaced ${hits.len()} ${if hits.len() == 1 { "occurrence" } else { "occurrences" }}.") }
-    a.edited(i)
-}
-
 // --- the view ----------------------------------------------------------------------------------------
 
 /// After anything that may have changed file `i`.
@@ -860,6 +780,7 @@ pub fn App.edited(mut a: App, i: u64) {
     a.files[i].paint.edited(line)
     a.move_halts(i)
     a.shift_stops(i)
+    a.shift_scope(i)
     a.typed_at = a.now
     a.stale = true
 }
@@ -1131,6 +1052,14 @@ pub fn App.run(mut a: App, cmd: Cmd) needs { std.sys.Fs, std.os.Libc } {
         .SelectAll => if a.focus is .Term { a.term_all() } else { a.with_doc { mut d => d.select_all() } }
         .SelectLine => a.with_doc { mut d => d.select_lines() }
         .Find | .Replace => a.open_find(cmd is .Replace)
+        .FindCase => a.flip(0)
+        .FindWord => a.flip(1)
+        .FindRegex => a.flip(2)
+        .FindKeep => a.flip(3)
+        .FindInside => a.flip(4)
+        .FindAll => a.select_found()
+        .ReplaceNow => a.replace_one()
+        .ReplaceEvery => a.replace_all()
         .FindNext | .FindPrev => { if !a.finder.open { a.open_find(false); a.focus = .Editor }; a.find_step(cmd is .FindPrev) }
         .AddNext => a.with_doc { mut d => { let _ = d.add_next() } }
         .SelectSame => a.with_doc { mut d => { let _ = d.select_same() } }
@@ -1265,20 +1194,6 @@ priv fn App.copy_out(mut a: App, cut: bool) {
     } }
     if out is .Some(c) { a.wants.push(.ClipSet { text: c.text.clone() }); a.clip = .Some(c.clone()) }
 }
-
-pub fn App.open_find(mut a: App, replacing: bool) {
-    let .Some(i) = a.here() else { return }
-    let s = a.files[i].doc.cursor()
-    // A selection on one line is what's looked for.
-    if !s.is_empty() && !(a.focus is .In { .. }) && a.files[i].doc.buf.line_of(s.from()) == a.files[i].doc.buf.line_of(s.to()) { a.finder.what = field(a.files[i].doc.buf.text(s.from(), s.to())) } else { a.finder.what.select_all() }
-    a.finder.open = true
-    a.finder.replacing = replacing || a.finder.replacing
-    a.focus = .In { field: .Find }
-    a.finder.seen = Seen {}
-    a.refind()
-}
-
-pub fn App.close_find(mut a: App) { a.finder.open = false; a.finder.replacing = false; a.finder.hits.clear(); a.focus = .Editor; a.stale = true }
 
 /// Whatever is due by now.
 pub fn App.tick(mut a: App, now: u64) needs { std.sys.Fs, std.os.Libc } {

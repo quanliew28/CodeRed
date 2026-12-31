@@ -1,0 +1,118 @@
+/// What goes in the place of a match: upstream's `replacePattern.ts`.
+namespace codered.core
+
+priv enum SwapPart { Text { s: str }, Group { n: u64, ops: Vec<u8> } }
+
+pub struct Swap { priv pieces: Vec<SwapPart>, priv keep: bool }
+
+/// With `regex`, `$1` and `$&` stand for groups, `\n`, `\t` and `\\` for what they are elsewhere, and
+/// `\u \U \l \L` change the case of the group after them. `keep` keeps the case of what was there.
+pub fn Swap.of(text: str, regex: bool, keep: bool) -> Swap {
+    if !regex { return Swap { pieces: [.Text { s: text.clone() }], keep } }
+    let pieces: Vec<SwapPart> = []
+    let plain = std.bytes.Bytes.new()
+    let ops: Vec<u8> = []
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if (b != '\\' && b != '$') || i + 1 >= text.len() { plain.push_byte(b); i += 1; continue }
+        let n = text.byte(i + 1)
+        let two = i + 2
+        if b == '\\' {
+            match n {
+                '\\' => plain.push_byte('\\')
+                'n' => plain.push_byte('\n')
+                't' => plain.push_byte('\t')
+                'u' | 'U' | 'l' | 'L' => ops.push(n)
+                // Neither is looked at again, so in `\$1` nothing stands for a group.
+                _ => { plain.push_byte(b); plain.push_byte(n) }
+            }
+            i = two
+            continue
+        }
+        let group: Option<u64> = if n == '&' || n == '0' { .Some(0) } else if n >= '1' && n <= '9' { .Some((n - '0').to_u64()) } else { .None }
+        let .Some(g) = group else {
+            plain.push_byte('$')
+            if n != '$' { plain.push_byte(n) }
+            i = two
+            continue
+        }
+        let which = g
+        if g > 0 && two < text.len() && text.byte(two) >= '0' && text.byte(two) <= '9' { which = g * 10 + (text.byte(two) - '0').to_u64(); two += 1 }
+        if plain.len() > 0 { pieces.push(.Text { s: std.text.from_utf8_lossy(plain) }); plain = std.bytes.Bytes.new() }
+        pieces.push(.Group { n: which, ops: std.mem.take(mut ops) })
+        i = two
+    }
+    if plain.len() > 0 { pieces.push(.Text { s: std.text.from_utf8_lossy(plain) }) }
+    // As upstream: only a text without groups keeps the case.
+    for p in pieces { if p is .Group { .. } { return Swap { pieces: move pieces, keep: false } } }
+    Swap { pieces: move pieces, keep }
+}
+
+/// The text for one match. `groups` has the whole of it first.
+pub fn Swap.fill(s: Swap, groups: Vec<str>) -> str {
+    let out = ""
+    for p in s.pieces { match p { .Text { s: t } => out.push(t), .Group { n, ops } => out.push(cased(group(groups, n), ops)) } }
+    if s.keep && !groups.is_empty() { like(groups[0], out) } else { out }
+}
+
+/// `$12` is the twelfth group, or the first and then a 2 when there aren't that many.
+priv fn group(groups: Vec<str>, n: u64) -> str {
+    if n < groups.len() { return groups[n].clone() }
+    if n >= 10 && n / 10 < groups.len() { return "${groups[n / 10]}${n % 10}" }
+    "$$$n"
+}
+
+/// `u` and `l` are for one character each, `U` and `L` for all that are left.
+priv fn cased(s: str, ops: Vec<u8>) -> str {
+    let out = ""
+    let k: u64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        if k >= ops.len() { out.push(s[at..]); break }
+        let next = at + std.text.decode_char(s, at).len
+        let c = s[at..next].clone()
+        out.push(if ops[k] == 'u' || ops[k] == 'U' { upper_all(c) } else { std.text.lower(c) })
+        if ops[k] == 'u' || ops[k] == 'l' { k += 1 }
+        at = next
+    }
+    out
+}
+
+/// Upstream's `buildReplaceStringWithCasePreserved`.
+priv fn like(was: str, new: str) -> str {
+    if was.is_empty() { return new.clone() }
+    let hyphens = alike(was, new, "-")
+    if hyphens != alike(was, new, "_") {
+        let by = if hyphens { "-" } else { "_" }
+        let parts = [p.clone() for p in was.split(by)]
+        let out: Vec<str> = []
+        for p in new.split(by) { out.push(like(parts[out.len()], p)) }
+        return std.text.join(out, by)
+    }
+    if upper_all(was) == was { return upper_all(new) }
+    if std.text.lower(was) == was { return std.text.lower(new) }
+    if new.is_empty() { return "" }
+    let c: std.text.Char = 'a'
+    for x in was.chars() { c = x; break }
+    let n = std.text.decode_char(new, 0).len
+    if is_up(c) { return upper_first(new) }
+    if is_low(c) { return "${std.text.lower(new[..n].clone())}${new[n..]}" }
+    new.clone()
+}
+
+/// Whether both have `by`, and as often.
+priv fn alike(a: str, b: str, by: str) -> bool {
+    if !a.contains(by) || !b.contains(by) { return false }
+    let n: u64 = 0
+    let m: u64 = 0
+    for _ in a.split(by) { n += 1 }
+    for _ in b.split(by) { m += 1 }
+    n == m
+}
+
+/// Puts `with` in the place of all of `found`, which are sorted and apart, in one undo.
+pub fn Doc.replace_found(mut d: Doc, found: Vec<Found>, with: Swap) -> bool {
+    let changes = [Change { from: f.hit.from, to: f.hit.to, text: d.with_eol(std.bytes.of_str(with.fill(f.groups))) } for f in found]
+    d.apply_keeping(move changes, .Other)
+}

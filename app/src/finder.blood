@@ -1,0 +1,232 @@
+/// The find box: looking through one file, and replacing in it.
+namespace codered
+
+/// What was searched last.
+@derive(Copy, Eq)
+priv struct Seen { file: u64 = 0, text: u64 = 0, query: u64 = 0, scope: u64 = 0 }
+
+/// Upstream's MATCHES_LIMIT: how many are shown. Replacing them all goes past it.
+pub const FOUND_MAX: u64 = 19_999
+
+pub struct Finder {
+    pub open: bool = false
+    pub replacing: bool = false
+    pub what: codered.core.Doc
+    pub with: codered.core.Doc
+    pub case: bool = false
+    pub word: bool = false
+    pub regex: bool = false
+    /// What's put in takes the case of what was there.
+    pub keep: bool = false
+    /// The parts of file `file` that are looked through; empty for all of it.
+    pub scope: Vec<codered.core.Hit> = []
+    priv file: u64 = 0
+    /// The text `scope` fits, and a count of the times it was set.
+    priv text: u64 = 0
+    priv scoped: u64 = 0
+    pub hits: Vec<codered.core.Hit> = []
+    pub problem: str = ""
+    priv seen: Seen = Seen {}
+}
+
+priv fn Finder.query(f: Finder) -> codered.core.Query { codered.core.Query { text: f.what.buf.all(), match_case: f.case, whole_word: f.word, regex: f.regex } }
+priv fn Finder.swap(f: Finder) -> codered.core.Swap { codered.core.Swap.of(f.with.buf.all(), f.regex, f.keep) }
+
+/// Every match in file `i`, or in the parts of it that are looked through.
+priv fn App.matches(a: App, i: u64, s: codered.core.Searcher, limit: u64) -> Vec<codered.core.Found> {
+    let d = a.files[i].doc.buf.read(0, a.files[i].doc.buf.len())
+    if a.finder.scope.is_empty() { return s.matches(d, limit) }
+    let out: Vec<codered.core.Found> = []
+    for part in a.finder.scope {
+        if part.to > d.len() || out.len() >= limit { break }
+        for f in s.matches(d.view_of()[part.from..part.to], limit - out.len()) { out.push(codered.core.Found { hit: codered.core.Hit { from: part.from + f.hit.from, to: part.from + f.hit.to }, groups: f.groups.clone() }) }
+    }
+    out
+}
+
+/// Searches again when the text, the query or the file isn't the one searched last.
+pub fn App.refind(mut a: App) {
+    if !a.finder.open { return }
+    let .Some(i) = a.here() else { a.finder.hits.clear(); a.finder.seen = Seen {}; return }
+    if !a.finder.scope.is_empty() && a.finder.file != a.files[i].id { a.finder.scope.clear(); a.finder.scoped += 1 }
+    let flags: u64 = (if a.finder.case { 1 } else { 0 }) + (if a.finder.word { 2 } else { 0 }) + if a.finder.regex { 4 } else { 0 }
+    let now = Seen { file: a.files[i].id, text: a.files[i].doc.version, query: a.finder.what.version * 8 + flags, scope: a.finder.scoped }
+    if now == a.finder.seen { return }
+    a.finder.seen = now
+    let s = a.finder.query().compile()
+    a.finder.problem = match s { .Bad { why } => why.clone(), _ => "" }
+    if a.finder.scope.is_empty() { a.finder.hits = s.find_all(a.files[i].doc.buf.read(0, a.files[i].doc.buf.len()), FOUND_MAX) } else { a.finder.hits = [f.hit for f in a.matches(i, s, FOUND_MAX)] }
+}
+
+/// Keeps the parts that are looked through on their text while it changes.
+pub fn App.shift_scope(mut a: App, i: u64) {
+    if a.finder.scope.is_empty() || a.finder.file != a.files[i].id || a.finder.text == a.files[i].doc.version { return }
+    let next = a.finder.text + 1 == a.files[i].doc.version
+    a.finder.text = a.files[i].doc.version
+    let out: Vec<codered.core.Hit> = []
+    if next {
+        for h in a.finder.scope {
+            let from = h.from
+            let to = h.to
+            for m in a.files[i].doc.moved {
+                let end = m.at + m.gone
+                // Text put in at either edge stays outside.
+                let first = if from <= m.at && (from < m.at || m.gone > 0) { from } else if from >= end { from + m.come - m.gone } else { m.at + m.come }
+                to = if to <= m.at { to } else if to >= end { to + m.come - m.gone } else { m.at }
+                from = std.num.min(first, to)
+            }
+            if to > from { out.push(codered.core.Hit { from, to }) }
+        }
+    }
+    a.finder.scope = move out
+    a.finder.scoped += 1
+}
+
+/// Goes to a match. A bare cursor already at an empty one isn't moved on to it again.
+priv fn App.find_from(mut a: App, at: u64, back: bool) {
+    a.refind()
+    let .Some(i) = a.here() else { return }
+    let n = a.finder.hits.len()
+    if n == 0 { return }
+    let s = a.files[i].doc.cursor()
+    let k: u64 = 0
+    while k < n && (a.finder.hits[k].from < at || (s.is_empty() && a.finder.hits[k].from == at && a.finder.hits[k].to == at)) { k += 1 }
+    if back {
+        k = n
+        while k > 0 && (a.finder.hits[k - 1].to > at || (s.is_empty() && a.finder.hits[k - 1].from == at && a.finder.hits[k - 1].to == at)) { k -= 1 }
+        k = if k == 0 { n } else { k - 1 }
+    }
+    if k == n {
+        if !a.ways(i).find_loop { return }
+        k = if back { n - 1 } else { 0 }
+    }
+    let h = a.finder.hits[k]
+    a.files[i].doc.set_sel(h.from, h.to)
+    a.center()
+}
+
+priv fn App.ways(a: App, i: u64) -> Format { a.settings.of(language_id(a.files[i].paint.language)) }
+
+/// Selects the next match after the cursor, or the one before it.
+pub fn App.find_step(mut a: App, back: bool) {
+    let .Some(i) = a.here() else { return }
+    let s = a.files[i].doc.cursor()
+    a.find_from(if back { s.from() } else { s.to() }, back)
+}
+
+/// While the query is being typed: the first match from the start of the selection.
+pub fn App.find_typed(mut a: App) {
+    a.refind()
+    let .Some(i) = a.here() else { return }
+    let from = a.files[i].doc.cursor().from()
+    if a.finder.hits.is_empty() { a.files[i].doc.set_cursor(from); return }
+    let to = a.finder.hits[0]
+    for h in a.finder.hits { if h.from >= from { to = h; break } }
+    a.files[i].doc.set_sel(to.from, to.to)
+    a.center()
+}
+
+/// Replaces the match that's selected, and goes on to the next.
+pub fn App.replace_one(mut a: App) {
+    a.refind()
+    let .Some(i) = a.here() else { return }
+    let s = a.files[i].doc.cursor()
+    let k: u64 = 0
+    while k < a.finder.hits.len() && !(a.finder.hits[k].from == s.from() && a.finder.hits[k].to == s.to()) { k += 1 }
+    if k < a.finder.hits.len() {
+        let all = a.matches(i, a.finder.query().compile(), k + 1)
+        if all.len() == k + 1 {
+            let one = all[k].clone()
+            let swap = a.finder.swap()
+            let after = a.files[i].doc.buf.len() - s.to()
+            if a.files[i].doc.replace_found([one], swap) { a.edited(i); let end = a.files[i].doc.buf.len() - after; a.files[i].doc.set_cursor(end) }
+        }
+    }
+    a.find_step(false)
+}
+
+pub fn App.replace_all(mut a: App) {
+    a.refind()
+    let .Some(i) = a.here() else { return }
+    if a.finder.hits.is_empty() { return }
+    let all = a.matches(i, a.finder.query().compile(), std.u64.MAX)
+    let swap = a.finder.swap()
+    if a.files[i].doc.replace_found(all, swap) { a.say("Replaced ${all.len()} ${if all.len() == 1 { "occurrence" } else { "occurrences" }}.") }
+    a.edited(i)
+}
+
+/// Selects every match, and goes back to the text.
+pub fn App.select_found(mut a: App) {
+    a.refind()
+    let .Some(i) = a.here() else { return }
+    if a.finder.hits.is_empty() { return }
+    let s = a.files[i].doc.cursor()
+    let all = a.matches(i, a.finder.query().compile(), std.u64.MAX)
+    let main: u64 = 0
+    for k in 0..all.len() { if all[k].hit.from == s.from() && all[k].hit.to == s.to() { main = k } }
+    a.files[i].doc.select([codered.core.Sel { anchor: f.hit.from, head: f.hit.to } for f in all], main)
+    a.focus = .Editor
+    a.stale = true
+}
+
+/// The find box's switches: case, whole words, expressions, keeping case, and only in what's selected.
+pub fn App.flip(mut a: App, n: u64) {
+    a.stale = true
+    match n {
+        0 => a.finder.case = !a.finder.case
+        1 => a.finder.word = !a.finder.word
+        2 => a.finder.regex = !a.finder.regex
+        3 => { a.finder.keep = !a.finder.keep; return }
+        _ => if a.finder.scope.is_empty() { a.scope_here() } else { a.finder.scope.clear(); a.finder.scoped += 1 }
+    }
+    if a.finder.open { a.find_typed() }
+}
+
+/// Looks only through what's selected from now on. The start of a last line isn't part of it.
+priv fn App.scope_here(mut a: App) {
+    let .Some(i) = a.here() else { return }
+    let out: Vec<codered.core.Hit> = []
+    for s in a.files[i].doc.sels {
+        let b = a.files[i].doc.buf
+        let to = s.to()
+        let line = b.line_of(to)
+        if line > b.line_of(s.from()) && b.line_start(line) == to { to = b.line_end(line - 1) }
+        if to > s.from() { out.push(codered.core.Hit { from: s.from(), to }) }
+    }
+    if out.is_empty() { return }
+    a.finder.scope = move out
+    a.finder.file = a.files[i].id
+    a.finder.text = a.files[i].doc.version
+    a.finder.scoped += 1
+}
+
+/// What the box starts with: what's selected on one line, or the word at the cursor.
+priv fn App.seed(a: App, i: u64) -> str {
+    let from = a.ways(i).find_seed
+    let s = a.files[i].doc.cursor()
+    if from == "never" || a.focus is .In { .. } { return "" }
+    if s.is_empty() { return if from == "always" { a.files[i].doc.word_there(s.head) ?? "" } else { "" } }
+    if a.files[i].doc.buf.line_of(s.from()) != a.files[i].doc.buf.line_of(s.to()) || s.to() - s.from() > SEED_MAX { return "" }
+    a.files[i].doc.buf.text(s.from(), s.to())
+}
+
+/// Upstream's SEARCH_STRING_MAX_LENGTH.
+priv const SEED_MAX: u64 = 524_288
+
+pub fn App.open_find(mut a: App, replacing: bool) {
+    let .Some(i) = a.here() else { return }
+    let text = a.seed(i)
+    if text.is_empty() { a.finder.what.select_all() } else { a.finder.what = field(if a.finder.regex { codered.core.escape(text) } else { text }) }
+    let s = a.files[i].doc.cursor()
+    let many = a.files[i].doc.buf.line_of(s.from()) != a.files[i].doc.buf.line_of(s.to())
+    if !(a.focus is .In { .. }) { match a.ways(i).find_inside { "always" => a.scope_here(), "multiline" => if many { a.scope_here() }, _ => () } }
+    a.finder.open = true
+    a.finder.replacing = replacing || a.finder.replacing
+    // What to look for is settled, so it's the other box that's wanted.
+    let settled = a.focus == (Focus.In { field: .Find }) || (!text.is_empty() && !s.is_empty())
+    a.focus = .In { field: if replacing && settled { .Replace } else { .Find } }
+    a.finder.seen = Seen {}
+    a.refind()
+}
+
+pub fn App.close_find(mut a: App) { a.finder.open = false; a.finder.replacing = false; a.finder.hits.clear(); a.finder.scope.clear(); a.finder.scoped += 1; a.focus = .Editor; a.stale = true }

@@ -7,12 +7,15 @@ pub struct Hit { pub from: u64, pub to: u64 }
 @derive(Eq)
 pub struct Query { pub text: str = "", pub match_case: bool = false, pub whole_word: bool = false, pub regex: bool = false }
 
-pub enum Searcher { Empty, Bad { why: str }, Plain { needle: str, word: bool }, Pattern { m: regex.Matcher, word: bool } }
+pub enum Searcher { Empty, Bad { why: str }, Plain { needle: str, word: bool }, Pattern { m: regex.Matcher, word: bool }, Script { m: regex.PcreMatcher, quick: Option<regex.Matcher>, word: bool, across: bool, ends: bool } }
 
 pub fn Query.compile(q: Query) -> Searcher {
     if q.text.is_empty() { return .Empty }
-    if !q.regex && q.match_case { return .Plain { needle: q.text.clone(), word: q.whole_word } }
-    let body = if q.regex { q.text.clone() } else { escape(q.text) }
+    if q.regex { return q.script() }
+    // Over several lines, either line end fits.
+    if q.text.contains("\n") { return Query { text: escape(q.text.replace("\r\n", "\n")), match_case: q.match_case, whole_word: q.whole_word, regex: true }.script() }
+    if q.match_case { return .Plain { needle: q.text.clone(), word: q.whole_word } }
+    let body = escape(q.text)
     let flags = if q.match_case { "(?m)" } else { "(?im)" }
     let made = try regex.Matcher.compile("$flags$body", regex.CompileOptions { budget: .Runtime })
     match move made {
@@ -21,9 +24,54 @@ pub fn Query.compile(q: Query) -> Searcher {
     }
 }
 
+/// An expression by JavaScript's rules: the first alternative that fits wins, with look-around and
+/// back-references. Another engine, which can't do those, finds the places worth trying.
+priv fn Query.script(q: Query) -> Searcher {
+    let p = "${if q.match_case { "(?m)" } else { "(?im)" }}${q.text}"
+    let made = try regex.compile_pcre(p)
+    let .Ok(m) = move made else { return .Bad { why: "Invalid regular expression" } }
+    let quick: Option<regex.Matcher> = .None
+    if same_to_both(q.text) {
+        let other = try regex.Matcher.compile(p, regex.CompileOptions { budget: .Runtime })
+        if move other is .Ok(o) { quick = .Some(move o) }
+    }
+    .Script { m: move m, quick: move quick, word: q.whole_word, across: spans_lines(q.text), ends: q.text.contains("$$") }
+}
+
+/// Whether both engines read `p` alike, but for which of several matches at one place they take.
+priv fn same_to_both(p: str) -> bool {
+    let i: u64 = 0
+    while i < p.len() {
+        let b = p.byte(i)
+        let next = if i + 1 < p.len() { p.byte(i + 1) } else { 0u8 }
+        if b == '\\' {
+            let known = false
+            for k in b"wWdDsSbBnrt.*+?()[]{}|/$^-\\\"'" { if next == k { known = true } }
+            if !known { return false }
+            i += 2
+            continue
+        }
+        if b >= 0x80 || (b == '(' && next == '?') || (b == '{' && next == ',') || (b == '&' && next == '&') || (b == '[' && next == '[') { return false }
+        i += 1
+    }
+    true
+}
+
+/// Upstream's `isMultilineRegexSource`: any other expression is tried on each line by itself, so
+/// that `\s+$` doesn't eat the lines below.
+priv fn spans_lines(p: str) -> bool {
+    let i: u64 = 0
+    while i < p.len() {
+        if p.byte(i) == '\n' { return true }
+        if p.byte(i) == '\\' { i += 1; if i < p.len() && (p.byte(i) == 'n' || p.byte(i) == 'r' || p.byte(i) == 'W') { return true } }
+        i += 1
+    }
+    false
+}
+
 /// `s` as a pattern that matches only itself. Only what's special is escaped: `\<` would mean the
 /// start of a word.
-priv fn escape(s: str) -> str {
+pub fn escape(s: str) -> str {
     let out = std.bytes.Bytes.new()
     for b in std.bytes.of_str(s) {
         for m in b"\\.+*?()|[]{}^$" { if b == m { out.push_byte('\\') } }
@@ -32,12 +80,12 @@ priv fn escape(s: str) -> str {
     std.text.from_utf8_lossy(out)
 }
 
-/// The first match at or after `from` in `d`.
-pub fn Searcher.find(s: Searcher, d: [u8], from: u64) -> Option<Hit> {
+/// The first match at or after `from` in `d`, for all but expressions.
+priv fn Searcher.find(s: Searcher, d: [u8], from: u64) -> Option<Hit> {
     let at = from
     while at <= d.len() {
         let (hit, word) = match s {
-            .Empty | .Bad { .. } => return .None
+            .Empty | .Bad { .. } | .Script { .. } => return .None
             .Plain { needle, word } => {
                 let i = std.bytes.find(d, at, d.len(), needle)
                 if i >= d.len() { return .None }
@@ -48,7 +96,6 @@ pub fn Searcher.find(s: Searcher, d: [u8], from: u64) -> Option<Hit> {
                 (Hit { from: span.lo, to: span.hi }, word)
             }
         }
-        // An empty match, as of `x*`, is nothing to show or replace.
         if hit.to > hit.from && (!word || is_whole(d, hit)) { return .Some(hit) }
         at = hit.from + 1
         while at < d.len() && is_cont(d[at]) { at += 1 }
@@ -69,6 +116,7 @@ priv fn is_whole(d: [u8], h: Hit) -> bool { edge(d, h.from) && edge(d, h.to) }
 
 /// Every match, up to `limit`.
 pub fn Searcher.find_all(s: Searcher, d: [u8], limit: u64) -> Vec<Hit> {
+    if s is .Script { .. } { return [f.hit for f in s.run(d, limit, false)] }
     let out: Vec<Hit> = []
     let at: u64 = 0
     while out.len() < limit {
@@ -77,6 +125,86 @@ pub fn Searcher.find_all(s: Searcher, d: [u8], limit: u64) -> Vec<Hit> {
         at = h.to
     }
     out
+}
+
+/// A match and what each group in it took: the whole first, "" for one that had no part.
+pub struct Found { pub hit: Hit, pub groups: Vec<str> }
+
+/// Every match with its groups, up to `limit`.
+pub fn Searcher.matches(s: Searcher, d: [u8], limit: u64) -> Vec<Found> {
+    if s is .Script { .. } { return s.run(d, limit, true) }
+    [Found { hit: h, groups: [std.text.from_utf8_lossy(d[h.from..h.to])] } for h in s.find_all(d, limit)]
+}
+
+/// Goes through `d` as upstream does: line by line without the line ends, or, for an expression
+/// that names them, all at once with every `\r\n` as `\n`.
+priv fn Searcher.run(s: Searcher, d: [u8], limit: u64, groups: bool) -> Vec<Found> {
+    let out: Vec<Found> = []
+    let .Script { m, quick, word, across, ends } = s else { return out }
+    let sc = m.scratch()
+    if across {
+        let t = Vec.with_capacity<u8>(d.len())
+        // Where a `\r` was left out.
+        let cuts: Vec<u64> = []
+        for i in 0..d.len() { if d[i] == '\r' && i + 1 < d.len() && d[i + 1] == '\n' { cuts.push(t.len()) } else { t.push(d[i]) } }
+        walk(m, quick, word, t, 0, limit, groups, mut sc, mut out)
+        if cuts.is_empty() { return out }
+        let k: u64 = 0
+        for n in 0..out.len() {
+            let h = out[n].hit
+            while k < cuts.len() && cuts[k] < h.from { k += 1 }
+            let from = h.from + k
+            while k < cuts.len() && cuts[k] < h.to { k += 1 }
+            out[n].hit = Hit { from, to: h.to + k }
+        }
+        return out
+    }
+    // To the other engine a `\r` comes before the line's end, so `$` isn't there.
+    let help = !(ends && std.bytes.find(d, 0, d.len(), "\r") < d.len())
+    let at: u64 = 0
+    while out.len() < limit {
+        if help && quick is .Some(q) {
+            let .Some(span) = q.find_bytes_at(d, at) else { break }
+            let lo = span.lo
+            while lo > at && d[lo - 1] != '\n' { lo -= 1 }
+            at = lo
+        }
+        let end = std.bytes.find(d, at, d.len(), "\n")
+        let stop = if end > at && end < d.len() && d[end - 1] == '\r' { end - 1 } else { end }
+        walk(m, .None, word, d[at..stop], at, limit, groups, mut sc, mut out)
+        if end >= d.len() { break }
+        at = end + 1
+    }
+    out
+}
+
+/// Upstream's `Searcher.next`, over and over on one text, which is at `base` in the whole.
+priv fn walk(m: regex.PcreMatcher, quick: Option<regex.Matcher>, word: bool, t: [u8], base: u64, limit: u64, groups: bool, mut sc: regex.PcreScratch, mut out: Vec<Found>) {
+    let at: u64 = 0
+    let last: Option<Hit> = .None
+    while out.len() < limit {
+        if last is .Some(h) && h.to == t.len() { return }
+        let from = at
+        if quick is .Some(q) { let .Some(span) = q.find_bytes_at(t, at) else { return }; from = span.lo }
+        // One that takes too many steps is given up on.
+        let got: Vec<Option<regex.Span>> = []
+        if groups { if (try m.try_captures_at_scratch(t, from, mut sc)) is .Ok(.Some(all)) { got = all.clone() } } else if (try m.try_find_at_scratch(t, from, mut sc)) is .Ok(one) { got.push(one) }
+        if got.is_empty() { return }
+        let .Some(span) = got[0] else { return }
+        let h = Hit { from: span.lo, to: span.hi }
+        if last == .Some(h) {
+            if h.to > h.from { return }
+            at = h.to + 1
+            while at < t.len() && is_cont(t[at]) { at += 1 }
+            continue
+        }
+        last = .Some(h)
+        at = h.to
+        if word && !is_whole(t, h) { continue }
+        let texts: Vec<str> = []
+        if groups { for g in got { texts.push(if g is .Some(x) { std.text.from_utf8_lossy(t[x.lo..x.hi]) } else { "" }) } }
+        out.push(Found { hit: Hit { from: base + h.from, to: base + h.to }, groups: move texts })
+    }
 }
 
 /// Replaces all of `hits`, which are sorted and apart, in one undo.
