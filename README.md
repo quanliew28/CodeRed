@@ -41,6 +41,8 @@ One codebase, with VS Code's own default keys for each system.
 
 ## What works
 
+Use `build/codered --profile "Work" PATH` to create or reopen a named profile. Each profile keeps its own settings, shortcuts, folder trust, recent files and recovery data. Names are case-sensitive and limited to 60 UTF-8 bytes. Omit the option to use your original profile.
+
 - Tabs, up to four editors side by side, a file explorer that creates, renames and deletes to the Trash, Quick Open and a command palette
 - Multiple cursors, moving and copying lines, comments, bracket pairs, full undo and redo
 - Word wrap, and folding by indentation and region comments

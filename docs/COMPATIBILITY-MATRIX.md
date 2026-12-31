@@ -157,7 +157,7 @@ PY
 | `workbench.command.user-keybindings` | P2 | TESTED | User keybindings.json with removals | Bindings for commands CodeRed doesn't have are ignored |
 | `workbench.command.context-keys` | P1 | PARTIAL | When-clause context keys | No =~, in, < or >; about 25 names are known, others count as false |
 | `workbench.command.menus` | P1 | PARTIAL | Menu bar and context menus | The Mac has a menu bar; Linux and Windows have none yet; No menus from settings or extensions |
-| `workbench.config.layers` | P1 | PARTIAL | Default, user, workspace, folder settings | Twenty-seven settings; user, folder and language layers. No profiles, no multi-folder workspaces |
+| `workbench.config.layers` | P1 | PARTIAL | Default, user, workspace, folder settings | Named profiles via --profile only; User, folder and language layers with a subset of settings; No multi-folder workspaces |
 | `workbench.config.language-overrides` | P2 | TESTED | Per-language settings | Only the nine settings that may differ by language |
 | `workbench.config.settings-ui` | P3 | NOT STARTED | Settings editor |  |
 | `workbench.config.editorconfig` | P3 | NOT STARTED | EditorConfig files |  |

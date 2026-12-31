@@ -4,6 +4,10 @@ Source: `microsoft/vscode` at `2b340e82846db589c2575b1aee8aa9edb49c1479` (MIT). 
 
 Positions in VS Code are 1-based `(lineNumber, column)` where column counts **UTF-16 code units**. CodeRed's buffer (`core/src/buffer/buffer.blood`) stores **UTF-8 byte offsets** and counts UTF-16 units per piece. Every rule below that says "column" must be converted at the model boundary (LSP and extension APIs need UTF-16).
 
+## Named profiles
+
+`platform/windows/electron-main/windowsMainService.ts` resolves `forceProfile` by exact name and creates a named profile on a miss. CodeRed follows that lookup for `--profile` and uses separate configuration directories. It does not yet remember a workspace's profile when started without the flag.
+
 ## 1. Piece tree and text loading
 
 Sources: `editor/common/model/pieceTreeTextBuffer/{pieceTreeBase,pieceTreeTextBuffer,pieceTreeTextBufferBuilder,rbTreeBase}.ts`.
