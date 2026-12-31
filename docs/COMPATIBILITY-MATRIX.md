@@ -33,7 +33,7 @@ PY
 
 | Area | Features | TESTED or VERIFIED | Progress |
 |---|---|---|---|
-| core | 61 | 53 | 86% |
+| core | 61 | 55 | 90% |
 | ui | 22 | 11 | 50% |
 | workbench | 53 | 28 | 52% |
 | extensions | 6 | 0 | 0% |
@@ -66,8 +66,8 @@ PY
 | `core.cursor.undo-cursor` | P2 | TESTED | Cursor undo and redo | The view follows the cursor rather than going back to its own old place |
 | `core.selection.basic` | P0 | TESTED | Directed selections, select all, collapse |  |
 | `core.selection.line` | P1 | TESTED | Expand line selection |  |
-| `core.selection.smart-expand` | P2 | NOT STARTED | Expand and shrink selection by syntax |  |
-| `core.selection.column` | P2 | NOT STARTED | Column (box) selection |  |
+| `core.selection.smart-expand` | P2 | TESTED | Expand and shrink selection by syntax | Language servers aren't asked for their ranges; Brackets in strings count, and none further than 100,000 bytes away |
+| `core.selection.column` | P2 | TESTED | Column (box) selection | No command to switch editor.columnSelection |
 | `core.selection.multi-cursor` | P0 | TESTED | Multiple cursors with overlap merging |  |
 | `core.selection.add-above-below` | P1 | TESTED | Add cursor above and below |  |
 | `core.selection.add-next-match` | P0 | TESTED | Cmd+D add next occurrence and skip |  |
@@ -142,7 +142,7 @@ PY
 | `workbench.tabs.preview` | P2 | TESTED | Preview tabs | A preview's name is dimmer, not in italics |
 | `workbench.tabs.split` | P2 | PARTIAL | Editor groups and splits | Side by side only, four at most; both sides share one cursor |
 | `workbench.tabs.breadcrumbs` | P3 | NOT STARTED | Breadcrumbs |  |
-| `workbench.explorer.tree` | P0 | PARTIAL | File explorer tree | No preview tabs, multiple selection or file icons |
+| `workbench.explorer.tree` | P0 | PARTIAL | File explorer tree | No multiple selection; Ignored files aren't dimmed |
 | `workbench.explorer.ops` | P1 | PARTIAL | Create, rename, delete, move files | No dragging, copying or pasting files; Windows Reveal supports drive paths only and needs native UI testing; No Windows Recycle Bin integration yet |
 | `workbench.explorer.decorations` | P3 | PARTIAL | Git and problem badges | Git only: problems aren't shown in the explorer |
 | `workbench.layout.sidebar-panel` | P1 | PARTIAL | Side bar, activity bar, panel layout | Side bar on the left and panel below; neither can be moved or maximised |

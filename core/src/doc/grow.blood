@@ -1,0 +1,238 @@
+/// Selections that grow by what the text means, and those that form a box. Both go on from where they
+/// were as long as nobody moved the cursors since.
+namespace codered.core
+
+/// What Expand Selection went through for each cursor, and where in it that cursor is.
+pub struct Grown { all: Vec<Vec<Sel>>, at: Vec<u64>, left: Vec<Sel>, state: u64 }
+
+/// A box between two corners, by row and column. Columns may lie past the ends of lines.
+pub struct Boxed { from: (u64, u64), to: (u64, u64), left: Vec<Sel>, state: u64 }
+
+@derive(Copy, Eq, Show)
+pub enum BoxStep { Left, Right, Up { n: u64 }, Down { n: u64 } }
+
+/// How `Doc.grow` picks: with whole lines among the steps, and with the parts of `someName`.
+@derive(Copy, Eq, Show)
+pub struct Growth { pub lines: bool = true, pub parts: bool = true }
+
+/// How far to look for brackets on either side.
+priv const BRACKET_REACH: u64 = 100_000
+
+// --- expand and shrink -------------------------------------------------------------------------------
+
+/// Upstream's `smartSelect.expand`, or `.shrink` without `wider`.
+pub fn Doc.grow(mut d: Doc, wider: bool, how: Growth) {
+    let held = std.mem.take(mut d.grown)
+    let g = match move held {
+        .Some(x) => if x.state == d.state && same_places(x.left, d.sels) { move x } else { d.start_growth(how) }
+        .None => d.start_growth(how)
+    }
+    let next: Vec<Sel> = []
+    for i in 0..g.all.len() {
+        // Steps that select the same are taken as one.
+        let k = g.at[i]
+        let was = g.all[i][k]
+        while (if wider { k + 1 < g.all[i].len() } else { k > 0 }) {
+            k = if wider { k + 1 } else { k - 1 }
+            if g.all[i][k].from() != was.from() || g.all[i][k].to() != was.to() { g.at[i] = k; break }
+        }
+        next.push(g.all[i][g.at[i]])
+    }
+    let main = d.main
+    d.select(move next, main)
+    d.sealed = true
+    d.word_mode = false
+    g.left = d.sels.clone()
+    d.grown = .Some(move g)
+}
+
+priv fn Doc.start_growth(d: Doc, how: Growth) -> Grown {
+    let all: Vec<Vec<Sel>> = []
+    for s in d.sels {
+        let steps: Vec<Sel> = [s]
+        for r in d.around(s.head, how) { if r.from() <= s.from() && r.to() >= s.to() { steps.push(r) } }
+        all.push(move steps)
+    }
+    let at = [0u64 for _ in all]
+    Grown { all: move all, at: move at, left: d.sels.clone(), state: d.state }
+}
+
+/// What there is to select around `at`, from the inside out. Upstream's `provideSelectionRanges`.
+pub fn Doc.around(d: Doc, at: u64, how: Growth) -> Vec<Sel> {
+    let raw = d.bracket_steps(at)
+    raw.append_move(d.word_steps(at, how.parts))
+    raw.sort_by({ (a: Sel, b: Sel) -> Ordering => match b.from().cmp(a.from()) { .Equal => a.to().cmp(b.to()), o => o } })
+    let kept: Vec<Sel> = []
+    for r in raw {
+        if kept.len() > 0 { let p = kept[kept.len() - 1]; if !holds_sel(r, p) || same_sel(r, p) { continue } }
+        kept.push(r)
+    }
+    if !how.lines || kept.is_empty() { return kept }
+    let out: Vec<Sel> = [kept[0]]
+    for i in 1..kept.len() {
+        let p = kept[i - 1]
+        let c = kept[i]
+        let (top, end) = (d.buf.line_of(p.from()), d.buf.line_of(p.to()))
+        if d.buf.line_of(c.from()) != top || d.buf.line_of(c.to()) != end {
+            // The lines it's on, first without the blanks around them.
+            let whole = span(d.buf.line_start(top), d.buf.line_end(end))
+            let bare: Option<Sel> = if d.first_mark(top) is .Some(a) && d.last_mark(end) is .Some(z) && a <= z { .Some(span(a, z)) } else { .None }
+            if bare is .Some(b) && holds_sel(b, p) && !same_sel(b, p) && holds_sel(c, b) && !same_sel(c, b) { out.push(b) }
+            let twice = bare is .Some(b) && same_sel(whole, b)
+            if holds_sel(whole, p) && !twice && holds_sel(c, whole) && !same_sel(c, whole) { out.push(whole) }
+        }
+        out.push(c)
+    }
+    out
+}
+
+priv fn span(from: u64, to: u64) -> Sel { Sel { anchor: from, head: to } }
+priv fn holds_sel(a: Sel, b: Sel) -> bool { a.from() <= b.from() && a.to() >= b.to() }
+priv fn same_sel(a: Sel, b: Sel) -> bool { a.from() == b.from() && a.to() == b.to() }
+
+/// Where the text of a line starts and where it ends; nothing for a blank one.
+priv fn Doc.first_mark(d: Doc, line: u64) -> Option<u64> {
+    let i = d.buf.line_start(line)
+    let end = d.buf.line_end(line)
+    while i < end { if !(d.buf.byte_at(i) == ' ' || d.buf.byte_at(i) == '\t') { return .Some(i) }; i += 1 }
+    .None
+}
+priv fn Doc.last_mark(d: Doc, line: u64) -> Option<u64> {
+    let start = d.buf.line_start(line)
+    let i = d.buf.line_end(line)
+    while i > start { if !(d.buf.byte_at(i - 1) == ' ' || d.buf.byte_at(i - 1) == '\t') { return .Some(i) }; i -= 1 }
+    .None
+}
+
+/// Inside and outside each pair of brackets around `at`, with what introduces a block.
+pub fn Doc.bracket_steps(d: Doc, at: u64) -> Vec<Sel> {
+    let out: Vec<Sel> = []
+    // Closing brackets after `at` without their opening ones there, nearest first, for each kind.
+    let shut: [Vec<u64>; 3] = [[], [], []]
+    let owed: [u64; 3] = [0, 0, 0]
+    let on = d.buf.read(at, std.num.min(d.buf.len(), at + BRACKET_REACH))
+    for i in 0..on.len() {
+        let .Some((_, opens)) = bracket(on[i]) else { continue }
+        let k = kind_no(on[i])
+        if opens { owed[k] += 1 } else if owed[k] > 0 { owed[k] -= 1 } else { shut[k].push(at + i) }
+    }
+    let taken: [u64; 3] = [0, 0, 0]
+    owed = [0, 0, 0]
+    let from = if at > BRACKET_REACH { at - BRACKET_REACH } else { 0 }
+    let back = d.buf.read(from, at)
+    let i = back.len()
+    while i > 0 {
+        i -= 1
+        let .Some((_, opens)) = bracket(back[i]) else { continue }
+        let k = kind_no(back[i])
+        if !opens { owed[k] += 1; continue }
+        if owed[k] > 0 { owed[k] -= 1; continue }
+        if taken[k] == shut[k].len() { continue }
+        let end = shut[k][taken[k]]
+        taken[k] += 1
+        let start = from + i
+        out.push(span(start + 1, end))
+        out.push(span(start, end + 1))
+        let line = d.buf.line_of(start)
+        if line == d.buf.line_of(end) { continue }
+        if d.first_mark(line) is .Some(m) && m != start { out.push(span(m, end + 1)); out.push(span(d.buf.line_start(line), end + 1)) }
+        // The line above, when the bracket stands under it.
+        if line == 0 { continue }
+        let above = d.buf.line_start(line - 1)
+        if d.first_mark(line - 1) is .Some(m) && m - above == start - d.buf.line_start(line) && d.last_mark(line - 1) != .Some(m) { out.push(span(m, end + 1)); out.push(span(above, end + 1)) }
+    }
+    out
+}
+
+priv fn kind_no(b: u8) -> u64 { match b { '(' | ')' => 0, '[' | ']' => 1, _ => 2 } }
+
+/// The part of the word at `at`, the word, the line if it's blank, and everything.
+pub fn Doc.word_steps(d: Doc, at: u64, parts: bool) -> Vec<Sel> {
+    let out: Vec<Sel> = []
+    let line = d.buf.line_of(at)
+    let start = d.buf.line_start(line)
+    let t = d.buf.line(line)
+    let col = std.num.min(at - start, t.len())
+    let lo = col
+    while lo > 0 { let (k, n) = kind_before(t, lo); if k is .Word { lo -= n } else { break } }
+    let hi = col
+    while hi < t.len() { let (k, n) = kind_at(t, hi); if k is .Word { hi += n } else { break } }
+    if hi > lo {
+        if parts {
+            let last: u8 = 0
+            let a = col
+            while true {
+                let b: u8 = if a < hi { t.byte(a) } else { 0 }
+                if (a != col && b == '_') || (std.text.is_ascii_lower(b) && std.text.is_ascii_upper(last)) { a += 1; break }
+                last = b
+                if a == lo { break }
+                a -= 1
+            }
+            let z = col
+            while z < hi { let b = t.byte(z); if b == '_' || (std.text.is_ascii_upper(b) && std.text.is_ascii_lower(last)) { break }; last = b; z += 1 }
+            if a < z { out.push(span(start + a, start + z)) }
+        }
+        out.push(span(start + lo, start + hi))
+    }
+    if t.len() > 0 && d.first_mark(line) is .None { out.push(span(start, start + t.len())) }
+    out.push(span(0, d.buf.len()))
+    out
+}
+
+// --- boxes -------------------------------------------------------------------------------------------
+
+/// Where a box goes on from: the corners of the one there is, or the ends of the main selection.
+pub fn Doc.corners(d: Doc, r: Rows) -> ((u64, u64), (u64, u64)) {
+    if d.boxed is .Some(b) && b.state == d.state && same_places(b.left, d.sels) { return (b.from, b.to) }
+    let s = d.cursor()
+    (d.place(r, s.anchor), d.place(r, s.head))
+}
+
+/// Selects the box between two corners, a selection for each row that reaches into it. Gives the place
+/// to bring into view.
+pub fn Doc.select_box(mut d: Doc, r: Rows, from: (u64, u64), to: (u64, u64)) -> u64 {
+    let out: Vec<Sel> = []
+    let n = if from.0 > to.0 { from.0 - to.0 } else { to.0 - from.0 }
+    for past in [false, true] {
+        // Beyond the ends of all of them, each gets a cursor at its end.
+        if !out.is_empty() { break }
+        for i in 0..n + 1 {
+            let row = if from.0 > to.0 { from.0 - i } else { from.0 + i }
+            if past { out.push(Sel.at(d.at_place(r, row, ROW_END))); continue }
+            let a = d.at_place(r, row, from.1)
+            let z = d.at_place(r, row, to.1)
+            let (_, x) = d.place(r, a)
+            let (_, y) = d.place(r, z)
+            if from.1 < to.1 && (x > to.1 || y < from.1) { continue }
+            if from.1 > to.1 && (y > from.1 || x < to.1) { continue }
+            out.push(Sel { anchor: a, head: z })
+        }
+    }
+    let end = out[out.len() - 1].head
+    d.select(move out, 0)
+    d.sealed = true
+    d.word_mode = false
+    d.boxed = .Some(Boxed { from, to, left: d.sels.clone(), state: d.state })
+    end
+}
+
+/// Further right than any line goes.
+priv const ROW_END: u64 = 1 << 40
+
+/// Moves the box's second corner.
+pub fn Doc.step_box(mut d: Doc, r: Rows, step: BoxStep) -> u64 {
+    let (from, to) = d.corners(r)
+    let (row, col) = to
+    match step {
+        .Left => if col > 0 { col -= 1 }
+        .Right => {
+            // As far as the longest line in it goes.
+            let most: u64 = 0
+            for k in std.num.min(from.0, row)..std.num.max(from.0, row) + 1 { let (_, c) = d.place(r, d.at_place(r, k, ROW_END)); most = std.num.max(most, c); if most > col { break } }
+            if col < most { col += 1 }
+        }
+        .Up { n } => row = if row > n { row - n } else { 0 }
+        .Down { n } => row = std.num.min(row + n, r.count(d) - 1)
+    }
+    d.select_box(r, from, (row, col))
+}

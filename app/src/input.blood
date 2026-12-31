@@ -103,14 +103,20 @@ pub fn App.press_key(mut a: App, key: ui.KeyIn, m: ui.Mods) needs { std.sys.Fs, 
 }
 
 /// Fields have one line, so only the editor moves by rows.
-priv fn App.go(mut a: App, m: codered.core.Motion, extend: bool) { if a.focus is .Editor { a.move_view(m, extend) } else { a.with_doc { mut d => d.move_by(m, extend) } } }
+priv fn App.go(mut a: App, m: codered.core.Motion, extend: bool) {
+    if extend && a.focus is .Editor && a.here() is .Some(i) && a.settings.of(language_id(a.files[i].paint.language)).boxes {
+        let step: Option<codered.core.BoxStep> = match m { .Left => .Some(.Left), .Right => .Some(.Right), .Up { n } => .Some(.Up { n }), .Down { n } => .Some(.Down { n }), _ => .None }
+        if step is .Some(s) { a.step_box(s); return }
+    }
+    if a.focus is .Editor { a.move_view(m, extend) } else { a.with_doc { mut d => d.move_by(m, extend) } }
+}
 
 /// The keys every text field and the editor share.
 priv fn App.edit_key(mut a: App, key: ui.KeyIn, m: ui.Mods, c: str) {
     let mac = std.os.target() is .MacOs
     let s = m.shift
     let word = if mac { m.opt } else { m.ctrl }
-    let page = std.num.max((a.frame().groups[a.group].text.h / a.line_h()).to_u64(), 2) - 1
+    let page = a.page()
     let motion: Option<codered.core.Motion> = match key {
         .Left => .Some(if mac && m.cmd { .Home } else if word { .WordLeft } else { .Left })
         .Right => .Some(if mac && m.cmd { .End } else if word { .WordRight } else { .Right })
@@ -215,14 +221,20 @@ priv fn App.tree_key(mut a: App, c: str) -> bool needs { std.sys.Fs } {
 
 // --- the mouse -------------------------------------------------------------------------------------------
 
-/// The offset in the text of group `g` nearest to a point.
-pub fn App.offset_at(mut a: App, g: u64, x: f32, y: f32) -> u64 {
+/// The row and column of a point in group `g`, whether or not there's text.
+pub fn App.place_at(a: App, g: u64, x: f32, y: f32) -> (u64, u64) {
     let f = a.frame().groups[g]
     let tab = a.groups[g].tabs[a.groups[g].at]
-    let .Some((i, k)) = a.lay(g) else { return 0 }
     let down = std.f64.max((y - f.text.y).to_f64() + tab.top, 0.0)
     let col = std.f32.max((x - f.text.x + tab.left) / a.cell + 0.5, 0.0).to_u64()
-    a.files[i].doc.at_place(a.groups[g].laid[k].rows, (down / a.line_h().to_f64()).to_u64(), col)
+    ((down / a.line_h().to_f64()).to_u64(), col)
+}
+
+/// The offset in the text of group `g` nearest to a point.
+pub fn App.offset_at(mut a: App, g: u64, x: f32, y: f32) -> u64 {
+    let (row, col) = a.place_at(g, x, y)
+    let .Some((i, k)) = a.lay(g) else { return 0 }
+    a.files[i].doc.at_place(a.groups[g].laid[k].rows, row, col)
 }
 
 priv fn App.press(mut a: App, x: f32, y: f32, m: ui.Mods, clicks: u64, button: ui.Button) needs { std.sys.Fs, std.os.Libc } {
@@ -233,7 +245,12 @@ priv fn App.press(mut a: App, x: f32, y: f32, m: ui.Mods, clicks: u64, button: u
     a.stale = true
     a.typed_at = a.now
     let .Some(s) = a.canvas.hit(x, y) else { return }
-    if button is .Middle { if s.act is .Tab { group, at } | .CloseTab { group, at } { a.close_tab(group, at) }; return }
+    if button is .Middle {
+        if s.act is .Tab { group, at } | .CloseTab { group, at } { a.close_tab(group, at) }
+        // On Linux upstream pastes with it.
+        if s.act is .Text { group } && !(std.os.target() is .Linux) { a.group = group; a.focus = .Editor; let from = a.place_at(group, x, y); a.drag_box(group, .Some(from), x, y) }
+        return
+    }
     if a.menu is .Some(_) && !(s.act is .Item { .. }) { a.menu = .None; return }
     if a.naming is .Some(_) && !(s.act is .Field { field } && field is .Name) { a.stop_naming() }
     if a.symbol is .Some(_) && !(s.act is .Field { field } && field is .Symbol) { a.stop_symbol() }
@@ -325,6 +342,7 @@ priv fn App.press_text(mut a: App, g: u64, x: f32, y: f32, m: ui.Mods, clicks: u
     let gutter = x < a.frame().groups[g].text.x
     let unit = if gutter { 3 } else { (clicks + 2) % 3 + 1 }
     let (from, to) = a.unit_at(i, at, unit)
+    if m.shift && !gutter && (m.opt || a.settings.of(language_id(a.files[i].paint.language)).boxes) { a.drag_box(g, .None, x, y); return }
     if m.shift { let s = a.files[i].doc.cursor(); a.files[i].doc.set_sel(s.anchor, at); a.grab = .Text { group: g, unit: 1, from: s.anchor, to: s.anchor }; return }
     if m.opt {
         let sels = a.files[i].doc.sels.clone()
@@ -364,10 +382,12 @@ priv fn App.drag(mut a: App, x: f32, y: f32) {
         .TermMouse => a.drag_mouse(x, y)
         .Thumb { group, by } => if group >= a.groups.len() || a.groups[group].tabs.is_empty() { a.grab = .None } else { a.drag_thumb(group, y - by) }
         .Across { group, by } => if group >= a.groups.len() || a.groups[group].tabs.is_empty() { a.grab = .None } else { a.drag_across(group, x - by) }
+        .Box { group, from } => if group >= a.groups.len() || a.groups[group].tabs.is_empty() { a.grab = .None } else { a.drag_box(group, .Some(from), x, y) }
         .Text { group, unit, from, to } => {
             if group >= a.groups.len() || a.groups[group].tabs.is_empty() { a.grab = .None; return }
             let at = a.offset_at(group, x, y)
             let .Some(i) = a.here() else { return }
+            if unit == 1 && a.settings.of(language_id(a.files[i].paint.language)).boxes { a.drag_box(group, .None, x, y); return }
             let (lo, hi) = a.unit_at(i, at, unit)
             if lo < from { a.files[i].doc.set_sel(to, lo) } else { a.files[i].doc.set_sel(from, std.num.max(hi, to)) }
             a.reveal()
@@ -395,7 +415,7 @@ priv fn App.wheel(mut a: App, x: f32, y: f32, dx: f32, dy: f32) {
 
 pub fn App.pointer(a: App) -> Pointer {
     match a.grab {
-        .Side => .Across, .Dock => .Down, .Text { .. } | .Term { .. } => .Beam, .Thumb { .. } | .Across { .. } | .TermMouse => .Arrow
+        .Side => .Across, .Dock => .Down, .Text { .. } | .Box { .. } | .Term { .. } => .Beam, .Thumb { .. } | .Across { .. } | .TermMouse => .Arrow
         .None => match a.canvas.hit(a.canvas.mouse_x, a.canvas.mouse_y) { .Some(s) => s.pointer, .None => .Arrow }
     }
 }
