@@ -27,6 +27,7 @@ Blood 0.0.28, pinned in `workspace.blood`. `scripts/dev` lists every command; it
 - `app/src/around.blood` what's drawn around the text: guides, rulers, marks for blanks, matching text.
 - `app/src/tint.blood` bracket colours, worked out with the text's own in `highlight.blood`.
 - `app/src/finder.blood` the find box; `look.blood` searching the folder, and `swap.blood` replacing in it. An expression runs on PCRE in `core/src/doc/search.blood`, with the other engine only to find where to try.
+- `app/src/quick.blood` Quick Open: reading the folder and ranking in slices; `rank.blood` how well a name fits, which has to agree with upstream's fuzzyScorer.ts.
 - `app/src/errand.blood` runs programs to their end without holding up the window; `git.blood` what Git says and the commands on it; `scm.blood` its panel and the marks beside lines; `compare.blood` two texts side by side; `tasks.blood` tasks.json, running it and reading problems from what it prints; `terminal.blood` the terminal: screens are data in `App`, the shells belong to the window's loop; `trust.blood` whether a folder may have programs run on it.
 - `app/src/settings.blood` the layers of settings; a new one also goes in `PER_LANGUAGE` or `OVERALL`, or it's reported as unused. `glob.blood` patterns, `import.blood` VS Code's settings.
 - `app/src/textmate.blood` grammars from extensions, `oniguruma.blood` their expressions in our engine's terms, `snippet_text.blood` and `snippets.blood` snippets.

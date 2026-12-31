@@ -35,7 +35,7 @@ PY
 |---|---|---|---|
 | core | 61 | 57 | 93% |
 | ui | 22 | 11 | 50% |
-| workbench | 53 | 30 | 56% |
+| workbench | 53 | 31 | 58% |
 | extensions | 6 | 0 | 0% |
 | platform | 12 | 2 | 16% |
 | performance | 11 | 9 | 81% |
@@ -149,7 +149,7 @@ PY
 | `workbench.layout.statusbar` | P1 | TESTED | Status bar with position, EOL, encoding, language |  |
 | `workbench.layout.zen-fullscreen` | P3 | IMPLEMENTED | Zen mode and full screen | Full screen only |
 | `workbench.palette.commands` | P0 | TESTED | Command palette |  |
-| `workbench.palette.quick-open` | P0 | PARTIAL | Fuzzy quick open of files | Stops at 50,000 files |
+| `workbench.palette.quick-open` | P0 | TESTED | Fuzzy quick open of files | Stops at a million files; Upper and lower case of accented letters are told apart when their UTF-8 differs in length, and names that take apart accents, as some Mac programs write them, aren't found by whole letters; No symbols among the files (search.quickOpen.includeSymbols), no headings between those opened before and the rest, and no opening to the side |
 | `workbench.palette.goto-line` | P1 | TESTED | Go to line |  |
 | `workbench.palette.goto-symbol` | P2 | TESTED | Go to symbol | Only from language servers; The text doesn't follow while going through the list |
 | `workbench.command.registry` | P0 | TESTED | Command registry |  |

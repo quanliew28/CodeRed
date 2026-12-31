@@ -49,7 +49,8 @@ pub enum Focus { Editor, Tree, Dock, Scm, Debug, Term, In { field: Field } }
 pub struct Row { pub path: str, pub name: str, pub depth: u64, pub dir: bool, pub open: bool, pub ignored: bool = false }
 
 pub enum Choice { File { path: str }, Into { path: str }, Chosen { path: str }, Do { cmd: Cmd }, Line { line: u64, col: u64 }, Symbol { path: str, line: u64, ch: u64 }, Branch { name: str, remote: bool }, NewBranch { name: str }, RunTask { name: str }, Launch { name: str, plain: bool }, Fix { at: u64 }, Encoding { save: bool, to: str }, Typed { what: str, text: str } }
-pub struct Pick { pub label: str, pub detail: str, pub key: str = "", pub choice: Choice }
+/// `lit` are the letters that fit what's typed, in bytes of the name and of what's behind it.
+pub struct Pick { pub label: str, pub detail: str, pub key: str = "", pub choice: Choice, pub lit: Vec<(u64, u64)> = [], pub lit_detail: Vec<(u64, u64)> = [] }
 pub struct Picker { pub field: codered.core.Doc, pub browse: Option<Browse> = .None, pub picks: Vec<Pick> = [], pub at: u64 = 0, pub top: u64 = 0
     /// What's chosen from when it isn't files or commands.
     pub given: Vec<Pick> = [], pub fixed: bool = false
@@ -93,9 +94,8 @@ pub struct App {
     pub look: Look
     pub panel: Panel = .Files
     pub picker: Option<Picker> = .None
-    priv listing: Vec<str> = []
+    pub lister: Lister = Lister {}
     /// Whether that was read for the picker that's open.
-    pub listed: bool = false
     pub question: Option<Question> = .None
     pub leaving: Option<Leaving> = .None
     pub settings: Settings = Settings {}
@@ -351,7 +351,7 @@ pub fn App.load_file(mut a: App, path: str) -> Option<u64> needs { std.sys.Fs } 
 priv fn App.remember(mut a: App, path: str) {
     a.recent = [p.clone() for p in a.recent if p != path]
     let _ = try a.recent.insert(0, path.clone())
-    a.recent.truncate(12)
+    a.recent.truncate(200)
 }
 
 /// Writes a file. False when it wasn't: there's a question to answer, a place to choose, or a
@@ -638,7 +638,7 @@ pub fn App.set_root(mut a: App, path: str) needs { std.sys.Fs } {
     a.debug.gen = gen
     a.root = real_path(path)
     a.opened = Set.new()
-    a.listing.clear()
+    a.drop_files()
     a.row = .None
     a.tree_top = 0.0
     a.load_config()
@@ -713,35 +713,12 @@ pub fn App.pick_row(mut a: App, i: u64) needs { std.sys.Fs } {
     } else { let _ = a.peek(path) }
 }
 
-/// Files under the folder for Quick Open, without the ones nobody looks for. Stops at 50,000.
-pub fn App.list_files(mut a: App) needs { std.sys.Fs } {
-    a.listing.clear()
-    if a.root.is_empty() { return }
-    let todo: Vec<(str, Option<u64>)> = [(a.root.clone(), .None)]
-    let ignores = Ignores {}
-    let at: u64 = 0
-    while at < todo.len() && a.listing.len() < 50_000 {
-        let dir = todo[at].0.clone()
-        let up = todo[at].1
-        at += 1
-        let items = (try std.sys.Fs.list(dir)).ok() ?? Vec.new<std.sys.DirEntry>()
-        let names = [e.name.clone() for e in items]
-        let layer = a.enter(mut ignores, dir, names, up)
-        for e in items {
-            let path = join(dir, e.name)
-            let below = a.inside(path)
-            if ignores.has(layer, below, e.kind is .Dir) || hidden(a.settings.exclude, below, names) || hidden(a.settings.search_exclude, below, names) { continue }
-            // Links aren't followed, so this ends.
-            match e.kind { .Dir => todo.push((path, layer)), .File => a.listing.push(path), _ => () }
-        }
-    }
-}
-
 // --- the picker --------------------------------------------------------------------------------------
 
 pub fn App.open_picker(mut a: App, start: str) needs { std.sys.Fs } {
-    a.listed = start.is_empty()
-    if a.listed { a.list_files() }
+    a.lister.asked = start.is_empty()
+    a.stop_ranking()
+    if a.lister.asked { a.lister.due = true; a.list_some(60) }
     let d = codered.core.Doc.from_str(start)
     d.move_by(.End, false)
     a.picker = .Some(Picker { field: move d })
@@ -749,7 +726,7 @@ pub fn App.open_picker(mut a: App, start: str) needs { std.sys.Fs } {
     a.refill()
 }
 
-pub fn App.close_picker(mut a: App) { a.picker = .None; a.focus = .Editor; a.stale = true }
+pub fn App.close_picker(mut a: App) { a.picker = .None; a.stop_ranking(); a.focus = .Editor; a.stale = true }
 
 /// Fills the list for what's typed: `>` for commands, `:` for a line, else files.
 pub fn App.refill(mut a: App) {
@@ -795,17 +772,7 @@ pub fn App.refill(mut a: App) {
     } else if typed.starts_with("@") || typed.starts_with("#") {
         a.want_symbols(typed)
         picks = a.symbol_picks(typed)
-    } else if !a.listed {
-        // The sign it was opened with is gone, so now it's files. They're read before the next frame.
-        a.browse_due = true
-        return
-    } else if typed.trim().is_empty() {
-        for path in a.recent { if a.root.is_empty() || within(path, a.root) { picks.push(a.file_pick(path)) } }
-        for path in a.listing { if picks.len() >= 200 { break }; if !a.recent.contains(path) { picks.push(a.file_pick(path)) } }
-    } else {
-        let names = [a.inside(path) for path in a.listing]
-        for r in m.rank_lines(typed.trim(), names, 200, .Fuzzy) { picks.push(a.file_pick(a.listing[r.index])) }
-    }
+    } else { a.find_files(typed); return }
     a.set_picks(move picks)
 }
 
@@ -818,7 +785,7 @@ pub fn App.set_picks(mut a: App, move picks: Vec<Pick>) {
 /// Whether `path` is somewhere below `dir`; a neighbour that only starts the same isn't.
 pub fn within(path: str, dir: str) -> bool { let d = if dir.ends_with("/") { dir.clone() } else { "$dir/" }; path.len() > d.len() && path.starts_with(d) }
 
-priv fn App.file_pick(a: App, path: str) -> Pick {
+pub fn App.file_pick(a: App, path: str) -> Pick {
     let dir = parent_of(path)
     let detail = if dir == a.root { "" } else if !a.root.is_empty() && within(dir, a.root) { a.inside(dir) } else { dir }
     Pick { label: base_name(path), detail, choice: .File { path: path.clone() } }
@@ -835,7 +802,7 @@ pub fn App.take_pick(mut a: App, n: u64) needs { std.sys.Fs, std.os.Libc } {
     let .Some(p) = move held else { return }
     if n >= p.picks.len() { return }
     match p.picks[n].choice {
-        .File { path } => { let _ = if a.settings.preview_quick { a.peek(path) } else { a.open(path) } }
+        .File { path } => { let typed = p.field.buf.all(); a.take_file(path, typed) }
         .Into { .. } => ()
         .Chosen { path } => if p.browse is .Some(how) { a.browse_done(how, path) }
         .Do { cmd } => a.run(cmd)
@@ -1217,7 +1184,7 @@ pub fn App.run(mut a: App, cmd: Cmd) needs { std.sys.Fs, std.os.Libc } {
         .NextResult => a.step_look(false)
         .PrevResult => a.step_look(true)
         .Explorer => { a.side_open = true; a.panel = .Files; a.focus = .Tree; if a.row is .None && a.rows.len() > 0 { a.row = .Some(0) } }
-        .RefreshTree => { a.listing.clear(); a.load_tree() }
+        .RefreshTree => { a.lister.due = true; a.load_tree() }
         .Split => { if a.tab() is .Some(t) && a.groups.len() < 4 { let g = a.group + 1; let _ = try a.groups.insert(g, Group { tabs: [t] }); a.group = g }; a.focus = .Editor }
         .FocusSplit => { a.group = (a.group + 1) % a.groups.len(); a.focus = .Editor }
         .Import => a.ask_import()
@@ -1362,7 +1329,7 @@ pub fn App.caret_on(a: App) -> bool {
 
 /// How many milliseconds nothing will happen by itself.
 pub fn App.nap(a: App) -> u64 {
-    if a.behind() || a.look.busy() || !a.carry.todo.is_empty() { return 1 }
+    if a.behind() || a.look.busy() || a.lister.busy() || !a.carry.todo.is_empty() { return 1 }
     if a.running { return 8 }
     if !a.debug.talk.is_empty() { return if a.debug.stopped { 20 } else { 8 } }
     // A shell is listened to closely while there's something to hear.

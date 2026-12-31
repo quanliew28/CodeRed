@@ -1,0 +1,269 @@
+/// Finding a file by its name. The folder is read and the files are ranked in slices between frames,
+/// so the window never waits. What was read last time is shown until it's been read again.
+namespace codered
+
+/// Upstream's `MAX_RESULTS`.
+priv const SHOWN: u64 = 512
+/// More files than this aren't listed.
+priv const LIST_MAX: u64 = 1_000_000
+priv const QUICK_SLICE: u64 = 5 * MS
+/// How much is done at once where there's no clock to look at.
+priv const FOLDERS: u64 = 60
+priv const RANKS: u64 = 4_000
+/// While a folder is read for the first time, what's there so far is shown this often.
+priv const REFRESH: u64 = 150 * MS
+
+/// Ranking under way: up to which file it got, the best so far, and all that fit.
+priv struct Hunt { typed: str, want: Sought, at: u64 = 0, among: Option<Vec<u64>> = .None, best: Vec<Ranked> = [], fits: Vec<u64> = [] }
+
+@derive(std.Default)
+pub struct Lister {
+    /// Paths below the folder.
+    pub files: Vec<str> = []
+    /// Being read, to take the place of `files`. The first time they go there right away.
+    priv next: Vec<str> = []
+    priv first: bool = false
+    priv todo: Vec<(str, Option<u64>)> = []
+    priv rules: Ignores = Ignores {}
+    pub running: bool = false
+    /// The folder is to be read again.
+    pub due: bool = false
+    /// It was, since the picker opened.
+    pub asked: bool = false
+    priv shown_at: u64 = 0
+    priv hunt: Option<Hunt> = .None
+    /// The best of the last ranking that was finished.
+    priv best: Vec<Ranked> = []
+    /// All that fit the last thing typed. Whatever goes on from that is among them.
+    priv fits: Vec<u64> = []
+    priv fits_for: str = ""
+    /// A whole path that's typed, and whether there's a file.
+    priv outside: str = ""
+    priv there: bool = false
+}
+
+pub fn Lister.busy(l: Lister) -> bool { l.running || l.due || l.hunt is .Some(_) }
+
+/// Forgets the files, for another folder.
+pub fn App.drop_files(mut a: App) { a.lister = Lister {} }
+
+pub fn App.stop_ranking(mut a: App) { a.lister.hunt = .None }
+
+/// Whether the picker is looking for files.
+pub fn App.wants_files(a: App) -> bool {
+    let .Some(p) = a.picker else { return false }
+    if p.browse is .Some(_) || p.fixed { return false }
+    let t = p.field.buf.all()
+    !(t.starts_with(">") || t.starts_with(":") || t.starts_with("@") || t.starts_with("#"))
+}
+
+/// Reads a few folders.
+pub fn App.list_some(mut a: App, folders: u64) needs { std.sys.Fs } {
+    let l = std.mem.take(mut a.lister)
+    if l.due {
+        l.due = false
+        l.running = !a.root.is_empty()
+        l.first = l.files.is_empty()
+        l.next.clear()
+        l.rules = Ignores {}
+        l.todo = if l.running { [(a.root.clone(), .None)] } else { [] }
+    }
+    let was = l.running
+    let left = folders
+    while l.running && left > 0 {
+        left -= 1
+        let next = try l.todo.pop()
+        let .Ok(n) = move next else { l.running = false; break }
+        let items = (try std.sys.Fs.list(n.0)).ok() ?? Vec.new<std.sys.DirEntry>()
+        let names = [e.name.clone() for e in items]
+        let layer = a.enter(mut l.rules, n.0, names, n.1)
+        for e in items {
+            let path = join(n.0, e.name)
+            let below = a.inside(path)
+            if l.rules.has(layer, below, e.kind is .Dir) || hidden(a.settings.exclude, below, names) || hidden(a.settings.search_exclude, below, names) { continue }
+            // Links aren't followed, so this ends.
+            match e.kind { .Dir => l.todo.push((path, layer)), .File => if l.first { l.files.push(below) } else { l.next.push(below) }, _ => () }
+        }
+        if (if l.first { l.files.len() } else { l.next.len() }) >= LIST_MAX { l.running = false }
+        if !l.running { l.todo.clear() }
+    }
+    if was && !l.running && !l.first { l.files = std.mem.take(mut l.next); l.fits_for = ""; l.hunt = .None }
+    a.lister = move l
+}
+
+/// Goes on reading and ranking for a few milliseconds.
+pub fn App.quick(mut a: App) needs { std.sys.Fs, std.sys.Clock } {
+    if !a.lister.busy() { return }
+    let end = std.sys.Clock.now() + QUICK_SLICE
+    if a.lister.hunt is .Some(_) {
+        while a.lister.hunt is .Some(_) && std.sys.Clock.now() < end { a.rank_some(1_000) }
+        if a.lister.hunt is .None && a.wants_files() { a.show_files() }
+        return
+    }
+    while a.lister.running || a.lister.due {
+        a.list_some(1)
+        if std.sys.Clock.now() >= end { break }
+    }
+    let over = !a.lister.running
+    if !over && !(a.lister.first && a.now >= a.lister.shown_at + REFRESH) { return }
+    a.lister.shown_at = a.now
+    a.lister.fits_for = ""
+    if a.wants_files() { a.refill() }
+}
+
+/// Starts looking for what's typed. It's shown at once if that's done quickly.
+pub fn App.find_files(mut a: App, typed: str) {
+    if !a.lister.asked { a.lister.asked = true; a.lister.due = true }
+    let (name, _) = place_in(typed)
+    let want = sought(name)
+    if want.is_empty() { a.lister.hunt = .None; a.show_files(); return }
+    let among: Option<Vec<u64>> = if !a.lister.fits_for.is_empty() && name.starts_with(a.lister.fits_for) { .Some(a.lister.fits.clone()) } else { .None }
+    a.lister.hunt = .Some(Hunt { typed: name, want: move want, among: move among })
+    a.rank_some(RANKS)
+    if a.lister.hunt is .None { a.show_files() }
+}
+
+priv fn App.rank_some(mut a: App, count: u64) {
+    let held = std.mem.take(mut a.lister.hunt)
+    let .Some(got) = move held else { return }
+    let h = move got
+    let n = if h.among is .Some(v) { v.len() } else { a.lister.files.len() }
+    let stop = std.num.min(h.at + count, n)
+    let r = Ranker {}
+    while h.at < stop {
+        let i = if h.among is .Some(v) { v[h.at] } else { h.at }
+        h.at += 1
+        if r.one(i, a.lister.files[i], a.root, h.want, true, false) is .Some(x) { h.best.push(x); h.fits.push(i) }
+        if h.best.len() >= SHOWN * 8 { best_first(mut h.best, a.lister.files); h.best.truncate(SHOWN) }
+    }
+    if h.at < n { a.lister.hunt = .Some(move h); return }
+    best_first(mut h.best, a.lister.files)
+    h.best.truncate(SHOWN)
+    a.lister.fits = std.mem.take(mut h.fits)
+    a.lister.fits_for = h.typed.clone()
+    a.lister.best = std.mem.take(mut h.best)
+}
+
+/// Ranks to the end, for somebody who presses Enter before it's done.
+pub fn App.finish_files(mut a: App) {
+    if a.lister.hunt is .None { return }
+    while a.lister.hunt is .Some(_) { a.rank_some(100_000) }
+    if a.wants_files() { a.show_files() }
+}
+
+/// Puts what was found in the list: a file by its whole path, those opened before, then the rest.
+/// Whatever was chosen in the list stays chosen.
+priv fn App.show_files(mut a: App) {
+    let .Some(p) = a.picker else { return }
+    let was = if p.at > 0 && p.at < p.picks.len() && p.picks[p.at].choice is .File { path } { path.clone() } else { "" }
+    let top = p.top
+    let (name, _) = place_in(p.field.buf.all())
+    let want = sought(name)
+    let picks: Vec<Pick> = []
+    let r = Ranker {}
+    let recent = [x.clone() for x in a.recent if a.root.is_empty() || within(x, a.root)]
+    let seen: Set<str> = Set.new()
+    if want.is_empty() {
+        for path in recent { let _ = seen.insert(path.clone()); picks.push(a.file_pick(path)) }
+        for f in a.lister.files { if picks.len() >= 200 { break }; let path = join(a.root, f); if !seen.contains(path) { picks.push(a.file_pick(path)) } }
+    } else {
+        if a.lister.there && a.lister.outside == a.typed_path(name) { let path = a.lister.outside.clone(); let _ = seen.insert(path.clone()); picks.push(a.file_pick(path)) }
+        if a.settings.quick_history {
+            let below = [if a.root.is_empty() { x.clone() } else { a.inside(x) } for x in recent]
+            let found = r.rank(below, a.root, want, .None, false, !want.has_folders())
+            if a.settings.quick_recency { found.sort_by({ (x: Ranked, y: Ranked) -> Ordering => x.at.cmp(y.at) }) }
+            for x in found {
+                if seen.contains(recent[x.at]) { continue }
+                let _ = seen.insert(recent[x.at].clone())
+                picks.push(a.lit_pick(mut r, recent[x.at], below[x.at], want, false))
+            }
+        }
+        for x in a.lister.best {
+            if picks.len() >= SHOWN { break }
+            if x.at >= a.lister.files.len() { continue }
+            let path = join(a.root, a.lister.files[x.at])
+            if !seen.contains(path) { picks.push(a.lit_pick(mut r, path, a.lister.files[x.at], want, true)) }
+        }
+    }
+    let at: u64 = 0
+    if !was.is_empty() { for i in 0..picks.len() { if picks[i].choice is .File { path } && path == was { at = i } } }
+    a.set_picks(move picks)
+    if at > 0 {
+        let held = std.mem.take(mut a.picker)
+        if move held is .Some(p) { let q = move p; q.at = at; q.top = if at >= top && at < top + PICKS { top } else { at + 1 - std.num.min(PICKS, at + 1) }; a.picker = .Some(move q) }
+    }
+}
+
+/// A file with the letters that fit standing out.
+priv fn App.lit_pick(a: App, mut r: Ranker, path: str, below: str, want: Sought, loose: bool) -> Pick {
+    let p = a.file_pick(path)
+    if r.score(below, a.root, want, loose, !loose && !want.has_folders()) > 0 {
+        p.lit = whole_letters(p.label, r.names)
+        p.lit_detail = whole_letters(p.detail, r.dirs)
+    }
+    p
+}
+
+/// Stretches of bytes, widened to whole characters and cut to the text.
+priv fn whole_letters(s: str, v: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for (a, z) in v {
+        let from = std.num.min(a, s.len())
+        let to = std.num.min(z, s.len())
+        while from > 0 && from < s.len() && s.byte(from) & 0xC0 == 0x80 { from -= 1 }
+        while to < s.len() && s.byte(to) & 0xC0 == 0x80 { to += 1 }
+        if from < to && (out.is_empty() || out[out.len() - 1].1 <= from) { out.push((from, to)) }
+    }
+    out
+}
+
+/// The whole path that's typed, if it's one.
+priv fn App.typed_path(a: App, name: str) -> str {
+    let t = clean(name.trim())
+    if t.starts_with("~/") && !a.user_home.is_empty() { return join(a.user_home, t[2..].clone()) }
+    if t.starts_with("/") || (t.len() > 2 && t.byte(1) == ':' && t.byte(2) == '/') { t } else { "" }
+}
+
+/// Looks whether there's a file where a whole path that's typed says.
+pub fn App.look_outside(mut a: App) needs { std.sys.Fs } {
+    if !a.wants_files() { return }
+    let (name, _) = match a.picker { .Some(p) => place_in(p.field.buf.all()), .None => return }
+    let path = a.typed_path(name)
+    if path == a.lister.outside { return }
+    a.lister.there = !path.is_empty() && (try std.sys.Fs.stat(path)) is .Ok(st) && st.kind is .File
+    a.lister.outside = move path
+    if a.lister.there && a.lister.hunt is .None { a.show_files() }
+}
+
+/// Upstream's `extractRangeFromFilter`: "name:12", "name:12:3", "name(12,3)", "name#12" and
+/// "name:12-20", as the name and where to go, from and to.
+pub fn place_in(typed: str) -> (str, Option<((u64, u64), (u64, u64))>) {
+    if !(typed.contains(":") || typed.contains("#") || typed.contains("(")) { return (typed.clone(), .None) }
+    let made = try regex.compile_pcre("\\s?[#:\\(](?:line )?(\\d*)(?:[#:,](\\d*))?(?:-(\\d*)(?:[#:,](\\d*))?)?\\)?:?\\s*$$")
+    let .Ok(m) = move made else { return (typed.clone(), .None) }
+    let t = std.bytes.of_str(typed)
+    // A sign for symbols comes first unless a line follows it.
+    for i in 0..t.len() { if t[i] == '@' { if i == 0 || !m.is_match(t[i + 1..]) { return (typed.clone(), .None) }; break } }
+    let .Some(got) = m.captures_at(t, 0) else { return (typed.clone(), .None) }
+    let .Some(all) = got[0] else { return (typed.clone(), .None) }
+    let n: Vec<Option<u64>> = []
+    for k in 1..5 { n.push(if k < got.len() && got[k] is .Some(s) { (try std.num.parse_u64(typed[s.lo..s.hi])).ok() } else { .None }) }
+    let from = (n[0] ?? 1, if n[0] is .Some(_) { n[1] ?? 1 } else { 1 })
+    let to = if n[0] is .Some(_) && n[2] is .Some(l) { (l, n[3] ?? 1) } else { from }
+    (typed[..all.lo].clone(), .Some((from, to)))
+}
+
+/// Opens a file that was chosen, where what's typed says.
+pub fn App.take_file(mut a: App, path: str, typed: str) needs { std.sys.Fs } {
+    if !(if a.settings.preview_quick { a.peek(path) } else { a.open(path) }) { return }
+    let (_, place) = place_in(typed)
+    let .Some((from, to)) = place else { return }
+    a.go_to(std.num.max(from.0, 1) - 1, from.1)
+    if to == from { return }
+    let .Some(i) = a.here() else { return }
+    let start = a.files[i].doc.cursor().head
+    a.go_to(std.num.max(to.0, 1) - 1, to.1)
+    let end = a.files[i].doc.cursor().head
+    let _ = a.files[i].doc.select([codered.core.Sel { anchor: start, head: end }], 0)
+    a.reveal()
+}
