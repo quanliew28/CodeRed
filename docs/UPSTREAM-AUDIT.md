@@ -6,6 +6,8 @@ Positions in VS Code are 1-based `(lineNumber, column)` where column counts **UT
 
 ## Declarative extensions
 
+`workbench/services/themes/browser/fileIconThemeData.ts` maps named icon definitions to files, extensions, folders and expanded folders. CodeRed handles glyphs and colours in the current UI font, with exact names before suffixes and light overrides after defaults.
+
 `workbench/services/keybinding/browser/keybindingService.ts` accepts a single keybinding or an array. CodeRed applies the platform key (`mac`, `linux` or `win`) over `key` and gives user shortcuts precedence. Only existing commands without arguments are supported.
 
 `workbench/services/textMate/common/TMGrammars.ts` links contributed grammars to languages by ID, scope name and relative path. CodeRed currently loads single-line JSON match rules from packages that also declare their language's file suffixes.

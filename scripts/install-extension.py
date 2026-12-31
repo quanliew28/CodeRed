@@ -81,7 +81,7 @@ def stage(archive, folder, identifier, version, keybindings=False):
     result["contributes"] = {}
     count = 0
     for kind, fields in (("themes", ("label", "id", "uiTheme")), ("snippets", ("language",)),
-                         ("grammars", ("language", "scopeName"))):
+                         ("grammars", ("language", "scopeName")), ("iconThemes", ("id", "label"))):
         items = []
         for entry in manifest.get("contributes", {}).get(kind, []):
             path = entry["path"]
