@@ -1,6 +1,6 @@
 # Progress
 
-31 December 2026. Phase: 0.1.0 developer preview, with the language server foundation begun.
+31 December 2026. Phase: 0.2.0 developer preview, with the language server foundation begun.
 
 | Phase | State |
 |---|---|
@@ -14,7 +14,7 @@
 | 11 Measurements | Done for CodeRed; no other editor measured |
 | 12 Language servers | Completion, problems, hover and definition work with clangd |
 
-Tests: 41 in `core`, 6 in `lsp`, 53 in `app`. All pass.
+Tests: 41 in `core`, 6 in `lsp`, 55 in `app`. All pass.
 
 Tried in the real window: opening, typing with accents and Japanese, saving, closing a tab with changes, Quick Open, two-step shortcuts, copy, cut, paste, undo, redo. **Not tried there:** the open and save panels, a real input method, dragging, scrolling, full screen, language servers.
 
