@@ -1,0 +1,77 @@
+/// Go to Symbol, and the other places a server can lead to.
+namespace codered
+
+/// What the pretended server answers to its last question.
+priv fn App.answers(mut a: App, result: str) needs { std.sys.Fs, std.os.Libc } {
+    let said = std.text.from_utf8_lossy(a.talks[0].session.out)
+    let id = ""
+    for part in said.split("\"id\":") { let n = part.split(",")[0]; let one: Option<u64> = try std.num.parse_u64(n); if one is .Some(_) { id = n.clone() } }
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}"
+    a.talks[0].session.out.clear()
+    a.talks[0].session.receive(std.bytes.of_str("Content-Length: ${body.len()}\r\n\r\n$body"))
+    a.listen()
+}
+
+priv fn App.rows_of(a: App) -> str { match a.picker { .Some(p) => std.text.join(["${x.label}/${x.detail}/${x.key}" for x in p.picks], "|"), .None => "closed" } }
+
+priv fn at_place(l: u64, from: u64, to: u64) -> str { "{\"start\":{\"line\":$l,\"character\":$from},\"end\":{\"line\":$l,\"character\":$to}}" }
+
+test "symbols of the file and of the folder, from the server" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.c", "struct Cart {\n  int total;\n};\nint total(void);\n")).is_ok()
+            assert (try write("$dir/b.c", "\n\nint far_off;\n")).is_ok()
+            assert a.open("$dir/a.c")
+            // Without a server it says why.
+            a.keys("cmd+shift+o")
+            assert a.rows_of() == "No language server is running for C.//"
+            a.keys("enter")
+            a.pretend("c", ["documentSymbolProvider", "workspaceSymbolProvider", "implementationProvider"])
+            a.tick(a.now + 1000 * MS)
+            a.symbols = Symbols {}
+            a.talks[0].session.out.clear()
+            a.keys("cmd+shift+o")
+            assert a.rows_of() == "Looking for symbols...//"
+            a.answers("[{\"name\":\"Cart\",\"kind\":23,\"range\":${at_place(0, 0, 9)},\"selectionRange\":${at_place(0, 7, 11)},\"children\":[{\"name\":\"total\",\"kind\":8,\"range\":${at_place(1, 2, 11)},\"selectionRange\":${at_place(1, 6, 11)}}]},{\"name\":\"total\",\"kind\":12,\"range\":${at_place(3, 0, 15)},\"selectionRange\":${at_place(3, 4, 9)}}]")
+            assert a.rows_of() == "Cart//struct|total/Cart/field|total//function"
+            a.paint()
+            // By kind, and by what holds it.
+            a.keys("=:")
+            assert a.rows_of() == "total/Cart/field|total//function|Cart//struct"
+            a.keys("backspace")
+            a.put("tot ca")
+            assert a.rows_of() == "total/Cart/field"
+            a.keys("enter")
+            assert a.picker is .None && a.files[0].doc.cursor().head == 20
+            // The folder's: each change asks again, and an old answer doesn't count.
+            a.keys("cmd+t =far")
+            let late = a.symbols.due[0].1
+            a.keys("=_")
+            assert !a.take_symbols("c", late, [codered.lsp.Symbol { name: "wrong" }], "")
+            a.answers("[{\"name\":\"far_off\",\"kind\":13,\"containerName\":\"\",\"location\":{\"uri\":\"${codered.lsp.to_uri("$dir/b.c")}\",\"range\":${at_place(2, 4, 11)}}}]")
+            assert a.rows_of() == "far_off/b.c/variable"
+            a.keys("enter")
+            assert a.here() is .Some(i) && a.files[i].name == "b.c" && a.files[i].doc.cursor().head == 6
+            // An implementation, in the other file.
+            a.tick(a.now + 1000 * MS)
+            a.talks[0].session.out.clear()
+            a.keys("cmd+f12")
+            a.answers("[{\"uri\":\"${codered.lsp.to_uri("$dir/a.c")}\",\"range\":${at_place(3, 4, 9)}}]")
+            assert a.here() is .Some(i) && a.files[i].name == "a.c" && a.files[i].doc.cursor().head == 34
+        }?
+    }
+}
+
+test "without its sign the picker goes back to files" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.c", "x\n")).is_ok()
+            for open in ["cmd+shift+p", "cmd+shift+o", "cmd+t"] {
+                a.keys("$open backspace")
+                a.tick(a.now + 20 * MS)
+                assert "$open: ${a.rows_of()}" == "$open: a.c//"
+                a.keys("escape")
+            }
+        }?
+    }
+}

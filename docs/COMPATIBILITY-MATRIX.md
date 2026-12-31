@@ -35,7 +35,7 @@ PY
 |---|---|---|---|
 | core | 61 | 55 | 90% |
 | ui | 22 | 11 | 50% |
-| workbench | 53 | 28 | 52% |
+| workbench | 53 | 29 | 54% |
 | extensions | 6 | 0 | 0% |
 | platform | 12 | 2 | 16% |
 | performance | 11 | 9 | 81% |
@@ -151,7 +151,7 @@ PY
 | `workbench.palette.commands` | P0 | TESTED | Command palette |  |
 | `workbench.palette.quick-open` | P0 | PARTIAL | Fuzzy quick open of files | Stops at 50,000 files |
 | `workbench.palette.goto-line` | P1 | TESTED | Go to line |  |
-| `workbench.palette.goto-symbol` | P2 | NOT STARTED | Go to symbol |  |
+| `workbench.palette.goto-symbol` | P2 | TESTED | Go to symbol | Only from language servers; The text doesn't follow while going through the list |
 | `workbench.command.registry` | P0 | TESTED | Command registry |  |
 | `workbench.command.keybindings` | P0 | VERIFIED | Keybinding resolution and chords |  |
 | `workbench.command.user-keybindings` | P2 | TESTED | User keybindings.json with removals | Bindings for commands CodeRed doesn't have are ignored |
@@ -184,7 +184,7 @@ PY
 | `workbench.lang.diagnostics` | P1 | TESTED | Diagnostics and Problems view | No filter in the list; underlines don't move while you type |
 | `workbench.lang.completion` | P1 | TESTED | Completion | No snippets, no documentation beside the list; without a server, words from the open file only |
 | `workbench.lang.hover-signature` | P2 | PARTIAL | Hover and signature help | Hover by key; no signature help |
-| `workbench.lang.navigation` | P2 | PARTIAL | Go to definition and references | Definition and references; no type definition, implementation or symbols; references are listed in the panel, not in a peek view |
+| `workbench.lang.navigation` | P2 | PARTIAL | Go to definition and references | References are listed in the panel, not shown in place |
 | `workbench.lang.rename-actions` | P2 | PARTIAL | Rename and code actions | Rename without preview or a server's own choice of name to start from; no code actions |
 | `workbench.lang.format` | P2 | TESTED | Format document and selection | One formatter per language, from its language server |
 | `workbench.lang.snippets` | P2 | PARTIAL | Snippets | Profile files and extensions only, not a folder's own .code-snippets; One cursor when expanding; A snippet inside another's stop ends the outer one; CLIPBOARD, selected text and the time zone's name are left empty; Snippets from language servers go in as plain text |

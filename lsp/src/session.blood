@@ -30,6 +30,16 @@ pub struct Choice {
     pub also: Vec<(Range, str)> = []
 }
 
+/// Something with a name: `holder` is what it's in, `at` where its name is.
+@derive(Eq, Show)
+pub struct Symbol { pub name: str, pub kind: u64 = 0, pub holder: str = "", pub path: str = "", pub whole: Range = Range {}, pub at: Range = Range {} }
+
+/// What the protocol's SymbolKind numbers mean, as upstream says it.
+pub fn symbol_kind(kind: u64) -> str {
+    let names = ["symbol", "file", "module", "namespace", "package", "class", "method", "property", "field", "constructor", "enumeration", "interface", "function", "variable", "constant", "string", "number", "boolean", "array", "object", "key", "null", "enumeration member", "struct", "event", "operator", "type parameter"]
+    names[if kind < names.len() { kind } else { 0 }].clone()
+}
+
 /// `id` is what the question returned.
 @derive(Eq, Show)
 pub enum Event {
@@ -38,6 +48,7 @@ pub enum Event {
     Problems { path: str, items: Vec<Problem> }
     Hover { id: u64, text: str }
     Places { id: u64, places: Vec<Place> }
+    Symbols { id: u64, items: Vec<Symbol> }
     /// `partial` when the server has more and wants to be asked again.
     Choices { id: u64, items: Vec<Choice>, partial: bool }
     /// Changes to files, for a rename or for formatting; with an empty path, to the file asked about.
@@ -52,7 +63,7 @@ pub enum Event {
 pub enum Phase { Starting, Ready, Closing, Down }
 
 @derive(Copy, Eq)
-priv enum Ask { Start, Hover, Places, Choices, Rename, Format, Stop }
+priv enum Ask { Start, Hover, Places, Symbols, Choices, Rename, Format, Stop }
 
 /// Larger messages than this end the conversation, since the length can't be trusted.
 priv const MESSAGE_MAX: u64 = 64_000_000
@@ -104,7 +115,7 @@ pub fn Session.new(root: str, pid: u64) -> Session {
     let s = Session {}
     let uri = quote(to_uri(root))
     let name = quote(root)
-    let _ = s.ask(.Start, "initialize", "{\"processId\":${if pid == 0 { "null" } else { "$pid" }},\"clientInfo\":{\"name\":\"CodeRed\"},\"rootUri\":$uri,\"workspaceFolders\":[{\"uri\":$uri,\"name\":$name}],\"capabilities\":{\"general\":{\"positionEncodings\":[\"utf-16\"]},\"workspace\":{\"configuration\":true,\"workspaceFolders\":true,\"workspaceEdit\":{\"documentChanges\":true}},\"textDocument\":{\"synchronization\":{\"didSave\":true},\"publishDiagnostics\":{},\"hover\":{\"contentFormat\":[\"plaintext\"]},\"definition\":{},\"references\":{},\"rename\":{},\"formatting\":{},\"rangeFormatting\":{},\"completion\":{\"completionItem\":{\"snippetSupport\":false}}}}}")
+    let _ = s.ask(.Start, "initialize", "{\"processId\":${if pid == 0 { "null" } else { "$pid" }},\"clientInfo\":{\"name\":\"CodeRed\"},\"rootUri\":$uri,\"workspaceFolders\":[{\"uri\":$uri,\"name\":$name}],\"capabilities\":{\"general\":{\"positionEncodings\":[\"utf-16\"]},\"workspace\":{\"configuration\":true,\"workspaceFolders\":true,\"symbol\":{},\"workspaceEdit\":{\"documentChanges\":true}},\"textDocument\":{\"synchronization\":{\"didSave\":true},\"publishDiagnostics\":{},\"hover\":{\"contentFormat\":[\"plaintext\"]},\"definition\":{},\"declaration\":{},\"typeDefinition\":{},\"implementation\":{},\"documentSymbol\":{\"hierarchicalDocumentSymbolSupport\":true},\"references\":{},\"rename\":{},\"formatting\":{},\"rangeFormatting\":{},\"completion\":{\"completionItem\":{\"snippetSupport\":false}}}}}")
     s
 }
 
@@ -140,6 +151,12 @@ priv fn at(path: str, p: Pos) -> str { "{\"textDocument\":{\"uri\":${quote(to_ur
 /// These answer later, with an event of the same id.
 pub fn Session.hover(mut s: Session, path: str, p: Pos) -> u64 { s.ask(.Hover, "textDocument/hover", at(path, p)) }
 pub fn Session.definition(mut s: Session, path: str, p: Pos) -> u64 { s.ask(.Places, "textDocument/definition", at(path, p)) }
+pub fn Session.declaration(mut s: Session, path: str, p: Pos) -> u64 { s.ask(.Places, "textDocument/declaration", at(path, p)) }
+pub fn Session.type_definition(mut s: Session, path: str, p: Pos) -> u64 { s.ask(.Places, "textDocument/typeDefinition", at(path, p)) }
+pub fn Session.implementation(mut s: Session, path: str, p: Pos) -> u64 { s.ask(.Places, "textDocument/implementation", at(path, p)) }
+/// Everything with a name in a file, or whatever in the folder matches `want`.
+pub fn Session.symbols(mut s: Session, path: str) -> u64 { s.ask(.Symbols, "textDocument/documentSymbol", "{\"textDocument\":{\"uri\":${quote(to_uri(path))}}}") }
+pub fn Session.all_symbols(mut s: Session, want: str) -> u64 { s.ask(.Symbols, "workspace/symbol", "{\"query\":${quote(want)}}") }
 pub fn Session.completion(mut s: Session, path: str, p: Pos) -> u64 { s.ask(.Choices, "textDocument/completion", at(path, p)) }
 
 pub fn Session.references(mut s: Session, path: str, p: Pos) -> u64 {
@@ -241,6 +258,11 @@ priv fn Session.take(mut s: Session, body: str) {
         }
         .Format => { let all = match v.get_view("result") { .Some(r) => edits_of(r), .None => [] }; s.events.push(.Edits { id: n, files: [("", move all)], whole: true }) }
         .Places => s.events.push(.Places { id: n, places: match v.get_view("result") { .Some(r) => places_of(r), .None => [] } })
+        .Symbols => {
+            let items: Vec<Symbol> = []
+            if v.get_view("result") is .Some(r) { symbols_of(r, "", 0, mut items) }
+            s.events.push(.Symbols { id: n, items: move items })
+        }
         .Choices => s.events.push(.Choices { id: n, items: match v.get_view("result") { .Some(r) => choices_of(r), .None => [] }, partial: match v.get_view("result") { .Some(r) => match r.get_view("isIncomplete") { .Some(x) => x.as_bool() ?? false, .None => false }, .None => false } })
     }
 }
@@ -337,6 +359,27 @@ priv fn place_of(v: std.json.Value) -> Option<Place> {
     let link = v.get_view("targetUri") is .Some(_)
     let .Some(path) = from_uri(text_of(v, if link { "targetUri" } else { "uri" })) else { return .None }
     .Some(Place { path, range: range_of(v, if link { "targetSelectionRange" } else { "range" }) })
+}
+
+/// More than this can't be chosen from anyway.
+priv const SYMBOLS_MAX: u64 = 50_000
+
+/// Symbols in either form: a tree, whose branches name what holds them, or a flat list with places.
+priv fn symbols_of(v: std.json.Value, holder: str, deep: u64, mut out: Vec<Symbol>) {
+    if !v.is_array() || deep > 64 { return }
+    for i in 0..v.len() {
+        let .Some(x) = v.at_view(i) else { continue }
+        if out.len() >= SYMBOLS_MAX { return }
+        let name = text_of(x, "name")
+        if x.get_view("location") is .Some(l) {
+            let .Some(path) = from_uri(text_of(l, "uri")) else { continue }
+            let r = range_of(l, "range")
+            out.push(Symbol { name, kind: num_of(x, "kind"), holder: text_of(x, "containerName"), path, whole: r, at: r })
+            continue
+        }
+        out.push(Symbol { name: name.clone(), kind: num_of(x, "kind"), holder: holder.clone(), whole: range_of(x, "range"), at: range_of(x, "selectionRange") })
+        if x.get_view("children") is .Some(c) { symbols_of(c, name, deep + 1, mut out) }
+    }
 }
 
 priv fn choices_of(v: std.json.Value) -> Vec<Choice> {

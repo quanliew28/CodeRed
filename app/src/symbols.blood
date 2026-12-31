@@ -1,0 +1,92 @@
+/// Go to Symbol: what language servers know by name, in this file (`@`) or in the folder (`#`).
+namespace codered
+
+/// The symbols last asked for. `file` is 0 when they're the folder's.
+pub struct Symbols {
+    pub file: u64 = 0
+    pub version: u64 = 0
+    pub want: str = ""
+    pub items: Vec<codered.lsp.Symbol> = []
+    /// Answers still to come: the server's language and the question.
+    pub due: Vec<(str, u64)> = []
+    /// Why there are none.
+    pub why: str = ""
+}
+
+/// Asks for what the picker now wants, unless that has been done.
+pub fn App.want_symbols(mut a: App, typed: str) {
+    if typed.starts_with("@") {
+        let .Some(i) = a.here() else { a.symbols = Symbols { why: "No file is open." }; return }
+        let (id, version) = (a.files[i].id, a.files[i].doc.version)
+        if a.symbols.file == id && a.symbols.version == version { return }
+        let s = Symbols { file: id, version }
+        match a.talk_of(i) {
+            .Some(t) => if a.knows(t, "documentSymbolProvider") {
+                a.send_now()
+                let path = a.files[i].path.clone()
+                s.due.push((a.talks[t].language.clone(), a.talks[t].session.symbols(path)))
+            } else { s.why = "The language server for ${a.files[i].paint.language} doesn't list symbols." }
+            .None => s.why = if a.trusted() { "No language server is running for ${a.files[i].paint.language}." } else { "Language servers don't run in Restricted Mode." }
+        }
+        a.symbols = move s
+    } else {
+        let want = typed[1..].trim()
+        if a.symbols.file == 0 && a.symbols.version == 1 && a.symbols.want == want { return }
+        let s = Symbols { version: 1, want: want.clone(), why: "No language server that's running looks for symbols in a folder." }
+        a.send_now()
+        for t in 0..a.talks.len() {
+            if !(a.talks[t].session.phase is .Ready) || !a.knows(t, "workspaceSymbolProvider") { continue }
+            s.due.push((a.talks[t].language.clone(), a.talks[t].session.all_symbols(want)))
+            s.why = ""
+        }
+        a.symbols = move s
+    }
+    a.asked_at = a.now
+}
+
+/// Whether a server can do something; one that hasn't introduced itself might.
+priv fn App.knows(a: App, t: u64, what: str) -> bool { !(a.talks[t].session.phase is .Ready) || a.talks[t].session.can.contains(what) }
+
+/// Takes an answer, which may have failed. False when it's to another question.
+pub fn App.take_symbols(mut a: App, language: str, id: u64, items: Vec<codered.lsp.Symbol>, why: str) -> bool {
+    let left = [d.clone() for d in a.symbols.due if !(d.0 == language && d.1 == id)]
+    if left.len() == a.symbols.due.len() { return false }
+    a.symbols.due = move left
+    for x in items { a.symbols.items.push(x.clone()) }
+    if !why.is_empty() { a.symbols.why = "The language server refused. $why" }
+    if a.picker is .Some(p) && !p.fixed && p.browse is .None { let t = p.field.buf.all(); if t.starts_with("@") || t.starts_with("#") { a.refill() } }
+    true
+}
+
+/// The rows for what's typed after `@` or `#`.
+pub fn App.symbol_picks(a: App, typed: str) -> Vec<Pick> {
+    let own = typed.starts_with("@")
+    let kinds = typed.starts_with("@:")
+    let want = typed[if kinds { 2 } else { 1 }..].trim()
+    let m = fuzzy.Matcher.new(.Smart)
+    let items = a.symbols.items
+    let names = [s.name.clone() for s in items]
+    let found: Vec<u64> = []
+    if want.is_empty() { for i in 0..items.len() { found.push(i) } } else {
+        for r in m.rank_lines(want, names, 200, .Fuzzy) { found.push(r.index) }
+        // As upstream, what follows a blank is looked for in what holds the symbol.
+        if (try want.find(" ")).ok() is .Some(cut) {
+            let rest = want[cut + 1..].trim()
+            for r in m.rank_lines(want[..cut], names, 2000, .Fuzzy) { if !found.contains(r.index) && !m.rank_lines(rest, [items[r.index].holder.clone()], 1, .Fuzzy).is_empty() { found.push(r.index) } }
+        }
+    }
+    if kinds { found.sort_by({ (x: u64, y: u64) -> Ordering => match codered.lsp.symbol_kind(items[x].kind).cmp(codered.lsp.symbol_kind(items[y].kind)) { .Equal => x.cmp(y), o => o } }) }
+    let out: Vec<Pick> = []
+    for i in found {
+        if out.len() == 200 && !want.is_empty() { break }
+        let s = items[i]
+        let place = if own { "" } else { a.inside(s.path) }
+        let detail = std.text.join([x.clone() for x in [s.holder.clone(), place] if !x.is_empty()], " \u{2022} ")
+        out.push(Pick { label: s.name.trim(), detail, key: codered.lsp.symbol_kind(s.kind), choice: .Symbol { path: s.path.clone(), line: s.at.start.line, ch: s.at.start.ch } })
+    }
+    if out.is_empty() {
+        let label = if !a.symbols.due.is_empty() { "Looking for symbols..." } else if !a.symbols.why.is_empty() { a.symbols.why.clone() } else if !own && want.is_empty() { "Type to search for symbols" } else { "No matching symbols" }
+        out.push(Pick { label, detail: "", choice: .Line { line: 0, col: 0 } })
+    }
+    out
+}
