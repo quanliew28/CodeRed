@@ -24,7 +24,7 @@ Work toward 0.5 includes named profiles, configurable line numbers, JSON themes,
 
 Mac and Docker Linux runs passed 68 core, 7 LSP, 4 DAP and 116 app tests. The live debugger test skips systems without a detected adapter. Five offline tests cover the separate installer.
 
-Windows CI built the executable and ran `--version` with the pinned desktop package. Run 53018740526 passed every core, protocol and app test there. The window itself is still untried on Windows.
+Windows CI built the executable and ran `--version` with the pinned desktop package. Run 53015004486 passed every core, protocol and app test there; two newer tests that took line feeds for granted failed in run 53018740526 and have been corrected. The window itself is still untried on Windows.
 
 Tried in the real window: opening, typing with accents and Japanese, saving, closing a tab with changes, Quick Open, two-step shortcuts, copy, cut, paste, undo, redo. **Not tried there:** the open and save panels, a real input method, dragging, scrolling, full screen. The problems panel was, with clangd, and the terminal, with zsh.
 
