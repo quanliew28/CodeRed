@@ -445,3 +445,113 @@ test "moving the cursor ends whole-word selecting" {
     let _ = d.add_next()
     assert d.sels.len() == 2
 }
+
+priv fn broken(text: str, wrap: u64, indent: WrapIndent = .None) -> str {
+    let c = cuts(text, Shape { wrap, tab: 4, indent })
+    std.text.join([text[c.rows[i].at..if i + 1 < c.rows.len() { c.rows[i + 1].at } else { text.len() }].clone() for i in 0..c.rows.len()], "|")
+}
+
+test "long lines break where VS Code breaks them" {
+    assert broken("aaa bbb ccc", 7) == "aaa |bbb ccc"
+    assert broken("aaaaaaaaaa", 4) == "aaaa|aaaa|aa"
+    assert broken("foo(bar, baz)", 8) == "foo|(bar, |baz)"
+    assert broken("short", 10) == "short"
+    // Wide characters take two cells and may be parted anywhere.
+    assert broken("漢字漢字漢字", 5) == "漢字|漢字|漢字"
+    let c = cuts("    if aaaa bbbb cccc", Shape { wrap: 14, tab: 4, indent: .Same })
+    assert c.indent == 4 && c.rows.len() == 2
+    // No room beside the indentation, so none is kept.
+    assert cuts("            abcdef", Shape { wrap: 13, tab: 4, indent: .Same }).indent == 0
+}
+
+test "the cursor goes by rows in wrapped text" {
+    let d = Doc.from_str("one two three four\nend")
+    let folds = Folds {}
+    let r = Rows {}
+    r.fit(d, Shape { wrap: 8, tab: 4, indent: .None }, folds)
+    // "one two |three |four", then "end".
+    assert r.count(d) == 4
+    d.set_cursor(2)
+    d.move_rows(r, .Down { n: 1 }, false)
+    assert d.cursor().head == 10
+    d.move_rows(r, .End, false)
+    assert d.cursor().head == 13
+    d.move_rows(r, .End, false)
+    assert d.cursor().head == 18
+    d.set_cursor(10)
+    d.move_rows(r, .Home, false)
+    assert d.cursor().head == 8
+    d.move_rows(r, .Home, false)
+    assert d.cursor().head == 0
+    d.move_rows(r, .Down { n: 9 }, false)
+    assert d.cursor().head == 19
+    d.move_rows(r, .Down { n: 1 }, false)
+    assert d.cursor().head == 22
+}
+
+test "rows stay right through edits, undo and folds" {
+    let seed: u64 = 7
+    let d = Doc.from_str(std.text.join(["fn f$i() {\n    let words = \"some words to wrap $i\"\n\n    more\n}" for i in 0..12], "\n"))
+    let folds = Folds {}
+    let r = Rows {}
+    let style = FoldStyle { off_side: false, mark: "//" }
+    let shape = Shape { wrap: 17, tab: 4, indent: .Same }
+    folds.refresh(d, style)
+    for step in 0..400 {
+        seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648
+        let at = seed / 7 % (d.buf.len() + 1)
+        match step % 6 {
+            0 => { d.set_cursor(at); let _ = d.insert("two words\nnew ") }
+            1 => { d.set_sel(at, std.num.min(at + 30, d.buf.len())); let _ = d.insert("") }
+            2 => { let _ = d.undo() }
+            3 => { let _ = d.redo() }
+            4 => { folds.refresh(d, style); let some = [x for x in folds.all if (x.from + step) % 3 == 0]; folds.set(some, step % 4 < 2) }
+            _ => { d.set_cursor(at); let _ = d.type_text("x") }
+        }
+        folds.follow(d)
+        r.fit(d, shape, folds)
+        let fresh = Rows {}
+        fresh.fit(d, shape, folds)
+        assert r.counts == fresh.counts && r.starts == fresh.starts
+        for f in folds.shut { assert f.from < f.to && f.to < d.buf.line_count() && r.shown(f.to) == false }
+        for row in 0..r.count(d) { let p = d.at_place(r, row, 5); assert d.place(r, p).0 == row }
+    }
+}
+
+priv fn folds_in(text: str, style: FoldStyle) -> str { std.text.join(["${f.from}-${f.to}" for f in fold_ranges(Buffer.from_str(text), 4, style)], " ") }
+
+test "blocks fold by indentation and by region" {
+    let c = FoldStyle { off_side: false, mark: "//" }
+    assert folds_in("fn a() {\n    if x {\n        y\n    }\n}\n\nfn b() {\n    z\n}", c) == "0-3 1-2 6-7"
+    // Blank lines go with the block above only where indentation is all there is.
+    assert folds_in("def a():\n    x\n\n\ndef b():\n    y\n", FoldStyle { off_side: true, mark: "#" }) == "0-1 4-5"
+    assert folds_in("a:\n    x\n\nb", c) == "0-2"
+    assert folds_in("//#region one\na\nb\n// endregion\nc", c) == "0-3"
+    assert folds_in("// regional\na", c) == ""
+}
+
+test "the cursor steps over a fold" {
+    let d = Doc.from_str("a {\n    b\n    c\n}\nd")
+    let folds = Folds {}
+    folds.refresh(d, FoldStyle { off_side: false, mark: "//" })
+    folds.set(folds.around(1), true)
+    let r = Rows {}
+    r.fit(d, Shape {}, folds)
+    assert r.count(d) == 3
+    d.set_cursor(3)
+    d.move_rows(r, .Right, false)
+    assert d.buf.line_of(d.cursor().head) == 3
+    d.move_rows(r, .Left, false)
+    assert d.cursor().head == 3
+    d.move_rows(r, .Down { n: 1 }, false)
+    assert d.buf.line_of(d.cursor().head) == 3
+    // An edit above moves it along; one inside opens it.
+    d.set_cursor(0)
+    let _ = d.insert("new\n")
+    folds.follow(d)
+    assert folds.shut == [Fold { from: 1, to: 3 }]
+    d.set_cursor(12)
+    let _ = d.insert("x")
+    folds.follow(d)
+    assert folds.shut.is_empty()
+}

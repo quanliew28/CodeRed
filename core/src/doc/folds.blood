@@ -1,0 +1,173 @@
+/// Folding by indentation and by region comments. Follows VS Code's `indentRangeProvider.ts` and
+/// `foldingModel.ts` (MIT, Microsoft).
+namespace codered.core
+
+/// `from` stays in view; the lines after it, up to and with `to`, can be hidden.
+@derive(Copy, Eq, Show)
+pub struct Fold { pub from: u64, pub to: u64 }
+
+priv const FOLDS_MAX: u64 = 5000
+
+@derive(std.Default)
+pub struct Folds {
+    /// By line, outer before inner.
+    pub all: Vec<Fold> = []
+    pub shut: Vec<Fold> = []
+    /// Goes up whenever something is hidden or shown.
+    pub rev: u64 = 0
+    /// The version of the text `all` was worked out from.
+    pub version: u64 = 0
+    priv seen: u64 = 0
+    priv lines: u64 = 0
+}
+
+pub fn Folds.new() -> Folds { Folds {} }
+
+/// How a language folds: whether blank lines belong to the block above, and its line comment.
+pub struct FoldStyle { pub off_side: bool, pub mark: str }
+
+/// 1 for `#region`, 2 for `#endregion`, written the way the language's comments are.
+pub fn region_mark(line: str, mark: str) -> u64 {
+    let s = line.trim()
+    if mark.is_empty() || !s.starts_with(mark) { return 0 }
+    s = s[mark.len()..].trim()
+    if mark == "#pragma" || !s.starts_with("#") { if mark == "<!--" || mark == "/*" || mark == "--" { return 0 } } else { s = s[1..].clone() }
+    let words: [(str, u64); 2] = [("region", 1), ("endregion", 2)]
+    for (word, n) in words {
+        if s.starts_with(word) && (s.len() == word.len() || !(is_word(s.byte(word.len())))) { return n }
+    }
+    0
+}
+
+priv fn is_word(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' }
+
+priv struct Open { indent: i64, end_above: u64, line: u64 }
+
+/// Everything that can be folded.
+pub fn fold_ranges(buf: Buffer, tab: u64, style: FoldStyle) -> Vec<Fold> {
+    let lines = buf.line_count()
+    // Each line's indentation, -1 for a blank one, and what region comment it is.
+    let all: Vec<(i64, u64)> = Vec.with_capacity(lines)
+    let line: u64 = 0
+    let first: u8 = if style.mark.is_empty() { 0 } else { style.mark.byte(0) }
+    while line < lines {
+        let stop = std.num.min(line + 1024, lines)
+        let bytes = buf.read(buf.line_start(line), buf.line_start(stop))
+        let at: u64 = 0
+        while line < stop {
+            let end = std.bytes.find_byte(bytes, at, bytes.len(), '\n')
+            let col: u64 = 0
+            let i = at
+            while i < end && (bytes[i] == ' ' || bytes[i] == '\t') { col += if bytes[i] == '\t' { tab - col % tab } else { 1 }; i += 1 }
+            if i == end || bytes[i] == '\r' { all.push((-1, 0)) }
+            else { all.push((col.to_i64(), if first != 0 && bytes[i] == first { region_mark(std.text.from_utf8_lossy(bytes[i..std.num.min(end, i + 200)]), style.mark) } else { 0 })) }
+            at = std.num.min(end + 1, bytes.len())
+            line += 1
+        }
+    }
+    let out: Vec<(Fold, i64)> = []
+    let open: Vec<Open> = [Open { indent: -1, end_above: lines, line: lines }]
+    let n = lines
+    while n > 0 {
+        n -= 1
+        let (indent, mark) = all[n]
+        let top = open.len() - 1
+        if indent < 0 { if style.off_side { open[top].end_above = n }; continue }
+        if mark == 2 { open.push(Open { indent: -2, end_above: n, line: n }); continue }
+        if mark == 1 {
+            let i = top
+            while i > 0 && open[i].indent != -2 { i -= 1 }
+            if i > 0 {
+                open.truncate(i + 1)
+                // This one takes its last line along.
+                out.push((Fold { from: n, to: open[i].line }, indent))
+                open[i] = Open { indent, end_above: n, line: n }
+                continue
+            }
+        }
+        if open[top].indent > indent {
+            while open[top].indent > indent { open.truncate(top); top -= 1 }
+            let end = open[top].end_above - 1
+            if end > n { out.push((Fold { from: n, to: end }, indent)) }
+        }
+        if open[top].indent == indent { open[top].end_above = n } else { open.push(Open { indent, end_above: n, line: n }) }
+    }
+    out.reverse()
+    if out.len() <= FOLDS_MAX { return [f for (f, _) in out] }
+    // Too many: the outer ones stay.
+    let depths = [i for (_, i) in out]
+    depths.sort()
+    let deepest = depths[FOLDS_MAX]
+    [f for (f, i) in out if i < deepest]
+}
+
+/// Moves the folds along with an edit. A closed one that the edit reaches into opens.
+pub fn Folds.follow(mut f: Folds, d: Doc) {
+    if f.seen == d.version { return }
+    let lines = d.buf.line_count()
+    let (first, last): (u64, u64) = if f.seen + 1 == d.version { d.edited_lines() } else { (0, lines - 1) }
+    // The last touched line, as it was numbered before.
+    let old = if last + f.lines >= lines { last + f.lines - lines } else { 0 }
+    let was = f.shut.len()
+    let shut: Vec<Fold> = []
+    for x in f.shut {
+        if x.to < first { shut.push(x) } else if x.from >= old { shut.push(Fold { from: x.from + last - old, to: x.to + last - old }) }
+    }
+    if shut.len() != was || (lines != f.lines && was > 0) { f.rev += 1 }
+    f.shut = move shut
+    let all: Vec<Fold> = []
+    for x in f.all {
+        if x.to < first { all.push(x) } else if x.from >= old { all.push(Fold { from: x.from + last - old, to: x.to + last - old }) }
+        else if x.from < first && x.to >= old { all.push(Fold { from: x.from, to: x.to + last - old }) }
+    }
+    f.all = move all
+    f.seen = d.version
+    f.lines = lines
+}
+
+/// Works out again what can be folded. What's closed stays so where a fold still starts.
+pub fn Folds.refresh(mut f: Folds, d: Doc, style: FoldStyle) {
+    if f.version == d.version { return }
+    f.follow(d)
+    f.all = fold_ranges(d.buf, d.indent.size, style)
+    f.version = d.version
+    if f.shut.is_empty() { return }
+    let shut = [x for x in f.all if f.is_shut(x.from)]
+    if shut != f.shut { f.shut = move shut; f.rev += 1 }
+}
+
+pub fn Folds.is_shut(f: Folds, from: u64) -> bool { for x in f.shut { if x.from == from { return true } }; false }
+
+/// The folds around a line, the innermost first.
+pub fn Folds.around(f: Folds, line: u64) -> Vec<Fold> {
+    let out = [x for x in f.all if x.from <= line && line <= x.to]
+    out.reverse()
+    out
+}
+
+/// Closes or opens the given folds.
+pub fn Folds.set(mut f: Folds, which: Vec<Fold>, close: bool) {
+    if which.is_empty() { return }
+    let shut = [x for x in f.shut if !which.contains(x)]
+    if close { for x in which { shut.push(x) }; shut.sort_by({ (a: Fold, b: Fold) -> Ordering => match a.from.cmp(b.from) { .Equal => b.to.cmp(a.to), o => o } }) }
+    f.shut = move shut
+    f.rev += 1
+}
+
+/// How deep each fold is, the outermost being 1.
+pub fn Folds.depths(f: Folds) -> Vec<u64> {
+    let ends: Vec<u64> = []
+    let out: Vec<u64> = []
+    for x in f.all {
+        while ends.len() > 0 && ends[ends.len() - 1] < x.from { ends.truncate(ends.len() - 1) }
+        ends.push(x.to)
+        out.push(ends.len())
+    }
+    out
+}
+
+/// The closed fold that hides a line, the outermost.
+pub fn Folds.hiding(f: Folds, line: u64) -> Option<Fold> {
+    for x in f.shut { if x.from < line && line <= x.to { return .Some(x) } }
+    .None
+}

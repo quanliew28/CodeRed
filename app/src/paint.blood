@@ -7,8 +7,6 @@ pub const STATUS_H: f32 = 23.0
 pub const ROW_H: f32 = 22.0
 pub const PICK_H: f32 = 24.0
 priv const PICKS: u64 = 14
-/// Upstream's `stopRenderingLineAfter`.
-priv const COLS_MAX: u64 = 10_000
 /// Lines painted beyond each edge of the view.
 priv const OVERSCAN: u64 = 1
 
@@ -290,20 +288,23 @@ pub fn File.colours(mut f: File, from: u64, to: u64) -> Vec<Vec<syntax.Span>> { 
 
 /// As much of a line as gets painted.
 pub fn App.line_text(a: App, i: u64, line: u64) -> str {
-    let start = a.files[i].doc.buf.line_start(line)
-    let end = a.files[i].doc.buf.line_end(line)
-    a.files[i].doc.buf.text(start, a.files[i].doc.snap(std.num.min(end, start + COLS_MAX * 4)))
+    a.files[i].doc.row_text(line)
 }
+
+/// A row on screen: which line, and which bytes and columns of it.
+@derive(Copy)
+priv struct Strip { line: u64, y: f32, start: u64, lo: u64, hi: u64, col: u64, indent: u64, first: bool, last: bool }
 
 priv fn App.paint_text(mut a: App, g: u64, i: u64, tab: Tab, f: GroupFrame) {
     let t = a.theme
     let lh = a.line_h()
     let size = a.files[i].doc.indent.size
-    let count = a.files[i].doc.buf.line_count()
+    let .Some((_, laid)) = a.lay(g) else { return }
+    let shape = a.groups[g].laid[laid].rows.shape
+    let count = a.groups[g].laid[laid].rows.count(a.files[i].doc)
     let top = (tab.top / lh.to_f64()).to_u64()
     let first = if top > OVERSCAN { top - OVERSCAN } else { 0 }
     let last = std.num.min(count, top + (f.text.h / lh).to_u64() + 2 + OVERSCAN)
-    let spans = a.files[i].colours(first, last)
     let active = g == a.group && a.focus is .Editor
     let sels = a.files[i].doc.sels.clone()
     let main_line = a.files[i].doc.buf.line_of(a.files[i].doc.cursor().head)
@@ -312,63 +313,119 @@ priv fn App.paint_text(mut a: App, g: u64, i: u64, tab: Tab, f: GroupFrame) {
     let lit = a.caret_on()
     let pair: Option<(u64, u64)> = if active && a.files[i].doc.cursor().is_empty() { a.files[i].doc.match_bracket(100_000) } else { .None }
 
-    // Line numbers.
+    // The rows in view, and the text of their lines.
+    let rows: Vec<Strip> = []
+    let texts: Vec<(u64, str)> = []
+    let n = first
+    while n < last {
+        let (line, sub) = a.groups[g].laid[laid].rows.find(a.files[i].doc, n)
+        let text = a.line_text(i, line)
+        let c = codered.core.cuts(text, shape)
+        let start = a.files[i].doc.buf.line_start(line)
+        for k in sub..std.num.max(c.rows.len(), sub + 1) {
+            if n >= last || k >= c.rows.len() { n += 1; break }
+            let end = k + 1 == c.rows.len()
+            rows.push(Strip { line, y: f.text.y + (n.to_f64() * lh.to_f64() - tab.top).to_f32(), start, lo: c.rows[k].at, hi: if end { text.len() } else { c.rows[k + 1].at }, col: c.rows[k].col, indent: if k > 0 { c.indent } else { 0 }, first: k == 0, last: end })
+            n += 1
+        }
+        texts.push((line, move text))
+    }
+    // Colours, for each stretch of lines that follow each other.
+    let spans: Vec<Vec<syntax.Span>> = []
+    let from: u64 = 0
+    for k in 0..texts.len() {
+        if k + 1 == texts.len() || texts[k + 1].0 != texts[k].0 + 1 { spans.append_move(a.files[i].colours(texts[from].0, texts[k].0 + 1)); from = k + 1 }
+    }
+
+    // Line numbers, and arrows where something folds.
     a.canvas.sheet(f.gutter, .None)
-    let _ = a.canvas.spot(f.gutter, .Text { group: g }, .Arrow)
-    for line in first..last {
-        let y = f.text.y + (line.to_f64() * lh.to_f64() - tab.top).to_f32()
-        let n = "${line + 1}"
+    let near = a.canvas.spot(f.gutter, .Gutter { group: g }, .Arrow)
+    let arrows = if a.folds(i) { a.settings.of(language_id(a.files[i].paint.language)).fold_arrows } else { "off" }
+    for r in rows {
+        if !r.first { continue }
+        let n = "${r.line + 1}"
         let w = n.len().to_f32() * a.cell
-        a.canvas.text(f.gutter.x + f.gutter.w - w - a.cell * 2.0, y + drop, n, ty, if line == main_line { t.text } else { t.faint })
+        a.canvas.text(f.gutter.x + f.gutter.w - w - a.cell * 2.0, r.y + drop, n, ty, if r.line == main_line { t.text } else { t.faint })
+    }
+    if arrows != "off" && arrows != "never" {
+        for x in a.files[i].folds.all.clone() {
+            for r in rows {
+                if !r.first || r.line != x.from { continue }
+                let shut = a.files[i].folds.is_shut(x.from)
+                let at = rect(f.gutter.x + f.gutter.w - a.cell * 1.9, r.y, a.cell * 1.8, lh)
+                let over = inside(f.gutter, a.canvas.mouse_x, a.canvas.mouse_y)
+                if !shut && arrows != "always" && !near && !over { continue }
+                let hot = a.canvas.spot(at, .Fold { group: g, line: x.from }, .Hand)
+                a.canvas.icon(at, if shut { "chevron.right" } else { "chevron.down" }, 9.0, if hot { t.text } else { t.dim })
+            }
+        }
     }
 
     a.canvas.sheet(f.text, .None)
     let _ = a.canvas.spot(f.text, .Text { group: g }, .Beam)
-    let x0 = f.text.x - tab.left
     let from_col = (tab.left / a.cell).to_u64()
     let to_col = from_col + (f.text.w / a.cell).to_u64() + 2
-    for line in first..last {
-        let y = f.text.y + (line.to_f64() * lh.to_f64() - tab.top).to_f32()
-        let start = a.files[i].doc.buf.line_start(line)
-        let end = a.files[i].doc.buf.line_end(line)
-        let text = a.line_text(i, line)
-        if active && line == main_line && sels.len() == 1 && sels[0].is_empty() { a.canvas.fill(rect(f.text.x, y, f.text.w, lh), t.current) }
+    let at: u64 = 0
+    for r in rows {
+        while texts[at].0 != r.line { at += 1 }
+        let text = texts[at].1.clone()
+        let y = r.y
+        // Where column 0 of the line would be if the row went that far left.
+        let x0 = f.text.x - tab.left + (r.indent.to_f32() - r.col.to_f32()) * a.cell
+        let start = r.start + r.lo
+        let end = r.start + r.hi
+        if active && r.line == main_line && sels.len() == 1 && sels[0].is_empty() { a.canvas.fill(rect(f.text.x, y, f.text.w, lh), t.current) }
+        let shut = r.last && a.files[i].folds.is_shut(r.line)
+        if shut { a.canvas.fill(rect(f.text.x, y, f.text.w, lh), t.select.with_alpha(0.25)) }
         // Matches, then selections over them.
         if a.finder.open && g == a.group {
             let k = a.first_hit(start)
             while k < a.finder.hits.len() && a.finder.hits[k].from <= end {
                 let h = a.finder.hits[k]
-                let (x, w) = a.stretch(text, start, end, h.from, h.to, size)
-                a.canvas.fill(rect(x0 + x, y, w, lh), t.match_bg, 2.0)
                 k += 1
+                if h.from == end && !r.last { continue }
+                let (x, w) = a.stretch(text, r, h.from, h.to, size)
+                a.canvas.fill(rect(x0 + x, y, w, lh), t.match_bg, 2.0)
             }
         }
         for s in sels {
-            if s.is_empty() || s.from() > end || s.to() < start || (s.to() == start && s.from() < start) { continue }
-            let (x, w) = a.stretch(text, start, end, s.from(), s.to(), size)
+            if s.is_empty() || s.from() > end || s.to() < start || (s.to() == start && s.from() < start) || (s.from() == end && !r.last) { continue }
+            let (x, w) = a.stretch(text, r, s.from(), s.to(), size)
             a.canvas.fill(rect(x0 + x, y, w, lh), t.select)
         }
         if pair is .Some((p, q)) {
             for at in [p, q] {
                 if at < start || at >= end { continue }
-                let (x, w) = a.stretch(text, start, end, at, at + 1, size)
+                let (x, w) = a.stretch(text, r, at, at + 1, size)
                 a.canvas.outline(rect(x0 + x, y, w, lh), t.active, t.faint, 2.0)
             }
         }
-        a.paint_line(text, spans[line - first], x0, y + drop, from_col, to_col, size, ty)
+        let shown = r.col + from_col
+        a.paint_line(text, spans[at], r, x0, y + drop, shown, r.col + to_col, size, ty)
         for x in a.files[i].problems {
-            if line < x.range.start.line || line > x.range.end.line { continue }
-            let lo = if line == x.range.start.line { codered.core.utf16_to_byte(text, x.range.start.ch) } else { 0 }
-            let hi = if line == x.range.end.line { codered.core.utf16_to_byte(text, x.range.end.ch) } else { text.len() }
+            if r.line < x.range.start.line || r.line > x.range.end.line { continue }
+            let lo = if r.line == x.range.start.line { codered.core.utf16_to_byte(text, x.range.start.ch) } else { 0 }
+            let hi = if r.line == x.range.end.line { codered.core.utf16_to_byte(text, x.range.end.ch) } else { text.len() }
+            if (lo >= r.hi && !r.last) || hi < r.lo || (hi == r.lo && !r.first) { continue }
+            lo = std.num.max(lo, r.lo)
+            hi = std.num.min(hi, r.hi)
             let from = codered.core.visual_len(text[..lo], size).to_f32() * a.cell
             // Something that isn't there still needs a mark to point at.
             let wide = std.f32.max(if hi > lo { codered.core.visual_len(text[..hi], size).to_f32() * a.cell - from } else { 0.0 }, a.cell)
             a.canvas.fill(rect(x0 + from, y + lh - 3.0, wide, 2.0), a.problem_ink(x.severity), 1.0)
         }
+        if shut {
+            // Says there's more, and opens it.
+            let x = x0 + codered.core.visual_len(text, size).to_f32() * a.cell + a.cell * 0.5
+            let mark = rect(x, y + lh * 0.2, a.cell * 2.6, lh * 0.6)
+            let hot = a.canvas.spot(mark, .Fold { group: g, line: r.line }, .Hand)
+            a.canvas.fill(mark, if hot { t.active } else { t.hover }, 3.0)
+            for k in 0..3 { a.canvas.fill(rect(x + a.cell * (0.5 + k.to_f32() * 0.65), y + lh * 0.5 - 1.0, 2.0, 2.0), t.dim, 1.0) }
+        }
         for k in 0..sels.len() {
             let head = sels[k].head
-            if head < start || head > end || head - start > text.len() { continue }
-            let x = x0 + codered.core.visual_len(text[..head - start], size).to_f32() * a.cell
+            if head < start || head > end || (head == end && !r.last) { continue }
+            let x = x0 + codered.core.visual_len(text[..head - r.start], size).to_f32() * a.cell
             let main = k == a.files[i].doc.main
             if active && main { a.canvas.caret = rect(x, y, 1.0, lh) }
             if active && main && !a.preedit.is_empty() {
@@ -390,13 +447,13 @@ priv fn App.first_hit(a: App, at: u64) -> u64 {
     lo
 }
 
-/// Left edge and width of `from..to` on a line. A range going on past the line gets a bit more.
-priv fn App.stretch(a: App, text: str, start: u64, end: u64, from: u64, to: u64, size: u64) -> (f32, f32) {
-    let lo = std.num.min(if from > start { from - start } else { 0 }, text.len())
-    let hi = std.num.min(std.num.min(to, end) - start, text.len())
+/// Left edge and width of `from..to` on a row. A range going on past the line gets a bit more.
+priv fn App.stretch(a: App, text: str, r: Strip, from: u64, to: u64, size: u64) -> (f32, f32) {
+    let lo = std.num.clamp(if from > r.start { from - r.start } else { 0 }, r.lo, r.hi)
+    let hi = std.num.clamp(if to > r.start { to - r.start } else { 0 }, lo, r.hi)
     let x = codered.core.visual_len(text[..lo], size).to_f32() * a.cell
     let z = codered.core.visual_len(text[..hi], size).to_f32() * a.cell
-    (x, z - x + if to > end { a.cell * 0.6 } else { 0.0 })
+    (x, z - x + if r.last && to > r.start + r.hi { a.cell * 0.6 } else { 0.0 })
 }
 
 /// Scripts whose letters join or reorder: these have to be shaped a run at a time.
@@ -404,11 +461,11 @@ priv fn joins(c: u32) -> bool { (c >= 0x590 && c < 0x1100) || (c >= 0x1780 && c 
 
 /// Paints the part of a line in view. Plain runs go out whole; every wide or combined character is
 /// put on its own cell, so columns stay true whatever font it comes from.
-priv fn App.paint_line(mut a: App, text: str, spans: Vec<syntax.Span>, x0: f32, y: f32, from_col: u64, to_col: u64, size: u64, ty: Type) {
-    let col: u64 = 0
-    let at: u64 = 0
+priv fn App.paint_line(mut a: App, text: str, spans: Vec<syntax.Span>, r: Strip, x0: f32, y: f32, from_col: u64, to_col: u64, size: u64, ty: Type) {
+    let col = r.col
+    let at = r.lo
     let k: u64 = 0
-    while at < text.len() && col <= to_col {
+    while at < r.hi && col <= to_col {
         while k < spans.len() && spans[k].end <= at { k += 1 }
         let (tone, stop) = if k < spans.len() { if spans[k].start <= at { (spans[k].tone, spans[k].end) } else { (syntax.Tone.Plain, spans[k].start) } } else { (syntax.Tone.Plain, text.len()) }
         let b = text.byte(at)
@@ -417,7 +474,7 @@ priv fn App.paint_line(mut a: App, text: str, spans: Vec<syntax.Span>, x0: f32, 
         let ink = a.theme.tone(tone)
         if b < 0x80 {
             let end = at
-            let limit = std.num.min(stop, text.len())
+            let limit = std.num.min(stop, r.hi)
             while end < limit { let c = text.byte(end); if c >= 0x80 || c == '\t' { break }; end += 1 }
             // A mark that combines belongs with the letter before it.
             if end < text.len() && text.byte(end) >= 0x80 && end > at && std.text.next_grapheme(text, end - 1) > end { end -= 1 }
@@ -433,7 +490,7 @@ priv fn App.paint_line(mut a: App, text: str, spans: Vec<syntax.Span>, x0: f32, 
         let next = std.text.next_grapheme(text, at)
         let w = std.text.grapheme_width(text[at..next])
         if joins(std.text.decode_char(text, at).c) {
-            while next < text.len() && joins(std.text.decode_char(text, next).c) { let n = std.text.next_grapheme(text, next); w += std.text.grapheme_width(text[next..n]); next = n }
+            while next < r.hi && joins(std.text.decode_char(text, next).c) { let n = std.text.next_grapheme(text, next); w += std.text.grapheme_width(text[next..n]); next = n }
         }
         if col + w >= from_col { a.canvas.text(x0 + col.to_f32() * a.cell, y, text[at..next].clone(), ty, ink) }
         col += w
@@ -461,8 +518,8 @@ pub fn App.drag_thumb(mut a: App, g: u64, y: f32) {
     let area = a.frame().groups[g].text
     let n = a.groups[g].at
     let tab = a.groups[g].tabs[n]
-    let .Some(i) = a.index(tab.file) else { return }
-    let count = a.files[i].doc.buf.line_count()
+    let .Some((i, k)) = a.lay(g) else { return }
+    let count = a.groups[g].laid[k].rows.count(a.files[i].doc)
     let lh = a.line_h()
     let .Some(r) = a.thumb(tab, area, count, lh) else { return }
     let most = (count - 1).to_f64() * lh.to_f64()

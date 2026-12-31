@@ -33,8 +33,8 @@ PY
 
 | Area | Features | TESTED or VERIFIED | Progress |
 |---|---|---|---|
-| core | 61 | 40 | 65% |
-| ui | 22 | 6 | 27% |
+| core | 61 | 41 | 67% |
+| ui | 22 | 7 | 31% |
 | workbench | 53 | 19 | 35% |
 | extensions | 6 | 0 | 0% |
 | platform | 12 | 2 | 16% |
@@ -104,7 +104,7 @@ PY
 | `core.syntax.brackets` | P1 | TESTED | Bracket matching and jump |  |
 | `core.syntax.bracket-colors` | P3 | NOT STARTED | Bracket pair colorisation |  |
 | `core.syntax.language-detect` | P1 | PARTIAL | Language from file name and first line | By file name only |
-| `core.syntax.folding` | P2 | NOT STARTED | Code folding |  |
+| `core.syntax.folding` | P2 | TESTED | Code folding | By indentation and region comments; none from language servers, no manual ranges, no Markdown headings; Splits of one file fold together, and folds are not kept across restarts |
 
 ## ui
 
@@ -114,7 +114,7 @@ PY
 | `ui.view.cursor-render` | P0 | VERIFIED | Caret and selection painting |  |
 | `ui.view.line-numbers` | P0 | TESTED | Line numbers and gutter |  |
 | `ui.view.scrollbars` | P1 | PARTIAL | Scrollbars, smooth and horizontal scrolling | Vertical only |
-| `ui.view.word-wrap` | P1 | NOT STARTED | Word wrap |  |
+| `ui.view.word-wrap` | P1 | TESTED | Word wrap | Not in files over 20 MB or 300,000 lines, as upstream; No break characters or wordBreak settings |
 | `ui.view.current-line` | P2 | TESTED | Current line highlight |  |
 | `ui.view.whitespace` | P3 | NOT STARTED | Render whitespace and control characters |  |
 | `ui.view.indent-guides` | P2 | NOT STARTED | Indent guides |  |
@@ -157,7 +157,7 @@ PY
 | `workbench.command.user-keybindings` | P2 | TESTED | User keybindings.json with removals | Bindings for commands CodeRed doesn't have are ignored |
 | `workbench.command.context-keys` | P1 | PARTIAL | When-clause context keys | No =~, in, < or >; about 25 names are known, others count as false |
 | `workbench.command.menus` | P1 | NOT STARTED | Menu bar and context menus |  |
-| `workbench.config.layers` | P1 | PARTIAL | Default, user, workspace, folder settings | Twenty-two settings; user, folder and language layers. No profiles, no multi-folder workspaces |
+| `workbench.config.layers` | P1 | PARTIAL | Default, user, workspace, folder settings | Twenty-seven settings; user, folder and language layers. No profiles, no multi-folder workspaces |
 | `workbench.config.language-overrides` | P2 | TESTED | Per-language settings | Only the nine settings that may differ by language |
 | `workbench.config.settings-ui` | P3 | NOT STARTED | Settings editor |  |
 | `workbench.config.editorconfig` | P3 | NOT STARTED | EditorConfig files |  |

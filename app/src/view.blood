@@ -1,0 +1,185 @@
+/// What each editor shows of its file: lines wrapped to its width, and folds left out.
+namespace codered
+
+/// The rows of one file in one group.
+pub struct Laid { pub file: u64, pub rows: codered.core.Rows }
+
+/// As upstream, files past this are shown line for line.
+priv const BIG_BYTES: u64 = 20 * 1024 * 1024
+priv const BIG_LINES: u64 = 300_000
+/// Folds are worked out again once typing has paused.
+priv const FOLD_WAIT: u64 = 200
+
+pub fn File.big(f: File) -> bool { f.doc.buf.len() > BIG_BYTES || f.doc.buf.line_count() > BIG_LINES }
+
+priv fn File.fold_style(f: File) -> codered.core.FoldStyle {
+    let l = f.paint.language.clone()
+    let mark = match l { "HTML" | "Markdown" => "<!--", "CSS" => "/*", "C" | "C++" => "#pragma", _ => comment_mark(f.name) }
+    codered.core.FoldStyle { off_side: l == "Python" || l == "YAML" || l == "SQL" || l == "Makefile", mark }
+}
+
+/// How group `g` lays out file `i`.
+priv fn App.shape(a: App, g: u64, i: u64) -> codered.core.Shape {
+    let f = a.settings.of(language_id(a.files[i].paint.language))
+    let tab = a.files[i].doc.indent.size
+    let how = match a.files[i].wrap { .Some(on) => if on { "on" } else { "off" }, .None => f.word_wrap.clone() }
+    if how == "off" || a.files[i].big() { return codered.core.Shape { tab } }
+    // The scrollbar's strip stays free.
+    let room = std.f32.max((a.frame().groups[g].text.w - 14.0) / a.cell, 2.0).to_u64()
+    let wrap = match how { "wordWrapColumn" => f.wrap_column, "bounded" => std.num.min(f.wrap_column, room), _ => room }
+    codered.core.Shape { wrap, tab, indent: match f.wrap_indent { "none" => .None, "indent" => .Indent, "deepIndent" => .Deep, _ => .Same } }
+}
+
+/// Brings the rows of what group `g` shows up to date. Gives the file and where its rows are kept.
+pub fn App.lay(mut a: App, g: u64) -> Option<(u64, u64)> {
+    if g >= a.groups.len() || a.groups[g].tabs.is_empty() { return .None }
+    let id = a.groups[g].tabs[a.groups[g].at].file
+    let .Some(i) = a.index(id) else { return .None }
+    let shape = a.shape(g, i)
+    let open = [t.file for t in a.groups[g].tabs]
+    a.groups[g].laid.retain({ (l: Laid) -> bool => open.contains(l.file) })
+    let k: u64 = 0
+    while k < a.groups[g].laid.len() && a.groups[g].laid[k].file != id { k += 1 }
+    if k == a.groups[g].laid.len() { a.groups[g].laid.push(Laid { file: id, rows: codered.core.Rows.new() }) }
+    a.files[i].follow_folds()
+    let rows = std.mem.take(mut a.groups[g].laid[k].rows)
+    rows.fit(a.files[i].doc, shape, a.files[i].folds)
+    a.groups[g].laid[k].rows = move rows
+    .Some((i, k))
+}
+
+priv fn File.follow_folds(mut f: File) { let folds = std.mem.take(mut f.folds); folds.follow(f.doc); f.folds = move folds }
+
+/// Works out what can be folded.
+pub fn File.find_folds(mut f: File) {
+    let style = f.fold_style()
+    let folds = std.mem.take(mut f.folds)
+    folds.refresh(f.doc, style)
+    f.folds = move folds
+}
+
+/// Whether file `i` can fold at all.
+pub fn App.folds(a: App, i: u64) -> bool { a.settings.of(language_id(a.files[i].paint.language)).folding && !a.files[i].big() }
+
+/// Finds the folds of what's in view, once the text has rested.
+pub fn App.find_folds(mut a: App) {
+    for g in 0..a.groups.len() {
+        if a.groups[g].tabs.is_empty() { continue }
+        let .Some(i) = a.index(a.groups[g].tabs[a.groups[g].at].file) else { continue }
+        if a.files[i].folds.version == a.files[i].doc.version || !a.folds(i) { continue }
+        if a.files[i].folds.version > 0 && a.now < a.typed_at + FOLD_WAIT * MS { continue }
+        a.files[i].find_folds()
+        a.stale = true
+    }
+}
+
+pub fn App.folds_due(a: App) -> bool {
+    for g in a.groups { if !g.tabs.is_empty() && a.index(g.tabs[g.at].file) is .Some(i) && a.files[i].folds.version != a.files[i].doc.version && a.folds(i) { return true } }
+    false
+}
+
+/// Moves the editor's cursors by what's on screen.
+pub fn App.move_view(mut a: App, m: codered.core.Motion, extend: bool) {
+    let .Some((i, k)) = a.lay(a.group) else { return }
+    let g = a.group
+    let rows = std.mem.take(mut a.groups[g].laid[k].rows)
+    a.files[i].doc.move_rows(rows, m, extend)
+    a.groups[g].laid[k].rows = move rows
+    a.typed_at = a.now
+    a.reveal()
+}
+
+pub fn App.cursor_row(mut a: App, below: bool) {
+    let .Some((i, k)) = a.lay(a.group) else { return }
+    let g = a.group
+    let rows = std.mem.take(mut a.groups[g].laid[k].rows)
+    a.files[i].doc.add_cursor_row(rows, below)
+    a.groups[g].laid[k].rows = move rows
+    a.typed_at = a.now
+    a.reveal()
+}
+
+/// Opens whatever hides one of the cursors.
+pub fn App.uncover(mut a: App, i: u64) {
+    if a.files[i].folds.shut.is_empty() { return }
+    let lines = [a.files[i].doc.buf.line_of(s.head) for s in a.files[i].doc.sels]
+    let hiding = [f for f in a.files[i].folds.shut if covers(f, lines)]
+    a.files[i].folds.set(hiding, false)
+}
+
+priv fn covers(f: codered.core.Fold, lines: Vec<u64>) -> bool { for l in lines { if f.from < l && l <= f.to { return true } }; false }
+
+/// Closes or opens folds. Cursors inside go to the line that stays.
+priv fn App.set_folds(mut a: App, i: u64, which: Vec<codered.core.Fold>, close: bool) {
+    a.files[i].folds.set(which, close)
+    if close {
+        let main = a.files[i].doc.main
+        let sels: Vec<codered.core.Sel> = []
+        let moved = false
+        for s in a.files[i].doc.sels {
+            let line = a.files[i].doc.buf.line_of(s.head)
+            match a.files[i].folds.hiding(line) {
+                .Some(f) => { moved = true; sels.push(codered.core.Sel.at(a.files[i].doc.buf.line_end(f.from))) }
+                .None => sels.push(s)
+            }
+        }
+        if moved { a.files[i].doc.select(move sels, main); a.files[i].doc.seal() }
+    }
+    a.stale = true
+}
+
+pub fn App.fold_cmd(mut a: App, cmd: Cmd) {
+    let .Some(i) = a.here() else { return }
+    if !a.folds(i) { return }
+    a.files[i].find_folds()
+    let lines = [a.files[i].doc.buf.line_of(s.head) for s in a.files[i].doc.sels]
+    let all = a.files[i].folds.all.clone()
+    let shut = a.files[i].folds.shut.clone()
+    let which: Vec<codered.core.Fold> = []
+    let close = !(cmd is .Unfold | .UnfoldDeep | .UnfoldAll | .UnfoldRegions)
+    match cmd {
+        .FoldAll | .UnfoldAll => { a.set_folds(i, all, close); a.reveal(); return }
+        .FoldLevel { n } => {
+            let deep = a.files[i].folds.depths()
+            for k in 0..all.len() { if deep[k] == n && !includes(all[k], lines) { which.push(all[k]) } }
+        }
+        .FoldRegions | .UnfoldRegions => {
+            let style = a.files[i].fold_style()
+            for f in all { if codered.core.region_mark(a.files[i].doc.buf.line(f.from), style.mark) == 1 { which.push(f) } }
+        }
+        _ => for line in lines {
+            let around = a.files[i].folds.around(line)
+            if around.is_empty() { continue }
+            if cmd is .Fold {
+                // The innermost that isn't closed yet, so pressing again closes the one around it.
+                for f in around { if !shut.contains(f) { which.push(f); break } }
+                continue
+            }
+            let f = around[0]
+            if cmd is .FoldToggle { a.set_folds(i, [f], !shut.contains(f)); continue }
+            which.push(f)
+            if cmd is .FoldDeep | .UnfoldDeep { for x in all { if x.from > f.from && x.to <= f.to { which.push(x) } } }
+        }
+    }
+    a.set_folds(i, which, close)
+    a.reveal()
+}
+
+priv fn includes(f: codered.core.Fold, lines: Vec<u64>) -> bool { for l in lines { if f.from <= l && l <= f.to { return true } }; false }
+
+/// A click on the arrow, or on the mark after a folded line.
+pub fn App.click_fold(mut a: App, g: u64, line: u64) {
+    a.group = g
+    a.focus = .Editor
+    let .Some(i) = a.here() else { return }
+    for f in a.files[i].folds.all { if f.from == line { let close = !a.files[i].folds.is_shut(line); a.set_folds(i, [f], close); return } }
+}
+
+/// Turns wrapping on or off for this file until it's closed. Again goes back to the setting.
+pub fn App.toggle_wrap(mut a: App) {
+    let .Some(i) = a.here() else { return }
+    if a.files[i].big() { a.say("This file is too large to wrap."); return }
+    let on = a.shape(a.group, i).wrap > 0
+    a.files[i].wrap = if a.files[i].wrap is .Some(_) { .None } else { .Some(!on) }
+    a.reveal()
+}

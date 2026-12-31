@@ -44,3 +44,7 @@ Refused with `dot_call: no method .total on std.Box<List>`. Workaround: `List.to
 - Capturing closures cannot be stored; use an enum of messages.
 - `extern service` symbols, including `@indirect`, must be listed in `ffi.symbols`.
 - `std.Unsafe` can be opened only by the entry `main`, a test, or a needs-free export (in the probes, a `main` other than the manifest entry was refused).
+
+## Windows: `ui.desktop` is refused in 0.0.28
+
+Blood doesn't let a downloaded package bring inline assembly into an x64 Windows build, and `ui.desktop` did so through `wchar.h`. Fixed upstream on 31 December 2026 (anomalyco/blood#13413), after 0.0.28. The type-check and the `core` and `lsp` tests pass on Windows; the app can be built there once a release has the fix and `workspace.blood` names it.

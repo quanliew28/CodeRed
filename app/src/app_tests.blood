@@ -739,7 +739,7 @@ test "a server that isn't there is said once, and editing goes on" {
     }
 }
 
-const HOST_NOTE: str = "// theirs\n{\n  \"editor.fontSize\": 17, // big\n  \"editor.wordWrap\": \"on\",\n  \"some.token\": \"hunter2\",\n  \"[python]\": { \"editor.tabSize\": 8, \"editor.defaultFormatter\": \"x\" },\n}\n"
+const HOST_NOTE: str = "// theirs\n{\n  \"editor.fontSize\": 17, // big\n  \"editor.rulers\": [80],\n  \"some.token\": \"hunter2\",\n  \"[python]\": { \"editor.tabSize\": 8, \"editor.defaultFormatter\": \"x\" },\n}\n"
 
 test "a folder's settings win over the user's, and one language's over both" {
     let user = "{ \"editor.tabSize\": 2, \"files.trimTrailingWhitespace\": true, \"[python]\": { \"editor.tabSize\": 8 }, \"[c][cpp]\": { \"files.eol\": \"\\r\\n\" } }"
@@ -889,7 +889,7 @@ test "importing from VS Code keeps a copy, the servers, and tells no secrets" {
             assert a.question is .None
             assert a.settings.font_size == 17.0
             assert a.settings.of("python").tab_size == 8
-            for want in ["editor.wordWrap", "[python] editor.defaultFormatter", "cmd+u: git.push", "some.token"] { assert a.text().contains(want) }
+            for want in ["editor.rulers", "[python] editor.defaultFormatter", "cmd+u: git.push", "some.token"] { assert a.text().contains(want) }
             assert !a.text().contains("hunter2")
             assert !a.text().contains("editor.fontSize")
             let home = "${parent_of(dir)}/home"
@@ -1435,6 +1435,91 @@ test "Quick Open and search pass over ignored files, folder by folder" {
             a.look_again(false)
             a.searched()
             assert a.look.found.len() == 5
+        }?
+    }
+}
+
+priv fn sel_text(a: App) -> str { let c = a.files[0].doc.cursor(); a.files[0].doc.buf.text(c.from(), c.to()) }
+
+priv fn App.rows_shown(mut a: App) -> u64 { match a.lay(a.group) { .Some((i, k)) => a.groups[a.group].laid[k].rows.count(a.files[i].doc), .None => 0 } }
+
+test "long lines wrap to the editor, by setting, by language and by key" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            let long = std.text.join(["word$i" for i in 100..200], " ")
+            assert (try write("$dir/a.txt", "$long\nend\n")).is_ok()
+            assert (try std.sys.Fs.make_dir_all(a.home)).is_ok()
+            assert (try write("${a.home}/settings.json", "{\"[plaintext]\": {\"editor.wordWrap\": \"wordWrapColumn\", \"editor.wordWrapColumn\": 40}}")).is_ok()
+            a.load_config()
+            assert a.open("$dir/a.txt")
+            // Five words of eight columns, the last one's space not counted against it.
+            assert a.rows_shown() == 22
+            a.keys("cmd+down")
+            assert a.text().len() == a.files[0].doc.cursor().head
+            a.keys("cmd+up down")
+            let head = a.files[0].doc.cursor().head
+            assert head > 0 && head <= 40
+            // A click lands on the row it's over, not on the line of that number.
+            a.paint()
+            let f = a.frame().groups[0].text
+            a.click(f.x + 1.0, f.y + a.line_h() * 2.5)
+            let there = a.files[0].doc.cursor().head
+            assert there > head && there < 90 && a.text()[there..].starts_with("word")
+            a.keys("alt+z")
+            assert a.rows_shown() == 3
+            a.keys("alt+z")
+            assert a.rows_shown() == 22
+            // Typing measures again.
+            a.keys("cmd+up")
+            a.types("a new start to a line that was long already ")
+            assert a.rows_shown() == 24 || a.rows_shown() == 23
+            // Each split has its own width.
+            assert (try write("${a.home}/settings.json", "{\"editor.wordWrap\": \"on\"}")).is_ok()
+            a.load_config()
+            let one = a.rows_shown()
+            a.keys("cmd+\\")
+            assert a.rows_shown() > one
+            a.paint()
+        }?
+    }
+}
+
+test "blocks fold and open, and nothing in one is lost or left behind" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            let text = "fn a() {\n    if x {\n        y\n    }\n}\n\n// #region tail\nfn b() {\n    z\n}\n// #endregion\n"
+            assert (try write("$dir/a.rs", text)).is_ok()
+            assert a.open("$dir/a.rs")
+            a.keys("down down cmd+alt+[")
+            assert a.rows_shown() == 11 && a.files[0].doc.buf.line_of(a.files[0].doc.cursor().head) == 1
+            a.keys("cmd+alt+[")
+            assert a.rows_shown() == 9 && a.files[0].doc.cursor().head == 8
+            // Down goes past it, and copying takes it along.
+            a.keys("cmd+up shift+down cmd+c")
+            assert sel_text(a) == "fn a() {\n    if x {\n        y\n    }\n"
+            a.keys("cmd+up cmd+alt+]")
+            assert a.rows_shown() == 11
+            a.keys("cmd+k cmd+j")
+            assert a.rows_shown() == 12
+            a.keys("cmd+k cmd+0")
+            assert a.rows_shown() == 5
+            // What a search finds comes out.
+            a.keys("cmd+f =y enter")
+            a.paint()
+            assert a.rows_shown() == 8
+            a.keys("escape cmd+k cmd+j cmd+k cmd+8")
+            assert a.rows_shown() == 8
+            a.keys("cmd+k cmd+9 cmd+k cmd+2")
+            // Only what's two deep, and not where the cursor is.
+            assert a.rows_shown() == 11
+            a.keys("cmd+k cmd+j")
+            assert a.press_on(.Gutter { group: 0 })
+            assert a.press_on(.Fold { group: 0, line: 0 })
+            assert a.rows_shown() == 9
+            assert a.text() == text
+            a.settings.base.folding = false
+            a.keys("cmd+k cmd+j cmd+k cmd+0")
+            assert a.text() == text
         }?
     }
 }

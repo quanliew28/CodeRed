@@ -19,6 +19,9 @@ pub struct File {
     /// The version its language server has; 0 when it hasn't heard of the file.
     pub told: u64 = 0
     pub problems: Vec<codered.lsp.Problem> = []
+    pub folds: codered.core.Folds = codered.core.Folds.new()
+    /// Wrapping switched here, over what the settings say.
+    pub wrap: Option<bool> = .None
     /// For auto save: the version last seen and since when, and the one it last tried to write.
     priv seen: u64 = 0
     pub since: u64 = 0
@@ -27,7 +30,7 @@ pub struct File {
 
 @derive(Copy)
 pub struct Tab { pub file: u64, pub top: f64 = 0.0, pub left: f32 = 0.0 }
-pub struct Group { pub tabs: Vec<Tab> = [], pub at: u64 = 0 }
+pub struct Group { pub tabs: Vec<Tab> = [], pub at: u64 = 0, pub laid: Vec<Laid> = [] }
 
 @derive(Copy, Eq, Show)
 pub enum Field { Palette, Find, Replace, Name, Look }
@@ -750,8 +753,11 @@ priv fn App.show_cursor(mut a: App, middle: bool) {
     let .Some(i) = a.here() else { return }
     let area = a.frame().groups[a.group].text
     let head = a.files[i].doc.cursor().head
-    let y = a.files[i].doc.buf.line_of(head).to_f64() * a.line_h().to_f64()
-    let x = a.files[i].doc.visual_col(head).to_f32() * a.cell
+    a.uncover(i)
+    let .Some((_, k)) = a.lay(a.group) else { return }
+    let (row, col) = a.files[i].doc.place(a.groups[a.group].laid[k].rows, head)
+    let y = row.to_f64() * a.line_h().to_f64()
+    let x = col.to_f32() * a.cell
     let g = a.group
     let n = a.groups[g].at
     let t = a.groups[g].tabs[n]
@@ -770,10 +776,10 @@ pub fn App.clamp(mut a: App, g: u64) {
     if a.groups[g].tabs.is_empty() { return }
     let n = a.groups[g].at
     let t = a.groups[g].tabs[n]
-    let .Some(i) = a.index(t.file) else { return }
-    let most = (a.files[i].doc.buf.line_count() - 1).to_f64() * a.line_h().to_f64()
+    let .Some((i, k)) = a.lay(g) else { return }
+    let most = (a.groups[g].laid[k].rows.count(a.files[i].doc) - 1).to_f64() * a.line_h().to_f64()
     t.top = std.f64.clamp(t.top, 0.0, most)
-    t.left = std.f32.max(t.left, 0.0)
+    t.left = if a.groups[g].laid[k].rows.shape.wrap > 0 { 0.0 } else { std.f32.max(t.left, 0.0) }
     a.groups[g].tabs[n] = t
 }
 
@@ -955,8 +961,9 @@ pub fn App.run(mut a: App, cmd: Cmd) needs { std.sys.Fs, std.os.Libc } {
         .FindNext | .FindPrev => { if !a.finder.open { a.open_find(false); a.focus = .Editor }; a.find_step(cmd is .FindPrev) }
         .AddNext => a.with_doc { mut d => { let _ = d.add_next() } }
         .SelectSame => a.with_doc { mut d => { let _ = d.select_same() } }
-        .CursorAbove => a.edit { mut d => d.add_cursor(false) }
-        .CursorBelow => a.edit { mut d => d.add_cursor(true) }
+        .CursorAbove | .CursorBelow => if a.focus is .Editor { a.cursor_row(cmd is .CursorBelow) }
+        .Wrap => a.toggle_wrap()
+        .Fold | .Unfold | .FoldToggle | .FoldDeep | .UnfoldDeep | .FoldAll | .UnfoldAll | .FoldLevel { .. } | .FoldRegions | .UnfoldRegions => a.fold_cmd(cmd)
         .LineUp => a.edit { mut d => { let _ = d.move_lines(false) } }
         .LineDown => a.edit { mut d => { let _ = d.move_lines(true) } }
         .CopyUp => a.edit { mut d => { let _ = d.copy_lines(false) } }
@@ -1060,6 +1067,7 @@ pub fn App.tick(mut a: App, now: u64) needs { std.sys.Fs, std.os.Libc } {
     a.now = now
     if a.caret_on() != was { a.stale = true }
     a.catch_up()
+    a.find_folds()
     a.browse_now()
     a.auto_saves()
     if now >= a.kept.at { a.kept.at = now + 500 * MS; let _ = a.keep(false) }
