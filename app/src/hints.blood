@@ -1,0 +1,157 @@
+/// Parameter hints: what a call takes, above the cursor. As upstream's `ParameterHintsModel`: a
+/// character starts them, edits and moves ask again, a click ends them.
+namespace codered
+
+/// Upstream waits this long after a change before it asks.
+priv const HINT_WAIT: u64 = 120 * MS
+
+pub struct Hints {
+    /// Empty while nothing shows.
+    pub items: Vec<codered.lsp.Signature> = []
+    pub at: u64 = 0
+    pub file: u64 = 0
+    /// The question that's out: the server's language and its number. 0 when none is.
+    pub talk: str = ""
+    pub asked: u64 = 0
+    /// When to ask, 0 when there's no need, and what for: a character, or "" for a change.
+    due: u64 = 0
+    by: str = ""
+    /// The text and the cursor the hints are about.
+    version: u64 = 0
+    head: u64 = 0
+    /// Asked for by command, so that finding none is worth saying.
+    wanted: bool = false
+}
+
+pub fn App.hinting(a: App) -> bool { !a.hints.items.is_empty() }
+priv fn App.hint_going(a: App) -> bool { a.hinting() || a.hints.asked > 0 || a.hints.due > 0 }
+
+pub fn App.stop_hints(mut a: App) { if a.hint_going() { a.hints = Hints {}; a.stale = true } }
+
+/// After a character was typed.
+pub fn App.hint_typed(mut a: App, text: str) {
+    let .Some(i) = a.here() else { return }
+    if !(a.focus is .Editor) || !a.settings.of(language_id(a.files[i].paint.language)).hints { return }
+    let .Some(t) = a.talk_of(i) else { return }
+    if a.talks[t].session.hint_marks.contains(text) || (a.hint_going() && a.talks[t].session.hint_again.contains(text)) { a.hint_soon(i, text) }
+}
+
+priv fn App.hint_soon(mut a: App, i: u64, by: str) {
+    a.hints.file = a.files[i].id
+    a.hints.due = a.now + HINT_WAIT
+    if !by.is_empty() { a.hints.by = by.clone() }
+    a.hints.version = a.files[i].doc.version
+    a.hints.head = a.files[i].doc.cursor().head
+}
+
+/// The command: hints wherever the cursor is.
+pub fn App.want_hints(mut a: App) {
+    let .Some(i) = a.here() else { return }
+    let .Some(_) = a.able(i, "signatureHelpProvider", "explain calls") else { return }
+    a.hint_soon(i, "")
+    a.hints.wanted = true
+    a.ask_hints(i)
+}
+
+/// Follows the cursor, and asks once it has rested.
+pub fn App.hint_tick(mut a: App) {
+    if !a.hint_going() { return }
+    let .Some(i) = a.here() else { a.stop_hints(); return }
+    if !(a.focus is .Editor) || a.files[i].id != a.hints.file { a.stop_hints(); return }
+    if a.files[i].doc.version != a.hints.version || a.files[i].doc.cursor().head != a.hints.head { a.hint_soon(i, "") }
+    if a.hints.due > 0 && a.now >= a.hints.due { a.ask_hints(i) }
+}
+
+priv fn App.ask_hints(mut a: App, i: u64) {
+    let .Some(t) = a.talk_of(i) else { a.stop_hints(); return }
+    a.send_now()
+    let path = a.files[i].path.clone()
+    let place = a.files[i].place()
+    let by = a.hints.by.clone()
+    let again = a.hinting()
+    a.hints.talk = a.talks[t].language.clone()
+    a.hints.asked = a.talks[t].session.signature(path, place, by, a.hints.wanted, again)
+    a.hints.due = 0
+    a.hints.by = ""
+    a.asked_at = a.now
+}
+
+/// Takes an answer. False when it's to another question.
+pub fn App.take_hints(mut a: App, language: str, id: u64, items: Vec<codered.lsp.Signature>, at: u64) -> bool {
+    if a.hints.talk != language || a.hints.asked != id || id == 0 { return false }
+    a.hints.asked = 0
+    a.stale = true
+    if items.is_empty() {
+        if a.hints.wanted { a.say("There's nothing to say about parameters here.") }
+        // Unless something was typed since, which is still to be asked about.
+        if a.hints.due == 0 { a.hints = Hints {} } else { a.hints.items = [] }
+        return true
+    }
+    a.hints.wanted = false
+    a.hints.items = [x.clone() for x in items]
+    a.hints.at = std.num.min(at, items.len() - 1)
+    true
+}
+
+/// Escape, and the arrows between several ways to call. True when it took the key.
+pub fn App.hint_key(mut a: App, c: str) -> bool {
+    if !a.hinting() || !(a.focus is .Editor) { return false }
+    if c is "escape" | "shift+escape" { a.stop_hints(); return true }
+    let n = a.hints.items.len()
+    if n < 2 { return false }
+    let mac = std.os.target() is .MacOs
+    let down = c is "down" | "alt+down" || (mac && c == "ctrl+n")
+    if !down && !(c is "up" | "alt+up") && !(mac && c == "ctrl+p") { return false }
+    let cycle = match a.here() { .Some(i) => a.settings.of(language_id(a.files[i].paint.language)).hints_cycle, .None => false }
+    // Past the last one they close, as upstream's do.
+    if !cycle && (if down { a.hints.at + 1 == n } else { a.hints.at == 0 }) { a.stop_hints(); return true }
+    a.hints.at = (a.hints.at + if down { 1 } else { n - 1 }) % n
+    a.stale = true
+    true
+}
+
+/// What's said of the call: the signature, which of them it is, and what's known of the parameter.
+pub fn App.hint_text(a: App) -> str {
+    if !a.hinting() { return "" }
+    let s = a.hints.items[a.hints.at]
+    let now = if s.to > s.from { ", ${s.label[s.from..s.to]}" } else { "" }
+    "${s.label}$now${if s.about.is_empty() { "" } else { ". ${s.about}" }}"
+}
+
+pub fn App.paint_hints(mut a: App) {
+    let t = a.theme
+    let s = a.hints.items[a.hints.at].clone()
+    let n = a.hints.items.len()
+    let count = if n > 1 { "${a.hints.at + 1}/$n  " } else { "" }
+    let (lo, hi) = (s.from, s.to)
+    let one = s.label.replace("\n", " ")
+    let (before, now, after) = (one[..lo].clone(), one[lo..hi].clone(), one[hi..].clone())
+    let words: Vec<str> = []
+    for text in [s.about.clone(), s.doc.clone()] { for l in text.lines() { if words.len() < 8 && !l.trim().is_empty() { words.push(l.trim()) } } }
+    let head = a.canvas.width(count, T_UI)
+    let first = a.canvas.width(before, T_UI)
+    let mid = a.canvas.width(now, T_BOLD)
+    let w = head + first + mid + a.canvas.width(after, T_UI) + 26.0
+    for l in words { w = std.f32.max(w, a.canvas.width(l, T_SMALL) + 26.0) }
+    w = std.f32.max(std.f32.min(w, std.f32.min(720.0, a.w - 20.0)), 80.0)
+    let h = 32.0 + words.len().to_f32() * 17.0 + if words.is_empty() { 0.0 } else { 5.0 }
+    let c = a.canvas.caret
+    // Above, out of the way of the suggestions; or below them.
+    let below = c.y + c.h + 4.0 + if a.list is .Some(l) { std.num.min(l.shown.len(), SUGGEST_ROWS).to_f32() * ROW_H + 10.0 } else { 0.0 }
+    let y = if c.y - h - 4.0 >= title_h() { c.y - h - 4.0 } else { below }
+    let at = rect(std.f32.max(std.f32.min(c.x, a.w - w - 10.0), 4.0), y, w, h)
+    a.canvas.float(at, t.panel)
+    let _ = a.canvas.spot(at, .None, .Arrow)
+    // A long call moves left until the parameter is in view.
+    let room = w - 24.0
+    let x = at.x + 12.0 + std.f32.min(0.0, room - head - first - mid)
+    let edge = at.x + 12.0
+    if x >= edge {
+        let _ = a.canvas.label(rect(x, at.y + 5.0, head + 1.0, 22.0), count, T_UI, t.dim)
+        let _ = a.canvas.label(rect(x + head, at.y + 5.0, first + 1.0, 22.0), before, T_UI, t.text)
+    } else { let _ = a.canvas.label(rect(edge, at.y + 5.0, 20.0, 22.0), "\u{2026}", T_UI, t.dim) }
+    let from = std.f32.max(x + head + first, edge + if x < edge { 14.0 } else { 0.0 })
+    let used = a.canvas.label(rect(from, at.y + 5.0, std.f32.max(edge + room - from, 1.0) + 1.0, 22.0), now, T_BOLD, t.accent)
+    if from + used < edge + room { let _ = a.canvas.label(rect(from + used, at.y + 5.0, edge + room - from - used + 1.0, 22.0), after, T_UI, t.text) }
+    for k in 0..words.len() { let _ = a.canvas.label(rect(edge, at.y + 30.0 + k.to_f32() * 17.0, room, 17.0), words[k], T_SMALL, t.dim) }
+}

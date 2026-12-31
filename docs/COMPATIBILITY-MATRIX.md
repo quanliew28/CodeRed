@@ -183,7 +183,7 @@ PY
 | `workbench.lang.lsp-client` | P1 | TESTED | Language server client | Sends whole texts; one server per language |
 | `workbench.lang.diagnostics` | P1 | TESTED | Diagnostics and Problems view | No filter in the list; underlines don't move while you type |
 | `workbench.lang.completion` | P1 | TESTED | Completion | No snippets, no documentation beside the list; without a server, words from the open file only |
-| `workbench.lang.hover-signature` | P2 | PARTIAL | Hover and signature help | Hover by key; no signature help |
+| `workbench.lang.hover-signature` | P2 | PARTIAL | Hover and signature help | Hover by key, not by pointing; Plain text only; Accepting a completion doesn't bring hints by itself |
 | `workbench.lang.navigation` | P2 | PARTIAL | Go to definition and references | References are listed in the panel, not shown in place |
 | `workbench.lang.rename-actions` | P2 | PARTIAL | Rename and code actions | Rename without preview or a server's own choice of name to start from; no code actions |
 | `workbench.lang.format` | P2 | TESTED | Format document and selection | One formatter per language, from its language server |
