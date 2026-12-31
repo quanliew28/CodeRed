@@ -25,6 +25,7 @@ Blood 0.0.28, pinned in `workspace.blood`. `scripts/dev` lists every command; it
 - `app/src/explorer.blood` naming, deleting and the right-click menus; `carry.blood` several files at once: choosing, copying, moving, dragging; `deeds.blood` undoing all that, and names that are taken.
 - `core/src/encoding/` text that isn't UTF-8; `tables.blood` is made by `scripts/encodings.py`, not by hand. `app/src/encodings.blood` choosing one.
 - `app/src/around.blood` what's drawn around the text: guides, rulers, marks for blanks, matching text.
+- `app/src/ruler.blood` marks for the whole file beside the scroll bar, and the waves under problems.
 - `app/src/minimap.blood` the file in small: laid out as upstream's `MinimapLayout`, coloured between frames by the window's loop.
 - `app/src/sticky.blood` the lines kept above the text, from a server's symbols or the folds; `App.show_at` keeps the cursor clear of them.
 - `app/src/skins.blood` the palette of each part of the window, from the theme's names for it: a painter starts with `a.skin(.Side)`, not `a.theme`. `palette.blood` reads themes and those they include.

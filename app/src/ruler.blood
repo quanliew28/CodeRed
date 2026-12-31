@@ -1,0 +1,116 @@
+/// Marks beside the scroll bar for the whole file: changes on the left, what finding found in the
+/// middle, problems on the right, and the cursors across. As upstream's decorationsOverviewRuler.ts.
+namespace codered
+
+const RULER_W: f32 = 14.0
+/// No mark is lower than this.
+priv const MARK_LEAST: f32 = 4.0
+
+/// Marks of one lane and colour. Those that touch are painted as one.
+priv struct Lane { x: f32, w: f32, ink: ui.Color, from: f32 = 0.0, to: f32 = 0.0, some: bool = false }
+
+priv fn App.lane_mark(mut a: App, mut l: Lane, area: ui.Rect, y1: f32, y2: f32, least: f32) {
+    let (from, to) = (y1, y2)
+    if to - from < least {
+        let mid = std.f32.clamp((from + to) / 2.0, least / 2.0, std.f32.max(area.h - least / 2.0, least / 2.0))
+        from = mid - least / 2.0
+        to = mid + least / 2.0
+    }
+    if l.some && from <= l.to + 1.0 && from >= l.from { l.to = std.f32.max(l.to, to); return }
+    a.lane_end(l, area)
+    l.from = from
+    l.to = to
+    l.some = true
+}
+
+priv fn App.lane_end(mut a: App, l: Lane, area: ui.Rect) { if l.some { a.canvas.fill(rect(l.x, area.y + l.from, l.w, l.to - l.from), l.ink) } }
+
+/// `k` is the tab's layout and `count` how many rows it has.
+pub fn App.paint_ruler(mut a: App, g: u64, i: u64, k: u64, area: ui.Rect, count: u64) {
+    let fmt = a.settings.of(language_id(a.files[i].paint.language))
+    if fmt.lanes == 0 { return }
+    let t = a.theme
+    let lh = a.line_h().to_f64()
+    let left = area.x + area.w - RULER_W
+    // The same measure as the thumb's, so that a mark lies where scrolling to it puts the thumb.
+    let scale = area.h.to_f64() / ((count - 1).to_f64() * lh + area.h.to_f64())
+    let each = (RULER_W - 1.0) / std.num.min(fmt.lanes, 3).to_f32()
+    let x_left = left + 1.0
+    let x_mid = if fmt.lanes == 3 { x_left + each } else { x_left }
+    let x_right = x_left + each * (fmt.lanes - 1).to_f32()
+    if fmt.ruler_edge { a.canvas.fill(rect(left, area.y, 1.0, area.h), ui.Color.from_rgb(0x7F7F7F, 0.3)) }
+
+    let lines = a.files[i].doc.buf.line_count()
+    for (new, ink) in [(true, t.mark_new), (false, t.mark_mod)] {
+        let l = Lane { x: x_left, w: each, ink: ink.with_alpha(0.6) }
+        for m in a.files[i].base.marks {
+            if m.from == m.to || m.new != new { continue }
+            let from = a.groups[g].laid[k].rows.of_line(std.num.min(m.from, lines - 1))
+            let to = a.groups[g].laid[k].rows.of_line(std.num.min(m.to, lines) - 1) + 1
+            a.lane_mark(mut l, area, (from.to_f64() * lh * scale).to_f32(), (to.to_f64() * lh * scale).to_f32(), MARK_LEAST)
+        }
+        a.lane_end(l, area)
+    }
+    let gone = Lane { x: x_left, w: each, ink: t.mark_gone.with_alpha(0.6) }
+    for m in a.files[i].base.marks {
+        if m.from != m.to { continue }
+        let y = (a.groups[g].laid[k].rows.of_line(std.num.min(m.from, lines - 1)).to_f64() * lh * scale).to_f32()
+        a.lane_mark(mut gone, area, y, y, MARK_LEAST)
+    }
+    a.lane_end(gone, area)
+
+    if a.finder.open && g == a.group {
+        let l = Lane { x: x_mid, w: each, ink: t.found_mark }
+        let n: u64 = 0
+        while n < a.finder.hits.len() {
+            let line = a.files[i].doc.buf.line_of(std.num.min(a.finder.hits[n].from, a.files[i].doc.buf.len()))
+            let y = (a.groups[g].laid[k].rows.of_line(line).to_f64() * lh * scale).to_f32()
+            a.lane_mark(mut l, area, y, y + (lh * scale).to_f32(), MARK_LEAST)
+            // With thousands of them, on to the first that could be painted lower than this one.
+            if a.finder.hits.len() > 1000 {
+                let step = std.num.max((1.0 / (lh * scale)).to_u64(), 1)
+                if line + step >= lines { break }
+                n = std.num.max(a.first_hit(a.files[i].doc.buf.line_start(line + step)), n + 1)
+            } else { n += 1 }
+        }
+        a.lane_end(l, area)
+    }
+
+    // The worst last, so that it's on top.
+    let all = a.marked(i)
+    for s in [codered.lsp.Severity.Info, .Warning, .Error] {
+        let l = Lane { x: x_right, w: each, ink: a.problem_ink(s).with_alpha(0.7) }
+        for p in all {
+            if p.severity != s { continue }
+            let from = a.groups[g].laid[k].rows.of_line(std.num.min(p.range.start.line, lines - 1))
+            let to = a.groups[g].laid[k].rows.of_line(std.num.clamp(p.range.end.line, std.num.min(p.range.start.line, lines - 1), lines - 1)) + 1
+            a.lane_mark(mut l, area, (from.to_f64() * lh * scale).to_f32(), (to.to_f64() * lh * scale).to_f32(), MARK_LEAST)
+        }
+        a.lane_end(l, area)
+    }
+
+    if !fmt.hide_cursor_mark {
+        // Never the colour of an error, which our own cursor has.
+        let l = Lane { x: left + 1.0, w: RULER_W - 1.0, ink: (if t.caret == t.bad { t.dim } else { t.caret }).with_alpha(0.7) }
+        for s in a.files[i].doc.sels {
+            let y = (a.groups[g].laid[k].rows.of_line(a.files[i].doc.buf.line_of(s.head)).to_f64() * lh * scale).to_f32()
+            a.lane_mark(mut l, area, y, y + 2.0, 2.0)
+        }
+        a.lane_end(l, area)
+    }
+}
+
+/// The line under a problem: a wave, or three dots for a hint.
+pub fn App.paint_wave(mut a: App, x: f32, y: f32, w: f32, room: ui.Rect, s: codered.lsp.Severity) {
+    let ink = a.problem_ink(s)
+    if s is .Hint { for n in 0..3 { a.canvas.fill(rect(x + n.to_f32() * 3.0, y + 1.0, 1.5, 1.5), ink) }; return }
+    let from = std.f32.max(x, room.x - 8.0)
+    let end = std.f32.min(x + w, room.x + room.w)
+    // The wave belongs to the text, and so begins with it even when that's out of view.
+    let n = ((from - x) / 1.5).to_u64()
+    while x + n.to_f32() * 1.5 < end {
+        let up: f32 = match n % 4 { 0 => 2.0, 2 => 0.0, _ => 1.0 }
+        a.canvas.fill(rect(x + n.to_f32() * 1.5, y + up - 0.5, 1.5, 1.2), ink)
+        n += 1
+    }
+}

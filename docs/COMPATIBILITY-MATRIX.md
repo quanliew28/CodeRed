@@ -34,7 +34,7 @@ PY
 | Area | Features | TESTED or VERIFIED | Progress |
 |---|---|---|---|
 | core | 61 | 57 | 93% |
-| ui | 22 | 14 | 63% |
+| ui | 22 | 16 | 72% |
 | workbench | 53 | 37 | 69% |
 | extensions | 6 | 0 | 0% |
 | platform | 12 | 3 | 25% |
@@ -120,9 +120,9 @@ PY
 | `ui.view.indent-guides` | P2 | TESTED | Indent guides | No guides for bracket pairs; a block that starts over 1,000 lines out of view isn't highlighted |
 | `ui.view.rulers` | P3 | TESTED | Rulers |  |
 | `ui.view.minimap` | P2 | TESTED | Minimap | Words are bars, not tiny letters: `editor.minimap.renderCharacters` is reported as unused; No section headers from MARK comments or regions; Not shown in comparisons; Toggle Minimap lasts until the app closes and isn't written to settings |
-| `ui.view.overview-ruler` | P3 | NOT STARTED | Overview ruler |  |
+| `ui.view.overview-ruler` | P3 | TESTED | Overview ruler | No marks for text that's the same as what's selected; None in a comparison |
 | `ui.view.sticky-scroll` | P3 | TESTED | Sticky scroll | No fold arrows, right-click menu or keyboard focus on the kept lines; A server's folding ranges aren't asked for: `foldingProviderModel` goes by indentation; Shift doesn't preview the block's last line; Toggle Editor Sticky Scroll lasts until the app closes and isn't written to settings |
-| `ui.view.decorations` | P1 | PARTIAL | Range decorations tracked through edits | Matches, brackets and problems |
+| `ui.view.decorations` | P1 | TESTED | Range decorations tracked through edits | Matches, brackets, same text, problems, idle and old code, changes and debugging; none from extensions; The same text as what's selected is marked by CodeRed itself and not by the language server |
 | `ui.view.selection-highlight` | P2 | TESTED | Highlight occurrences of selection | Either case only for plain Latin letters; The word at the cursor goes by its text, not by the language server |
 | `ui.view.unicode-width` | P1 | TESTED | Tabs, wide characters, emoji widths |  |
 | `ui.view.ligatures-fonts` | P2 | PARTIAL | Font family, size, ligatures | Font family can be set; ligatures aren't controlled |
