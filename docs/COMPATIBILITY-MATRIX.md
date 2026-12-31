@@ -112,7 +112,7 @@ PY
 |---|---|---|---|---|
 | `ui.view.virtualized` | P0 | TESTED | Render only visible lines |  |
 | `ui.view.cursor-render` | P0 | VERIFIED | Caret and selection painting |  |
-| `ui.view.line-numbers` | P0 | TESTED | Line numbers and gutter |  |
+| `ui.view.line-numbers` | P0 | TESTED | Absolute, relative, interval or hidden line numbers and configurable gutter width |  |
 | `ui.view.scrollbars` | P1 | PARTIAL | Scrollbars, smooth and horizontal scrolling | Vertical only |
 | `ui.view.word-wrap` | P1 | TESTED | Word wrap | Not in files over 20 MB or 300,000 lines, as upstream; No break characters or wordBreak settings |
 | `ui.view.current-line` | P2 | TESTED | Current line highlight |  |
