@@ -1,0 +1,268 @@
+namespace codered.core
+
+/// Upstream's own cases, from `linesOperations.test.ts` and `wordPartOperations.test.ts`.
+/// `|` is a cursor, `<` an anchor before its `|`, and `>` an anchor after it.
+priv fn drawn(s: str) -> Doc {
+    let text: Vec<u8> = []
+    let sels: Vec<Sel> = []
+    let anchor: Option<u64> = .None
+    for b in std.bytes.of_str(s) {
+        if b == '|' {
+            if anchor is .Some(a) { sels.push(Sel { anchor: a, head: text.len() }); anchor = .None } else { sels.push(Sel.at(text.len())) }
+        } else if b == '<' { anchor = .Some(text.len()) } else if b == '>' { let n = sels.len() - 1; sels[n].anchor = text.len() } else { text.push(b) }
+    }
+    let d = Doc.new(move text)
+    d.indent = Indent {}
+    d.select(move sels, 0)
+    d
+}
+
+priv fn shown(d: Doc) -> str {
+    let out = ""
+    let at: u64 = 0
+    for s in d.sels {
+        out.push(d.buf.text(at, s.from()))
+        if s.anchor < s.head { out.push("<") }
+        if s.head < s.anchor || s.is_empty() { out.push("|") }
+        out.push(d.buf.text(s.from(), s.to()))
+        if s.anchor < s.head { out.push("|") }
+        if s.head < s.anchor { out.push(">") }
+        at = s.to()
+    }
+    out.push(d.buf.text(at, d.buf.len()))
+    out
+}
+
+/// What `f` makes of `from`, and that undo takes it all back.
+priv fn turns(from: str, to: str, f: (mut Doc) -> ()) -> bool {
+    let d = drawn(from)
+    f(mut d)
+    let got = shown(d)
+    assert got == to
+    if d.can_undo() { let _ = d.undo() }
+    d.buf.text(0, d.buf.len()) == { let o = drawn(from); o.buf.text(0, o.buf.len()) }
+}
+
+test "lines are sorted" {
+    assert turns("<omicron\nbeta\nalpha|", "<alpha\nbeta\nomicron|", { mut d => { let _ = d.sort_lines(false) } })
+    assert turns("<alpha\nbeta\nomicron|", "<omicron\nbeta\nalpha|", { mut d => { let _ = d.sort_lines(true) } })
+    assert turns("|omicron\nbeta\nalpha\n", "alpha\nbeta\n|omicron\n", { mut d => { let _ = d.sort_lines(false) } })
+    // A selection up to the start of a line leaves that line where it is.
+    assert turns("<c\nb\n|a", "<b\nc\n|a", { mut d => { let _ = d.sort_lines(false) } })
+    assert turns("<b\r\na|\r\n\r\n<d\r\nc|", "<a\r\nb|\r\n\r\n<c\r\nd|", { mut d => { let _ = d.sort_lines(false) } })
+}
+
+test "sorting in order already is no edit" {
+    let d = drawn("<a\nb|\nc")
+    assert !d.sort_lines(false) && !d.dirty() && !d.can_undo()
+    d.read_only = true
+    assert !d.sort_lines(true) && !d.reverse_lines() && !d.recase(.Upper)
+}
+
+test "same lines go" {
+    assert turns("alpha\nbeta\nbeta\n|beta\nalpha\nomicron", "alpha\n|beta\nomicron", { mut d => { let _ = d.unique_lines() } })
+    assert turns("<alpha\nbeta\nbeta\nalpha|\n\n<x\nx|", "<alpha\nbeta|\n\n<x|", { mut d => { let _ = d.unique_lines() } })
+}
+
+test "lines are reversed" {
+    assert turns("alice\nbob\nch|arlie", "ch|arlie\nbob\nalice", { mut d => { let _ = d.reverse_lines() } })
+    assert turns("alice\nbob\ncharlie\n|", "charlie\nbob\nalice\n|", { mut d => { let _ = d.reverse_lines() } })
+    assert turns("<alice\nbob|\ncharlie\n|", "bob|\n>alice\ncharlie\n|", { mut d => { let _ = d.reverse_lines() } })
+    let none = drawn("|")
+    assert !none.reverse_lines() && !none.sort_lines(false) && !none.unique_lines() && !none.join_lines()
+}
+
+test "lines are joined" {
+    let cases = [
+        ("h|ello\nworld", "hello| world"), ("h|ello \nworld", "hello |world"), ("h|ello\t\t\n\tworld", "hello |world")
+        ("h<ello   \n\two|rld", "h<ello wo|rld"), ("<\n\nhe|llo world", "<he|llo world")
+        // Nothing follows the last line, so the cursor only goes to its end.
+        ("hello\n|world", "hello\nworld|")
+        ("one|\n\ntwo", "one|\ntwo"), ("a|\r\n  b\r\nc", "a| b\r\nc")
+        // Runs of cursors next to each other come together.
+        ("h|ello\nw|orld\nx", "h<ello w|orld\nx")
+    ]
+    for (from, to) in cases { assert turns(from, to, { mut d => { let _ = d.join_lines() } }) }
+    let many = drawn("h|ello\nworld\nh<ello \nw|orld\nh|ell|o\t\t\n\two|rld\nhell<o   \n\two|rld\n\n|\nhello world")
+    assert many.join_lines() && many.buf.text(0, many.buf.len()) == "hello world\nhello world\nhello world\nhello world\n\nhello world"
+}
+
+test "characters change places" {
+    let cases = [
+        ("|hello world", "h|ello world"), ("hello| world", "hell o|world"), ("hello world|\n", "hello worl\nd|"), ("|\n   ", "\n|   ")
+        (" |  ", "  | "), ("hello|\nworld", "hell\no|world"), ("hello world|", "hello world|"), ("a|é", "éa|"), ("a|\r\nb", "\r\na|b")
+        ("a|b\nc|d", "ba|\ndc|"), ("<ab|c|d", "<ab|dc|")
+    ]
+    for (from, to) in cases { assert turns(from, to, { mut d => { let _ = d.transpose() } }) }
+}
+
+test "letter case, as upstream has it" {
+    let cases: Vec<(Case, str, str)> = [
+        (.Upper, "hello world", "HELLO WORLD"), (.Lower, "HELLO WORLD", "hello world"), (.Title, "hello world", "Hello World")
+        (.Upper, "öçşğü", "ÖÇŞĞÜ"), (.Lower, "ÖÇŞĞÜ", "öçşğü"), (.Title, "öçşğü", "Öçşğü"), (.Upper, "straße", "STRASSE")
+        (.Snake, "parseHTMLString", "parse_html_string"), (.Snake, "getElementById", "get_element_by_id"), (.Snake, "insertHTML", "insert_html")
+        (.Snake, "PascalCase", "pascal_case"), (.Snake, "CSSSelectorsList", "css_selectors_list"), (.Snake, "iD", "i_d"), (.Snake, "tEST", "t_est")
+        (.Snake, "öçşÖÇŞğüĞÜ", "öçş_öç_şğü_ğü"), (.Snake, "audioConverter.convertM4AToMP3();", "audio_converter.convert_m4a_to_mp3();")
+        (.Snake, "Capital_Snake_Case", "capital_snake_case"), (.Snake, "'JavaScript'", "'java_script'"), (.Snake, "parseHTML4String", "parse_html4_string")
+        (.Snake, "_accessor: ServicesAccessor", "_accessor: services_accessor")
+        (.Title, "foO baR BaZ", "Foo Bar Baz"), (.Title, "foO'baR'BaZ", "Foo'bar'baz"), (.Title, "foO[baR]BaZ", "Foo[Bar]Baz"), (.Title, "foO`baR~BaZ", "Foo`Bar~Baz")
+        (.Title, "'physician's assistant'", "'Physician's Assistant'")
+        (.Camel, "camel from words", "camelFromWords"), (.Camel, "from_snake_case", "fromSnakeCase"), (.Camel, "from-kebab-case", "fromKebabCase"), (.Camel, "alreadyCamel", "alreadyCamel")
+        (.Camel, "ReTain_some_CAPitalization", "reTainSomeCAPitalization"), (.Camel, "my_var.test_function()", "myVar.testFunction()"), (.Camel, "öçş_öç_şğü_ğü", "öçşÖçŞğüĞü")
+        (.Camel, "XMLHttpRequest", "XMLHttpRequest"), (.Camel, "\tfunction hello_world() {\n\t\treturn some_global_object;\n\t}", "\tfunction helloWorld() {\n\t\treturn someGlobalObject;\n\t}")
+        (.Kebab, "hello world", "hello world"), (.Kebab, "parseHTMLString", "parse-html-string"), (.Kebab, "getElementById", "get-element-by-id"), (.Kebab, "PascalCase", "pascal-case")
+        (.Kebab, "öçşÖÇŞğüĞÜ", "öçş-öç-şğü-ğü"), (.Kebab, "audioConverter.convertM4AToMP3();", "audio-converter.convert-m4a-to-mp3();"), (.Kebab, "Capital_Snake_Case", "capital-snake-case")
+        (.Kebab, "parseHTML4String", "parse-html4-string"), (.Kebab, "_accessor: ServicesAccessor", "_accessor: services-accessor"), (.Kebab, "Kebab-Case", "kebab-case")
+        (.Pascal, "hello world", "HelloWorld"), (.Pascal, "öçşğü", "Öçşğü"), (.Pascal, "parseHTMLString", "ParseHTMLString"), (.Pascal, "getElementById", "GetElementById")
+    ]
+    for (k, from, to) in cases {
+        let got = k.of(from)
+        assert got == to
+    }
+    assert turns("he|llo world", "HE|LLO world", { mut d => { let _ = d.recase(.Upper) } })
+    assert turns("|parseHTML> x", "|parse_html> x", { mut d => { let _ = d.recase(.Snake) } })
+    assert turns("a|b|c  | d<e|", "A|B|C  | d<E|", { mut d => { let _ = d.recase(.Upper) } })
+}
+
+/// Every stop on the way through `text`, drawn as upstream's tests draw them.
+priv fn parts(text: str, m: Motion) -> str {
+    let d = Doc.from_str(text)
+    let right = m is .PartRight
+    let at: Vec<u64> = []
+    d.set_cursor(if right { 0 } else { d.buf.len() })
+    for _ in 0..text.len() + 2 { let was = d.cursor().head; d.move_by(m, false); if d.cursor().head == was { break }; at.push(d.cursor().head) }
+    at.sort()
+    let out = ""
+    let from: u64 = 0
+    for x in at { out.push(text[from..x]); out.push("|"); from = x }
+    out.push(text[from..])
+    out
+}
+
+test "the cursor goes by parts of words" {
+    let left = [
+        "|start| |line|\n|this|Is|A|Camel|Case|Var|  |this_|is_|a_|snake_|case_|var| |THIS_|IS_|CAPS_|SNAKE| |this_|IS|Mixed|Use|\n|end| |line"
+        "|myvar| |=| |'|demonstration|     |of| |selection| |with| |space|'", "|myvar| |=| |'|demonstration_____|of| |selection| |with| |space|'", "|foo_|bar"
+    ]
+    for want in left { let got = parts(want.replace("|", ""), .PartLeft); assert got == want }
+    let right = [
+        "start| |line|\n|this|Is|A|Camel|Case|Var|  |this|_is|_a|_snake|_case|_var| |THIS|_IS|_CAPS|_SNAKE| |this|_IS|Mixed|Use|\n|end| |line|"
+        "myvar| |=| |'|demonstration|     |of| |selection| |with| |space|'|", "myvar| |=| |'|demonstration|_____of| |selection| |with| |space|'|"
+        ";| |--| |1|\n|;|        |--| |2|\n|;|    |#|3|\n|;|   |#|4|", "foo|_bar|"
+    ]
+    for want in right { let got = parts(want.replace("|", ""), .PartRight); assert got == want }
+}
+
+test "parts of words are deleted" {
+    let back = "|   |/*| |Just| |some| |text| |a|+=| |3| |+|5|-|3| |*/|  |this|Is|A|Camel|Case|Var|  |this_|is_|a_|snake_|case_|var| |THIS_|IS_|CAPS_|SNAKE| |this_|IS|Mixed|Use"
+    let on = "   |/*| |Just| |some| |text| |a|+=| |3| |+|5|-|3| |*/|  |this|Is|A|Camel|Case|Var|  |this|_is|_a|_snake|_case|_var| |THIS|_IS|_CAPS|_SNAKE| |this|_IS|Mixed|Use|"
+    for (want, right) in [(back, false), (on, true)] {
+        let text = want.replace("|", "")
+        let d = Doc.from_str(text)
+        d.set_cursor(if right { 0 } else { d.buf.len() })
+        let at: Vec<u64> = []
+        while d.buf.len() > 0 { assert if right { d.delete_part_right() } else { d.delete_part_left() }; at.push(if right { text.len() - d.buf.len() } else { d.buf.len() }) }
+        at.sort()
+        let out = ""
+        let from: u64 = 0
+        for x in at { out.push(text[from..x]); out.push("|"); from = x }
+        out.push(text[from..])
+        assert out == want
+    }
+}
+
+test "moves of the cursor can be taken back" {
+    let d = Doc.from_str("one two\nthree")
+    d.move_by(.WordRight, false)
+    d.move_by(.DocEnd, false)
+    d.add_cursor(false)
+    d.cursor_undo(false)
+    assert shown(d) == "one two\nthree|"
+    d.cursor_undo(false)
+    assert shown(d) == "one| two\nthree"
+    d.cursor_undo(true)
+    assert shown(d) == "one two\nthree|"
+    d.cursor_undo(false)
+    // A move of its own forgets what was undone.
+    d.move_by(.Home, false)
+    d.cursor_undo(true)
+    assert shown(d) == "|one two\nthree"
+    d.cursor_undo(false)
+    assert shown(d) == "one| two\nthree"
+    // And so does an edit forget everything.
+    let _ = d.insert("!")
+    d.cursor_undo(false)
+    assert shown(d) == "one!| two\nthree"
+}
+
+test "cursors go to the ends of selected lines" {
+    assert turns("o<ne\ntwo\nth|ree", "one|\ntwo|\nth|ree", { mut d => d.line_ends() })
+    assert turns("<one\n|two", "one|\ntwo", { mut d => d.line_ends() })
+    assert turns("on|e", "on|e", { mut d => d.line_ends() })
+}
+
+test "sorting orders lines as the collator does" {
+    // What `Intl.Collator` makes of them, one line each.
+    let want = "\n\t\n _\n-\n,\n(\n[x\n@\n&\n~\n$$\n10\n2\na\nA\nä\na b\nab\naB\nAb\nAB\naz\ncote\ncoté\ncôte\ncôté\nÉa\neb\nß\nst\nz\nя"
+    let lines = [l.clone() for l in want.split("\n")]
+    let r = std.rand.seeded(7)
+    for i in 1..lines.len() { lines.swap(i, r.below(i + 1)) }
+    let mixed = ""
+    for l in lines { mixed.push("$l\n") }
+    let d = Doc.from_str(mixed)
+    d.select_all()
+    let _ = d.sort_lines(false)
+    assert d.buf.text(0, d.buf.len()) == "$want\n"
+}
+
+test "letters are swapped and selections shifted" {
+    let cases = [("ab|cd", "acb|d"), ("abcd|", "abdc|"), ("|ab", "|ab"), ("a|", "a|"), ("ab\n|cd", "abc\n|d")]
+    for (from, to) in cases { assert turns(from, to, { mut d => { let _ = d.swap_letters() } }) }
+    assert turns("a<bc|d", "ad<bc|", { mut d => { let _ = d.move_text(true) } })
+    assert turns("a|bc>d", "|bc>ad", { mut d => { let _ = d.move_text(false) } })
+    assert turns("<ab|\ncd", "<ab|\ncd", { mut d => { let _ = d.move_text(true) } })
+}
+
+test "brackets are jumped to, selected and dropped" {
+    let jumps = [("f|(a[1])", "f(a[1]|)"), ("f(a[1]|)", "f|(a[1])"), ("f(a| [1])", "f(a [1]|)"), ("f(a (b) c| d)", "f(a (b) c d|)"), ("a| b (c)", "a b |(c)"), ("a|b", "a|b")]
+    for (from, to) in jumps { assert turns(from, to, { mut d => d.jump_bracket(1000) }) }
+    let picks = [("f(a|b)", "f<(ab)|"), ("f(ab|)", "f|(ab)>"), ("a| (b)", "a <(b)|"), ("a|b", "a|b")]
+    for (from, to) in picks { assert turns(from, to, { mut d => d.select_bracket(1000) }) }
+    assert turns("f(a| [1])", "fa| [1]", { mut d => { let _ = d.drop_brackets(1000) } })
+    assert turns("a| (b)", "a| (b)", { mut d => { let _ = d.drop_brackets(1000) } })
+}
+
+test "indentation nobody typed after goes" {
+    let d = drawn("    a|")
+    let _ = d.newline()
+    let _ = d.newline()
+    assert shown(d) == "    a\n\n    |"
+    // Typed spaces stay, and so does everything with the setting off.
+    let e = drawn("    a\n    |")
+    let _ = e.newline()
+    assert shown(e) == "    a\n    \n    |"
+    let f = drawn("    a|")
+    f.manner.trim_auto = false
+    let _ = f.newline()
+    let _ = f.newline()
+    assert shown(f) == "    a\n    \n    |"
+}
+
+test "typing follows its settings" {
+    let ways: Vec<(str, str, Manner, str)> = [
+        ("|x", "(", Manner {}, "(|x"), ("|x", "(", Manner { brackets: .Always }, "(|)x"), ("|;", "(", Manner {}, "(|);"), ("|;", "(", Manner { brackets: .BeforeSpace }, "(|;")
+        ("| ", "(", Manner { brackets: .Never }, "(| "), ("|", "\"", Manner { brackets: .Never }, "\"|\""), ("|", "\"", Manner { quotes: .Never }, "\"|")
+        ("<ab|", "(", Manner {}, "(<ab|)"), ("<ab|", "(", Manner { wrap_brackets: false }, "(|"), ("<ab|", "'", Manner { wrap_quotes: false }, "'|")
+        ("<ab|", "'", Manner { wrap_brackets: false }, "'<ab|'")
+        // Upstream wraps neither blanks, nor a quote in a quote, nor when a cursor has nothing selected.
+        ("<  |", "(", Manner {}, "(|"), ("a<'|b", "\"", Manner {}, "a\"|b"), ("<ab| c|d", "[", Manner {}, "[| c[|d")
+        ("  a {|}", "\n", Manner { deepen: false }, "  a {\n  |}"), ("  a {|}", "\n", Manner { keep_indent: false }, "  a {\n|}")
+    ]
+    for (from, key, manner, to) in ways {
+        let d = drawn(from)
+        d.manner = manner
+        let _ = d.type_text(key)
+        let got = shown(d)
+        assert got == to
+    }
+}

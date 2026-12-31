@@ -33,7 +33,7 @@ PY
 
 | Area | Features | TESTED or VERIFIED | Progress |
 |---|---|---|---|
-| core | 61 | 41 | 67% |
+| core | 61 | 47 | 77% |
 | ui | 22 | 7 | 31% |
 | workbench | 53 | 26 | 49% |
 | extensions | 6 | 0 | 0% |
@@ -60,10 +60,10 @@ PY
 | `core.cursor.home-end` | P0 | TESTED | Smart Home, End, document start and end |  |
 | `core.cursor.page` | P1 | TESTED | Page up and down |  |
 | `core.cursor.word-move` | P0 | TESTED | Word left and right with word separators |  |
-| `core.cursor.word-part` | P3 | NOT STARTED | camelCase and snake_case part movement |  |
+| `core.cursor.word-part` | P3 | TESTED | camelCase and snake_case part movement |  |
 | `core.cursor.word-delete` | P0 | TESTED | Delete word left and right |  |
 | `core.cursor.mouse` | P0 | TESTED | Click, drag, double and triple click selection |  |
-| `core.cursor.undo-cursor` | P2 | RESEARCHED | Cursor undo and redo |  |
+| `core.cursor.undo-cursor` | P2 | TESTED | Cursor undo and redo | The view follows the cursor rather than going back to its own old place |
 | `core.selection.basic` | P0 | TESTED | Directed selections, select all, collapse |  |
 | `core.selection.line` | P1 | TESTED | Expand line selection |  |
 | `core.selection.smart-expand` | P2 | NOT STARTED | Expand and shrink selection by syntax |  |
@@ -72,20 +72,20 @@ PY
 | `core.selection.add-above-below` | P1 | TESTED | Add cursor above and below |  |
 | `core.selection.add-next-match` | P0 | TESTED | Cmd+D add next occurrence and skip |  |
 | `core.selection.all-matches` | P1 | TESTED | Select all occurrences |  |
-| `core.selection.line-ends` | P2 | RESEARCHED | Cursors at ends of selected lines |  |
+| `core.selection.line-ends` | P2 | TESTED | Cursors at ends of selected lines |  |
 | `core.edit.typing` | P0 | TESTED | Type and replace selection at all cursors |  |
 | `core.edit.backspace-delete` | P0 | TESTED | Backspace and Delete, indent-aware |  |
 | `core.edit.enter-indent` | P0 | TESTED | Enter keeps indentation |  |
 | `core.edit.auto-indent-rules` | P2 | NOT STARTED | Language indent and onEnter rules |  |
 | `core.edit.auto-close` | P1 | TESTED | Auto close brackets and quotes, over-type, pair delete |  |
-| `core.edit.surround` | P2 | RESEARCHED | Surround selection |  |
+| `core.edit.surround` | P2 | TESTED | Surround selection | The same pairs for every language |
 | `core.edit.tab-indent` | P0 | TESTED | Tab, indent and outdent |  |
-| `core.edit.auto-whitespace-trim` | P2 | RESEARCHED | Remove unused auto indentation |  |
+| `core.edit.auto-whitespace-trim` | P2 | TESTED | Remove unused auto indentation | On the next Enter only, not on an edit elsewhere |
 | `core.edit.clipboard` | P0 | VERIFIED | Cut, copy, paste, empty-selection line copy, multi-cursor paste |  |
 | `core.edit.move-lines` | P1 | TESTED | Move lines up and down |  |
 | `core.edit.copy-lines` | P1 | TESTED | Copy lines and duplicate selection |  |
 | `core.edit.delete-insert-lines` | P1 | TESTED | Delete line, insert line above and below |  |
-| `core.edit.join-sort-case` | P3 | RESEARCHED | Join, sort, unique, transpose, case transforms |  |
+| `core.edit.join-sort-case` | P3 | TESTED | Join, sort, unique, transpose, case transforms | Letters beyond the Latin, digits and marks sort by code point rather than by the system's collation |
 | `core.edit.comment` | P1 | TESTED | Toggle line and block comments |  |
 | `core.edit.ime` | P1 | PARTIAL | IME composition | Tested with made-up composition events; not tried with a real input method |
 | `core.undo.basic` | P0 | VERIFIED | Undo and redo restoring text and selections |  |

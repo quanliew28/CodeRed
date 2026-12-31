@@ -3,7 +3,7 @@ namespace codered.core
 
 @derive(Copy, Eq, Show)
 pub enum Motion {
-    Left, Right, WordLeft, WordRight, Home, End, DocStart, DocEnd
+    Left, Right, WordLeft, WordRight, PartLeft, PartRight, Home, End, DocStart, DocEnd
     Up { n: u64 }
     Down { n: u64 }
 }
@@ -181,6 +181,71 @@ pub fn Doc.delete_word_right_to(d: Doc, at: u64) -> u64 {
     d.word_end(line, at)
 }
 
+// Words in words: `snake_case`, `kebab-case`, `camelCase`, `HTMLText`.
+
+/// Whether a part of a word starts at `i`, coming from the right (`back`) or from the left. The two
+/// differ in which side of a `_` or `-` they stop.
+priv fn part_edge(t: str, i: u64, back: bool) -> bool {
+    let l = t.byte(i - 1)
+    let r = t.byte(i)
+    if back { if (l == '_' && r != '_') || (l == '-' && r != '-') { return true } } else if (l != '_' && r == '_') || (l != '-' && r == '-') { return true }
+    if !std.text.is_ascii_upper(r) { return false }
+    if std.text.is_ascii_lower(l) || std.text.is_ascii_digit(l) { return true }
+    std.text.is_ascii_upper(l) && i + 1 < t.len() && (std.text.is_ascii_lower(t.byte(i + 1)) || std.text.is_ascii_digit(t.byte(i + 1)))
+}
+
+priv fn part_before(t: str, col: u64) -> u64 {
+    let i = if col > 0 { col - 1 } else { 0 }
+    while i > 0 && !part_edge(t, i, true) { i -= 1 }
+    i
+}
+
+priv fn part_after(t: str, col: u64) -> u64 {
+    let i = col + 1
+    while i < t.len() && !part_edge(t, i, false) { i += 1 }
+    std.num.min(i, t.len())
+}
+
+/// Upstream's `cursorWordPartLeft`: the nearest of a word's start, a word's end and a part's start.
+pub fn Doc.part_left(d: Doc, at: u64) -> u64 {
+    let line = d.buf.line_of(at)
+    let start = d.buf.line_start(line)
+    if at == start { return if line == 0 { 0 } else { d.buf.line_end(line - 1) } }
+    let t = d.buf.line(line)
+    let col = at - start
+    let w = word_before(t, col)
+    let from = match w { .Some(x) => x.from, .None => 0 }
+    if w is .Some(x) && col <= x.to { w = word_before(t, x.from) }
+    let to = match w { .Some(x) => x.to, .None => 0 }
+    start + std.num.max(part_before(t, col), std.num.max(from, to))
+}
+
+pub fn Doc.part_right(d: Doc, at: u64) -> u64 {
+    let line = d.buf.line_of(at)
+    let start = d.buf.line_start(line)
+    let t = d.buf.line(line)
+    let col = at - start
+    if col >= t.len() { return if line + 1 < d.buf.line_count() { d.buf.line_start(line + 1) } else { at } }
+    let w = word_after(t, col)
+    if w is .Some(x) && col >= x.from { w = word_after(t, x.to) }
+    let from = match w { .Some(x) => x.from, .None => t.len() }
+    std.num.min(start + std.num.min(part_after(t, col), from), d.word_end(line, at))
+}
+
+pub fn Doc.delete_part_left_from(d: Doc, at: u64) -> u64 {
+    let start = d.buf.line_start(d.buf.line_of(at))
+    if at == start { return d.prev_pos(at) }
+    let i = at
+    while i > start && (d.buf.byte_at(i - 1) == ' ' || d.buf.byte_at(i - 1) == '\t') { i -= 1 }
+    if at - i >= 2 { std.num.max(i, start + part_before(d.buf.line(d.buf.line_of(at)), at - start)) } else { d.part_left(at) }
+}
+
+pub fn Doc.delete_part_right_to(d: Doc, at: u64) -> u64 {
+    let line = d.buf.line_of(at)
+    if at >= d.buf.line_end(line) { return d.next_pos(at) }
+    std.num.min(d.part_right(at), d.delete_word_right_to(at))
+}
+
 /// The word around `at`, for a double click; between words, the run of marks or blanks there.
 pub fn Doc.word_at(d: Doc, at: u64) -> (u64, u64) {
     let line = d.buf.line_of(at)
@@ -216,6 +281,8 @@ priv fn Doc.moved(d: Doc, r: Rows, s: Sel, m: Motion, extend: bool) -> Sel {
         .Right => if extend || s.is_empty() { d.next_pos(s.head) } else { s.to() }
         .WordLeft => d.word_left(s.head)
         .WordRight => d.word_right(s.head)
+        .PartLeft => d.part_left(s.head)
+        .PartRight => d.part_right(s.head)
         .Home => {
             // First to the text, then to the margin, then back.
             let start = d.buf.line_start(d.buf.line_of(s.head))
@@ -247,7 +314,7 @@ priv fn Doc.moved(d: Doc, r: Rows, s: Sel, m: Motion, extend: bool) -> Sel {
     let line = d.buf.line_of(head)
     if !r.shown(line) {
         // Over the fold, to whichever side it was going.
-        let back = m is .Left | .WordLeft
+        let back = m is .Left | .WordLeft | .PartLeft
         if !back { while line < d.buf.line_count() && !r.shown(line) { line += 1 } }
         if back || line == d.buf.line_count() { line = std.num.min(line, d.buf.line_count() - 1); while line > 0 && !r.shown(line) { line -= 1 }; head = d.buf.line_end(line) } else { head = d.buf.line_start(line) }
     }

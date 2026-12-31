@@ -260,7 +260,7 @@ Blood replacements are namespace directories as planned (the buffer currently li
 | `cursor/cursorType*Operations.ts`, `cursorDeleteOperations.ts` | typing, deleting, paste | `src/model/document` | not started | none | |
 | `model/editStack.ts`, `platform/undoRedo/*` | undo grouping | `src/model/history` | not started | none | single-document first |
 | `contrib/multicursor/*` | Cmd+D etc. | `src/model/selection`, `src/model/search` | not started | none | |
-| `contrib/linesOperations/*` | move/copy/delete lines | `src/model/document` | not started | none | no language indent rules at first |
+| `contrib/linesOperations/*` | whole lines, letter case, transposing | `core/src/doc/{lines,shape}.blood` | works | `doc_tests.blood`, `shape_tests.blood` | no language indent rules at first |
 | `model/indentationGuesser.ts` | indent detection | `src/model/document` | not started | none | |
 | `model/textModelSearch.ts`, `contrib/find/*` | find/replace | `src/model/search` | not started | none | regex dialect is Blood `pkg/regex`, not JS |
 | `model/intervalTree.ts` | decorations | `src/model` | not started | none | |
@@ -289,6 +289,8 @@ Paths relative to `src/vs/editor/`. Porting these copies MIT code: keep the noti
 **Find** `contrib/find/test/browser/findModel.test.ts`: incremental `:91`; next/prev `:356-:789`; `^ $ .*` `:838-:1224`; replace `:1276-:1556`; selectAll `:1647,:1689`; lookahead and captures `:1773-:2044`; preserve case `:2075`; looping `:2215,:2295`. `test/common/model/textModelSearch.test.ts`: basic `:77-:157`; multiline `:174-:326`; whole word `:343,:360`; CRLF `:559,:582`; zero-length `:780,:799`. `replacePattern.test.ts` (8 tests).
 
 **Lines** `contrib/linesOperations/test/browser/moveLinesCommand.test.ts` (16), `copyLinesCommand.test.ts` (10). **Columns** `test/common/core/cursorColumns.test.ts` (5).
+
+**Line operations** `contrib/linesOperations/test/browser/linesOperations.test.ts` and `contrib/wordPartOperations/test/browser/wordPartOperations.test.ts`: ported in `core/src/doc/shape_tests.blood`.
 
 ## Not verified
 

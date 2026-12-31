@@ -1,0 +1,479 @@
+/// Commands that rewrite what's selected: sorting, joining and reversing lines, swapping
+/// characters, and letter case. The rules are upstream's `linesOperations.ts`.
+namespace codered.core
+
+/// `from..to` becoming `text`, with the selections that start in it, counted from
+/// the start of the new text. One may end past it.
+priv struct Rework { from: u64, to: u64, text: Vec<u8>, sels: Vec<(u64, u64)> }
+
+/// Makes `parts`, which are sorted and apart, as one undo. Where nothing differs, nothing is changed.
+priv fn Doc.rework(mut d: Doc, move parts: Vec<Rework>, main: u64) -> bool {
+    if d.read_only { return false }
+    let changes: Vec<Change> = []
+    let after: Vec<Sel> = []
+    let grown: u64 = 0
+    let shrunk: u64 = 0
+    for p in move parts {
+        let at = p.from + grown - shrunk
+        for (a, h) in p.sels { after.push(Sel { anchor: at + a, head: at + h }) }
+        if d.buf.read(p.from, p.to) == p.text { continue }
+        grown += p.text.len()
+        shrunk += p.to - p.from
+        changes.push(Change { from: p.from, to: p.to, text: p.text.clone() })
+    }
+    if changes.is_empty() { d.select(move after, main); d.sealed = true; return false }
+    d.apply(move changes, move after, main, .Other)
+}
+
+// --- whole lines ---------------------------------------------------------------------------------
+
+/// Lines `a` to `z`, and the selections in them.
+priv struct Block { a: u64, z: u64, sels: Vec<Sel> }
+
+/// The lines each selection touches, or all of them for one that stays on its line. With `short`, a
+/// selection that ends at the start of a line leaves that line out, and so does an empty last line.
+priv fn Doc.blocks(d: Doc, short: bool) -> Vec<Block> {
+    let out: Vec<Block> = []
+    let one = d.sels.len() == 1 && d.buf.line_of(d.sels[0].from()) == d.buf.line_of(d.sels[0].to())
+    for s in d.sels {
+        let from = if one { 0 } else { s.from() }
+        let to = if one { d.buf.len() } else { s.to() }
+        let a = d.buf.line_of(from)
+        let z = d.buf.line_of(to)
+        if short && z > a && to == d.buf.line_start(z) { z -= 1 }
+        if out.len() > 0 && a <= out[out.len() - 1].z { let n = out.len() - 1; out[n].z = std.num.max(out[n].z, z); out[n].sels.push(s) } else { out.push(Block { a, z, sels: [s] }) }
+    }
+    out
+}
+
+/// The lines of `b` in a new order, which may leave some out. A selection's ends stay on their lines;
+/// an end on a line that's gone goes to `heir`, by the line's place in the block.
+priv fn Doc.reorder(d: Doc, b: Block, order: Vec<u64>, heir: Vec<u64>) -> Rework {
+    let from = d.buf.line_start(b.a)
+    let to = d.buf.line_end(b.z)
+    let text: Vec<u8> = []
+    let homes: Vec<u64> = Vec.filled(b.z - b.a + 1, 0)
+    for i in 0..order.len() {
+        if i > 0 { text.push_bytes(d.eol.text()) }
+        homes[order[i]] = text.len()
+        text.push_bytes(d.buf.read(d.buf.line_start(b.a + order[i]), d.buf.line_end(b.a + order[i])))
+    }
+    let sels: Vec<(u64, u64)> = []
+    for s in b.sels {
+        let ends: Vec<u64> = []
+        for at in [s.anchor, s.head] {
+            let line = d.buf.line_of(at)
+            ends.push(if line > b.z { text.len() + (at - to) } else { homes[heir[line - b.a]] + (at - d.buf.line_start(line)) })
+        }
+        sels.push((ends[0], ends[1]))
+    }
+    Rework { from, to, text: move text, sels: move sels }
+}
+
+/// Selections cover the whole of what became of their lines, facing as they did.
+priv fn cover(mut r: Rework, sels: Vec<Sel>) {
+    let back = sels[0].head < sels[0].anchor
+    r.sels = [if back { (r.text.len(), 0) } else { (0, r.text.len()) }]
+}
+
+/// A line's place in a sort: what `Intl.Collator` compares first, then accents, then case.
+priv fn sort_key(t: str) -> Vec<u32> {
+    let first: Vec<u32> = []
+    let marks: Vec<u32> = []
+    let cases: Vec<u32> = []
+    for c0 in t.chars() {
+        let todo: Vec<std.text.Char> = [c0]
+        // What's left to take apart, last first.
+        while true {
+            let c = todo.pop() catch { std.NotFound => break }
+            match std.text.decompose(c) {
+                .Some(.Single(x)) => { todo.push(x); continue }
+                .Some(.Pair(x, y)) => { todo.push(y); todo.push(x); continue }
+                .None => ()
+            }
+            if c >= 0x300 && c < 0x370 { let n: u32 = c; marks.push(n); continue }
+            if c < 32 && c != '\t' { continue }
+            let low = std.text.lower_char(c)
+            let twin = match low { 'æ' => "ae", 'œ' => "oe", 'ß' => "ss", _ => "" }
+            if !twin.is_empty() { for b in std.bytes.of_str(twin) { first.push(rank(b.to_u32())); marks.push(1); cases.push(2) }; continue }
+            first.push(rank(low))
+            marks.push(1)
+            cases.push(if low == c { 1 } else { 2 })
+        }
+    }
+    first.push(0)
+    first.append_move(move marks)
+    first.push(0)
+    first.append_move(move cases)
+    first
+}
+
+/// Blanks, marks, digits, letters, as the collator has them.
+priv const MARKS_IN_ORDER: str = "\t _-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$$"
+
+priv fn rank(c: u32) -> u32 {
+    if c >= 0x80 { return c + 1000 }
+    let at: u32 = 1
+    for m in std.bytes.of_str(MARKS_IN_ORDER) { if m.to_u32() == c { return at }; at += 1 }
+    c + 100
+}
+
+priv fn compare_keys(a: Vec<u32>, b: Vec<u32>) -> Ordering {
+    for i in 0..std.num.min(a.len(), b.len()) { if a[i] != b[i] { return a[i].cmp(b[i]) } }
+    a.len().cmp(b.len())
+}
+
+pub fn Doc.sort_lines(mut d: Doc, down: bool) -> bool {
+    let parts: Vec<Rework> = []
+    for b in d.blocks(true) {
+        let n = b.z - b.a + 1
+        let keys = [sort_key(d.buf.line(b.a + i)) for i in 0..n]
+        let order = [i for i in 0..n]
+        // Lines that count as equal keep their order.
+        order.sort_by({ (x: u64, y: u64) -> Ordering => match compare_keys(keys[x], keys[y]) { .Equal => x.cmp(y), o => o } })
+        if down { order.reverse() }
+        let r = d.reorder(b, order, [i for i in 0..n])
+        // The text is as long as it was, so a selection keeps its extent rather than its lines.
+        if !b.sels[0].is_empty() { r.sels = [(std.num.max(s.anchor, r.from) - r.from, std.num.max(s.head, r.from) - r.from) for s in b.sels] }
+        parts.push(move r)
+    }
+    let main = d.main
+    d.rework(move parts, main)
+}
+
+pub fn Doc.reverse_lines(mut d: Doc) -> bool {
+    let parts: Vec<Rework> = []
+    for b in d.blocks(true) {
+        let n = b.z - b.a + 1
+        parts.push(d.reorder(b, [n - 1 - i for i in 0..n], [i for i in 0..n]))
+    }
+    let main = d.main
+    d.rework(move parts, main)
+}
+
+/// Leaves only the first of lines that are the same.
+pub fn Doc.unique_lines(mut d: Doc) -> bool {
+    let one = d.sels.len() == 1 && d.buf.line_of(d.sels[0].from()) == d.buf.line_of(d.sels[0].to())
+    let parts: Vec<Rework> = []
+    for b in d.blocks(false) {
+        let seen: Map<str, u64> = Map.new()
+        let order: Vec<u64> = []
+        let heir: Vec<u64> = []
+        for i in 0..b.z - b.a + 1 {
+            let t = d.buf.line(b.a + i)
+            match seen.lookup(t) { .Some(j) => heir.push(j), .None => { seen.insert(t.clone(), i); order.push(i); heir.push(i) } }
+        }
+        let r = d.reorder(b, order, heir)
+        if !one { cover(mut r, b.sels) }
+        parts.push(move r)
+    }
+    let main = d.main
+    d.rework(move parts, main)
+}
+
+/// Puts the lines selected on one line, or the next line behind this one, with one space between.
+pub fn Doc.join_lines(mut d: Doc) -> bool {
+    // What each run of selections reaches: first and last line, and the selection it leaves.
+    let runs: Vec<(Sel, u64)> = []
+    for i in 0..d.sels.len() {
+        let s = d.sels[i]
+        let plain = Sel { anchor: s.from(), head: s.to() }
+        if runs.len() > 0 {
+            let n = runs.len() - 1
+            let (p, _) = runs[n]
+            let a = d.buf.line_of(p.from())
+            let z = d.buf.line_of(p.to())
+            let here = d.buf.line_of(s.from())
+            if p.is_empty() && here == z { runs[n] = (plain, i); continue }
+            if here <= z || (a == z && here == z + 1) { runs[n] = (Sel { anchor: p.from(), head: s.to() }, i); continue }
+        }
+        runs.push((plain, i))
+    }
+    let parts: Vec<Rework> = []
+    let main: u64 = 0
+    for (s, last) in runs {
+        if last < d.main { main += 1 }
+        let a = d.buf.line_of(s.from())
+        let z = d.buf.line_of(s.to())
+        let from = d.buf.line_start(a)
+        let tail = d.buf.line_end(z) - s.to()
+        let single = a == z
+        if single && z + 1 < d.buf.line_count() { z += 1 }
+        let text = d.buf.read(from, d.buf.line_end(a))
+        // How much the last line brought along, which is where a cursor goes.
+        let came: u64 = 0
+        for l in a + 1..z + 1 {
+            let t = d.buf.line(l)
+            let i: u64 = 0
+            while i < t.len() && (t.byte(i) == ' ' || t.byte(i) == '\t') { i += 1 }
+            if i == t.len() { came = 0; continue }
+            let space = text.len() > 0
+            if space && (text[text.len() - 1] == ' ' || text[text.len() - 1] == '\t') {
+                space = false
+                while text.len() > 0 && (text[text.len() - 1] == ' ' || text[text.len() - 1] == '\t') { text.truncate(text.len() - 1) }
+                text.push(' ')
+            }
+            if space { text.push(' ') }
+            text.push_bytes(t[i..])
+            came = t.len() - i + if space { 1 } else { 0 }
+        }
+        let sel = if s.is_empty() { (text.len() - came, text.len() - came) } else if single { (std.num.min(s.from() - from, text.len()), std.num.min(s.to() - from, text.len())) } else { (std.num.min(s.from() - from, text.len()), if tail > text.len() { 0 } else { text.len() - tail }) }
+        parts.push(Rework { from, to: d.buf.line_end(z), text: move text, sels: [sel] })
+    }
+    d.rework(move parts, std.num.min(main, runs.len() - 1))
+}
+
+// --- characters ----------------------------------------------------------------------------------
+
+/// Swaps the characters on both sides of each cursor; at the end of a line, the last one and the
+/// line's end.
+pub fn Doc.transpose(mut d: Doc) -> bool {
+    let parts: Vec<Rework> = []
+    let done: u64 = 0
+    for s in d.sels {
+        let at = s.head
+        let line = d.buf.line_of(at)
+        let start = d.buf.line_start(line)
+        let left = if at > start { d.prev_pos(at) } else { at }
+        let right = d.next_pos(at)
+        if !s.is_empty() || right == at || left < done {
+            let from = std.num.max(s.from(), done)
+            let to = std.num.max(s.to(), from)
+            parts.push(Rework { from, to, text: d.buf.read(from, to), sels: [if s.head < s.anchor { (to - from, 0) } else { (0, to - from) }] })
+            done = to
+            continue
+        }
+        let text = d.buf.read(at, right)
+        text.push_bytes(d.buf.read(left, at))
+        let end = text.len()
+        parts.push(Rework { from: left, to: right, text: move text, sels: [(end, end)] })
+        done = right
+    }
+    let main = d.main
+    d.rework(move parts, main)
+}
+
+/// Swaps the letters beside each cursor; at the end of a line, the two before it. The Mac's Ctrl+T.
+pub fn Doc.swap_letters(mut d: Doc) -> bool {
+    let parts: Vec<Rework> = []
+    let done: u64 = 0
+    for s in d.sels {
+        let at = s.head
+        let last = d.buf.line_end(d.buf.line_of(at))
+        let end = if at == last { at } else { d.next_pos(at) }
+        let mid = d.prev_pos(end)
+        let from = d.prev_pos(mid)
+        if !s.is_empty() || from == mid || from < done {
+            let a = std.num.max(s.from(), done)
+            let z = std.num.max(s.to(), a)
+            parts.push(Rework { from: a, to: z, text: d.buf.read(a, z), sels: [if s.head < s.anchor { (z - a, 0) } else { (0, z - a) }] })
+            done = z
+            continue
+        }
+        let text = d.buf.read(mid, end)
+        text.push_bytes(d.buf.read(from, mid))
+        let n = text.len()
+        parts.push(Rework { from, to: end, text: move text, sels: [(n, n)] })
+        done = end
+    }
+    let main = d.main
+    d.rework(move parts, main)
+}
+
+/// Moves what's selected on a line one character over.
+pub fn Doc.move_text(mut d: Doc, right: bool) -> bool {
+    let parts: Vec<Rework> = []
+    let done: u64 = 0
+    for s in d.sels {
+        let line = d.buf.line_of(s.from())
+        let stuck = s.is_empty() || d.buf.line_of(s.to()) != line || if right { s.to() == d.buf.line_end(line) } else { s.from() == d.buf.line_start(line) || d.prev_pos(s.from()) < done }
+        let from = if stuck || right { std.num.max(s.from(), done) } else { d.prev_pos(s.from()) }
+        let to = if stuck || !right { s.to() } else { d.next_pos(s.to()) }
+        let n = s.to() - s.from()
+        let text: Vec<u8> = []
+        if stuck { text = d.buf.read(from, std.num.max(from, to)) }
+        else if right { text = d.buf.read(s.to(), to); text.push_bytes(d.buf.read(s.from(), s.to())) }
+        else { text = d.buf.read(s.from(), s.to()); text.push_bytes(d.buf.read(from, s.from())) }
+        let at = if stuck || !right { 0 } else { text.len() - n }
+        let n = std.num.min(n, text.len() - at)
+        parts.push(Rework { from, to: std.num.max(from, to), text: move text, sels: [if s.head < s.anchor { (at + n, at) } else { (at, at + n) }] })
+        done = std.num.max(from, to)
+    }
+    let main = d.main
+    d.rework(move parts, main)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Case { Upper, Lower, Title, Snake, Camel, Pascal, Kebab }
+
+/// Rewrites what's selected, or the word at each cursor.
+pub fn Doc.recase(mut d: Doc, to: Case) -> bool {
+    let parts: Vec<Rework> = []
+    for s in d.sels {
+        let (a, z) = if s.is_empty() { d.word_at(s.head) } else { (s.from(), s.to()) }
+        if s.is_empty() && (a == z || !(kind_of(std.text.decode_char(d.buf.text(a, z), 0).c) is .Word)) { a = s.head; z = s.head }
+        if parts.len() > 0 && a < parts[parts.len() - 1].to {
+            // Another cursor in the same word.
+            let n = parts.len() - 1
+            let at = std.num.min(s.head - parts[n].from, parts[n].text.len())
+            parts[n].sels.push((at, at))
+            continue
+        }
+        let text = std.bytes.of_str(to.of(d.buf.text(a, z)))
+        let n = text.len()
+        let sel: (u64, u64) = if s.is_empty() { let at = std.num.min(s.head - a, n); (at, at) } else if s.head < s.anchor { (n, 0) } else { (0, n) }
+        parts.push(Rework { from: a, to: z, text: move text, sels: [sel] })
+    }
+    let main = d.main
+    d.rework(move parts, main)
+}
+
+priv fn is_low(c: std.text.Char) -> bool { std.text.upper_char(c) != c || c == 'ß' }
+priv fn is_up(c: std.text.Char) -> bool { std.text.lower_char(c) != c }
+priv fn is_digit(c: std.text.Char) -> bool { std.text.is_alphanumeric(c) && !std.text.is_alphabetic(c) }
+priv fn upper_all(s: str) -> str { std.text.upper(s).replace("ß", "SS") }
+
+priv fn upper_first(s: str) -> str {
+    if s.is_empty() { return "" }
+    let n = std.text.decode_char(s, 0).len
+    "${upper_all(s[..n])}${s[n..]}"
+}
+
+pub fn Case.of(k: Case, s: str) -> str {
+    match k {
+        .Upper => upper_all(s)
+        .Lower => std.text.lower(s)
+        .Title => title(std.text.lower(s))
+        .Snake => std.text.lower(split_words(s, "_"))
+        .Kebab => std.text.lower(split_words(dashes(s), "-"))
+        .Camel => camel(s)
+        .Pascal => pascal(s)
+    }
+}
+
+/// A capital for each letter that starts a word. An apostrophe inside a word doesn't end it.
+priv fn title(s: str) -> str {
+    let out = ""
+    let prev: std.text.Char = '\n'
+    let before: std.text.Char = '\n'
+    for c in s.chars() {
+        let starts = if prev == '\'' { !std.text.is_alphabetic(before) } else { !std.text.is_alphanumeric(prev) }
+        let one = std.text.from_scalar(c)
+        out.push(if starts && std.text.is_alphabetic(c) { upper_all(one) } else { one })
+        before = prev
+        prev = c
+    }
+    out
+}
+
+/// `sep` where a capital follows a small letter, and before the last capital of a run of them.
+priv fn split_words(s: str, sep: str) -> str {
+    let all = [c for c in s.chars()]
+    let out = ""
+    for i in 0..all.len() {
+        if i > 0 && is_up(all[i]) {
+            let run = (is_up(all[i - 1]) || is_digit(all[i - 1])) && i + 1 < all.len() && is_low(all[i + 1])
+            if is_low(all[i - 1]) || run { out.push(sep) }
+        }
+        out.push(std.text.from_scalar(all[i]))
+    }
+    out
+}
+
+/// An underscore between two characters becomes a dash. As upstream, the character after one can't
+/// also be the character before the next.
+priv fn dashes(s: str) -> str {
+    let all = [c for c in s.chars()]
+    let out = ""
+    let i: u64 = 0
+    while i < all.len() {
+        out.push(std.text.from_scalar(all[i]))
+        if i + 2 < all.len() && all[i + 1] == '_' && !std.text.is_whitespace(all[i]) && !std.text.is_whitespace(all[i + 2]) {
+            out.push("-")
+            out.push(std.text.from_scalar(all[i + 2]))
+            i += 3
+        } else { i += 1 }
+    }
+    out
+}
+
+priv fn camel(s: str) -> str {
+    let lines = s.contains("\n") || s.contains("\r")
+    let words: Vec<str> = [""]
+    let gap = false
+    for c in s.chars() {
+        if c == '_' || c == '-' || (!lines && std.text.is_whitespace(c)) { if !gap { words.push("") }; gap = true; continue }
+        gap = false
+        words[words.len() - 1].push(std.text.from_scalar(c))
+    }
+    // The first word loses its capital, unless there's another right behind it.
+    let first = [c for c in words[0].chars()]
+    let out = ""
+    for i in 0..first.len() {
+        let starts = (i == 0 || first[i - 1] == '\n') && is_up(first[i]) && i + 1 < first.len() && !is_up(first[i + 1])
+        out.push(std.text.from_scalar(if starts { std.text.lower_char(first[i]) } else { first[i] }))
+    }
+    for i in 1..words.len() { out.push(upper_first(words[i])) }
+    out
+}
+
+priv fn pascal(s: str) -> str {
+    let out = ""
+    let word = ""
+    for c in s.chars() {
+        if c == '_' || c == '-' || c == ' ' || c == '\t' { out.push(proper(word)); word = ""; continue }
+        word.push(std.text.from_scalar(c))
+        if c == '.' { out.push(proper(word)); word = "" }
+    }
+    out.push(proper(word))
+    out
+}
+
+/// With a capital, and only that one if it was all capitals.
+priv fn proper(word: str) -> str {
+    let w = upper_first(word)
+    let shouts = false
+    for l in w.split("\n") {
+        let any = false
+        let all = true
+        for c in l.trim_end().chars() { any = true; if !is_up(c) { all = false } }
+        if any && all { shouts = true }
+    }
+    if !shouts { return w }
+    let n = std.text.decode_char(w, 0).len
+    if n == w.len() { return w }
+    "${w[..n]}${std.text.lower(w[n..])}"
+}
+
+// --- selections ----------------------------------------------------------------------------------
+
+/// A cursor at the end of every selected line, and where each selection ended.
+pub fn Doc.line_ends(mut d: Doc) {
+    let next: Vec<Sel> = []
+    for s in d.sels {
+        if s.is_empty() { continue }
+        let z = d.buf.line_of(s.to())
+        for l in d.buf.line_of(s.from())..z { next.push(Sel.at(d.buf.line_end(l))) }
+        if s.to() > d.buf.line_start(z) { next.push(Sel.at(s.to())) }
+    }
+    if next.is_empty() { return }
+    d.select(move next, 0)
+    d.sealed = true
+    d.word_mode = false
+}
+
+/// Puts the selections back to what they were before the last move, or forward again.
+pub fn Doc.cursor_undo(mut d: Doc, again: bool) {
+    let got = if again { try d.ahead.pop() } else { try d.trail.pop() }
+    let .Ok(sels) = move got else { return }
+    let was = d.sels.clone()
+    let trail = std.mem.take(mut d.trail)
+    let ahead = std.mem.take(mut d.ahead)
+    let last = sels.len() - 1
+    d.select(move sels, last)
+    if again { trail.push(move was) } else { ahead.push(move was) }
+    d.trail = move trail
+    d.ahead = move ahead
+    d.sealed = true
+    d.word_mode = false
+}

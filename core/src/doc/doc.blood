@@ -46,6 +46,26 @@ priv struct Step {
 @derive(Copy)
 pub struct Moved { pub at: u64, pub gone: u64, pub come: u64 }
 
+/// When a closing bracket or quote comes along with the opening one.
+@derive(Copy, Eq, Show)
+pub enum Closing { Always, Fitting, BeforeSpace, Never }
+
+/// What the user has settled about typing, by VS Code's settings.
+@derive(Copy, Eq, Show)
+pub struct Manner {
+    /// `editor.autoClosingBrackets` and `editor.autoClosingQuotes`.
+    pub brackets: Closing = .Fitting
+    pub quotes: Closing = .Fitting
+    /// `editor.autoSurround`, for each.
+    pub wrap_brackets: bool = true
+    pub wrap_quotes: bool = true
+    /// `editor.autoIndent`: whether Enter keeps the indentation, and whether brackets deepen it.
+    pub keep_indent: bool = true
+    pub deepen: bool = true
+    /// `editor.trimAutoWhitespace`: indentation Enter put in goes again if nothing follows it.
+    pub trim_auto: bool = true
+}
+
 pub struct Doc {
     pub buf: Buffer
     /// Sorted and apart from each other. Never empty.
@@ -73,9 +93,19 @@ pub struct Doc {
     priv saved: u64 = 1
     /// Closing brackets put in for the user, which typing the same one steps over.
     priv closers: Vec<u64> = []
+    /// Cursors left behind indentation that Enter put in, which goes again if nothing follows it.
+    priv airy: Vec<u64> = []
+    /// How typing behaves here.
+    pub manner: Manner = Manner {}
     /// Cmd+D began on a bare cursor, so it keeps to whole words.
     priv word_mode: bool = false
+    /// The selections before each move since the last change to the text, and those undone.
+    priv trail: Vec<Vec<Sel>> = []
+    priv ahead: Vec<Vec<Sel>> = []
 }
+
+/// How many moves of the cursor can be taken back.
+priv const TRAIL: u64 = 50
 
 pub fn Doc.new(move text: Vec<u8>) -> Doc {
     let buf = Buffer.new(move text)
@@ -174,6 +204,9 @@ pub fn Doc.apply(mut d: Doc, move changes: Vec<Change>, move after: Vec<Sel>, ma
     }
     d.moved = [Moved { at: e.at, gone: e.removed.len(), come: e.added.len() } for e in edits]
     d.select(move after, main)
+    d.trail.clear()
+    d.ahead.clear()
+    d.airy.clear()
     d.redos.clear()
     d.states += 1
     let joins = !d.sealed && d.undos.len() > 0 && !splits(d.last, op) && d.state != d.saved
@@ -262,7 +295,16 @@ priv fn Doc.arrive(mut d: Doc, move sels: Vec<Sel>, first: u64, tail: u64) {
     d.changed_from = first
     d.changed_tail = tail
     d.closers.clear()
+    d.airy.clear()
+    d.trail.clear()
+    d.ahead.clear()
     d.sealed = true
+}
+
+priv fn same_places(a: Vec<Sel>, b: Vec<Sel>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i].anchor != b[i].anchor || a[i].head != b[i].head { return false } }
+    true
 }
 
 /// Sets the selections: keeps them off the inside of characters and `\r\n`, sorts them and joins
@@ -288,7 +330,14 @@ pub fn Doc.select(mut d: Doc, move sels: Vec<Sel>, main: u64) {
     }
     d.main = 0
     for i in 0..out.len() { if out[i].from() <= kept.from() { d.main = i } }
-    d.sels = move out
+    if !same_places(d.sels, out) {
+        let was = std.mem.replace(mut d.sels, move out)
+        if d.trail.is_empty() || !same_places(d.trail[d.trail.len() - 1], was) {
+            if d.trail.len() == TRAIL { let _ = try d.trail.remove(0) }
+            d.trail.push(move was)
+            d.ahead.clear()
+        }
+    } else { d.sels = move out }
 }
 
 pub fn Doc.set_cursor(mut d: Doc, at: u64) { d.set_sel(at, at) }
@@ -388,7 +437,7 @@ pub fn Doc.type_text(mut d: Doc, text: str) -> bool {
     let close = closer_of(text)
     if !close.is_empty() {
         let quote = close == text
-        if !bare {
+        if d.wraps(quote) {
             // Wraps what's selected and keeps it selected.
             let changes: Vec<Change> = []
             let after: Vec<Sel> = []
@@ -397,19 +446,23 @@ pub fn Doc.type_text(mut d: Doc, text: str) -> bool {
                 let inner = d.buf.read(s.from(), s.to())
                 let out = std.bytes.of_str(text)
                 out.push_bytes(inner)
-                if !s.is_empty() { out.push_bytes(close) }
+                out.push_bytes(close)
                 let lead = grown + 1
                 after.push(Sel { anchor: s.anchor + lead, head: s.head + lead })
-                grown += if s.is_empty() { 1 } else { 2 }
+                grown += 2
                 changes.push(Change { from: s.from(), to: s.to(), text: move out })
             }
             let main = d.main
             return d.apply(move changes, move after, main, .Other)
         }
-        let fits = true
+        let when = if quote { d.manner.quotes } else { d.manner.brackets }
+        let fits = bare && when != Closing.Never
         for s in d.sels {
             let next = d.byte_or(s.head)
-            if !(next == ' ' || next == '\t' || next == '\n' || next == '\r' || next == ')' || next == ']' || next == '}' || next == ',' || next == ';' || next == ':') { fits = false }
+            let space = next == ' ' || next == '\t' || next == '\n' || next == '\r'
+            let ends = next == ')' || next == ']' || next == '}'
+            let mark = next == ',' || next == ';' || next == ':'
+            if !(space || ends || when == Closing.Always || (when == Closing.Fitting && mark)) { fits = false }
             // A quote after a word is an apostrophe, or ends a string.
             if quote && s.head > 0 && (kind_of(d.char_before(s.head)) is .Word || d.byte_or(s.head - 1) == text.byte(0)) { fits = false }
         }
@@ -432,6 +485,20 @@ pub fn Doc.type_text(mut d: Doc, text: str) -> bool {
     d.replace_sels([move one], op)
 }
 
+/// Whether a bracket or quote goes around what's selected: everywhere, and not for blanks alone or a
+/// quote over a quote.
+priv fn Doc.wraps(d: Doc, quote: bool) -> bool {
+    if !(if quote { d.manner.wrap_quotes } else { d.manner.wrap_brackets }) { return false }
+    for s in d.sels {
+        if s.is_empty() { return false }
+        let at = s.from()
+        while at < s.to() && (d.buf.byte_at(at) == ' ' || d.buf.byte_at(at) == '\t' || d.buf.byte_at(at) == '\n' || d.buf.byte_at(at) == '\r') { at += 1 }
+        if at == s.to() { return false }
+        if quote && s.to() - s.from() == 1 { let b = d.buf.byte_at(s.from()); if b == '"' || b == '\'' || b == '`' { return false } }
+    }
+    true
+}
+
 priv fn has_cursor(sels: Vec<Sel>, at: u64) -> bool {
     for s in sels { if s.head == at { return true } }
     false
@@ -452,31 +519,37 @@ pub fn Doc.newline(mut d: Doc) -> bool {
     let after: Vec<Sel> = []
     let grown: u64 = 0
     let shrunk: u64 = 0
+    let airy: Vec<u64> = []
     for s in d.sels {
         let from = s.from()
         let start = d.buf.line_start(d.buf.line_of(from))
         let lead = start
         while lead < from && (d.buf.byte_at(lead) == ' ' || d.buf.byte_at(lead) == '\t') { lead += 1 }
-        let white = d.buf.read(start, lead)
+        let white = d.buf.read(start, if d.manner.keep_indent { lead } else { start })
         let text = std.bytes.of_str(d.eol.text())
         text.push_bytes(white)
         let prev: u8 = if from > start { d.buf.byte_at(from - 1) } else { 0 }
         let next = d.byte_or(s.to())
-        let opens = prev == '{' || prev == '(' || prev == '['
+        let opens = d.manner.keep_indent && d.manner.deepen && (prev == '{' || prev == '(' || prev == '[')
         if opens { text.push_bytes(d.tab_text(0)) }
         let caret = text.len()
         if opens && ((prev == '{' && next == '}') || (prev == '(' && next == ')') || (prev == '[' && next == ']')) {
             text.push_bytes(d.eol.text())
             text.push_bytes(white)
         }
+        let next_line = s.to() == d.buf.line_end(d.buf.line_of(s.to()))
+        if d.manner.trim_auto && s.is_empty() && lead == from && d.airy.contains(from) { from = start }
         after.push(Sel.at(from + grown - shrunk + caret))
+        if next_line && caret > d.eol.text().len() { airy.push(from + grown - shrunk + caret) }
         grown += text.len()
         shrunk += s.to() - from
         changes.push(Change { from, to: s.to(), text: move text })
     }
     let main = d.main
     d.sealed = true
-    d.apply(move changes, move after, main, .Typing)
+    let did = d.apply(move changes, move after, main, .Typing)
+    d.airy = move airy
+    did
 }
 
 /// Tab: indents the lines of a selection over several lines, else fills up to the next stop.
@@ -508,7 +581,7 @@ priv fn Doc.delete_by(mut d: Doc, op: Op, reach: Reach) -> bool {
 }
 
 @derive(Copy)
-priv enum Reach { Left, Right, WordLeft, WordRight, LineLeft, LineRight }
+priv enum Reach { Left, Right, WordLeft, WordRight, PartLeft, PartRight, LineLeft, LineRight }
 
 priv fn Doc.reach(d: Doc, at: u64, r: Reach) -> (u64, u64) {
     match r {
@@ -516,6 +589,8 @@ priv fn Doc.reach(d: Doc, at: u64, r: Reach) -> (u64, u64) {
         .Right => (at, d.next_pos(at))
         .WordLeft => (d.delete_word_left_from(at), at)
         .WordRight => (at, d.delete_word_right_to(at))
+        .PartLeft => (d.delete_part_left_from(at), at)
+        .PartRight => (at, d.delete_part_right_to(at))
         .LineLeft => {
             let start = d.buf.line_start(d.buf.line_of(at))
             (if start == at { d.prev_pos(at) } else { start }, at)
@@ -545,6 +620,8 @@ pub fn Doc.backspace(mut d: Doc) -> bool {
 pub fn Doc.delete_right(mut d: Doc) -> bool { d.delete_by(.DeleteRight, .Right) }
 pub fn Doc.delete_word_left(mut d: Doc) -> bool { d.delete_by(.Other, .WordLeft) }
 pub fn Doc.delete_word_right(mut d: Doc) -> bool { d.delete_by(.Other, .WordRight) }
+pub fn Doc.delete_part_left(mut d: Doc) -> bool { d.delete_by(.Other, .PartLeft) }
+pub fn Doc.delete_part_right(mut d: Doc) -> bool { d.delete_by(.Other, .PartRight) }
 pub fn Doc.delete_line_left(mut d: Doc) -> bool { d.delete_by(.Other, .LineLeft) }
 pub fn Doc.delete_line_right(mut d: Doc) -> bool { d.delete_by(.Other, .LineRight) }
 
