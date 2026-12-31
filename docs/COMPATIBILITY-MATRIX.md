@@ -38,7 +38,7 @@ PY
 | workbench | 53 | 31 | 58% |
 | extensions | 6 | 0 | 0% |
 | platform | 12 | 2 | 16% |
-| performance | 11 | 9 | 81% |
+| performance | 11 | 10 | 90% |
 
 ## core
 
@@ -231,6 +231,6 @@ PY
 | `performance.binary-size` | P2 | TESTED | Application size |  |
 | `performance.large-file-open` | P1 | TESTED | Open 100 MB file |  |
 | `performance.large-edit` | P1 | TESTED | Edit cost independent of file size |  |
-| `performance.long-line` | P1 | RESEARCHED | Very long lines stay responsive |  |
+| `performance.long-line` | P1 | TESTED | Very long lines stay responsive | Drawn up to 40,000 bytes, then says how much isn't shown; `editor.stopRenderingLineAfter` isn't read and there's no Show more; No colours on lines over 20,000 bytes; Unwrapped, typing at the end of a 10 MB line takes about 10 ms |
 | `performance.multi-cursor-scale` | P2 | NOT STARTED | 10k cursors edit latency |  |
 | `performance.search-scale` | P2 | TESTED | Find in large file and folder |  |

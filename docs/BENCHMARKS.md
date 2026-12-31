@@ -20,44 +20,71 @@ No other editor was measured, so nothing here says CodeRed is faster than one.
 
 | File | Work | Median ms | p95 ms | p99 ms | Worst ms |
 |---|---|---|---|---|---|
-| 10 KB | Open and first paint | 0.332 | 2.440 | 2.440 | 2.440 |
-| 10 KB | Type a character and repaint, mid-file | 0.461 | 0.544 | 0.566 | 0.771 |
-| 10 KB | Repaint after a jump to a random line | 0.512 | 0.724 | 0.772 | 0.795 |
-| 10 KB | Edit at a random place | 0.000 | 0.002 | 0.004 | 0.007 |
-| 10 KB | Undo one of those | 0.000 | 0.000 | 0.001 | 0.007 |
-| 10 KB | Find up to 19,999 matches | 0.011 | 0.033 | 0.033 | 0.033 |
-| 10 KB | Save, flushed to disk | 8.030 | 10.240 | 10.240 | 10.240 |
-| 10 KB | Type a character and repaint, wrapped | 0.257 | 0.410 | 0.544 | 1.368 |
-| 10 KB | Repaint at a new width, wrapped | 0.643 | 0.701 | 0.701 | 0.701 |
-| 10 KB | Work out what folds | 0.003 | 0.008 | 0.008 | 0.008 |
-| 1 MB | Open and first paint | 1.086 | 1.151 | 1.151 | 1.151 |
-| 1 MB | Type a character and repaint, mid-file | 0.302 | 0.351 | 0.620 | 0.948 |
-| 1 MB | Repaint after a jump to a random line | 0.392 | 0.427 | 0.745 | 0.811 |
-| 1 MB | Edit at a random place | 0.001 | 0.003 | 0.004 | 0.008 |
-| 1 MB | Undo one of those | 0.000 | 0.000 | 0.001 | 0.011 |
-| 1 MB | Find up to 19,999 matches | 0.361 | 0.491 | 0.491 | 0.491 |
-| 1 MB | Save, flushed to disk | 8.078 | 9.868 | 9.868 | 9.868 |
-| 1 MB | Type a character and repaint, wrapped | 0.392 | 0.594 | 0.744 | 1.954 |
-| 1 MB | Repaint at a new width, wrapped | 1.960 | 2.502 | 2.502 | 2.502 |
-| 1 MB | Work out what folds | 0.411 | 0.420 | 0.420 | 0.420 |
-| 10 MB | Open and first paint | 7.346 | 7.720 | 7.720 | 7.720 |
-| 10 MB | Type a character and repaint, mid-file | 1.042 | 1.127 | 1.441 | 1.960 |
-| 10 MB | Repaint after a jump to a random line | 2.112 | 2.373 | 2.443 | 2.594 |
-| 10 MB | Edit at a random place | 0.001 | 0.005 | 0.006 | 0.014 |
-| 10 MB | Undo one of those | 0.000 | 0.001 | 0.001 | 0.002 |
-| 10 MB | Find up to 19,999 matches | 1.634 | 1.753 | 1.753 | 1.753 |
-| 10 MB | Save, flushed to disk | 14.288 | 17.113 | 17.113 | 17.113 |
-| 100 MB | Open and first paint | 71.733 | 76.311 | 76.311 | 76.311 |
-| 100 MB | Type a character and repaint, mid-file | 0.473 | 0.516 | 0.832 | 1.219 |
-| 100 MB | Repaint after a jump to a random line | 1.352 | 1.757 | 1.855 | 1.887 |
-| 100 MB | Edit at a random place | 0.001 | 0.004 | 0.006 | 0.009 |
-| 100 MB | Undo one of those | 0.000 | 0.001 | 0.001 | 0.006 |
-| 100 MB | Find up to 19,999 matches | 3.493 | 4.003 | 4.003 | 4.003 |
-| 100 MB | Save, flushed to disk | 69.897 | 74.016 | 74.016 | 74.016 |
-| 7 MB | Type a character and repaint, wrapped | 0.552 | 0.602 | 0.932 | 1.156 |
-| 7 MB | Repaint at a new width, wrapped | 13.887 | 20.656 | 20.656 | 20.656 |
-| 7 MB | Work out what folds | 3.206 | 3.584 | 3.584 | 3.584 |
+| 10 KB | Open and first paint | 0.678 | 1.312 | 1.312 | 1.312 |
+| 10 KB | Type a character and repaint, mid-file | 0.494 | 0.677 | 0.964 | 1.773 |
+| 10 KB | Repaint after a jump to a random line | 0.512 | 0.753 | 0.819 | 0.840 |
+| 10 KB | Edit at a random place | 0.000 | 0.002 | 0.003 | 0.015 |
+| 10 KB | Undo one of those | 0.000 | 0.000 | 0.001 | 0.010 |
+| 10 KB | Find up to 19,999 matches | 0.012 | 0.033 | 0.033 | 0.033 |
+| 10 KB | Save, flushed to disk | 8.030 | 17.974 | 17.974 | 17.974 |
+| 10 KB | Type a character and repaint, wrapped | 0.263 | 0.429 | 0.638 | 1.383 |
+| 10 KB | Repaint at a new width, wrapped | 0.719 | 0.757 | 0.757 | 0.757 |
+| 10 KB | Work out what folds | 0.004 | 0.021 | 0.021 | 0.021 |
+| 1 MB | Open and first paint | 1.087 | 1.129 | 1.129 | 1.129 |
+| 1 MB | Type a character and repaint, mid-file | 0.315 | 0.360 | 0.643 | 0.956 |
+| 1 MB | Repaint after a jump to a random line | 0.403 | 0.433 | 0.772 | 0.834 |
+| 1 MB | Edit at a random place | 0.001 | 0.003 | 0.004 | 0.015 |
+| 1 MB | Undo one of those | 0.000 | 0.000 | 0.001 | 0.002 |
+| 1 MB | Find up to 19,999 matches | 0.353 | 0.430 | 0.430 | 0.430 |
+| 1 MB | Save, flushed to disk | 8.108 | 10.082 | 10.082 | 10.082 |
+| 1 MB | Type a character and repaint, wrapped | 0.413 | 0.614 | 0.760 | 1.907 |
+| 1 MB | Repaint at a new width, wrapped | 1.786 | 2.230 | 2.230 | 2.230 |
+| 1 MB | Work out what folds | 0.365 | 0.392 | 0.392 | 0.392 |
+| 10 MB | Open and first paint | 6.682 | 6.883 | 6.883 | 6.883 |
+| 10 MB | Type a character and repaint, mid-file | 0.781 | 0.945 | 1.137 | 2.120 |
+| 10 MB | Repaint after a jump to a random line | 1.460 | 1.558 | 1.595 | 1.653 |
+| 10 MB | Edit at a random place | 0.001 | 0.003 | 0.004 | 0.006 |
+| 10 MB | Undo one of those | 0.000 | 0.000 | 0.001 | 0.001 |
+| 10 MB | Find up to 19,999 matches | 1.312 | 1.416 | 1.416 | 1.416 |
+| 10 MB | Save, flushed to disk | 13.092 | 16.080 | 16.080 | 16.080 |
+| 100 MB | Open and first paint | 64.303 | 73.350 | 73.350 | 73.350 |
+| 100 MB | Type a character and repaint, mid-file | 0.440 | 0.469 | 0.755 | 1.116 |
+| 100 MB | Repaint after a jump to a random line | 1.209 | 1.554 | 1.637 | 1.703 |
+| 100 MB | Edit at a random place | 0.001 | 0.004 | 0.005 | 0.005 |
+| 100 MB | Undo one of those | 0.000 | 0.001 | 0.001 | 0.001 |
+| 100 MB | Find up to 19,999 matches | 3.161 | 3.373 | 3.373 | 3.373 |
+| 100 MB | Save, flushed to disk | 71.105 | 75.813 | 75.813 | 75.813 |
+| 7 MB | Type a character and repaint, wrapped | 0.516 | 0.560 | 0.863 | 1.187 |
+| 7 MB | Repaint at a new width, wrapped | 11.224 | 16.958 | 16.958 | 16.958 |
+| 7 MB | Work out what folds | 2.646 | 3.019 | 3.019 | 3.019 |
+| 100 KB line | Open and first paint | 8.106 | 8.257 | 8.257 | 8.257 |
+| 100 KB line | Type a character at its start | 0.059 | 0.063 | 0.064 | 0.064 |
+| 100 KB line | Move the cursor at its start | 0.054 | 0.056 | 0.065 | 0.065 |
+| 100 KB line | Type a character at its end | 0.178 | 0.187 | 0.191 | 0.191 |
+| 100 KB line | Move the cursor at its end | 0.170 | 0.173 | 0.178 | 0.178 |
+| 100 KB line | Type a character at its start, wrapped | 1.848 | 1.982 | 1.986 | 1.986 |
+| 100 KB line | Move the cursor at its start, wrapped | 1.597 | 1.634 | 1.637 | 1.637 |
+| 100 KB line | Type a character at its end, wrapped | 1.767 | 1.792 | 1.795 | 1.795 |
+| 100 KB line | Move the cursor at its end, wrapped | 1.534 | 1.558 | 1.569 | 1.569 |
+| 1 MB line | Open and first paint | 8.776 | 10.088 | 10.088 | 10.088 |
+| 1 MB line | Type a character at its start | 0.162 | 0.390 | 0.436 | 0.436 |
+| 1 MB line | Move the cursor at its start | 0.141 | 0.167 | 0.181 | 0.181 |
+| 1 MB line | Type a character at its end | 1.144 | 1.272 | 1.284 | 1.284 |
+| 1 MB line | Move the cursor at its end | 1.092 | 1.152 | 1.159 | 1.159 |
+| 1 MB line | Type a character at its start, wrapped | 1.962 | 2.132 | 2.221 | 2.221 |
+| 1 MB line | Move the cursor at its start, wrapped | 1.690 | 1.729 | 1.739 | 1.739 |
+| 1 MB line | Type a character at its end, wrapped | 1.893 | 1.965 | 1.969 | 1.969 |
+| 1 MB line | Move the cursor at its end, wrapped | 1.634 | 1.736 | 1.758 | 1.758 |
+| 10 MB line | Open and first paint | 15.272 | 15.754 | 15.754 | 15.754 |
+| 10 MB line | Type a character at its start | 1.042 | 1.148 | 1.263 | 1.263 |
+| 10 MB line | Move the cursor at its start | 1.068 | 1.104 | 1.138 | 1.138 |
+| 10 MB line | Type a character at its end | 10.188 | 10.280 | 10.291 | 10.291 |
+| 10 MB line | Move the cursor at its end | 10.254 | 10.621 | 10.669 | 10.669 |
+| 10 MB line | Type a character at its start, wrapped | 3.066 | 3.223 | 3.257 | 3.257 |
+| 10 MB line | Move the cursor at its start, wrapped | 2.589 | 2.659 | 2.663 | 2.663 |
+| 10 MB line | Type a character at its end, wrapped | 3.015 | 3.100 | 3.113 | 3.113 |
+| 10 MB line | Move the cursor at its end, wrapped | 2.508 | 2.588 | 2.589 | 2.589 |
 
 Finding stops at 19,999 matches, as VS Code does, so in large files it didn't read to the end. The minimap is part of every repaint; its colours are worked out between frames and aren't in these figures.
 
-Not measured: time to a visible window, scrolling on screen, key to screen, files over 100 MB, many cursors, very long lines.
+Not measured: time to a visible window, scrolling on screen, key to screen, files over 100 MB and many cursors.
