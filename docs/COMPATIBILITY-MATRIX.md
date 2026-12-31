@@ -103,7 +103,7 @@ PY
 | `core.syntax.semantic-tokens` | P3 | NOT STARTED | Semantic highlighting |  |
 | `core.syntax.brackets` | P1 | TESTED | Bracket matching and jump |  |
 | `core.syntax.bracket-colors` | P3 | NOT STARTED | Bracket pair colorisation |  |
-| `core.syntax.language-detect` | P1 | PARTIAL | Language from file name and first line | By file name only |
+| `core.syntax.language-detect` | P1 | PARTIAL | Language from file name and first line | File names and files.associations globs only; No first-line detection |
 | `core.syntax.folding` | P2 | TESTED | Code folding | By indentation and region comments; none from language servers, no manual ranges, no Markdown headings; Splits of one file fold together, and folds are not kept across restarts |
 
 ## ui

@@ -14,7 +14,7 @@ All three systems count the same: 1.0 isn't done until each has the same feature
 
 - **macOS.** In use on Apple silicon. To do: signed downloads, Intel Macs.
 - **Linux.** Builds and passes every test, on x86-64 and ARM. To do: work in real X11 and Wayland windows, input methods, screen readers, packages.
-- **Windows.** The executable builds and runs `--version` with the pinned desktop fix. Core and protocol tests pass. Next are app test parity, native window testing, the Recycle Bin and an installer.
+- **Windows.** The executable builds and runs `--version` with the pinned desktop fix. Core, protocol and app tests pass. Next are native window testing, the Recycle Bin and an installer.
 
 ## Extensions
 
