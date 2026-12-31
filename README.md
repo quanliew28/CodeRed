@@ -155,7 +155,7 @@ Errors are read by VS Code's problem matchers: `$tsc`, `$eslint-stylish`, `$esli
 ## Good to know
 
 - On a Mac, screen readers get the text, the selection and a name for every control. That was checked through the system's accessibility interface, but nobody has used it with VoiceOver yet: reports are welcome.
-- Files that aren't UTF-8 open read-only.
+- A file that isn't UTF-8 opens read-only until its encoding is known. Click the encoding at the bottom to choose it, or set `files.encoding`. It isn't guessed.
 - The app is signed only for the Mac that built it.
 
 ## Contributing
