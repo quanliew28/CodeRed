@@ -11,7 +11,8 @@ pub struct Range { pub start: Pos = Pos {}, pub end: Pos = Pos {} }
 pub enum Severity { Error, Warning, Info, Hint }
 
 @derive(Eq, Show)
-pub struct Problem { pub range: Range, pub severity: Severity, pub message: str, pub source: str }
+/// `raw` is how the server put it, which it wants back when asked what to do about it.
+pub struct Problem { pub range: Range, pub severity: Severity, pub message: str, pub source: str, pub raw: str = "" }
 @derive(Eq, Show)
 pub struct Place { pub path: str, pub range: Range }
 @derive(Eq, Show)
@@ -45,6 +46,25 @@ pub fn symbol_kind(kind: u64) -> str {
     names[if kind < names.len() { kind } else { 0 }].clone()
 }
 
+/// Something a server can do with the code: `fixes` a problem, `best` the one it prefers, `off` why
+/// it can't be done now. `edits` says that `files` is all there is to change, `raw` is for asking.
+@derive(Eq, Show)
+pub struct Action {
+    pub title: str
+    pub kind: str = ""
+    pub best: bool = false
+    pub fixes: bool = false
+    pub off: str = ""
+    pub edits: bool = false
+    pub files: Vec<(str, Vec<(Range, str)>)> = []
+    /// Not when files are to be made, moved or deleted as well.
+    pub whole: bool = true
+    /// To be carried out by the server afterwards, with these arguments.
+    pub command: str = ""
+    pub arguments: str = "[]"
+    pub raw: str = ""
+}
+
 /// `id` is what the question returned.
 @derive(Eq, Show)
 pub enum Event {
@@ -61,6 +81,12 @@ pub enum Event {
     /// Changes to files, for a rename or for formatting; with an empty path, to the file asked about.
     /// Not `whole` when the server also wants files made, moved or deleted, which isn't supported.
     Edits { id: u64, files: Vec<(str, Vec<(Range, str)>)>, whole: bool }
+    Actions { id: u64, items: Vec<Action> }
+    Resolved { id: u64, action: Action }
+    /// A command has been carried out.
+    Done { id: u64 }
+    /// The server wants these changes made and waits for `applied` with this `reply`.
+    Apply { reply: str, files: Vec<(str, Vec<(Range, str)>)>, whole: bool }
     Refused { id: u64, why: str }
     /// The conversation is over; nothing more will come.
     Down { why: str }
@@ -70,7 +96,7 @@ pub enum Event {
 pub enum Phase { Starting, Ready, Closing, Down }
 
 @derive(Copy, Eq)
-priv enum Ask { Start, Hover, Places, Symbols, Signatures, Choices, Rename, Format, Stop }
+priv enum Ask { Start, Hover, Places, Symbols, Signatures, Actions, Resolve, Execute, Choices, Rename, Format, Stop }
 
 /// Larger messages than this end the conversation, since the length can't be trusted.
 priv const MESSAGE_MAX: u64 = 64_000_000
@@ -84,6 +110,8 @@ pub struct Session {
     pub triggers: Vec<str> = []
     /// Characters that start parameter hints, and those that renew them.
     pub hint_marks: Vec<str> = []
+    /// The commands it carries out.
+    pub commands: Vec<str> = []
     pub hint_again: Vec<str> = []
     /// What the server says it can do, by the protocol's names such as "renameProvider".
     pub can: Vec<str> = []
@@ -125,7 +153,7 @@ pub fn Session.new(root: str, pid: u64) -> Session {
     let s = Session {}
     let uri = quote(to_uri(root))
     let name = quote(root)
-    let _ = s.ask(.Start, "initialize", "{\"processId\":${if pid == 0 { "null" } else { "$pid" }},\"clientInfo\":{\"name\":\"CodeRed\"},\"rootUri\":$uri,\"workspaceFolders\":[{\"uri\":$uri,\"name\":$name}],\"capabilities\":{\"general\":{\"positionEncodings\":[\"utf-16\"]},\"workspace\":{\"configuration\":true,\"workspaceFolders\":true,\"symbol\":{},\"workspaceEdit\":{\"documentChanges\":true}},\"textDocument\":{\"synchronization\":{\"didSave\":true},\"publishDiagnostics\":{},\"hover\":{\"contentFormat\":[\"plaintext\"]},\"definition\":{},\"declaration\":{},\"typeDefinition\":{},\"implementation\":{},\"signatureHelp\":{\"contextSupport\":true,\"signatureInformation\":{\"documentationFormat\":[\"plaintext\"],\"activeParameterSupport\":true,\"parameterInformation\":{\"labelOffsetSupport\":true}}},\"documentSymbol\":{\"hierarchicalDocumentSymbolSupport\":true},\"references\":{},\"rename\":{},\"formatting\":{},\"rangeFormatting\":{},\"completion\":{\"completionItem\":{\"snippetSupport\":false}}}}}")
+    let _ = s.ask(.Start, "initialize", "{\"processId\":${if pid == 0 { "null" } else { "$pid" }},\"clientInfo\":{\"name\":\"CodeRed\"},\"rootUri\":$uri,\"workspaceFolders\":[{\"uri\":$uri,\"name\":$name}],\"capabilities\":{\"general\":{\"positionEncodings\":[\"utf-16\"]},\"workspace\":{\"configuration\":true,\"workspaceFolders\":true,\"symbol\":{},\"applyEdit\":true,\"executeCommand\":{},\"workspaceEdit\":{\"documentChanges\":true}},\"textDocument\":{\"synchronization\":{\"didSave\":true},\"publishDiagnostics\":{},\"hover\":{\"contentFormat\":[\"plaintext\"]},\"definition\":{},\"declaration\":{},\"typeDefinition\":{},\"implementation\":{},\"codeAction\":{\"codeActionLiteralSupport\":{\"codeActionKind\":{\"valueSet\":[\"\",\"quickfix\",\"refactor\",\"refactor.extract\",\"refactor.inline\",\"refactor.rewrite\",\"source\",\"source.organizeImports\",\"source.fixAll\"]}},\"isPreferredSupport\":true,\"disabledSupport\":true,\"dataSupport\":true,\"resolveSupport\":{\"properties\":[\"edit\"]}},\"signatureHelp\":{\"contextSupport\":true,\"signatureInformation\":{\"documentationFormat\":[\"plaintext\"],\"activeParameterSupport\":true,\"parameterInformation\":{\"labelOffsetSupport\":true}}},\"documentSymbol\":{\"hierarchicalDocumentSymbolSupport\":true},\"references\":{},\"rename\":{},\"formatting\":{},\"rangeFormatting\":{},\"completion\":{\"completionItem\":{\"snippetSupport\":false}}}}}")
     s
 }
 
@@ -168,6 +196,19 @@ pub fn Session.implementation(mut s: Session, path: str, p: Pos) -> u64 { s.ask(
 pub fn Session.symbols(mut s: Session, path: str) -> u64 { s.ask(.Symbols, "textDocument/documentSymbol", "{\"textDocument\":{\"uri\":${quote(to_uri(path))}}}") }
 pub fn Session.all_symbols(mut s: Session, want: str) -> u64 { s.ask(.Symbols, "workspace/symbol", "{\"query\":${quote(want)}}") }
 pub fn Session.completion(mut s: Session, path: str, p: Pos) -> u64 { s.ask(.Choices, "textDocument/completion", at(path, p)) }
+
+priv fn range_json(r: Range) -> str { "{\"start\":{\"line\":${r.start.line},\"character\":${r.start.ch}},\"end\":{\"line\":${r.end.line},\"character\":${r.end.ch}}}" }
+
+/// What can be done with part of a file. `wrong` has the problems there, as the server put them.
+pub fn Session.actions(mut s: Session, path: str, r: Range, wrong: Vec<str>, only: str) -> u64 {
+    let kinds = if only.is_empty() { "" } else { ",\"only\":[${quote(only)}]" }
+    s.ask(.Actions, "textDocument/codeAction", "{\"textDocument\":{\"uri\":${quote(to_uri(path))}},\"range\":${range_json(r)},\"context\":{\"diagnostics\":[${std.text.join(wrong, ",")}],\"triggerKind\":1$kinds}}")
+}
+/// `raw` as the server gave it.
+pub fn Session.resolve(mut s: Session, raw: str) -> u64 { s.ask(.Resolve, "codeAction/resolve", raw) }
+pub fn Session.execute(mut s: Session, command: str, arguments: str) -> u64 { s.ask(.Execute, "workspace/executeCommand", "{\"command\":${quote(command)},\"arguments\":$arguments}") }
+/// The answer to an `Apply`.
+pub fn Session.applied(mut s: Session, reply: str, done: bool) { s.tell("{\"jsonrpc\":\"2.0\",\"id\":$reply,\"result\":{\"applied\":$done}}") }
 
 /// What the call at a place takes. `by` is the character that led to it, if one did.
 pub fn Session.signature(mut s: Session, path: str, p: Pos, by: str, wanted: bool, again: bool) -> u64 {
@@ -267,6 +308,10 @@ priv fn Session.take(mut s: Session, body: str) {
             if v.get_view("result") is .Some(r) && r.get_view("capabilities") is .Some(c) && c is .Object { keys, .. } {
                 for i in 0..keys.len() { if c.get_view(keys[i]) is .Some(x) && !x.is_null() && x.as_bool() != Option<bool>.Some(false) { s.can.push(keys[i].clone()) } }
             }
+            if v.get_view("result") is .Some(r) && r.get_view("capabilities") is .Some(c) {
+                if c.get_view("executeCommandProvider") is .Some(p) { s.commands = strings_of(p, "commands") }
+                if c.get_view("codeActionProvider") is .Some(p) && p.get_view("resolveProvider") is .Some(x) && (x.as_bool() ?? false) { s.can.push("codeActionResolve") }
+            }
             s.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}")
             for h in std.mem.take(mut s.held) { s.send(h) }
             s.events.push(.Ready)
@@ -281,6 +326,13 @@ priv fn Session.take(mut s: Session, body: str) {
         }
         .Format => { let all = match v.get_view("result") { .Some(r) => edits_of(r), .None => [] }; s.events.push(.Edits { id: n, files: [("", move all)], whole: true }) }
         .Places => s.events.push(.Places { id: n, places: match v.get_view("result") { .Some(r) => places_of(r), .None => [] } })
+        .Actions => {
+            let items: Vec<Action> = []
+            if v.get_view("result") is .Some(r) && r.is_array() { for i in 0..r.len() { if r.at_view(i) is .Some(x) { items.push(action_of(x)) } } }
+            s.events.push(.Actions { id: n, items: move items })
+        }
+        .Resolve => s.events.push(match v.get_view("result") { .Some(r) => if r.is_object() { .Resolved { id: n, action: action_of(r) } } else { .Refused { id: n, why: "" } }, .None => .Refused { id: n, why: "" } })
+        .Execute => s.events.push(.Done { id: n })
         .Signatures => {
             let items: Vec<Signature> = []
             let at: u64 = 0
@@ -304,6 +356,12 @@ priv fn Session.leave(mut s: Session) {
 
 /// Requests from the server. Refusing what isn't supported is part of the protocol; silence isn't.
 priv fn Session.answer(mut s: Session, method: str, id: str, v: std.json.Value) {
+    if method == "workspace/applyEdit" {
+        let files: Vec<(str, Vec<(Range, str)>)> = []
+        let whole = if v.get_view("params") is .Some(p) && p.get_view("edit") is .Some(e) { workspace_edit(e, mut files) } else { false }
+        s.events.push(.Apply { reply: id.clone(), files: move files, whole })
+        return
+    }
     let result: Option<str> = match method {
         "workspace/configuration" => {
             let n = match v.get_view("params") { .Some(p) => match p.get_view("items") { .Some(i) => i.len(), .None => 0 }, .None => 0 }
@@ -311,7 +369,6 @@ priv fn Session.answer(mut s: Session, method: str, id: str, v: std.json.Value) 
             .Some("[${std.text.join(nulls, ",")}]")
         }
         "client/registerCapability" | "client/unregisterCapability" | "window/workDoneProgress/create" | "window/showMessageRequest" => .Some("null")
-        "workspace/applyEdit" => .Some("{\"applied\":false}")
         _ => .None
     }
     match result {
@@ -333,7 +390,7 @@ priv fn Session.problems(mut s: Session, p: std.json.Value) {
             let .Some(d) = list.at_view(i) else { continue }
             // Severity is optional, and an unlabelled problem is an error.
             let severity: Severity = match num_of(d, "severity") { 2 => .Warning, 3 => .Info, 4 => .Hint, _ => .Error }
-            items.push(Problem { range: range_of(d, "range"), severity, message: text_of(d, "message"), source: text_of(d, "source") })
+            items.push(Problem { range: range_of(d, "range"), severity, message: text_of(d, "message"), source: text_of(d, "source"), raw: d.encode() })
         }
     }
     s.events.push(.Problems { path, items: move items })
@@ -388,6 +445,27 @@ priv fn place_of(v: std.json.Value) -> Option<Place> {
     let link = v.get_view("targetUri") is .Some(_)
     let .Some(path) = from_uri(text_of(v, if link { "targetUri" } else { "uri" })) else { return .None }
     .Some(Place { path, range: range_of(v, if link { "targetSelectionRange" } else { "range" }) })
+}
+
+priv fn command_of(v: std.json.Value, mut x: Action) {
+    x.command = text_of(v, "command")
+    if v.get_view("arguments") is .Some(list) && list.is_array() { x.arguments = list.encode() }
+}
+
+/// An action in either form: with its changes, or just a command.
+priv fn action_of(v: std.json.Value) -> Action {
+    let x = Action { title: text_of(v, "title"), kind: text_of(v, "kind"), raw: v.encode() }
+    if v.get_view("command") is .Some(c) { if c.is_object() { command_of(c, mut x) } else if c.as_str() is .Some(_) { command_of(v, mut x); x.raw = "" } }
+    if v.get_view("isPreferred") is .Some(b) { x.best = b.as_bool() ?? false }
+    if v.get_view("diagnostics") is .Some(d) && d.is_array() { x.fixes = d.len() > 0 }
+    if v.get_view("disabled") is .Some(d) && d.is_object() { let why = text_of(d, "reason"); x.off = if why.is_empty() { "not possible here" } else { why } }
+    if v.get_view("edit") is .Some(e) && e.is_object() {
+        let files: Vec<(str, Vec<(Range, str)>)> = []
+        x.whole = workspace_edit(e, mut files)
+        x.files = move files
+        x.edits = true
+    }
+    x
 }
 
 priv fn strings_of(v: std.json.Value, key: str) -> Vec<str> {

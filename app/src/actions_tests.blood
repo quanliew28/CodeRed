@@ -1,0 +1,122 @@
+/// Code actions: asking, choosing, and what may change the text.
+namespace codered
+
+priv fn one_edit(path: str, l: u64, from: u64, to: u64, text: str) -> str {
+    "{\"changes\":{\"${codered.lsp.to_uri(path)}\":[{\"range\":{\"start\":{\"line\":$l,\"character\":$from},\"end\":{\"line\":$l,\"character\":$to}},\"newText\":\"$text\"}]}}"
+}
+
+priv fn App.offers(a: App) -> str { match a.picker { .Some(p) => std.text.join(["${x.label}/${x.key}" for x in p.picks], "|"), .None => "closed" } }
+
+/// The server says something by itself.
+priv fn App.told_by(mut a: App, body: str) needs { std.sys.Fs, std.os.Libc } {
+    a.talks[0].session.out.clear()
+    a.talks[0].session.receive(std.bytes.of_str("Content-Length: ${body.len()}\r\n\r\n$body"))
+    a.listen()
+}
+
+test "code actions are listed, sorted and done, and only on the text they were for" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.c", "one two\n")).is_ok()
+            a.pretend("c", ["codeActionProvider", "codeActionResolve"])
+            a.talks[0].session.commands = ["tidy"]
+            assert a.open("$dir/a.c")
+            a.tick(a.now + 1000 * MS)
+            a.told_by("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"${codered.lsp.to_uri(a.files[0].path)}\",\"diagnostics\":[{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":3}},\"message\":\"bad\",\"code\":77,\"data\":{\"k\":[1]}}]}}")
+            a.keys("cmd+.")
+            let said = std.text.from_utf8_lossy(a.talks[0].session.out)
+            assert said.contains("textDocument/codeAction") && said.contains("\"code\":77") && said.contains("\"data\":{\"k\":[1]}")
+            let fix = one_edit(a.files[0].path, 0, 0, 3, "1")
+            let list = "[{\"title\":\"Extract\",\"kind\":\"refactor.extract\",\"data\":5},{\"title\":\"Sort\",\"kind\":\"source.organizeImports\"},{\"title\":\"No\",\"kind\":\"quickfix\",\"disabled\":{\"reason\":\"never\"}},{\"title\":\"Other\",\"kind\":\"quickfix\",\"diagnostics\":[{}]},{\"title\":\"Fix\",\"kind\":\"quickfix\",\"isPreferred\":true,\"diagnostics\":[{}],\"edit\":$fix},{\"title\":\"Tidy\",\"command\":\"tidy\",\"arguments\":[1]}]"
+            a.answers(list)
+            assert a.offers() == "Fix/quick fix|Other/quick fix|Extract/extract|Tidy/"
+            a.keys("enter")
+            assert a.files[0].doc.buf.all() == "1 two\n" && a.focus is .Editor
+            a.keys("cmd+z")
+            assert a.files[0].doc.buf.all() == "one two\n"
+
+            // What was kept back is asked for once it's chosen.
+            a.keys("ctrl+shift+r")
+            assert std.text.from_utf8_lossy(a.talks[0].session.out).contains("\"only\":[\"refactor\"]")
+            a.answers(list)
+            assert a.offers() == "Extract/extract"
+            a.keys("enter")
+            assert std.text.from_utf8_lossy(a.talks[0].session.out).contains("codeAction/resolve")
+            a.answers("{\"title\":\"Extract\",\"edit\":${one_edit(a.files[0].path, 0, 4, 7, "2")}}")
+            assert a.files[0].doc.buf.all() == "one 2\n"
+            a.keys("cmd+z")
+
+            // The preferred fix goes in without a list.
+            a.keys("cmd+alt+.")
+            a.answers(list)
+            assert a.offers() == "closed" && a.files[0].doc.buf.all() == "1 two\n"
+            a.keys("cmd+z")
+
+            // Text typed since makes the answer worthless.
+            a.keys("cmd+alt+.")
+            a.put(" ")
+            a.answers(list)
+            assert "${a.files[0].doc.buf.all()} ${a.toast}" == " one two\n a.c has changed since, so nothing was changed."
+            a.keys("cmd+z")
+
+            // Nothing on offer is said, with the reason when there is one.
+            a.keys("shift+alt+o")
+            a.answers("[]")
+            assert a.toast == "No organize imports action available"
+            a.keys("cmd+.")
+            a.answers("[{\"title\":\"No\",\"kind\":\"quickfix\",\"disabled\":{\"reason\":\"never\"}}]")
+            assert a.toast.contains("never")
+        }?
+    }
+}
+
+test "a server's command changes the text only where it knows it, and only with trust" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.c", "one two\n")).is_ok()
+            assert (try write("$dir/b.txt", "note\n")).is_ok()
+            a.pretend("c", ["codeActionProvider"])
+            a.talks[0].session.commands = ["tidy"]
+            assert a.open("$dir/b.txt")
+            assert a.open("$dir/a.c")
+            let c = a.here() ?? 9
+            let b = 1 - c
+            a.tick(a.now + 1000 * MS)
+            a.keys("cmd+.")
+            a.answers("[{\"title\":\"Tidy\",\"command\":\"tidy\",\"arguments\":[1]}]")
+            a.keys("enter")
+            let said = std.text.from_utf8_lossy(a.talks[0].session.out)
+            assert said.contains("workspace/executeCommand") && said.contains("\"arguments\":[1]")
+            let ask = "{\"jsonrpc\":\"2.0\",\"id\":\"q\",\"method\":\"workspace/applyEdit\",\"params\":{\"edit\":${one_edit(a.files[c].path, 0, 0, 3, "1")}}}"
+            a.told_by(ask)
+            assert a.files[c].doc.buf.all() == "1 two\n"
+            assert std.text.from_utf8_lossy(a.talks[0].session.out).contains("\"id\":\"q\",\"result\":{\"applied\":true}")
+            // The server hasn't heard of that change yet, so its next one doesn't fit.
+            a.told_by(ask)
+            assert a.files[c].doc.buf.all() == "1 two\n"
+            assert std.text.from_utf8_lossy(a.talks[0].session.out).contains("\"applied\":false")
+
+            // A file it was never told of has only what's on disk.
+            let other = "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"workspace/applyEdit\",\"params\":{\"edit\":${one_edit(a.files[b].path, 0, 0, 4, "text")}}}"
+            a.files[b].doc.set_cursor(0)
+            a.files[b].doc.insert("my ")
+            a.told_by(other)
+            assert a.files[b].doc.buf.all() == "my note\n"
+
+            // A command nobody has is said, not sent.
+            a.tick(a.now + 2000 * MS)
+            a.keys("cmd+.")
+            a.answers("[{\"title\":\"Show\",\"command\":\"editor.show\"}]")
+            a.keys("enter")
+            assert a.toast.contains("editor.show") && !std.text.from_utf8_lossy(a.talks[0].session.out).contains("executeCommand")
+
+            a.trust.all = false
+            a.root = dir.clone()
+            a.trust.said = [(dir.clone(), false)]
+            a.settings.trust_all = false
+            let before = a.files[c].doc.buf.all()
+            a.told_by(ask)
+            assert a.files[c].doc.buf.all() == before && a.toast.contains("trusted")
+        }?
+    }
+}

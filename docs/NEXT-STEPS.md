@@ -21,5 +21,5 @@ Known problems:
 - Words such as `all` are coloured as keywords in Blood even when they're names.
 - Quick Open reads the whole folder each time and holds up the window while it does.
 - Renaming opens every file it changes in a tab. Servers that move files while renaming are refused.
-- Save All doesn't format. There are no code actions, such as a server's fixes.
+- Save All doesn't format. Code actions don't run on save, can't make, move or delete files, and have no light bulb.
 - Shortcut conditions support membership in a subset of configuration collections.
