@@ -142,8 +142,8 @@ PY
 | `workbench.tabs.preview` | P2 | NOT STARTED | Preview tabs |  |
 | `workbench.tabs.split` | P2 | PARTIAL | Editor groups and splits | Side by side only, four at most; both sides share one cursor |
 | `workbench.tabs.breadcrumbs` | P3 | NOT STARTED | Breadcrumbs |  |
-| `workbench.explorer.tree` | P0 | PARTIAL | File explorer tree | Browses and opens; can't create, rename or delete |
-| `workbench.explorer.ops` | P1 | NOT STARTED | Create, rename, delete, move files |  |
+| `workbench.explorer.tree` | P0 | PARTIAL | File explorer tree | No preview tabs, multiple selection or file icons |
+| `workbench.explorer.ops` | P1 | PARTIAL | Create, rename, delete, move files | No dragging, copying or pasting files; Trash and Reveal in Finder on macOS only |
 | `workbench.explorer.decorations` | P3 | NOT STARTED | Git and problem badges |  |
 | `workbench.layout.sidebar-panel` | P1 | PARTIAL | Side bar, activity bar, panel layout | Side bar only |
 | `workbench.layout.statusbar` | P1 | TESTED | Status bar with position, EOL, encoding, language |  |

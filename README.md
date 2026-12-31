@@ -10,7 +10,7 @@ This is a developer preview (0.1.0). The goal is a drop-in replacement for VS Co
 
 ## What works
 
-- Tabs, up to four editors side by side, a file explorer, Quick Open and a command palette
+- Tabs, up to four editors side by side, a file explorer that creates, renames and deletes to the Trash, Quick Open and a command palette
 - Multiple cursors, moving and copying lines, comments, bracket pairs, full undo and redo
 - Find and replace with case, whole word and regular expressions
 - Colours for Blood, Rust, C, C++, Python, JavaScript, TypeScript, JSON, Markdown, Shell, HTML, CSS and others

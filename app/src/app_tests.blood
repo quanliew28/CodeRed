@@ -1116,3 +1116,139 @@ test "clangd completes a member" {
     }
 }
 
+
+priv fn there(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.stat(path)).is_ok() }
+priv fn App.at_row(mut a: App, name: str) { a.row = .None; for i in 0..a.rows.len() { if a.rows[i].name == name { a.row = .Some(i) } }; a.focus = .Tree }
+
+test "files and folders are made and renamed in the explorer, never over another" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.txt", "one\n")).is_ok()
+            assert (try write("$dir/b.txt", "two\n")).is_ok()
+            assert (try write("$dir/sub/in.txt", "in\n")).is_ok()
+            a.load_tree()
+            // A new file, with a folder on the way, opens.
+            a.at_row("sub")
+            a.run(.TreeFile)
+            a.paint()
+            a.types("deep/new.rs")
+            a.keys("enter")
+            assert there("$dir/sub/deep/new.rs")
+            assert a.here() is .Some(i) && a.files[i].path == "$dir/sub/deep/new.rs"
+            // A name that's taken is refused, keeps the typing, and leaves the file alone.
+            a.at_row("a.txt")
+            a.run(.TreeFile)
+            a.types("b.txt")
+            a.keys("enter")
+            assert a.naming is .Some(_)
+            assert (try got("$dir/b.txt")).ok() == .Some("two\n")
+            a.keys("escape")
+            assert a.naming is .None && a.focus is .Tree
+            a.at_row("a.txt")
+            a.run(.Rename)
+            a.keys("cmd+a")
+            a.types("b.txt")
+            a.keys("enter")
+            assert (try got("$dir/b.txt")).ok() == .Some("two\n") && there("$dir/a.txt")
+            a.keys("escape")
+            // Nor may a name climb out of the folder.
+            a.run(.TreeFile)
+            a.types("../out.txt")
+            a.keys("enter")
+            assert !there("${parent_of(dir)}/out.txt")
+            a.keys("escape")
+            // Renaming a folder takes open files along, unsaved text and all.
+            assert a.open("$dir/sub/in.txt")
+            a.types("x")
+            a.at_row("sub")
+            a.run(.Rename)
+            a.keys("cmd+a")
+            a.types("Other")
+            a.keys("enter")
+            assert there("$dir/Other/in.txt") && !there("$dir/sub")
+            a.focus = .Editor
+            assert a.text() == "xin\n"
+            a.keys("cmd+s")
+            assert (try got("$dir/Other/in.txt")).ok() == .Some("xin\n")
+            // Only the name is chosen at first, so the ending stays.
+            a.at_row("a.txt")
+            a.run(.Rename)
+            a.types("c")
+            a.keys("enter")
+            assert there("$dir/c.txt")
+        }?
+    }
+}
+
+test "deleting asks first, and unsaved text outlives it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/sub/a.txt", "a\n")).is_ok()
+            assert (try write("$dir/sub/b.txt", "b\n")).is_ok()
+            assert a.open("$dir/sub/a.txt")
+            assert a.open("$dir/sub/b.txt")
+            a.types("kept ")
+            a.at_row("sub")
+            a.run(.Delete)
+            assert a.question is .Some(_) && a.wants.is_empty()
+            a.keys("escape")
+            assert a.question is .None && a.wants.is_empty() && there("$dir/sub/a.txt")
+            a.at_row("sub")
+            a.run(.Delete)
+            a.answer(0)
+            assert a.wants.len() == 1 && a.wants[0] is .Trash { path } && path == "$dir/sub"
+            a.wants.clear()
+            // When the system refuses, nothing closes.
+            a.trashed("$dir/sub", "No.")
+            assert a.files.len() == 2
+            assert (try std.sys.Fs.rename("$dir/sub", "${parent_of(dir)}/gone")).is_ok()
+            a.trashed("$dir/sub", "")
+            assert a.files.len() == 1 && a.files[0].doc.buf.all() == "kept b\n"
+            assert !shown(a).contains("sub")
+        }?
+    }
+}
+
+test "the right mouse button opens a menu that does what it says" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.txt", "one\n")).is_ok()
+            a.load_tree()
+            a.paint()
+            let at: u64 = 0
+            for i in 0..a.rows.len() { if a.rows[i].name == "a.txt" { at = i } }
+            a.open_menu(100.0, 100.0, .Row { at })
+            a.paint()
+            assert a.canvas.words().contains("Move to Trash")
+            a.keys("down down down down enter")
+            assert a.menu is .None
+            assert a.wants[0] is .ClipSet { text } && text == "$dir/a.txt"
+            a.open_menu(100.0, 100.0, .Row { at })
+            a.keys("escape")
+            assert a.menu is .None && a.wants.len() == 1
+        }?
+    }
+}
+
+test "a click shows a file and leaves the keyboard in the explorer" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.txt", "one\n")).is_ok()
+            a.load_tree()
+            a.paint()
+            let at: u64 = 0
+            for i in 0..a.rows.len() { if a.rows[i].name == "a.txt" { at = i } }
+            let side = a.frame().side
+            let y = side.y + TABS_H + at.to_f32() * ROW_H + 5.0
+            a.click(side.x + 60.0, y)
+            assert a.focus is .Tree && a.text() == "one\n"
+            // So the shortcut is about the file, not the text.
+            a.keys("cmd+backspace")
+            assert a.question is .Some(_) && a.text() == "one\n"
+            a.keys("escape")
+            a.paint()
+            a.click(side.x + 60.0, y, 2)
+            assert a.focus is .Editor
+        }?
+    }
+}

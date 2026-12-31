@@ -30,7 +30,7 @@ pub struct Tab { pub file: u64, pub top: f64 = 0.0, pub left: f32 = 0.0 }
 pub struct Group { pub tabs: Vec<Tab> = [], pub at: u64 = 0 }
 
 @derive(Copy, Eq, Show)
-pub enum Field { Palette, Find, Replace }
+pub enum Field { Palette, Find, Replace, Name }
 @derive(Copy, Eq)
 pub enum Focus { Editor, Tree, In { field: Field } }
 
@@ -65,11 +65,11 @@ pub enum Then { Close, Quit, Folder { path: str } }
 pub struct Leaving { pub files: Vec<u64>, pub dropped: Vec<u64> = [], pub then: Then }
 
 @derive(Copy, Eq)
-pub enum Answer { Save, Discard, Cancel, Overwrite, Reload, Import }
+pub enum Answer { Save, Discard, Cancel, Overwrite, Reload, Import, Trash }
 pub struct Question { pub file: u64, pub title: str, pub detail: str, pub answers: Vec<(str, Answer)> }
 
 /// What only the window can do.
-pub enum Want { ClipSet { text: str }, ClipGet, OpenFile, OpenFolder, SaveAs { file: u64 }, FullScreen, Font }
+pub enum Want { ClipSet { text: str }, ClipGet, OpenFile, OpenFolder, SaveAs { file: u64 }, FullScreen, Font, Trash { path: str }, Reveal { path: str } }
 
 @derive(Copy)
 pub enum Grab { None, Text { group: u64, unit: u64, from: u64, to: u64 }, Side, Thumb { group: u64, by: f32 } }
@@ -122,6 +122,10 @@ pub struct App {
     pub tip: str = ""
     pub quitting: bool = false
     pub list: Option<Suggest> = .None
+    pub naming: Option<NameField> = .None
+    pub menu: Option<Menu> = .None
+    /// What the question about deleting is about.
+    pub going: str = ""
     pub awaited: Awaited = Awaited {}
     priv clip: Option<codered.core.Clip> = .None
     priv ids: u64 = 0
@@ -434,7 +438,7 @@ pub fn App.go_on(mut a: App) needs { std.sys.Fs, std.os.Libc } {
 /// The changes nobody wants any more aren't kept for the next start either.
 priv fn App.let_go(mut a: App, dropped: Vec<u64>) { for id in dropped { if a.index(id) is .Some(i) { a.files[i].doc.mark_saved() } } }
 
-priv fn App.forget(mut a: App, id: u64) {
+pub fn App.forget(mut a: App, id: u64) {
     let g = a.groups.len()
     while g > 0 {
         g -= 1
@@ -449,9 +453,10 @@ pub fn App.answer(mut a: App, n: u64) needs { std.sys.Fs, std.os.Libc } {
     let .Some(q) = move held else { return }
     if n >= q.answers.len() { return }
     if q.answers[n].1 is .Import { a.import(); return }
+    if q.answers[n].1 is .Trash { let path = a.going.clone(); a.wants.push(.Trash { path }); return }
     let .Some(i) = a.index(q.file) else { return }
     match q.answers[n].1 {
-        .Cancel | .Import => a.leaving = .None
+        .Cancel | .Import | .Trash => a.leaving = .None
         // Only an untitled file, or one with a new question, still has a way on from here. Anything
         // else that couldn't be saved calls the leaving off, or it would happen much later.
         .Save => if a.save(i, false) { a.go_on() } else if !a.files[i].path.is_empty() && a.question is .None { a.leaving = .None }
@@ -479,7 +484,7 @@ pub fn App.set_root(mut a: App, path: str) needs { std.sys.Fs } {
 }
 
 /// Below the folder that's open, with "/" between the parts.
-priv fn App.inside(a: App, path: str) -> str {
+pub fn App.inside(a: App, path: str) -> str {
     let from = if a.root.ends_with("/") { a.root.len() } else { a.root.len() + 1 }
     if path.len() > from { path[from..].clone() } else { "" }
 }
@@ -513,6 +518,20 @@ priv fn App.list_into(a: App, dir: str, depth: u64, mut out: Vec<Row>) needs { s
         // A link back up would never end.
         if open && depth < 40 { a.list_into(path, depth + 1, mut out) }
     }
+}
+
+/// Shows what's in a folder, and in the ones on the way to it.
+pub fn App.open_dir(mut a: App, dir: str) needs { std.sys.Fs } {
+    let d = dir.clone()
+    while within(d, a.root) { let _ = a.opened.insert(d.clone()); d = parent_of(d) }
+    a.load_tree()
+}
+
+/// Folders that were open stay open under their new name.
+pub fn App.reopen_dirs(mut a: App, was: str, now: str) {
+    let all: Set<str> = Set.new()
+    for d in a.opened.items_view() { let _ = all.insert(if d == was || within(d, was) { "$now${d[was.len()..]}" } else { d.clone() }) }
+    a.opened = move all
 }
 
 pub fn App.pick_row(mut a: App, i: u64) needs { std.sys.Fs } {
@@ -600,7 +619,7 @@ priv fn App.set_picks(mut a: App, move picks: Vec<Pick>) {
 }
 
 /// Whether `path` is somewhere below `dir`; a neighbour that only starts the same isn't.
-priv fn within(path: str, dir: str) -> bool { path.len() > dir.len() + 1 && path.starts_with("$dir/") }
+pub fn within(path: str, dir: str) -> bool { path.len() > dir.len() + 1 && path.starts_with("$dir/") }
 
 priv fn App.file_pick(a: App, path: str) -> Pick {
     let dir = parent_of(path)
@@ -794,6 +813,13 @@ pub fn App.with_doc(mut a: App, f: (mut codered.core.Doc) -> ()) {
             match field {
                 .Find => { let v = a.finder.what.version; f(mut a.finder.what); if a.finder.what.version != v { a.find_typed() } }
                 .Replace => f(mut a.finder.with)
+                .Name => {
+                    let held = std.mem.take(mut a.naming)
+                    let .Some(n) = move held else { return }
+                    let q = move n
+                    f(mut q.field)
+                    a.naming = .Some(move q)
+                }
                 .Palette => {
                     let held = std.mem.take(mut a.picker)
                     let .Some(p) = move held else { return }
@@ -926,10 +952,17 @@ pub fn App.run(mut a: App, cmd: Cmd) needs { std.sys.Fs, std.os.Libc } {
         .Sidebar => { a.side_open = !a.side_open; if a.focus is .Tree { a.focus = .Editor } }
         .Explorer => { a.side_open = true; a.focus = .Tree; if a.row is .None && a.rows.len() > 0 { a.row = .Some(0) } }
         .RefreshTree => { a.listing.clear(); a.load_tree() }
-        .Split => if a.tab() is .Some(t) && a.groups.len() < 4 { let g = a.group + 1; let _ = try a.groups.insert(g, Group { tabs: [t] }); a.group = g }
+        .Split => { if a.tab() is .Some(t) && a.groups.len() < 4 { let g = a.group + 1; let _ = try a.groups.insert(g, Group { tabs: [t] }); a.group = g }; a.focus = .Editor }
         .FocusSplit => { a.group = (a.group + 1) % a.groups.len(); a.focus = .Editor }
         .Import => a.ask_import()
         .Suggest => a.suggest(true)
+        .TreeFile => a.start_new(false)
+        .TreeFolder => a.start_new(true)
+        .Rename => a.start_rename()
+        .Delete => a.ask_delete()
+        .CopyPath => a.copy_path(false)
+        .CopyRelative => a.copy_path(true)
+        .Reveal => { let path = a.subject(); if !path.is_empty() { a.wants.push(.Reveal { path }) } }
         .Unused => a.show_unused()
         .Settings => a.open_config("settings.json", SETTINGS_START)
         .Keys => a.open_config("keybindings.json", KEYS_START)
