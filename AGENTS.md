@@ -18,6 +18,7 @@ Blood 0.0.28, pinned in `workspace.blood`. `scripts/dev` lists every command; it
 
 - `core/` text buffer, documents, cursors, undo, search. No files, no windows, no permissions.
 - `core/src/doc/rows.blood` which rows lines take once wrapped or folded; `app/src/view.blood` keeps them for each editor. Positions on screen go through `Doc.place` and `Doc.at_place`, never through line numbers.
+- `core/src/doc/habits.blood` what Enter and typing do to indentation, by language; `habits_table.blood` is made by `scripts/habits.py`, not by hand.
 - `lsp/` the language server protocol as plain data (`session.blood`) and the process (`server.blood`).
 - `dap/` the debug adapter protocol and child process. `app/src/debug.blood` handles launch configurations, breakpoints, session state, console and debugger views. Check folder trust before starting any adapter.
 - `app/` the workbench. `app.blood` state and commands, `input.blood` keys and mouse, `paint.blood` layout and drawing, `canvas.blood` the display list, `main.blood` the window's loop, `file.blood` loading and saving, `servers.blood` language servers, `symbols.blood` Go to Symbol, `hints.blood` parameter hints, `actions.blood` code actions, `saves.blood` what runs before a file is written, `refactor.blood` their renames and formatting, `dock.blood` the panel below the text.

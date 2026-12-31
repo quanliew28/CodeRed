@@ -1,0 +1,274 @@
+/// What a language asks of Enter and of indentation while typing. Follows upstream's enterAction.ts,
+/// onEnter.ts and autoIndent.ts. Brackets in comments and strings count here; upstream leaves them out.
+namespace codered.core
+
+@derive(Copy, Eq, Show)
+pub enum Turn { Same, Indent, Both, Outdent }
+
+/// A rule for Enter: expressions for what's before the cursor, after it and on the line above.
+pub struct EnterRule { pub before: str = "", pub after: str = "", pub previous: str = "", pub turn: Turn = .Same, pub append: str = "", pub remove: u64 = 0 }
+
+/// Expressions for lines: the next goes deeper, this one goes back, only the next goes deeper, and
+/// this one says nothing about others.
+pub struct Habits { pub more: str = "", pub less: str = "", pub next: str = "", pub skip: str = "", pub enter: Vec<EnterRule> = [] }
+
+/// On a longer line the rules aren't tried.
+priv const RULE_MAX: u64 = 20_000
+/// How many lines up are looked at before giving up.
+priv const CLIMB: u64 = 10_000
+
+pub struct Ready { before: Option<regex.PcreMatcher>, after: Option<regex.PcreMatcher>, previous: Option<regex.PcreMatcher>, turn: Turn, append: str, remove: u64 }
+
+/// The expressions of one language, ready to run.
+pub struct Judge { more: Option<regex.PcreMatcher> = .None, less: Option<regex.PcreMatcher> = .None, next: Option<regex.PcreMatcher> = .None, skip: Option<regex.PcreMatcher> = .None, enter: Vec<Ready> = [], full: bool = false }
+
+pub fn rule_of(p: str) -> Option<regex.PcreMatcher> { if p.is_empty() { .None } else { (try regex.compile_pcre(p)).ok() } }
+
+priv fn hits(m: Option<regex.PcreMatcher>, text: str) -> bool {
+    if text.len() > RULE_MAX { return false }
+    if m is .Some(x) { (try x.try_is_match(std.bytes.of_str(text))) is .Ok(true) } else { false }
+}
+
+/// With nothing asked, everything fits.
+priv fn allows(p: Option<regex.PcreMatcher>, text: str) -> bool { p is .None || hits(p, text) }
+
+pub fn judge(language: str, m: Manner, enter: bool) -> Judge {
+    let j = Judge {}
+    if !m.keep_indent || !m.deepen || !m.rules { return j }
+    let h = habits(language)
+    if m.full && !(h.more.is_empty() && h.less.is_empty()) {
+        j.full = true
+        j.less = rule_of(h.less)
+        if enter { j.fill(h) }
+    }
+    if enter { for r in h.enter { j.enter.push(Ready { before: rule_of(r.before), after: rule_of(r.after), previous: rule_of(r.previous), turn: r.turn, append: r.append.clone(), remove: r.remove }) } }
+    j
+}
+
+priv fn Judge.fill(mut j: Judge, h: Habits) {
+    j.more = rule_of(h.more)
+    j.next = rule_of(h.next)
+    j.skip = rule_of(h.skip)
+}
+
+pub fn lead_of(s: str) -> str {
+    let n: u64 = 0
+    while n < s.len() && (s.byte(n) == ' ' || s.byte(n) == '\t') { n += 1 }
+    s[..n].clone()
+}
+
+priv fn is_bare(s: str) -> bool { lead_of(s).len() == s.len() }
+
+/// How wide blanks are, a tab going to the next stop.
+priv fn Doc.width_of(d: Doc, white: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..white.len() { n = if white.byte(i) == '\t' { n + d.indent.size - n % d.indent.size } else { n + 1 } }
+    n
+}
+
+priv fn Doc.white(d: Doc, width: u64) -> str {
+    let out = ""
+    let tabs = if d.indent.tabs { width / d.indent.size } else { 0 }
+    for _ in 0..tabs { out.push("\t") }
+    for _ in 0..width - tabs * d.indent.size { out.push(" ") }
+    out
+}
+
+/// The text with its indentation in this file's own blanks.
+priv fn Doc.normal(d: Doc, s: str) -> str {
+    let lead = lead_of(s)
+    let out = d.white(d.width_of(lead))
+    out.push(s[lead.len()..])
+    out
+}
+
+priv fn Doc.deeper(d: Doc, white: str) -> str { let n = d.width_of(white); d.white(n + d.indent.size - n % d.indent.size) }
+priv fn Doc.shallower(d: Doc, white: str) -> str { let n = d.width_of(white); d.white(if n == 0 { 0 } else { (n - 1) / d.indent.size * d.indent.size }) }
+
+/// What Enter puts in for one selection: up to where, and where the cursor is in it.
+pub struct Entry { pub text: str, pub caret: u64, pub to: u64 }
+
+pub fn Doc.entry(d: Doc, j: Judge, s: Sel) -> Entry {
+    let line = d.buf.line_of(s.from())
+    let eol = d.eol.text()
+    if !d.manner.keep_indent { return Entry { text: eol.clone(), caret: eol.len(), to: s.to() } }
+    let start = d.buf.line_start(line)
+    // Only the blanks matter when the line is too long for the rules.
+    let near = s.from() - start <= RULE_MAX
+    let before = d.buf.text(start, if near { s.from() } else { start + RULE_MAX })
+    let white = lead_of(before)
+    let last = d.buf.line_of(s.to())
+    let end = d.buf.line_end(last)
+    if d.manner.deepen && near && end - s.to() <= RULE_MAX {
+        let after = d.buf.text(s.to(), end)
+        let above = if line > 0 && d.buf.line_end(line - 1) - d.buf.line_start(line - 1) <= RULE_MAX { d.buf.line(line - 1) } else { "" }
+        if j.on_enter(above, before, after) is .Some((turn, append, remove)) {
+            let base = white[..white.len() - std.num.min(remove, white.len())].clone()
+            if turn == Turn.Outdent { base = d.shallower(base) }
+            let extra = append
+            if turn == Turn.Indent || (turn == Turn.Both && extra.is_empty()) { extra = "\t$extra" }
+            let text = "$eol${d.normal("$base$extra")}"
+            let caret = text.len()
+            if turn == Turn.Both { text.push(eol); text.push(d.normal(base)) }
+            return Entry { text, caret, to: s.to() }
+        }
+        if j.full {
+            let deep = white.clone()
+            if j.inherit(d, line + 2, line + 1, before, true) is .Some((w, more)) {
+                deep = if more { d.deeper(w) } else { w }
+                if hits(j.less, after) { deep = d.shallower(deep) }
+            }
+            deep = d.normal(deep)
+            // What's left of the line's own indentation goes, and the cursor keeps its column.
+            let first = d.buf.line_start(last)
+            let ink = first
+            while ink < end && (d.buf.byte_at(ink) == ' ' || d.buf.byte_at(ink) == '\t') { ink += 1 }
+            let caret = deep.len()
+            if ink < end && s.to() <= ink {
+                let col = d.width_of(d.buf.text(first, s.to()))
+                caret = std.num.min(caret, if d.indent.tabs { (col + d.indent.size - 1) / d.indent.size } else { col })
+            }
+            return Entry { text: "$eol$deep", caret: eol.len() + caret, to: std.num.max(s.to(), ink) }
+        }
+    }
+    let text = "$eol${d.normal(white)}"
+    Entry { caret: text.len(), text, to: s.to() }
+}
+
+/// The first rule that fits, else what brackets ask for.
+priv fn Judge.on_enter(j: Judge, above: str, before: str, after: str) -> Option<(Turn, str, u64)> {
+    for r in j.enter { if allows(r.before, before) && allows(r.after, after) && allows(r.previous, above) { return .Some((r.turn, r.append.clone(), r.remove)) } }
+    let n = before.len()
+    while n > 0 && (before.byte(n - 1) == ' ' || before.byte(n - 1) == '\t') { n -= 1 }
+    if n == 0 { return .None }
+    let close: u8 = match before.byte(n - 1) { '(' => ')', '{' => '}', '[' => ']', _ => { return .None } }
+    let at = lead_of(after).len()
+    .Some((if at < after.len() && after.byte(at) == close { Turn.Both } else { Turn.Indent }, "", 0))
+}
+
+/// A line, counted from 1, with `text` in place of line `cut`.
+priv fn Doc.seen(d: Doc, n: u64, cut: u64, text: str) -> str {
+    if n == cut { return text.clone() }
+    let start = d.buf.line_start(n - 1)
+    d.buf.text(start, std.num.min(d.buf.line_end(n - 1), start + RULE_MAX + 1))
+}
+
+/// The indentation line `n` gets from those above it, and whether it goes one deeper than that.
+/// Lines are counted from 1 here, as upstream does. Without `honor`, indentation somebody chose
+/// for themselves isn't taken over.
+priv fn Judge.inherit(j: Judge, d: Doc, n: u64, cut: u64, text: str, honor: bool) -> Option<(str, bool)> {
+    if n <= 1 { return .Some(("", false)) }
+    let from = n - 1
+    let empty = true
+    while from > 0 {
+        if n - from > CLIMB && !empty { return .None }
+        let t = d.seen(from, cut, text)
+        if is_bare(t) {
+            // Over all blank lines at once.
+            if !t.is_empty() { empty = false }
+            let at = d.buf.line_start(from - 1)
+            while at > 0 && (d.buf.byte_at(at - 1) == '\n' || d.buf.byte_at(at - 1) == '\r') { at -= 1 }
+            if at == 0 { return if empty { .Some(("", false)) } else { .None } }
+            from = d.buf.line_of(at - 1) + 1
+            continue
+        }
+        empty = false
+        if !hits(j.skip, t) { break }
+        from -= 1
+    }
+    if from == 0 { return .None }
+    let t = d.seen(from, cut, text)
+    if hits(j.more, t) || hits(j.next, t) { return .Some((lead_of(t), true)) }
+    if hits(j.less, t) || from == 1 { return .Some((lead_of(t), false)) }
+    let p = d.seen(from - 1, cut, text)
+    if hits(j.next, p) && !hits(j.more, p) && !hits(j.less, p) { return .Some((lead_of(d.seen(j.top(d, from - 1, cut, text), cut, text)), false)) }
+    if honor { return .Some((lead_of(t), false)) }
+    let i = from
+    while i > 0 {
+        if from - i > CLIMB { return .None }
+        let t = d.seen(i, cut, text)
+        if hits(j.more, t) { return .Some((lead_of(t), true)) }
+        if hits(j.next, t) { return .Some((lead_of(d.seen(j.top(d, i, cut, text), cut, text)), false)) }
+        if hits(j.less, t) { return .Some((lead_of(t), false)) }
+        i -= 1
+    }
+    .Some((lead_of(d.seen(1, cut, text)), false))
+}
+
+/// The first of the lines up from `n` that each ask only the next to go deeper.
+priv fn Judge.top(j: Judge, d: Doc, n: u64, cut: u64, text: str) -> u64 {
+    let at = n
+    while at > 1 && hits(j.next, d.seen(at - 1, cut, text)) { at -= 1 }
+    at
+}
+
+/// The indentation a line gets because `key` is typed at `s`, if that changes it.
+priv fn Doc.moved_by(d: Doc, j: Judge, s: Sel, key: str) -> Option<str> {
+    let line = d.buf.line_of(s.from())
+    let start = d.buf.line_start(line)
+    let end = d.buf.line_end(d.buf.line_of(s.to()))
+    if s.from() - start > RULE_MAX || end - s.to() > RULE_MAX { return .None }
+    let before = d.buf.text(start, s.from())
+    let after = d.buf.text(s.to(), end)
+    let was = "$before$after"
+    let now = "$before$key$after"
+    let to = ""
+    if hits(j.less, now) && !hits(j.less, was) {
+        let .Some((w, more)) = j.inherit(d, line + 1, 0, "", false) else { return .None }
+        to = if more { w } else { d.shallower(w) }
+    } else {
+        // A bracket under an `if` without one stands where the `if` does.
+        if !s.is_empty() || line == 0 || !is_bare(was) || closer_of(key).is_empty() { return .None }
+        if !hits(j.next, d.seen(line, 0, "")) || !hits(j.more, now) { return .None }
+        let .Some((w, _)) = j.inherit(d, line + 1, 0, "", false) else { return .None }
+        if d.deeper(w) != lead_of(d.buf.line(line)) { return .None }
+        to = w
+    }
+    to = d.normal(to)
+    if to == d.normal(lead_of(before)) { .None } else { .Some(to) }
+}
+
+/// Whether `key` can move the line of the first cursor at all, found out with one expression.
+priv fn Doc.may_move(d: Doc, j: Judge, key: str) -> bool {
+    let s = d.sels[0]
+    let start = d.buf.line_start(d.buf.line_of(s.from()))
+    if s.from() - start > RULE_MAX { return false }
+    let before = d.buf.text(start, s.from())
+    if is_bare(before) && !closer_of(key).is_empty() { return true }
+    let end = d.buf.line_end(d.buf.line_of(s.to()))
+    end - s.to() <= RULE_MAX && hits(j.less, "$before$key${d.buf.text(s.to(), end)}")
+}
+
+/// Types `key` where that moves the lines it's typed on. None if it doesn't.
+pub fn Doc.type_moving(mut d: Doc, key: str) -> Option<bool> {
+    if !d.manner.full || std.text.next_grapheme(key, 0) != key.len() { return .None }
+    let j = judge(d.language, d.manner, false)
+    if !j.full || !d.may_move(j, key) { return .None }
+    j.fill(habits(d.language))
+    let close = if !closer_of(key).is_empty() && d.closes(key) { closer_of(key) } else { "" }
+    let changes: Vec<Change> = []
+    let after: Vec<Sel> = []
+    let grown: u64 = 0
+    let shrunk: u64 = 0
+    let floor: u64 = 0
+    for s in d.sels {
+        let .Some(white) = d.moved_by(j, s, key) else { return .None }
+        let start = d.buf.line_start(d.buf.line_of(s.from()))
+        // Two cursors on a line can't both move it.
+        if !changes.is_empty() && start < floor { return .None }
+        floor = s.to()
+        let before = d.buf.text(start, s.from())
+        let text = "$white${before[lead_of(before).len()..]}$key"
+        after.push(Sel.at(start + grown - shrunk + text.len()))
+        text.push(close)
+        grown += text.len()
+        shrunk += s.to() - start
+        changes.push(Change { from: start, to: s.to(), text: std.bytes.of_str(text) })
+    }
+    let put = [s.head for s in after]
+    let main = d.main
+    d.sealed = true
+    let ok = d.apply(move changes, move after, main, .Typing)
+    if ok && !close.is_empty() { d.closers.append_copy(put) }
+    .Some(ok)
+}

@@ -65,7 +65,7 @@ The first time you open a folder, CodeRed asks whether you trust it. Until you s
 
 **Debugging** works with a trusted folder and a `.vscode/launch.json` configuration. F9 toggles a breakpoint and F5 starts or continues. Inspect variables and the call stack in Run and Debug. Tested with Xcode's `lldb-dap` on macOS. Only adapters over standard input and output are supported.
 
-**Typing** follows `editor.autoClosingBrackets`, `editor.autoClosingQuotes`, `editor.autoSurround`, `editor.autoIndent` and `editor.trimAutoWhitespace`, also per language.
+**Typing** follows `editor.autoClosingBrackets`, `editor.autoClosingQuotes`, `editor.autoSurround`, `editor.autoIndent` and `editor.trimAutoWhitespace`, also per language. Enter and closing brackets indent by the language's own rules, as VS Code has them, and comments like `/**` go on.
 
 **Appearance** uses `editor.lineNumbers` (`on`, `off`, `relative` or `interval`), `editor.lineNumbersMinChars`, `editor.rulers`, `editor.renderWhitespace`, `editor.guides.indentation`, `editor.selectionHighlight`, `editor.occurrencesHighlight`, `editor.find.autoFindInSelection`, `editor.find.seedSearchStringFromSelection` and `editor.find.loop`. To try a local theme, put `themes/Paper.json` beside your profile's `settings.json` and set `"workbench.colorTheme": "Paper"`. The loader reads a subset of `colors` and inline `tokenColors`. You can override individual colors with `workbench.colorCustomizations`.
 

@@ -33,7 +33,7 @@ PY
 
 | Area | Features | TESTED or VERIFIED | Progress |
 |---|---|---|---|
-| core | 61 | 56 | 91% |
+| core | 61 | 57 | 93% |
 | ui | 22 | 11 | 50% |
 | workbench | 53 | 30 | 56% |
 | extensions | 6 | 0 | 0% |
@@ -76,7 +76,7 @@ PY
 | `core.edit.typing` | P0 | TESTED | Type and replace selection at all cursors |  |
 | `core.edit.backspace-delete` | P0 | TESTED | Backspace and Delete, indent-aware |  |
 | `core.edit.enter-indent` | P0 | TESTED | Enter keeps indentation |  |
-| `core.edit.auto-indent-rules` | P2 | NOT STARTED | Language indent and onEnter rules |  |
+| `core.edit.auto-indent-rules` | P2 | TESTED | Language indent and onEnter rules | Rules of the languages CodeRed knows by itself; an extension's language-configuration.json isn't read; Brackets inside strings and comments count, which upstream leaves out; Only Enter, opening a line and typing follow them: moved and pasted lines keep their indentation, and there's no Reindent Lines; A language inside another, such as script in HTML, goes by the file's rules; Lines over 20,000 bytes keep their indentation |
 | `core.edit.auto-close` | P1 | TESTED | Auto close brackets and quotes, over-type, pair delete |  |
 | `core.edit.surround` | P2 | TESTED | Surround selection | The same pairs for every language |
 | `core.edit.tab-indent` | P0 | TESTED | Tab, indent and outdent |  |
