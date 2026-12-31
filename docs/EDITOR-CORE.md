@@ -1,6 +1,6 @@
 # Editor core
 
-**Buffer** (`core/src/buffer`). A piece table in a balanced tree. The file's bytes never change; typed text is appended to a second block, and the tree lists which piece comes when. Every node knows the bytes, lines and UTF-16 units below it, so finding a line or a protocol position takes a walk down the tree. Offsets are UTF-8 bytes.
+**Buffer** (`core/src/buffer`). A piece table in a balanced tree. The file's bytes never change; typed text is appended to a second block, and the tree lists which piece comes when. Every node knows the bytes, lines and UTF-16 units below it, so finding a line or a protocol position takes a walk down the tree. Both blocks are also counted up to every kilobyte, so no scan inside a piece is longer than that. Offsets are UTF-8 bytes.
 
 **Doc** (`core/src/doc`). A buffer with selections and history. `Doc.apply` takes changes and the selections that follow them, and records how to go back. Typing a word undoes as one step, as upstream groups it. Cursors never stand inside a character or a CR LF pair.
 

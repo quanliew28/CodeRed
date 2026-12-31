@@ -9,8 +9,10 @@
 /// Counting only `\n` keeps the sums additive when an edit lands between `\r` and `\n`.
 namespace codered.core
 
-/// The most bytes one piece covers. It bounds the scan inside a piece.
+/// The most bytes one piece covers.
 pub const PIECE_MAX: u64 = 65536
+/// Both stores are counted up to every multiple of this, so no scan inside a piece is longer.
+priv const TICK: u64 = 1024
 
 /// Bytes, line feeds and UTF-16 units in some text.
 @derive(Copy, Eq, Show)
@@ -38,12 +40,18 @@ priv struct Node {
     sum: Measure = Measure {}
 }
 
+/// The line feeds and UTF-16 units of a store before one of its ticks.
+@derive(Copy)
+priv struct Tick { lines: u64, utf16: u64 }
+
 /// The pieces of one moment. Reads the same text whatever is edited later, until a `compact`.
 pub struct Snapshot { priv pieces: Vec<Piece>, priv epoch: u64, pub size: Measure }
 
 pub struct Buffer {
     priv orig: Vec<u8>
     priv added: Vec<u8>
+    priv orig_ticks: Vec<Tick>
+    priv added_ticks: Vec<Tick>
     priv nodes: Vec<Node>
     priv free: Vec<u32>
     priv root: u32
@@ -66,6 +74,45 @@ pub fn measure(d: [u8]) -> Measure {
 
 priv fn is_cont(b: u8) -> bool { b >= 0x80 && b < 0xC0 }
 
+/// Counts what has been added to a store since the last time.
+priv fn tick(d: [u8], mut ticks: Vec<Tick>) {
+    if ticks.is_empty() { ticks.reserve(d.len() / TICK + 1); ticks.push(Tick { lines: 0, utf16: 0 }) }
+    while ticks.len() * TICK <= d.len() {
+        let k = ticks.len() - 1
+        let m = measure(d[k * TICK..(k + 1) * TICK])
+        ticks.push(Tick { lines: ticks[k].lines + m.lines, utf16: ticks[k].utf16 + m.utf16 })
+    }
+}
+
+/// All of a store before `at`, counted.
+priv fn Buffer.span_to(b: Buffer, added: bool, at: u64) -> Measure {
+    let k = at / TICK
+    let t = if added { b.added_ticks[k] } else { b.orig_ticks[k] }
+    let m = if added { measure(b.added[k * TICK..at]) } else { measure(b.orig[k * TICK..at]) }
+    Measure { bytes: at, lines: t.lines + m.lines, utf16: t.utf16 + m.utf16 }
+}
+
+/// Counts bytes `from..to` of a store.
+priv fn Buffer.span(b: Buffer, added: bool, from: u64, to: u64) -> Measure {
+    if to - from <= TICK { return if added { measure(b.added[from..to]) } else { measure(b.orig[from..to]) } }
+    b.span_to(added, to).minus(b.span_to(added, from))
+}
+
+/// Just past the `n`th line feed of a piece, from 1, in bytes of the piece.
+priv fn Buffer.past_line(b: Buffer, p: Piece, n: u64) -> u64 {
+    let want = b.span_to(p.added, p.start).lines + n
+    let ticks = if p.added { b.added_ticks[..] } else { b.orig_ticks[..] }
+    // The last tick with fewer before it.
+    let lo: u64 = 0
+    let hi = ticks.len()
+    while hi - lo > 1 { let mid = (lo + hi) / 2; if ticks[mid].lines < want { lo = mid } else { hi = mid } }
+    let left = want - ticks[lo].lines
+    let at = lo * TICK
+    let d = if p.added { b.added[..] } else { b.orig[..] }
+    while left > 0 { at = std.bytes.find_byte(d, at, d.len(), '\n') + 1; left -= 1 }
+    at - p.start
+}
+
 /// The end of a piece starting at `from`: at most `PIECE_MAX` on, never inside a character.
 priv fn chunk_end(d: [u8], from: u64) -> u64 {
     let end = from + PIECE_MAX
@@ -76,13 +123,15 @@ priv fn chunk_end(d: [u8], from: u64) -> u64 {
 
 /// Takes over `text`, which must be UTF-8.
 pub fn Buffer.new(move text: Vec<u8>) -> Buffer {
-    let b = Buffer { orig: move text, added: [], nodes: [], free: [], root: 0, rng: 0x9E3779B97F4A7C15, epoch: 0 }
+    let b = Buffer { orig: move text, added: [], orig_ticks: [], added_ticks: [], nodes: [], free: [], root: 0, rng: 0x9E3779B97F4A7C15, epoch: 0 }
     b.nodes.push(Node {})
+    tick(b.orig, mut b.orig_ticks)
+    tick(b.added, mut b.added_ticks)
     let pieces: Vec<Piece> = []
     let at: u64 = 0
     while at < b.orig.len() {
         let end = chunk_end(b.orig, at)
-        pieces.push(Piece { added: false, start: at, size: measure(b.orig[at..end]) })
+        pieces.push(Piece { added: false, start: at, size: b.span(false, at, end) })
         at = end
     }
     let n = pieces.len()
@@ -186,9 +235,7 @@ priv fn Buffer.split(mut b: Buffer, t: u32, at: u64) -> (u32, u32) {
 }
 
 priv fn Buffer.cut(b: Buffer, p: Piece, inside: u64) -> (Piece, Piece) {
-    let d = b.bytes_of(p)
-    // Only the shorter side is scanned.
-    let head = if inside * 2 <= d.len() { measure(d[..inside]) } else { p.size.minus(measure(d[inside..])) }
+    let head = b.span(p.added, p.start, p.start + inside)
     (Piece { size: head, ..p }, Piece { added: p.added, start: p.start + inside, size: p.size.minus(head) })
 }
 
@@ -217,6 +264,7 @@ pub fn Buffer.insert(mut b: Buffer, at: u64, text: [u8]) requires at <= b.len() 
     if b.extend(at, text) { return }
     let base = b.added.len()
     b.added.push_bytes(text)
+    tick(b.added, mut b.added_ticks)
     let fresh: u32 = 0
     let from: u64 = 0
     while from < text.len() {
@@ -251,6 +299,7 @@ priv fn Buffer.extend(mut b: Buffer, at: u64, text: [u8]) -> bool {
     }
     let m = measure(text)
     b.added.push_bytes(text)
+    tick(b.added, mut b.added_ticks)
     let grown = b.nodes[t.to_u64()].piece.size.plus(m)
     b.nodes[t.to_u64()].piece.size = grown
     for i in path {
@@ -331,7 +380,7 @@ pub fn Buffer.byte_at(b: Buffer, at: u64) -> u8 requires at < b.len() {
 /// Everything before byte `at`, counted: its line is `.lines`, its UTF-16 offset `.utf16`.
 pub fn Buffer.measure_to(b: Buffer, at: u64) -> Measure requires at <= b.len() {
     let (p, start) = b.find(at)
-    start.plus(measure(b.bytes_of(p)[..at - start.bytes]))
+    start.plus(b.span(p.added, p.start, p.start + at - start.bytes))
 }
 
 pub fn Buffer.line_of(b: Buffer, at: u64) -> u64 { b.measure_to(at).lines }
@@ -349,15 +398,7 @@ pub fn Buffer.line_start(b: Buffer, line: u64) -> u64 {
         if left <= l.lines { t = n.left; continue }
         left -= l.lines
         bytes += l.bytes
-        if left <= n.piece.size.lines {
-            let d = b.bytes_of(n.piece)
-            let at: u64 = 0
-            while left > 0 {
-                at = std.bytes.find_byte(d, at, d.len(), '\n') + 1
-                left -= 1
-            }
-            return bytes + at
-        }
+        if left <= n.piece.size.lines { return bytes + b.past_line(n.piece, left) }
         left -= n.piece.size.lines
         bytes += n.piece.size.bytes
         t = n.right

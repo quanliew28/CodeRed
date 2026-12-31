@@ -34,7 +34,7 @@ PY
 | Area | Features | TESTED or VERIFIED | Progress |
 |---|---|---|---|
 | core | 61 | 57 | 93% |
-| ui | 22 | 11 | 50% |
+| ui | 22 | 12 | 54% |
 | workbench | 53 | 31 | 58% |
 | extensions | 6 | 0 | 0% |
 | platform | 12 | 2 | 16% |
@@ -119,7 +119,7 @@ PY
 | `ui.view.whitespace` | P3 | PARTIAL | Render whitespace and control characters | Spaces and tabs by editor.renderWhitespace; control characters aren't shown |
 | `ui.view.indent-guides` | P2 | TESTED | Indent guides | No guides for bracket pairs; a block that starts over 1,000 lines out of view isn't highlighted |
 | `ui.view.rulers` | P3 | TESTED | Rulers |  |
-| `ui.view.minimap` | P2 | NOT STARTED | Minimap |  |
+| `ui.view.minimap` | P2 | TESTED | Minimap | Words are bars, not tiny letters: `editor.minimap.renderCharacters` is reported as unused; No section headers from MARK comments or regions; Not shown in comparisons; Toggle Minimap lasts until the app closes and isn't written to settings |
 | `ui.view.overview-ruler` | P3 | NOT STARTED | Overview ruler |  |
 | `ui.view.sticky-scroll` | P3 | NOT STARTED | Sticky scroll |  |
 | `ui.view.decorations` | P1 | PARTIAL | Range decorations tracked through edits | Matches, brackets and problems |

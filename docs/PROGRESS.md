@@ -22,9 +22,9 @@ In the packaged Mac app, F9 and F5 stopped a C program at line 2. The accessibil
 
 Work toward 0.5 includes named profiles, configurable line numbers, JSON themes, `files.associations`, snippets with linked stops, choices, variables and transforms, and TextMate grammars that match VS Code's tokenizer on 19 languages. Lines can be sorted, joined, reversed and stripped of duplicates, letter case changed seven ways, and cursor moves taken back. Indentation guides, rulers, marks for blanks and text like what's selected are drawn; the cases come from upstream's own tests. The optional installer fetched Tokyo Night 1.1.2 from Open VSX into a temporary profile and the Mac build rendered its colours.
 
-Mac and Docker Linux runs passed 87 core, 10 LSP, 4 DAP and 155 app tests. The live debugger test skips systems without a detected adapter. Five offline tests cover the separate installer.
+Mac and Docker Linux runs passed 88 core, 10 LSP, 4 DAP and 157 app tests. The live debugger test skips systems without a detected adapter. Five offline tests cover the separate installer.
 
-Windows CI built the executable and ran `--version` with the pinned desktop package. Run 53029519537 passed every core, protocol and app test there. The window itself is still untried on Windows.
+Windows CI built the executable and ran `--version` with the pinned desktop package. Run 53031991945 passed every core, protocol and app test there. The window itself is still untried on Windows.
 
 Tried in the real window: opening, typing with accents and Japanese, saving, closing a tab with changes, Quick Open, two-step shortcuts, copy, cut, paste, undo, redo. **Not tried there:** the open and save panels, a real input method, dragging, scrolling, full screen. The problems panel was, with clangd, and the terminal, with zsh.
 
