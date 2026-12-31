@@ -34,7 +34,7 @@ PY
 | Area | Features | TESTED or VERIFIED | Progress |
 |---|---|---|---|
 | core | 61 | 57 | 93% |
-| ui | 22 | 13 | 59% |
+| ui | 22 | 14 | 63% |
 | workbench | 53 | 37 | 69% |
 | extensions | 6 | 0 | 0% |
 | platform | 12 | 3 | 25% |
@@ -127,8 +127,8 @@ PY
 | `ui.view.unicode-width` | P1 | TESTED | Tabs, wide characters, emoji widths |  |
 | `ui.view.ligatures-fonts` | P2 | PARTIAL | Font family, size, ligatures | Font family can be set; ligatures aren't controlled |
 | `ui.view.zoom` | P2 | IMPLEMENTED | Zoom |  |
-| `ui.view.themes` | P1 | PARTIAL | Light and dark colour themes | Shared palette for some UI elements; Subset of workbench.colorCustomizations |
-| `ui.view.theme-import` | P3 | PARTIAL | Load VS Code theme JSON | Local profile JSON under 1 MB; Subset of colors and inline token scopes; No includes or semantic token overrides |
+| `ui.view.themes` | P1 | TESTED | Light and dark colour themes | About 110 of upstream's colour names; the others are read and not used; What a theme leaves out falls back to CodeRed's own colours, not to upstream's defaults; Two built-in themes, and no picker for the installed ones |
+| `ui.view.theme-import` | P3 | PARTIAL | Load VS Code theme JSON | JSON files under 1 MB; no .tmTheme files; Text has eight kinds of colour, each by the theme's nearest rule; rules for one scope inside another are left out; No bold or italics, and no semantic token colours |
 | `ui.view.high-dpi` | P0 | VERIFIED | Sharp text on high-DPI displays |  |
 | `ui.view.accessibility` | P2 | PARTIAL | Screen reader support | macOS only; names, roles, focus, text, selection and presses were read back through the system's accessibility interface, not yet listened to with VoiceOver; The text comes 20 lines at a time; Pointing at things with VoiceOver finds the picture, not the control under it |
 | `ui.view.rtl` | P3 | PARTIAL | Right-to-left and bidi text | Joined scripts are shaped, but lines always run left to right |

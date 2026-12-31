@@ -1,7 +1,9 @@
 /// Colour-only contributions. No imports, asset paths or extension code are evaluated.
 namespace codered
 
-priv fn hex_colour(text: str) -> Option<ui.Color> {
+priv fn hex_colour(text: str) -> Option<ui.Color> { match hex_parts(text) { .Some((rgb, solid)) => .Some(ui.Color.from_rgb(rgb, solid)), .None => .None } }
+
+priv fn hex_parts(text: str) -> Option<(u32, f32)> {
     if !text.starts_with("#") || !(text.len() is 4 | 5 | 7 | 9) { return .None }
     let value: u32 = 0
     for b in std.bytes.of_str(std.text.ascii_lower_str(text))[1..] {
@@ -9,13 +11,15 @@ priv fn hex_colour(text: str) -> Option<ui.Color> {
         value = value * 16 + digit
         if text.len() <= 5 { value = value * 16 + digit }
     }
-    if text.len() is 5 | 9 { return .Some(ui.Color.from_rgb(value >> 8, (value & 255).to_f32() / 255.0)) }
-    .Some(ui.Color.from_rgb(value, 1.0))
+    if text.len() is 5 | 9 { return .Some((value >> 8, (value & 255).to_f32() / 255.0)) }
+    .Some((value, 1.0))
 }
 
-priv fn Theme.apply_colours(mut t: Theme, v: std.json.Value) {
+priv fn Theme.apply_colours(mut t: Theme, v: std.json.Value, mut all: Vec<Shade>) {
     for key in names(v) {
-        let .Some(c) = hex_colour(json_s(v, key)) else { continue }
+        let .Some((rgb, solid)) = hex_parts(json_s(v, key)) else { continue }
+        all.push(Shade { name: key.clone(), rgb, solid })
+        let c = ui.Color.from_rgb(rgb, solid)
         match key {
             "editor.background" => t.bg = c
             "editor.foreground" => t.text = c
@@ -24,6 +28,19 @@ priv fn Theme.apply_colours(mut t: Theme, v: std.json.Value) {
             "editor.findRangeHighlightBackground" => t.scope = c
             "editor.findMatchBackground" => t.match_bg = c
             "editorLineNumber.foreground" => t.faint = c
+            "editorLineNumber.activeForeground" => t.line_on = c
+            "editorCursor.foreground" => t.caret = c
+            "editorError.foreground" => t.bad = c
+            "errorForeground" => if json_s(v, "editorError.foreground").is_empty() { t.bad = c }
+            "editorWarning.foreground" => t.warn = c
+            "gitDecoration.modifiedResourceForeground" => t.git_mod = c
+            "gitDecoration.untrackedResourceForeground" => t.git_new = c
+            "gitDecoration.addedResourceForeground" => if json_s(v, "gitDecoration.untrackedResourceForeground").is_empty() { t.git_new = c }
+            "gitDecoration.deletedResourceForeground" => t.git_gone = c
+            "gitDecoration.conflictingResourceForeground" => t.git_both = c
+            "editorGutter.addedBackground" => t.mark_new = c
+            "editorGutter.modifiedBackground" => t.mark_mod = c
+            "editorGutter.deletedBackground" => t.mark_gone = c
             "sideBar.background" => t.side = c
             "panel.background" => t.panel = c
             "list.hoverBackground" => t.hover = c
@@ -53,56 +70,88 @@ priv fn Theme.apply_colours(mut t: Theme, v: std.json.Value) {
     }
 }
 
-priv fn Theme.scope_colour(mut t: Theme, scopes: str, c: ui.Color) {
-    for scope in scopes.split(",") {
-        match scope.trim() {
-            "keyword" | "storage" => t.keyword = c
-            "string" => t.string = c
-            "comment" => t.comment = c
-            "constant.numeric" => t.number = c
-            "entity.name.type" | "support.type" => t.type_ = c
-            "entity.name.function" | "support.function" => t.function = c
-            "variable.other.property" => t.property = c
-            "keyword.operator" => t.operator = c
-            _ => ()
+/// Rules for the text, those of `v` after what's there. A selector for something inside something
+/// else is left out, since only the innermost scope is known here.
+priv fn read_rules(v: std.json.Value, mut out: Vec<Shade>) {
+    for i in 0..v.len() {
+        let .Some(rule) = v.at_view(i) else { continue }
+        let .Some(style) = rule.get_view("settings") else { continue }
+        let .Some((rgb, solid)) = hex_parts(json_s(style, "foreground")) else { continue }
+        let .Some(scope) = rule.get_view("scope") else { continue }
+        for list in snippet_strings(scope.to_owned()) { for one in list.split(",") { let name = one.trim(); if !name.is_empty() && !name.contains(" ") { out.push(Shade { name: name.clone(), rgb, solid }) } } }
+    }
+}
+
+/// What each kind of text here is called in grammars, the closest name first.
+priv fn Theme.apply_rules(mut t: Theme, rules: Vec<Shade>) {
+    let kinds: [(str, str); 8] = [
+        ("keyword", "keyword.control|storage.type|storage.modifier"), ("string", "string.quoted.double"), ("comment", "comment.line.double-slash"), ("number", "constant.numeric.decimal")
+        ("type", "entity.name.type.class|support.type|support.class"), ("function", "entity.name.function|support.function"), ("property", "variable.other.property|variable.other.object.property|support.type.property-name"), ("operator", "keyword.operator")
+    ]
+    for (kind, scopes) in kinds {
+        for scope in scopes.split("|") {
+            let .Some((rgb, solid)) = scope_shade(rules, scope) else { continue }
+            let c = ui.Color.from_rgb(rgb, solid)
+            match kind { "keyword" => t.keyword = c, "string" => t.string = c, "comment" => t.comment = c, "number" => t.number = c, "type" => t.type_ = c, "function" => t.function = c, "property" => t.property = c, _ => t.operator = c }
+            break
         }
     }
 }
 
-priv fn Theme.document(mut t: Theme, v: std.json.Value) {
-    if v.get_view("colors") is .Some(x) { t.apply_colours(x.to_owned()) }
-    let .Some(rules) = v.get_view("tokenColors") else { return }
-    for i in 0..rules.len() {
-        let .Some(rule) = rules.at_view(i) else { continue }
-        let .Some(style) = rule.get_view("settings") else { continue }
-        let .Some(c) = hex_colour(json_s(style, "foreground")) else { continue }
-        let .Some(scope) = rule.get_view("scope") else { continue }
-        if scope.as_str() is .Some(s) { t.scope_colour(s, c) }
-        else if scope.is_array() { for k in 0..scope.len() { if scope.at_view(k) is .Some(x) && x.as_str() is .Some(s) { t.scope_colour(s, c) } } }
+/// Reads a theme and those it includes, which come first. They have to be under `root`, as every
+/// file of an extension does.
+priv fn theme_files(path: str, root: str) -> Vec<std.json.Value> needs { std.sys.Fs } {
+    let out: Vec<std.json.Value> = []
+    let next = path.clone()
+    let seen: Vec<str> = []
+    while seen.len() < 16 && !next.is_empty() && !seen.contains(next) {
+        seen.push(next.clone())
+        let .Some(v) = read(small_text(next)) else { break }
+        let more = json_s(v, "include")
+        out.push(move v)
+        if more.is_empty() || more.starts_with("/") || more.contains("\\") || more.contains(":") || more.contains("\0") { break }
+        let .Some(full) = (try std.sys.Fs.resolve(join(parent_of(next), more))).ok() else { break }
+        next = clean(full)
+        if !within(next, root) { break }
     }
+    out.reverse()
+    out
 }
 
-pub fn Settings.palette(s: Settings, home: str, extras: Contributions) -> Theme needs { std.sys.Fs } {
+pub struct Paints { pub theme: Theme, pub shades: Vec<Shade> }
+
+pub fn Settings.palette(s: Settings, home: str, extras: Contributions) -> Paints needs { std.sys.Fs } {
     let t = if std.text.ascii_lower_str(s.theme).contains("light") { Theme.day() } else { Theme.night() }
     let source = extras.theme.clone()
     let base = extras.base.clone()
+    let root = extras.theme_root.clone()
     if !home.is_empty() {
         let dir = join(home, "themes")
         // Match an existing file name. Never turn a workspace setting into a path.
         for e in (try std.sys.Fs.list(dir)).ok() ?? Vec.new<std.sys.DirEntry>() {
             if !(e.kind is .File) || e.name != "${s.theme}.json" { continue }
             source = join(dir, e.name)
+            root = real_path(dir)
             base = ""
         }
     }
-    if !source.is_empty() && read(small_text(source)) is .Some(v) {
+    let all: Vec<Shade> = []
+    let rules: Vec<Shade> = []
+    if !source.is_empty() {
+        let files = theme_files(source, root)
         if base is "vs" | "hc-light" { t = Theme.day() }
         if base is "vs-dark" | "hc-black" { t = Theme.night() }
-        if json_s(v, "type") == "light" { t = Theme.day() }
-        if json_s(v, "type") == "dark" { t = Theme.night() }
-        t.document(v)
+        for v in files { if json_s(v, "type") == "light" { t = Theme.day() }; if json_s(v, "type") == "dark" { t = Theme.night() } }
+        for v in files {
+            if v.get_view("colors") is .Some(x) { t.apply_colours(x.to_owned(), mut all) }
+            if v.get_view("tokenColors") is .Some(x) && x.is_array() { read_rules(x.to_owned(), mut rules) }
+        }
     }
-    for v in s.colours { t.apply_colours(v) }
-    for v in s.colours { if v.get_view("[${s.theme}]") is .Some(x) { t.apply_colours(x.to_owned()) } }
-    t
+    for v in s.colours { t.apply_colours(v, mut all) }
+    for v in s.colours { if v.get_view("[${s.theme}]") is .Some(x) { t.apply_colours(x.to_owned(), mut all) } }
+    t.apply_rules(rules)
+    // What a theme leaves out follows what it does say, and not our own colours.
+    if shade(all, "editorLineNumber.activeForeground") is .None && shade(all, "editor.foreground") is .Some(_) { t.line_on = t.text }
+    if shade(all, "editorCursor.foreground") is .None && shade(all, "focusBorder") is .Some(_) { t.caret = t.text }
+    Paints { theme: t, shades: move all }
 }
