@@ -1,0 +1,259 @@
+/// CodeRed: opens the window and turns the loop. `--shot FILE` paints one frame without a window.
+namespace codered
+
+@derive(Eq)
+pub enum Msg { In(ui.InputEvent), Sized(ui.WindowInfo), Quit }
+
+/// Plays the canvas back into the window.
+priv fn replay(mut v: ui.View<Msg>, c: Canvas, bg: ui.Color, line: ui.Color) {
+    let base = v.style(ui.Style { bg: .Some(bg) })
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: base }) { mut v =>
+        for i in 0..c.layers.len() {
+            let l = c.layers[i]
+            let look = v.style(if l.floating { ui.Style { clip_children: true, bg: l.bg, radius: 8.0, shadow_blur: 28.0, shadow_dy: 10.0, shadow_alpha: 0.4, border: .Some(line), border_w: 1.0 } } else { ui.Style { clip_children: true, bg: l.bg } })
+            v.col_ix(i, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: l.clip.x, top: l.clip.y, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+                v.col("clip", ui.Box { w: .Fixed { pt: l.clip.w }, h: .Fixed { pt: l.clip.h }, style: look }) { mut v =>
+                    v.stack("body", ui.Box { w: .Fixed { pt: l.clip.w }, h: .Fixed { pt: l.clip.h } }) { mut v => replay_layer(mut v, c, l) }
+                }
+            }
+        }
+    }
+    v.on_input { move e => match e.kind { .Mods | .KeyUp { .. } => .Pass, _ => .Send(.In(e)) } }
+}
+
+priv fn replay_layer(mut v: ui.View<Msg>, c: Canvas, l: Layer) {
+    let ox = l.clip.x
+    let oy = l.clip.y
+    for r in l.rects { let _ = v.paint_rect(ui.PaintRect { at: rect(r.at.x - ox, r.at.y - oy, r.at.w, r.at.h), ..r }) }
+    for t in l.texts {
+        // Wide on purpose: a box a hair too narrow would lose the last letter.
+        let w = c.width(t.text, t.ty) * 1.2 + t.text.len().to_f32() + 24.0
+        let _ = v.paint_text(t.text, ui.PaintText { at: rect(t.x - ox, t.y - oy, w, line_box(t.ty)), color: t.color, font: ui.Font.sized(t.ty.pt, t.ty.face) })
+    }
+    for i in 0..l.icons.len() {
+        let k = l.icons[i]
+        let b = k.pt + 8.0
+        v.col_ix(i, ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: k.at.x + (k.at.w - b) / 2.0 - ox, top: k.at.y + (k.at.h - b) / 2.0 - oy, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+            v.system_symbol("i", k.name, b, k.pt, 5u8, .Color { color: k.color })
+        }
+    }
+}
+
+priv struct Args { paths: Vec<str>, shot: str = "", w: f32 = 1280.0, h: f32 = 820.0, wait: u64 = 0, script: str = "" }
+
+priv fn read_args() -> Args needs { std.sys.Env } {
+    let out = Args { paths: [] }
+    let given = std.os.args()
+    let i: u64 = 0
+    while i < given.len() {
+        let next = if i + 1 < given.len() { given[i + 1].clone() } else { "" }
+        match given[i] {
+            "--shot" => { out.shot = next; i += 1 }
+            "--keys" => { out.script = next; i += 1 }
+            "--wait" => { out.wait = (try std.num.parse_u64(next)).ok() ?? 0; i += 1 }
+            "--size" => {
+                let p = next.split("x")
+                if p.len() == 2 { out.w = ((try std.num.parse_u64(p[0])).ok() ?? 1280).to_f32(); out.h = ((try std.num.parse_u64(p[1])).ok() ?? 820).to_f32() }
+                i += 1
+            }
+            x => if !x.starts_with("-") { out.paths.push(x.clone()) }
+        }
+        i += 1
+    }
+    out
+}
+
+/// Where settings live.
+priv fn config_home() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("CODERED_HOME") is .Some(h) && !h.is_empty() { return h.clone() }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.is_empty() { return "" }
+    match std.os.target() { .MacOs => "$home/Library/Application Support/CodeRed", _ => "$home/.config/codered" }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, ui.WindowHost, ui.desktop.Host.Live, std.os.Libc } {
+        let args = read_args()
+        if std.os.args().contains("--version") { let _ = try std.sys.Stdio.write_out("CodeRed 0.1.0-dev\n"); return 0 }
+        let a = App.new(config_home())
+        a.w = args.w
+        a.h = args.h
+        a.now = std.sys.Clock.now()
+        a.typed_at = a.now
+        a.load_config()
+        for p in args.paths {
+            let full = (try std.sys.Fs.resolve(p)).ok() ?? p.clone()
+            if (try std.sys.Fs.stat(full)) is .Ok(s) && s.kind is .Dir { a.set_root(full) } else { let _ = a.open(full) }
+        }
+        a.window(args)
+        a.save_recent()
+        0
+    }
+}
+
+priv fn App.window(mut a: App, args: Args) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc, ui.WindowHost, ui.desktop.Host } {
+    let live: Vec<Live> = []
+    let quiet = !args.shot.is_empty()
+    let r = if quiet { ui.app.Runner.open_headless<ui.app.Main, Msg>() } else { ui.app.Runner.open<ui.app.Main, Msg>() }
+    defer r.close()
+    let rooted = false
+    let title = ""
+    let shape: Pointer = .Arrow
+    let turns: u64 = 0
+    while true {
+        a.tick(std.sys.Clock.now())
+        a.pump(mut live)
+        a.serve(mut r)
+        if a.stale { a.paint(); r.invalidate(ui.app.MAIN); r.wake_now() }
+        if a.quitting { break }
+        r.set_idle_wait_ms(if quiet { 5 } else { a.nap() })
+        let name = a.title()
+        let dark = a.theme.dark
+        let alive = r.next(mut a, { _s, mut sh =>
+            sh.window_with(ui.app.MAIN, name, ui.app.WindowSpec {
+                kind: .Standard { initial_size: ui.Size { w: args.w, h: args.h }, min: .Some(ui.Size { w: 520.0, h: 320.0 }), close: .Ask, tabbed: true }
+                theme: if dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
+                capacity: 1024
+            })
+            sh.on_close(.Quit)
+            sh.on_quit(.Quit)
+            sh.on_change { i => .Sized(i) }
+        }, { _w, s, mut v => replay(mut v, s.canvas, s.theme.bg, s.theme.line) }, { mut s, move m, mut c =>
+            // Nothing takes keys until something in the window has the focus.
+            if !rooted { rooted = true; c.focus(ui.key("root")) }
+            s.now = std.sys.Clock.now()
+            match move m {
+                .In(e) => s.input(move e)
+                .Sized(i) => if i.w > 0.0 && (i.w != s.w || i.h != s.h) { s.w = i.w; s.h = i.h; s.stale = true }
+                .Quit => s.quit()
+            }
+            if s.full_screen() { c.fullscreen() }
+            if s.stale { s.paint() }
+        })
+        if !alive { break }
+        let want = a.pointer()
+        if want != shape || name != title {
+            shape = want
+            title = name.clone()
+            let _ = r.with_window(ui.app.MAIN) { mut w =>
+                let _ = w.set_cursor(match want { .Arrow => .Default, .Hand => .Pointer, .Beam => .Text, .Across => .ResizeEW })
+                let _ = w.set_title(name)
+            }
+        }
+        if quiet {
+            turns += 1
+            // By now the fonts are measured, so the view scrolls as it would for a person.
+            if turns == 4 && !args.script.is_empty() { a.play(args.script) }
+            // A few turns settle the fonts and icons, and a language server gets time to answer.
+            if turns > 12 + args.wait / 5 { let _ = r.with_window(ui.app.MAIN) { mut w => { let _ = w.screenshot(args.shot) } }; break }
+        } else {
+            let ime = if a.question is .Some(_) || a.focus is .Tree { ui.ImeCursor.inactive() } else { ui.ImeCursor.at(a.canvas.caret, 0u32, 0u32) }
+            let _ = r.with_window(ui.app.MAIN) { mut w => { let _ = w.set_ime_cursor(ime) } }
+        }
+    }
+    end_all(move live)
+}
+
+/// A running language server and the talk it belongs to.
+pub struct Live { language: str, server: codered.lsp.Server }
+
+/// Ends every server. The compiler won't let one be forgotten.
+pub fn end_all(move live: Vec<Live>) needs { std.sys.Process } {
+    match std.Vec.into_empty(move live) {
+        .Ok(_) => ()
+        .Err(some) => {
+            let rest = move some
+            let got = try rest.pop()
+            match move got { .Ok(l) => { let Live { server, .. } = move l; codered.lsp.Server.end(move server) }, .Err(_) => () }
+            end_all(move rest)
+        }
+    }
+}
+
+/// Starts servers for new talks and carries the bytes both ways.
+pub fn App.pump(mut a: App, mut live: Vec<Live>) needs { std.sys.Process } {
+    for t in 0..a.talks.len() {
+        if a.talks[t].session.phase is .Down { continue }
+        let at: Option<u64> = .None
+        for i in 0..live.len() { if live[i].language == a.talks[t].language { at = .Some(i) } }
+        if at is .None {
+            match try codered.lsp.Server.start(a.talks[t].command, a.talks[t].dir) {
+                .Ok(s) => { live.push(Live { language: a.talks[t].language.clone(), server: move s }); at = .Some(live.len() - 1) }
+                .Err(e) => a.talks[t].session.fail("Couldn't start the language server. ${explain(e)}")
+            }
+        }
+        if at is .Some(i) { live[i].server.pump(mut a.talks[t].session) }
+    }
+}
+
+priv fn App.title(a: App) -> str {
+    let folder = if a.root.is_empty() { "CodeRed" } else { base_name(a.root) }
+    match a.here() { .Some(i) => "${if a.files[i].doc.dirty() { "● " } else { "" }}${a.files[i].name} — $folder", .None => folder }
+}
+
+/// Takes a request for full screen, which only the message loop can carry out.
+priv fn App.full_screen(mut a: App) -> bool {
+    for i in 0..a.wants.len() { if a.wants[i] is .FullScreen { let _ = try a.wants.remove(i); return true } }
+    false
+}
+
+/// Does what the workbench asked of the system since the last turn.
+priv fn App.serve(mut a: App, mut r: ui.app.Runner<ui.app.Main, Msg>) needs { std.sys.Fs, std.os.Libc, ui.WindowHost, ui.desktop.Host } {
+    let later: Vec<Want> = []
+    for w in std.mem.take(mut a.wants) {
+        match w {
+            .ClipSet { text } => { let _ = r.with_window(ui.app.MAIN) { mut w => { let _ = w.clipboard_write(text) } } }
+            .ClipGet => {
+                let got: Option<str> = .None
+                let _ = r.with_window(ui.app.MAIN) { mut w => got = w.clipboard_read() }
+                if got is .Some(t) { a.pasted(t) }
+            }
+            .OpenFile => match try ui.desktop.open_files(ui.desktop.OpenFileOptions { allows_multiple: true }) {
+                .Ok(.Some(paths)) => for p in paths { let _ = a.open(p) }
+                .Ok(.None) => ()
+                .Err(_) => a.say("The file dialog couldn't be opened.")
+            }
+            .OpenFolder => match try ui.desktop.open_files(ui.desktop.OpenFileOptions { can_choose_files: false, can_choose_directories: true }) {
+                .Ok(.Some(paths)) => if paths.len() > 0 { a.open_folder(paths[0]) }
+                .Ok(.None) => ()
+                .Err(_) => a.say("The folder dialog couldn't be opened.")
+            }
+            .SaveAs { file } => {
+                let name = match a.index(file) { .Some(i) => a.files[i].name.clone(), .None => continue }
+                let dir: Option<str> = if a.root.is_empty() { .None } else { .Some(a.root.clone()) }
+                match try ui.desktop.save_file(ui.desktop.SaveFileOptions { directory: dir, default_name: .Some(name) }) {
+                    .Ok(p) => a.save_to(file, p)
+                    .Err(_) => { a.leaving = .None; a.say("The save dialog couldn't be opened.") }
+                }
+            }
+            .FullScreen => later.push(.FullScreen)
+            .Font => if !a.measure(mut r) { later.push(.Font) }
+        }
+    }
+    a.wants.append_move(move later)
+}
+
+/// Measures the fonts, which layout and clicking both depend on. False before there's a window.
+priv fn App.measure(mut a: App, mut r: ui.app.Runner<ui.app.Main, Msg>) -> bool needs { ui.WindowHost } {
+    let family = a.settings.font_family.clone()
+    if !family.is_empty() { r.font(ui.FACE_USER, family) }
+    let face = a.code_face()
+    let pt = a.settings.font_size
+    let first = !a.canvas.measured()
+    let cell: f32 = 0.0
+    let tables: Vec<(Type, Vec<f32>)> = []
+    let done = r.with_window(ui.app.MAIN) { mut w =>
+        cell = w.measure_text("0000000000000000000000000000000000000000", pt, face, "") / 40.0
+        if first {
+            for ty in UI_TYPES {
+                let ascii = [w.measure_text(std.text.from_scalar(c.to_u32()), ty.pt, ty.face, "") for c in 32u64..127]
+                tables.push((ty, ascii))
+            }
+        }
+    }
+    if !done || cell < 1.0 { return false }
+    a.cell = cell
+    for (ty, ascii) in tables { a.canvas.learn(ty, ascii.clone()) }
+    a.stale = true
+    true
+}

@@ -1,0 +1,575 @@
+/// Lays the workbench out and paints it onto the canvas.
+namespace codered
+
+pub const ACTIVITY_W: f32 = 46.0
+pub const TABS_H: f32 = 35.0
+pub const STATUS_H: f32 = 23.0
+pub const ROW_H: f32 = 22.0
+pub const PICK_H: f32 = 24.0
+priv const PICKS: u64 = 14
+/// Upstream's `stopRenderingLineAfter`.
+priv const COLS_MAX: u64 = 10_000
+/// Lines painted beyond each edge of the view.
+priv const OVERSCAN: u64 = 1
+
+@derive(Copy)
+pub struct GroupFrame { pub all: ui.Rect, pub tabs: ui.Rect, pub gutter: ui.Rect, pub text: ui.Rect }
+pub struct Frame { pub activity: ui.Rect, pub side: ui.Rect, pub groups: Vec<GroupFrame>, pub status: ui.Rect }
+
+pub fn App.frame(a: App) -> Frame {
+    let body = a.h - STATUS_H
+    let side_w = if a.side_open { std.f32.clamp(a.side_w, 150.0, std.f32.max(a.w * 0.6, 150.0)) } else { 0.0 }
+    let x = ACTIVITY_W + side_w
+    let each = std.f32.max(a.w - x, 50.0) / a.groups.len().to_f32()
+    let groups: Vec<GroupFrame> = []
+    for g in 0..a.groups.len() {
+        let all = rect(x + each * g.to_f32(), 0.0, each, body)
+        let lines = if a.groups[g].tabs.is_empty() { 1 } else { match a.index(a.groups[g].tabs[a.groups[g].at].file) { .Some(i) => a.files[i].doc.buf.line_count(), .None => 1 } }
+        let digits: u64 = 3
+        let n = lines
+        while n >= 1000 { digits += 1; n /= 10 }
+        let gutter_w = std.f32.round((digits.to_f32() + 3.0) * a.cell)
+        let y = all.y + TABS_H
+        groups.push(GroupFrame { all, tabs: rect(all.x, all.y, each, TABS_H), gutter: rect(all.x, y, gutter_w, body - y), text: rect(all.x + gutter_w, y, each - gutter_w, body - y) })
+    }
+    Frame { activity: rect(0.0, 0.0, ACTIVITY_W, body), side: rect(ACTIVITY_W, 0.0, side_w, body), groups: move groups, status: rect(0.0, body, a.w, STATUS_H) }
+}
+
+pub fn App.paint(mut a: App) {
+    a.stale = false
+    a.refind()
+    a.canvas.begin()
+    // The text may have got shorter under any of the views.
+    for g in 0..a.groups.len() { a.clamp(g) }
+    let f = a.frame()
+    a.paint_activity(f.activity)
+    if a.side_open { a.paint_side(f.side) }
+    for g in 0..f.groups.len() { a.paint_group(g, f.groups[g]) }
+    a.paint_status(f.status)
+    if a.finder.open && a.here() is .Some(_) { a.paint_find(f.groups[a.group]) }
+    if !a.tip.is_empty() { a.paint_tip() }
+    if a.toast_until > 0 { a.paint_toast() }
+    if a.picker is .Some(_) { a.paint_picker() }
+    if a.question is .Some(_) { a.paint_question() }
+}
+
+priv fn App.paint_activity(mut a: App, at: ui.Rect) {
+    let t = a.theme
+    a.canvas.sheet(at, .Some(t.side))
+    a.canvas.fill(rect(at.x + at.w - 1.0, at.y, 1.0, at.h), t.line)
+    let shown = a.side_open
+    for (y, icon, cmd, lit) in [(4.0f32, "doc.on.doc", Cmd.Sidebar, shown), (48.0, "magnifyingglass", Cmd.QuickOpen, false), (at.h - 46.0, "gearshape", Cmd.Settings, false)] {
+        let r = rect(at.x, y, at.w - 1.0, 42.0)
+        let hot = a.canvas.spot(r, .Run { cmd }, .Hand)
+        if lit { a.canvas.fill(rect(at.x, y + 6.0, 2.0, 30.0), t.accent) }
+        a.canvas.icon(r, icon, 17.0, if hot || lit { t.text } else { t.dim })
+    }
+}
+
+priv fn App.paint_side(mut a: App, at: ui.Rect) {
+    let t = a.theme
+    a.canvas.sheet(at, .Some(t.side))
+    let title = if a.root.is_empty() { "EXPLORER" } else { std.text.ascii_upper_str(base_name(a.root)) }
+    let _ = a.canvas.label(rect(at.x + 14.0, at.y, at.w - 24.0, TABS_H), title, T_HEAD, t.dim)
+    if a.root.is_empty() {
+        let _ = a.canvas.label(rect(at.x + 14.0, 44.0, at.w - 28.0, 20.0), "No folder is open.", T_UI, t.dim)
+        a.button(rect(at.x + 14.0, 72.0, at.w - 28.0, 28.0), "Open Folder", .Run { cmd: .OpenFolder }, true)
+    } else {
+        let list = rect(at.x, TABS_H, at.w - 1.0, at.h - TABS_H)
+        a.tree_top = std.f32.clamp(a.tree_top, 0.0, std.f32.max(a.rows.len().to_f32() * ROW_H - list.h + ROW_H, 0.0))
+        a.canvas.sheet(list, .None)
+        let first = (a.tree_top / ROW_H).to_u64()
+        let last = std.num.min(a.rows.len(), first + (list.h / ROW_H).to_u64() + 2)
+        let open = match a.here() { .Some(i) => a.files[i].path.clone(), .None => "" }
+        for i in first..last {
+            let y = list.y + i.to_f32() * ROW_H - a.tree_top
+            let r = rect(list.x, y, list.w, ROW_H)
+            let hot = a.canvas.spot(r, .Row { at: i }, .Hand)
+            let chosen = a.row == Option<u64>.Some(i)
+            if chosen && a.focus is .Tree { a.canvas.outline(r, t.active, t.accent, 0.0) } else if chosen || a.rows[i].path == open { a.canvas.fill(r, t.active) } else if hot { a.canvas.fill(r, t.hover) }
+            let x = r.x + 12.0 + a.rows[i].depth.to_f32() * 12.0
+            if a.rows[i].dir { a.canvas.icon(rect(x - 2.0, y, 14.0, ROW_H), if a.rows[i].open { "chevron.down" } else { "chevron.right" }, 9.0, t.dim) }
+            let name = a.rows[i].name.clone()
+            let _ = a.canvas.label(rect(x + 16.0, y, r.x + r.w - x - 22.0, ROW_H), name, T_UI, if a.rows[i].path == open { t.text } else { t.property })
+        }
+    }
+    a.canvas.sheet(rect(at.x + at.w - 4.0, at.y, 8.0, at.h), .None)
+    a.canvas.fill(rect(at.x + at.w - 1.0, at.y, 1.0, at.h), if a.grab is .Side { t.accent } else { t.line })
+    let _ = a.canvas.spot(rect(at.x + at.w - 4.0, at.y, 8.0, at.h), .SideEdge, .Across)
+}
+
+priv fn App.button(mut a: App, at: ui.Rect, text: str, act: Act, main: bool) {
+    let t = a.theme
+    let hot = a.canvas.spot(at, act, .Hand)
+    let base = if main { t.accent } else { t.active }
+    a.canvas.fill(at, if hot { ui.Color.mix_srgb(base, t.text, 0.12) } else { base }, 4.0)
+    let w = a.canvas.width(text, T_UI)
+    let _ = a.canvas.label(rect(at.x + std.f32.max((at.w - w) / 2.0, 4.0), at.y, at.w, at.h), text, T_UI, if main { t.on_accent } else { t.text })
+}
+
+priv fn App.paint_group(mut a: App, g: u64, f: GroupFrame) {
+    let t = a.theme
+    a.canvas.sheet(f.all, .Some(t.bg))
+    if a.groups[g].tabs.is_empty() { a.paint_welcome(f.all); return }
+    a.paint_tabs(g, f.tabs)
+    let tab = a.groups[g].tabs[a.groups[g].at]
+    let .Some(i) = a.index(tab.file) else { return }
+    a.paint_text(g, i, tab, f)
+    if g > 0 { a.canvas.sheet(rect(f.all.x, f.all.y, 1.0, f.all.h), .Some(t.line)) }
+}
+
+priv fn App.paint_tabs(mut a: App, g: u64, at: ui.Rect) {
+    let t = a.theme
+    a.canvas.sheet(at, .Some(t.side))
+    a.canvas.fill(rect(at.x, at.y + at.h - 1.0, at.w, 1.0), t.line)
+    let n = a.groups[g].tabs.len()
+    let widths: Vec<f32> = []
+    let total: f32 = 0.0
+    for k in 0..n {
+        let name = match a.index(a.groups[g].tabs[k].file) { .Some(i) => a.files[i].name.clone(), .None => "" }
+        let w = std.f32.clamp(a.canvas.width(name, T_UI) + 52.0, 90.0, 240.0)
+        widths.push(w)
+        total += w
+    }
+    // Too many to fit all shrink alike.
+    let fit = std.f32.min(at.w / std.f32.max(total, 1.0), 1.0)
+    let x = at.x
+    for k in 0..n {
+        let .Some(i) = a.index(a.groups[g].tabs[k].file) else { continue }
+        let w = widths[k] * fit
+        let r = rect(x, at.y, w, at.h)
+        x += w
+        let on = k == a.groups[g].at
+        let hot = a.canvas.spot(r, .Tab { group: g, at: k }, .Arrow)
+        if on { a.canvas.fill(r, t.bg); a.canvas.fill(rect(r.x, r.y, r.w, 2.0), if g == a.group { t.accent } else { t.faint }) } else if hot { a.canvas.fill(rect(r.x, r.y, r.w, r.h - 1.0), t.hover) }
+        a.canvas.fill(rect(r.x + r.w - 1.0, r.y, 1.0, r.h), t.line)
+        let name = a.files[i].name.clone()
+        let ink = if a.files[i].conflict { t.accent } else if on { t.text } else { t.dim }
+        let _ = a.canvas.label(rect(r.x + 14.0, r.y, r.w - 44.0, r.h), name, T_UI, ink)
+        let x_at = rect(r.x + r.w - 27.0, r.y + 8.0, 19.0, 19.0)
+        let over = a.canvas.spot(x_at, .CloseTab { group: g, at: k }, .Hand)
+        if over { a.canvas.fill(x_at, t.active, 4.0) }
+        if a.files[i].doc.dirty() && !over { a.canvas.fill(rect(x_at.x + 5.5, x_at.y + 5.5, 8.0, 8.0), t.text, 4.0) } else if on || hot || over { a.canvas.icon(x_at, "xmark", 9.0, t.dim) }
+    }
+}
+
+priv fn App.paint_welcome(mut a: App, at: ui.Rect) {
+    let t = a.theme
+    let x = at.x + std.f32.max((at.w - 460.0) / 2.0, 24.0)
+    let y = std.f32.max(at.h * 0.18, 40.0)
+    a.canvas.text(x, y, "CodeRed", T_BIG, t.text)
+    a.canvas.fill(rect(x, y + 44.0, 36.0, 3.0), t.accent, 1.5)
+    a.canvas.text(x, y + 58.0, "Written in Blood. Built for Code.", T_LEAD, t.dim)
+    a.canvas.text(x, y + 108.0, "Start", T_BOLD, t.text)
+    let row = y + 130.0
+    for cmd in [Cmd.NewFile, .Open, .OpenFolder, .Palette] {
+        let label = match cmd { .NewFile => "New File", .Open => "Open File...", .OpenFolder => "Open Folder...", _ => "Show All Commands" }
+        let r = rect(x - 8.0, row, 300.0, 26.0)
+        if a.canvas.spot(r, .Run { cmd }, .Hand) { a.canvas.fill(r, t.hover, 4.0) }
+        let _ = a.canvas.label(rect(x, row, 190.0, 26.0), label, T_UI, t.accent)
+        let key = ""
+        for c in a.commands { if c.cmd == cmd { key = pretty(a.key_of(c)) } }
+        let _ = a.canvas.label(rect(x + 210.0, row, 80.0, 26.0), key, T_UI, t.dim)
+        row += 26.0
+    }
+    if a.recent.is_empty() { return }
+    a.canvas.text(x, row + 22.0, "Recent", T_BOLD, t.text)
+    row += 44.0
+    for i in 0..std.num.min(a.recent.len(), 6) {
+        let r = rect(x - 8.0, row, 476.0, 26.0)
+        if a.canvas.spot(r, .Recent { at: i }, .Hand) { a.canvas.fill(r, t.hover, 4.0) }
+        let path = a.recent[i].clone()
+        let w = a.canvas.label(rect(x, row, 200.0, 26.0), base_name(path), T_UI, t.accent)
+        let _ = a.canvas.label(rect(x + w + 12.0, row, 440.0 - w, 26.0), parent_of(path), T_UI, t.dim)
+        row += 26.0
+    }
+}
+
+priv fn File.colours(mut f: File, from: u64, to: u64) -> Vec<Vec<syntax.Span>> { f.paint.spans(f.doc.buf, from, to) }
+
+/// As much of a line as gets painted.
+pub fn App.line_text(a: App, i: u64, line: u64) -> str {
+    let start = a.files[i].doc.buf.line_start(line)
+    let end = a.files[i].doc.buf.line_end(line)
+    a.files[i].doc.buf.text(start, a.files[i].doc.snap(std.num.min(end, start + COLS_MAX * 4)))
+}
+
+priv fn App.paint_text(mut a: App, g: u64, i: u64, tab: Tab, f: GroupFrame) {
+    let t = a.theme
+    let lh = a.line_h()
+    let size = a.files[i].doc.indent.size
+    let count = a.files[i].doc.buf.line_count()
+    let top = (tab.top / lh.to_f64()).to_u64()
+    let first = if top > OVERSCAN { top - OVERSCAN } else { 0 }
+    let last = std.num.min(count, top + (f.text.h / lh).to_u64() + 2 + OVERSCAN)
+    let spans = a.files[i].colours(first, last)
+    let active = g == a.group && a.focus is .Editor
+    let sels = a.files[i].doc.sels.clone()
+    let main_line = a.files[i].doc.buf.line_of(a.files[i].doc.cursor().head)
+    let ty = Type { face: a.code_face(), pt: a.settings.font_size }
+    let drop = (lh - line_box(ty)) / 2.0
+    let lit = a.caret_on()
+    let pair: Option<(u64, u64)> = if active && a.files[i].doc.cursor().is_empty() { a.files[i].doc.match_bracket(100_000) } else { .None }
+
+    // Line numbers.
+    a.canvas.sheet(f.gutter, .None)
+    let _ = a.canvas.spot(f.gutter, .Text { group: g }, .Arrow)
+    for line in first..last {
+        let y = f.text.y + (line.to_f64() * lh.to_f64() - tab.top).to_f32()
+        let n = "${line + 1}"
+        let w = n.len().to_f32() * a.cell
+        a.canvas.text(f.gutter.x + f.gutter.w - w - a.cell * 2.0, y + drop, n, ty, if line == main_line { t.text } else { t.faint })
+    }
+
+    a.canvas.sheet(f.text, .None)
+    let _ = a.canvas.spot(f.text, .Text { group: g }, .Beam)
+    let x0 = f.text.x - tab.left
+    let from_col = (tab.left / a.cell).to_u64()
+    let to_col = from_col + (f.text.w / a.cell).to_u64() + 2
+    for line in first..last {
+        let y = f.text.y + (line.to_f64() * lh.to_f64() - tab.top).to_f32()
+        let start = a.files[i].doc.buf.line_start(line)
+        let end = a.files[i].doc.buf.line_end(line)
+        let text = a.line_text(i, line)
+        if active && line == main_line && sels.len() == 1 && sels[0].is_empty() { a.canvas.fill(rect(f.text.x, y, f.text.w, lh), t.current) }
+        // Matches, then selections over them.
+        if a.finder.open && g == a.group {
+            let k = a.first_hit(start)
+            while k < a.finder.hits.len() && a.finder.hits[k].from <= end {
+                let h = a.finder.hits[k]
+                let (x, w) = a.stretch(text, start, end, h.from, h.to, size)
+                a.canvas.fill(rect(x0 + x, y, w, lh), t.match_bg, 2.0)
+                k += 1
+            }
+        }
+        for s in sels {
+            if s.is_empty() || s.from() > end || s.to() < start || (s.to() == start && s.from() < start) { continue }
+            let (x, w) = a.stretch(text, start, end, s.from(), s.to(), size)
+            a.canvas.fill(rect(x0 + x, y, w, lh), t.select)
+        }
+        if pair is .Some((p, q)) {
+            for at in [p, q] {
+                if at < start || at >= end { continue }
+                let (x, w) = a.stretch(text, start, end, at, at + 1, size)
+                a.canvas.outline(rect(x0 + x, y, w, lh), t.active, t.faint, 2.0)
+            }
+        }
+        a.paint_line(text, spans[line - first], x0, y + drop, from_col, to_col, size, ty)
+        for x in a.files[i].problems {
+            if line < x.range.start.line || line > x.range.end.line { continue }
+            let lo = if line == x.range.start.line { codered.core.utf16_to_byte(text, x.range.start.ch) } else { 0 }
+            let hi = if line == x.range.end.line { codered.core.utf16_to_byte(text, x.range.end.ch) } else { text.len() }
+            let from = codered.core.visual_len(text[..lo], size).to_f32() * a.cell
+            // Something that isn't there still needs a mark to point at.
+            let wide = std.f32.max(if hi > lo { codered.core.visual_len(text[..hi], size).to_f32() * a.cell - from } else { 0.0 }, a.cell)
+            a.canvas.fill(rect(x0 + from, y + lh - 3.0, wide, 2.0), a.problem_ink(x.severity), 1.0)
+        }
+        for k in 0..sels.len() {
+            let head = sels[k].head
+            if head < start || head > end || head - start > text.len() { continue }
+            let x = x0 + codered.core.visual_len(text[..head - start], size).to_f32() * a.cell
+            let main = k == a.files[i].doc.main
+            if active && main { a.canvas.caret = rect(x, y, 1.0, lh) }
+            if active && main && !a.preedit.is_empty() {
+                // What the input method is still making up, over the text.
+                let w = codered.core.visual_len(a.preedit, size).to_f32() * a.cell
+                a.canvas.outline(rect(x, y, w + 2.0, lh), t.panel, t.accent, 2.0)
+                let making = a.preedit.clone()
+                a.canvas.text(x + 1.0, y + drop, making, ty, t.text)
+            } else if active && lit { a.canvas.fill(rect(x, y, 2.0, lh), t.accent) }
+        }
+    }
+    a.paint_thumb(g, tab, f.text, count, lh)
+}
+
+priv fn App.first_hit(a: App, at: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = a.finder.hits.len()
+    while lo < hi { let mid = (lo + hi) / 2; if a.finder.hits[mid].to <= at { lo = mid + 1 } else { hi = mid } }
+    lo
+}
+
+/// Left edge and width of `from..to` on a line. A range going on past the line gets a bit more.
+priv fn App.stretch(a: App, text: str, start: u64, end: u64, from: u64, to: u64, size: u64) -> (f32, f32) {
+    let lo = std.num.min(if from > start { from - start } else { 0 }, text.len())
+    let hi = std.num.min(std.num.min(to, end) - start, text.len())
+    let x = codered.core.visual_len(text[..lo], size).to_f32() * a.cell
+    let z = codered.core.visual_len(text[..hi], size).to_f32() * a.cell
+    (x, z - x + if to > end { a.cell * 0.6 } else { 0.0 })
+}
+
+/// Scripts whose letters join or reorder: these have to be shaped a run at a time.
+priv fn joins(c: u32) -> bool { (c >= 0x590 && c < 0x1100) || (c >= 0x1780 && c < 0x1800) || (c >= 0xFB1D && c < 0xFE00) || (c >= 0xFE70 && c < 0xFF00) }
+
+/// Paints the part of a line in view. Plain runs go out whole; every wide or combined character is
+/// put on its own cell, so columns stay true whatever font it comes from.
+priv fn App.paint_line(mut a: App, text: str, spans: Vec<syntax.Span>, x0: f32, y: f32, from_col: u64, to_col: u64, size: u64, ty: Type) {
+    let col: u64 = 0
+    let at: u64 = 0
+    let k: u64 = 0
+    while at < text.len() && col <= to_col {
+        while k < spans.len() && spans[k].end <= at { k += 1 }
+        let (tone, stop) = if k < spans.len() { if spans[k].start <= at { (spans[k].tone, spans[k].end) } else { (syntax.Tone.Plain, spans[k].start) } } else { (syntax.Tone.Plain, text.len()) }
+        let b = text.byte(at)
+        if b == '\t' { col += size - col % size; at += 1; continue }
+        if b == ' ' { col += 1; at += 1; continue }
+        let ink = a.theme.tone(tone)
+        if b < 0x80 {
+            let end = at
+            let limit = std.num.min(stop, text.len())
+            while end < limit { let c = text.byte(end); if c >= 0x80 || c == '\t' { break }; end += 1 }
+            // A mark that combines belongs with the letter before it.
+            if end < text.len() && text.byte(end) >= 0x80 && end > at && std.text.next_grapheme(text, end - 1) > end { end -= 1 }
+            if end > at {
+                let lo = if from_col > col { std.num.min(from_col - col, end - at) } else { 0 }
+                let hi = std.num.min(end - at, to_col - col + 1)
+                if hi > lo { a.canvas.text(x0 + (col + lo).to_f32() * a.cell, y, text[at + lo..at + hi].clone(), ty, ink) }
+                col += end - at
+                at = end
+                continue
+            }
+        }
+        let next = std.text.next_grapheme(text, at)
+        let w = std.text.grapheme_width(text[at..next])
+        if joins(std.text.decode_char(text, at).c) {
+            while next < text.len() && joins(std.text.decode_char(text, next).c) { let n = std.text.next_grapheme(text, next); w += std.text.grapheme_width(text[next..n]); next = n }
+        }
+        if col + w >= from_col { a.canvas.text(x0 + col.to_f32() * a.cell, y, text[at..next].clone(), ty, ink) }
+        col += w
+        at = next
+    }
+}
+
+priv fn App.thumb(a: App, tab: Tab, area: ui.Rect, count: u64, lh: f32) -> Option<ui.Rect> {
+    let all = (count - 1).to_f64() * lh.to_f64() + area.h.to_f64()
+    if count.to_f64() * lh.to_f64() <= area.h.to_f64() { return .None }
+    let h = std.f32.max((area.h.to_f64() / all).to_f32() * area.h, 24.0)
+    let most = all - area.h.to_f64()
+    .Some(rect(area.x + area.w - 11.0, area.y + (tab.top / most).to_f32() * (area.h - h), 9.0, h))
+}
+
+priv fn App.paint_thumb(mut a: App, g: u64, tab: Tab, area: ui.Rect, count: u64, lh: f32) {
+    let .Some(r) = a.thumb(tab, area, count, lh) else { return }
+    let held = a.grab is .Thumb { .. }
+    let hot = a.canvas.spot(rect(r.x - 2.0, r.y, 13.0, r.h), .Thumb { group: g }, .Arrow)
+    a.canvas.fill(r, a.theme.dim.with_alpha(if held { 0.6 } else if hot { 0.45 } else { 0.25 }), 4.5)
+}
+
+/// Scrolls so that the thumb's top is at `y`.
+pub fn App.drag_thumb(mut a: App, g: u64, y: f32) {
+    let area = a.frame().groups[g].text
+    let n = a.groups[g].at
+    let tab = a.groups[g].tabs[n]
+    let .Some(i) = a.index(tab.file) else { return }
+    let count = a.files[i].doc.buf.line_count()
+    let lh = a.line_h()
+    let .Some(r) = a.thumb(tab, area, count, lh) else { return }
+    let most = (count - 1).to_f64() * lh.to_f64()
+    a.groups[g].tabs[n].top = (y - area.y).to_f64() / std.f32.max(area.h - r.h, 1.0).to_f64() * most
+    a.clamp(g)
+    a.stale = true
+}
+
+priv fn App.paint_status(mut a: App, at: ui.Rect) {
+    let t = a.theme
+    a.canvas.sheet(at, .Some(t.side))
+    a.canvas.fill(rect(at.x, at.y, at.w, 1.0), t.line)
+    a.canvas.fill(rect(at.x, at.y, ACTIVITY_W, at.h), t.accent)
+    a.canvas.icon(rect(at.x, at.y, ACTIVITY_W, at.h), "chevron.left.forwardslash.chevron.right", 10.0, t.on_accent)
+    let .Some(i) = a.here() else { return }
+    let d = a.files[i].doc.cursor()
+    let line = a.files[i].doc.buf.line_of(d.head)
+    let start = a.files[i].doc.buf.line_start(line)
+    let col = a.files[i].doc.buf.measure_to(d.head).utf16 - a.files[i].doc.buf.measure_to(start).utf16 + 1
+    let many = a.files[i].doc.sels.len()
+    let place = if many > 1 { "$many selections" } else if d.is_empty() { "Ln ${line + 1}, Col $col" } else { "Ln ${line + 1}, Col $col (${a.files[i].doc.buf.measure_to(d.to()).utf16 - a.files[i].doc.buf.measure_to(d.from()).utf16} selected)" }
+    let ind = a.files[i].doc.indent
+    let items: Vec<(str, Option<Cmd>)> = [
+        (a.files[i].paint.language.clone(), .None)
+        (if a.files[i].doc.eol is .Lf { "LF" } else { "CRLF" }, .Some(Cmd.EolSwap))
+        (if a.files[i].bom { "UTF-8 with BOM" } else { "UTF-8" }, .None)
+        (if ind.tabs { "Tab Size: ${ind.size}" } else { "Spaces: ${ind.size}" }, .Some(if ind.tabs { Cmd.IndentSpaces } else { Cmd.IndentTabs }))
+        (place, .Some(Cmd.GoToLine))
+    ]
+    let x = at.x + at.w - 8.0
+    for (text, cmd) in items {
+        let w = a.canvas.width(text, T_SMALL) + 16.0
+        x -= w
+        let r = rect(x, at.y + 1.0, w, at.h - 1.0)
+        if cmd is .Some(c) && a.canvas.spot(r, .Run { cmd: c }, .Hand) { a.canvas.fill(r, t.active) }
+        let _ = a.canvas.label(rect(x + 8.0, at.y + 1.0, w, at.h - 1.0), text, T_SMALL, t.dim)
+    }
+    let bad: u64 = 0
+    let warned: u64 = 0
+    for p in a.files[i].problems { match p.severity { .Error => bad += 1, .Warning => warned += 1, _ => () } }
+    let under = a.problem(false)
+    if a.files[i].told > 0 {
+        let r = rect(ACTIVITY_W + 6.0, at.y + 1.0, 76.0, at.h - 1.0)
+        if a.canvas.spot(r, .Run { cmd: .NextProblem }, .Hand) { a.canvas.fill(r, t.active) }
+        a.canvas.icon(rect(r.x + 2.0, r.y, 18.0, r.h), "xmark.circle", 10.0, if bad > 0 { t.accent } else { t.dim })
+        let _ = a.canvas.label(rect(r.x + 21.0, r.y, 20.0, r.h), "$bad", T_SMALL, t.dim)
+        a.canvas.icon(rect(r.x + 38.0, r.y, 18.0, r.h), "exclamationmark.triangle", 10.0, if warned > 0 { t.tone(.Number) } else { t.dim })
+        let _ = a.canvas.label(rect(r.x + 57.0, r.y, 20.0, r.h), "$warned", T_SMALL, t.dim)
+    }
+    if under is .Some(p) {
+        let _ = a.canvas.label(rect(ACTIVITY_W + 92.0, at.y + 1.0, std.f32.max(x - ACTIVITY_W - 100.0, 0.0), at.h - 1.0), p.message.replace("\n", " "), T_SMALL, a.problem_ink(p.severity))
+        return
+    }
+    let left = if a.files[i].conflict { "Changed on disk" } else if a.files[i].doc.read_only { "Read-only" } else { "" }
+    let _ = a.canvas.label(rect(ACTIVITY_W + if a.files[i].told > 0 { 92.0 } else { 12.0 }, at.y + 1.0, 200.0, at.h - 1.0), left, T_SMALL, t.accent)
+}
+
+/// A one-line text box.
+priv fn App.paint_field(mut a: App, at: ui.Rect, which: Field, hint: str) {
+    let t = a.theme
+    let on = a.focus == (Focus.In { field: which })
+    a.canvas.outline(at, t.bg, if on { t.accent } else { t.line }, 4.0)
+    let _ = a.canvas.spot(at, .Field { field: which }, .Beam)
+    let (text, s) = match which {
+        .Find => (a.finder.what.buf.all(), a.finder.what.cursor())
+        .Replace => (a.finder.with.buf.all(), a.finder.with.cursor())
+        .Palette => match a.picker { .Some(p) => (p.field.buf.all(), p.field.cursor()), .None => ("", codered.core.Sel {}) }
+    }
+    let x = at.x + 8.0
+    let room = at.w - 16.0
+    // Long text shows its end, where the typing is.
+    let from: u64 = 0
+    while a.canvas.width(text[from..], T_UI) > room && from < s.head { from = std.text.next_grapheme(text, from) }
+    if on && !s.is_empty() {
+        let lo = std.num.max(s.from(), from)
+        let hi = std.num.max(s.to(), from)
+        let sx = a.canvas.width(text[from..lo], T_UI)
+        a.canvas.fill(rect(x + sx, at.y + 4.0, a.canvas.width(text[lo..hi], T_UI), at.h - 8.0), t.select, 2.0)
+    }
+    if text.is_empty() && a.preedit.is_empty() { let _ = a.canvas.label(rect(x, at.y, room, at.h), hint, T_UI, t.faint) }
+    let shown = text[from..].clone()
+    a.canvas.text(x, at.y + (at.h - line_box(T_UI)) / 2.0, shown, T_UI, t.text)
+    if on {
+        let cx = x + a.canvas.width(text[from..s.head], T_UI)
+        a.canvas.caret = rect(cx, at.y, 1.0, at.h)
+        if !a.preedit.is_empty() {
+            let making = a.preedit.clone()
+            let w = a.canvas.width(making, T_UI)
+            a.canvas.outline(rect(cx, at.y + 3.0, w + 4.0, at.h - 6.0), t.panel, t.accent, 2.0)
+            a.canvas.text(cx + 2.0, at.y + (at.h - line_box(T_UI)) / 2.0, making, T_UI, t.text)
+        } else if a.caret_on() { a.canvas.fill(rect(cx, at.y + 5.0, 1.5, at.h - 10.0), t.accent) }
+    }
+}
+
+priv fn App.paint_find(mut a: App, f: GroupFrame) {
+    let t = a.theme
+    let w = std.f32.min(430.0, f.text.w - 8.0)
+    let h: f32 = if a.finder.replacing { 72.0 } else { 38.0 }
+    let at = rect(f.all.x + f.all.w - w - 16.0, f.text.y + 4.0, w, h)
+    a.canvas.float(at, t.panel)
+    let _ = a.canvas.spot(at, .None, .Arrow)
+    let box_w = w - 218.0
+    a.paint_field(rect(at.x + 6.0, at.y + 6.0, box_w, 26.0), .Find, "Find")
+    let x = at.x + 10.0 + box_w
+    for (n, label, on) in [(0u64, "Aa", a.finder.case), (1, "ab", a.finder.word), (2, ".*", a.finder.regex)] {
+        let r = rect(x, at.y + 8.0, 24.0, 22.0)
+        let hot = a.canvas.spot(r, .Flag { n }, .Hand)
+        if on { a.canvas.outline(r, t.select, t.accent, 4.0) } else if hot { a.canvas.fill(r, t.active, 4.0) }
+        let _ = a.canvas.label(rect(r.x + 5.0, r.y, 22.0, r.h), label, T_SMALL, if on { t.text } else { t.dim })
+        x += 26.0
+    }
+    let n = a.finder.hits.len()
+    let nth: u64 = 0
+    if a.here() is .Some(i) { let s = a.files[i].doc.cursor(); for k in 0..n { if a.finder.hits[k].from == s.from() && a.finder.hits[k].to == s.to() { nth = k + 1 } } }
+    let empty = a.finder.what.buf.len() == 0
+    let say = if !a.finder.problem.is_empty() { "Bad pattern" } else if empty || n == 0 { "No results" } else if n >= 19_999 { "19999+" } else if nth > 0 { "$nth of $n" } else { "? of $n" }
+    let _ = a.canvas.label(rect(x + 4.0, at.y + 6.0, 64.0, 26.0), say, T_SMALL, if n == 0 && !empty { t.accent } else { t.dim })
+    let close = rect(at.x + at.w - 26.0, at.y + 9.0, 20.0, 20.0)
+    for (dx, icon, act) in [(44.0f32, "arrow.up", Act.Run { cmd: .FindPrev }), (22.0, "arrow.down", Act.Run { cmd: .FindNext }), (0.0, "xmark", Act.CloseFind)] {
+        let r = rect(close.x - dx, close.y, 20.0, 20.0)
+        if a.canvas.spot(r, act, .Hand) { a.canvas.fill(r, t.active, 4.0) }
+        a.canvas.icon(r, icon, 10.0, t.dim)
+    }
+    if a.finder.replacing {
+        a.paint_field(rect(at.x + 6.0, at.y + 40.0, box_w, 26.0), .Replace, "Replace")
+        a.button(rect(at.x + 12.0 + box_w, at.y + 41.0, 90.0, 24.0), "Replace", .ReplaceOne, false)
+        a.button(rect(at.x + 108.0 + box_w, at.y + 41.0, 100.0, 24.0), "Replace All", .ReplaceAll, false)
+    }
+}
+
+priv fn App.paint_picker(mut a: App) {
+    let t = a.theme
+    let held = std.mem.take(mut a.picker)
+    let .Some(p) = move held else { return }
+    let shown = std.num.min(p.picks.len(), PICKS)
+    let w = std.f32.min(620.0, a.w - 40.0)
+    let at = rect((a.w - w) / 2.0, 8.0, w, 44.0 + shown.to_f32() * PICK_H + if shown > 0 { 6.0 } else { 0.0 })
+    a.canvas.sheet(rect(0.0, 0.0, a.w, a.h), .None)
+    let _ = a.canvas.spot(rect(0.0, 0.0, a.w, a.h), .Shade, .Arrow)
+    a.canvas.float(at, t.panel)
+    let _ = a.canvas.spot(at, .None, .Arrow)
+    let top = p.top
+    for n in top..std.num.min(p.picks.len(), top + PICKS) {
+        let y = at.y + 42.0 + (n - top).to_f32() * PICK_H
+        let r = rect(at.x + 4.0, y, at.w - 8.0, PICK_H)
+        let hot = a.canvas.spot(r, .Pick { at: n }, .Hand)
+        if n == p.at { a.canvas.fill(r, t.select, 4.0) } else if hot { a.canvas.fill(r, t.hover, 4.0) }
+        let key_w = a.canvas.width(p.picks[n].key, T_UI)
+        let used = a.canvas.label(rect(r.x + 10.0, y, r.w - 30.0 - key_w, PICK_H), p.picks[n].label, T_UI, t.text)
+        let _ = a.canvas.label(rect(r.x + 20.0 + used, y, r.w - 50.0 - used - key_w, PICK_H), p.picks[n].detail, T_SMALL, t.dim)
+        let _ = a.canvas.label(rect(r.x + r.w - key_w - 10.0, y, key_w + 1.0, PICK_H), p.picks[n].key, T_UI, t.dim)
+    }
+    a.picker = .Some(move p)
+    a.paint_field(rect(at.x + 6.0, at.y + 7.0, at.w - 12.0, 28.0), .Palette, "Search files by name (type > for commands, : for a line)")
+}
+
+priv fn App.paint_question(mut a: App) {
+    let t = a.theme
+    let held = std.mem.take(mut a.question)
+    let .Some(q) = move held else { return }
+    a.canvas.sheet(rect(0.0, 0.0, a.w, a.h), .Some(ui.Color.from_rgb(0x000000, 0.45)))
+    let _ = a.canvas.spot(rect(0.0, 0.0, a.w, a.h), .None, .Arrow)
+    let w = std.f32.min(520.0, a.w - 40.0)
+    let at = rect((a.w - w) / 2.0, std.f32.max(a.h * 0.3, 20.0), w, 132.0)
+    a.canvas.float(at, t.panel)
+    let _ = a.canvas.label(rect(at.x + 22.0, at.y + 18.0, w - 44.0, 22.0), q.title, T_BOLD, t.text)
+    let _ = a.canvas.label(rect(at.x + 22.0, at.y + 44.0, w - 44.0, 20.0), q.detail, T_UI, t.dim)
+    let x = at.x + w - 18.0
+    let n = q.answers.len()
+    // The main answer stands last, at the corner.
+    for i in 0..n {
+        let label = q.answers[i].0.clone()
+        let bw = a.canvas.width(label, T_UI) + 28.0
+        x -= bw
+        a.button(rect(x, at.y + 88.0, bw, 28.0), label, .Answer { at: i }, i == 0)
+        x -= 8.0
+    }
+    a.question = .Some(move q)
+}
+
+priv fn App.problem_ink(a: App, s: codered.lsp.Severity) -> ui.Color { match s { .Error => a.theme.accent, .Warning => a.theme.tone(.Number), _ => a.theme.dim } }
+
+/// A box by the cursor, below its line, or above when there's no room.
+priv fn App.paint_tip(mut a: App) {
+    let t = a.theme
+    let lines: Vec<str> = []
+    for l in a.tip.lines() { if lines.len() < 14 { lines.push(l.clone()) } }
+    let w: f32 = 80.0
+    for l in lines { w = std.f32.max(w, a.canvas.width(l, T_UI) + 24.0) }
+    w = std.f32.min(w, std.f32.min(640.0, a.w - 20.0))
+    let h = lines.len().to_f32() * 18.0 + 14.0
+    let c = a.canvas.caret
+    let y = if c.y + c.h + h + 4.0 < a.h - STATUS_H { c.y + c.h + 4.0 } else { std.f32.max(c.y - h - 4.0, 4.0) }
+    let at = rect(std.f32.max(std.f32.min(c.x, a.w - w - 10.0), 4.0), y, w, h)
+    a.canvas.float(at, t.panel)
+    let _ = a.canvas.spot(at, .None, .Arrow)
+    for i in 0..lines.len() { let _ = a.canvas.label(rect(at.x + 12.0, at.y + 7.0 + i.to_f32() * 18.0, w - 24.0, 18.0), lines[i], T_UI, t.text) }
+}
+
+priv fn App.paint_toast(mut a: App) {
+    let t = a.theme
+    let text = a.toast.clone()
+    let w = std.f32.min(a.canvas.width(text, T_UI) + 32.0, a.w - 32.0)
+    let at = rect(a.w - w - 14.0, a.h - STATUS_H - 50.0, w, 36.0)
+    a.canvas.float(at, t.panel)
+    a.canvas.fill(rect(at.x, at.y, 3.0, at.h), t.accent)
+    let _ = a.canvas.label(rect(at.x + 16.0, at.y, w - 26.0, at.h), text, T_UI, t.text)
+}
+
+/// The toolkit's monospaced face, or the user's own.
+pub fn App.code_face(a: App) -> u8 { if a.settings.font_family.is_empty() { ui.FACE_MONO } else { ui.FACE_USER } }

@@ -1,0 +1,48 @@
+# Working on CodeRed
+
+Blood 0.0.28, pinned in `workspace.blood`. `scripts/dev` lists every command; it finds Blood in `~/.blood/bin`.
+
+| Do | Run | Takes |
+|---|---|---|
+| Type-check everything | `scripts/dev check` | 3 s |
+| Core and protocol tests | `scripts/dev unit` | 10 s |
+| Workbench tests on real files | `scripts/dev integration` | 15 s |
+| One test | `blood test app --release 'find and replace'` | |
+| Measure | `scripts/dev bench`, with nothing else running | 40 s |
+| See a state without a window | `build/codered --shot out.png --keys "cmd+f =word" FILE` | 1 s |
+
+`--keys` presses keys in order; `=word` types text. `--size 1100x700` and `--wait MS` (for language servers) help. Set `CODERED_HOME` to an empty folder so your own settings stay out of it.
+
+## Where things are
+
+- `core/` text buffer, documents, cursors, undo, search. No files, no windows, no permissions.
+- `lsp/` the language server protocol as plain data (`session.blood`) and the process (`server.blood`).
+- `app/` the workbench. `app.blood` state and commands, `input.blood` keys and mouse, `paint.blood` layout and drawing, `canvas.blood` the display list, `main.blood` the window's loop, `file.blood` loading and saving, `servers.blood` language servers.
+- `probes/` a separate package that proves what the compiler can do.
+
+## Rules
+
+- `core` never learns about files or windows. `App` never touches the window: it queues a `Want`.
+- Every edit goes through `Doc.apply`, or undo breaks.
+- Anything that can throw away text needs a test that it asks first.
+- Paint only what's in view, and never lex a whole file in a frame.
+- `app` has no `.Net` permission. Keep it so.
+- Nothing from a workspace may run a program.
+- Upstream behaviour is copied from its source, not from memory: `docs/UPSTREAM-AUDIT.md`.
+- Update `docs/compat/features.json` with evidence, then regenerate the matrix.
+
+## Blood, as learned here
+
+- No imports. `namespace a.b` at the top; names in the same namespace are just there.
+- Parameters borrow. `mut` and `move` are written at the call too, except for `mut` on a method's receiver.
+- `priv fn T.f` is private to its file; `priv fn f` to its namespace.
+- Arithmetic and indexing are checked and stop the program. Subtract only what you know is smaller.
+- A closure that captures can only be passed on directly, not stored.
+- `copy` and `clone` are taken as method names. `Clone` is automatic.
+- `[..]` is a fixed array unless the type says `Vec<T>`.
+- A struct literal in an `if` needs parentheses: `if x == (Focus.In { field: .Find }) {`.
+- Something `linear`, such as a child process, must be ended on every path or it won't compile.
+- In a regex, `\<` and `\>` mean word edges, so don't escape blindly.
+- The window needs `tabbed: true`, or the system's Close item takes Cmd+W.
+
+State of things: `docs/PROGRESS.md`. What to do next: `docs/NEXT-STEPS.md`.

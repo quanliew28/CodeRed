@@ -1,0 +1,272 @@
+/// One conversation with a language server: bytes in, bytes out, and events for the editor.
+namespace codered.lsp
+
+/// A place in a file as the protocol counts it: from 0, in UTF-16 units.
+@derive(Copy, Eq, Show)
+pub struct Pos { pub line: u64 = 0, pub ch: u64 = 0 }
+@derive(Copy, Eq, Show)
+pub struct Range { pub start: Pos = Pos {}, pub end: Pos = Pos {} }
+
+@derive(Copy, Eq, Show)
+pub enum Severity { Error, Warning, Info, Hint }
+
+@derive(Eq, Show)
+pub struct Problem { pub range: Range, pub severity: Severity, pub message: str, pub source: str }
+@derive(Eq, Show)
+pub struct Place { pub path: str, pub range: Range }
+@derive(Eq, Show)
+pub struct Choice { pub label: str, pub detail: str, pub insert: str }
+
+/// `id` is what the question returned.
+@derive(Eq, Show)
+pub enum Event {
+    Ready
+    /// Everything wrong with a file; replaces what was said before.
+    Problems { path: str, items: Vec<Problem> }
+    Hover { id: u64, text: str }
+    Places { id: u64, places: Vec<Place> }
+    Choices { id: u64, items: Vec<Choice> }
+    Refused { id: u64, why: str }
+    /// The conversation is over; nothing more will come.
+    Down { why: str }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Phase { Starting, Ready, Closing, Down }
+
+@derive(Copy, Eq)
+priv enum Ask { Start, Hover, Places, Choices, Stop }
+
+/// Larger messages than this end the conversation, since the length can't be trusted.
+priv const MESSAGE_MAX: u64 = 64_000_000
+
+pub struct Session {
+    pub phase: Phase = .Starting
+    /// Bytes for the server, to be taken by whoever runs it.
+    pub out: Vec<u8> = []
+    pub events: Vec<Event> = []
+    priv inbox: Vec<u8> = []
+    priv ids: u64 = 0
+    priv asked: Vec<(u64, Ask)> = []
+    /// Said before the server was ready.
+    priv held: Vec<str> = []
+}
+
+priv fn quote(s: str) -> str { let w = std.json.Writer.new(); w.str(s); std.json.Writer.finish(move w) }
+
+/// A path as a `file:` address, and back.
+pub fn to_uri(path: str) -> str {
+    let out = "file://"
+    for part in path.split("/") { if !part.is_empty() { out.push("/"); std.url.encode_component(mut out, part) } }
+    out
+}
+
+pub fn from_uri(uri: str) -> Option<str> {
+    if !uri.starts_with("file://") { return .None }
+    let d = std.bytes.of_str(uri[7..])
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < d.len() {
+        if d[i] == '%' && i + 2 < d.len() && hex(d[i + 1]) is .Some(hi) && hex(d[i + 2]) is .Some(lo) { out.push(hi * 16 + lo); i += 3 } else { out.push(d[i]); i += 1 }
+    }
+    .Some(std.text.from_utf8_lossy(out))
+}
+
+priv fn hex(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { .Some(b - '0') } else if b >= 'a' && b <= 'f' { .Some(b - 'a' + 10) } else if b >= 'A' && b <= 'F' { .Some(b - 'A' + 10) } else { .None }
+}
+
+/// Begins by introducing the editor. `pid` lets the server leave when the editor is gone.
+pub fn Session.new(root: str, pid: u64) -> Session {
+    let s = Session {}
+    let uri = quote(to_uri(root))
+    let name = quote(root)
+    let _ = s.ask(.Start, "initialize", "{\"processId\":${if pid == 0 { "null" } else { "$pid" }},\"clientInfo\":{\"name\":\"CodeRed\"},\"rootUri\":$uri,\"workspaceFolders\":[{\"uri\":$uri,\"name\":$name}],\"capabilities\":{\"general\":{\"positionEncodings\":[\"utf-16\"]},\"workspace\":{\"configuration\":true,\"workspaceFolders\":true},\"textDocument\":{\"synchronization\":{\"didSave\":true},\"publishDiagnostics\":{},\"hover\":{\"contentFormat\":[\"plaintext\"]},\"definition\":{},\"completion\":{\"completionItem\":{\"snippetSupport\":false}}}}}")
+    s
+}
+
+priv fn Session.send(mut s: Session, body: str) { s.out.push_bytes(std.bytes.of_str("Content-Length: ${body.len()}\r\n\r\n$body")) }
+
+/// Holds what's said until the server has introduced itself, as the protocol demands.
+priv fn Session.tell(mut s: Session, body: str) {
+    match s.phase { .Starting => s.held.push(body.clone()), .Ready => s.send(body), _ => () }
+}
+
+priv fn Session.ask(mut s: Session, what: Ask, method: str, params: str) -> u64 {
+    s.ids += 1
+    s.asked.push((s.ids, what))
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":${s.ids},\"method\":\"$method\",\"params\":$params}"
+    if what is .Start | .Stop { s.send(body) } else { s.tell(body) }
+    s.ids
+}
+
+priv fn Session.note(mut s: Session, method: str, params: str) { s.tell("{\"jsonrpc\":\"2.0\",\"method\":\"$method\",\"params\":$params}") }
+
+pub fn Session.opened(mut s: Session, path: str, language: str, version: u64, text: str) {
+    s.note("textDocument/didOpen", "{\"textDocument\":{\"uri\":${quote(to_uri(path))},\"languageId\":${quote(language)},\"version\":$version,\"text\":${quote(text)}}}")
+}
+/// The whole new text; every server takes that, whichever sync it prefers.
+pub fn Session.changed(mut s: Session, path: str, version: u64, text: str) {
+    s.note("textDocument/didChange", "{\"textDocument\":{\"uri\":${quote(to_uri(path))},\"version\":$version},\"contentChanges\":[{\"text\":${quote(text)}}]}")
+}
+pub fn Session.saved(mut s: Session, path: str) { s.note("textDocument/didSave", "{\"textDocument\":{\"uri\":${quote(to_uri(path))}}}") }
+pub fn Session.closed(mut s: Session, path: str) { s.note("textDocument/didClose", "{\"textDocument\":{\"uri\":${quote(to_uri(path))}}}") }
+
+priv fn at(path: str, p: Pos) -> str { "{\"textDocument\":{\"uri\":${quote(to_uri(path))}},\"position\":{\"line\":${p.line},\"character\":${p.ch}}}" }
+
+/// These answer later, with an event of the same id.
+pub fn Session.hover(mut s: Session, path: str, p: Pos) -> u64 { s.ask(.Hover, "textDocument/hover", at(path, p)) }
+pub fn Session.definition(mut s: Session, path: str, p: Pos) -> u64 { s.ask(.Places, "textDocument/definition", at(path, p)) }
+pub fn Session.completion(mut s: Session, path: str, p: Pos) -> u64 { s.ask(.Choices, "textDocument/completion", at(path, p)) }
+
+/// Asks the server to stop; it's told to exit once it agrees.
+pub fn Session.stop(mut s: Session) {
+    if s.phase is .Closing | .Down { return }
+    s.phase = .Closing
+    let _ = s.ask(.Stop, "shutdown", "null")
+}
+
+pub fn Session.fail(mut s: Session, why: str) {
+    if s.phase is .Down { return }
+    s.phase = .Down
+    s.out.clear()
+    s.inbox.clear()
+    s.events.push(.Down { why: why.clone() })
+}
+
+/// Takes bytes as they come, in pieces of any size.
+pub fn Session.receive(mut s: Session, bytes: [u8]) {
+    s.inbox.push_bytes(bytes)
+    while !(s.phase is .Down) {
+        let d = s.inbox.view_of()
+        // Headers end at an empty line.
+        let head: Option<u64> = .None
+        let i: u64 = 0
+        while i + 3 < d.len() { if d[i] == '\r' && d[i + 1] == '\n' && d[i + 2] == '\r' && d[i + 3] == '\n' { head = .Some(i); break }; i += 1 }
+        let .Some(h) = head else { if d.len() > 8192 { s.fail("The language server sent something that isn't the protocol.") }; return }
+        let size: Option<u64> = .None
+        for line in std.text.from_utf8_lossy(d[..h]).split("\r\n") {
+            let low = std.text.ascii_lower_str(line.clone())
+            if low.starts_with("content-length:") { size = (try std.num.parse_u64(low[15..].trim())).ok() }
+        }
+        let .Some(n) = size else { s.fail("The language server sent a message without a length."); return }
+        if n > MESSAGE_MAX { s.fail("The language server sent a message that's too large."); return }
+        if d.len() - h - 4 < n { return }
+        let body = std.text.from_utf8_lossy(d[h + 4..h + 4 + n])
+        let rest = d[h + 4 + n..].to_vec()
+        s.inbox = move rest
+        s.take(body)
+    }
+}
+
+priv fn Session.take(mut s: Session, body: str) {
+    let v = try { std.json.Value.parse(body)? } catch { std.json.Bad { .. } => { s.fail("The language server sent broken JSON."); return } }
+    let method: Option<str> = match v.get_view("method") { .Some(m) => m.as_str(), .None => .None }
+    if method is .Some(m) {
+        if v.get_view("id") is .Some(id) { s.answer(m, id.encode(), v) } else if m == "textDocument/publishDiagnostics" && v.get_view("params") is .Some(p) { s.problems(p) }
+        return
+    }
+    let id: Option<u64> = match v.get_view("id") { .Some(i) => i.as_u64(), .None => .None }
+    let .Some(n) = id else { return }
+    let what: Option<Ask> = .None
+    for i in 0..s.asked.len() { if s.asked[i].0 == n { what = .Some(s.asked[i].1); let _ = try s.asked.remove(i); break } }
+    let .Some(w) = what else { return }
+    if v.get_view("error") is .Some(e) {
+        let why = text_of(e, "message")
+        if w is .Start { s.fail("The language server wouldn't start. $why") } else if w is .Stop { s.leave() } else { s.events.push(.Refused { id: n, why }) }
+        return
+    }
+    match w {
+        .Start => {
+            if s.phase is .Closing { return }
+            s.phase = .Ready
+            s.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}")
+            for h in std.mem.take(mut s.held) { s.send(h) }
+            s.events.push(.Ready)
+        }
+        .Stop => s.leave()
+        .Hover => s.events.push(.Hover { id: n, text: match v.get_view("result") { .Some(r) => match r.get_view("contents") { .Some(c) => marked(c), .None => "" }, .None => "" } })
+        .Places => s.events.push(.Places { id: n, places: match v.get_view("result") { .Some(r) => places_of(r), .None => [] } })
+        .Choices => s.events.push(.Choices { id: n, items: match v.get_view("result") { .Some(r) => choices_of(r), .None => [] } })
+    }
+}
+
+priv fn Session.leave(mut s: Session) {
+    s.send("{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}")
+    s.phase = .Down
+    s.events.push(.Down { why: "" })
+}
+
+/// Requests from the server. Refusing what isn't supported is part of the protocol; silence isn't.
+priv fn Session.answer(mut s: Session, method: str, id: str, v: std.json.Value) {
+    let result: Option<str> = match method {
+        "workspace/configuration" => {
+            let n = match v.get_view("params") { .Some(p) => match p.get_view("items") { .Some(i) => i.len(), .None => 0 }, .None => 0 }
+            let nulls: Vec<str> = ["null" for _ in 0..n]
+            .Some("[${std.text.join(nulls, ",")}]")
+        }
+        "client/registerCapability" | "client/unregisterCapability" | "window/workDoneProgress/create" | "window/showMessageRequest" => .Some("null")
+        "workspace/applyEdit" => .Some("{\"applied\":false}")
+        _ => .None
+    }
+    match result {
+        .Some(r) => s.send("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$r}")
+        .None => s.send("{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32601,\"message\":\"Not supported\"}}")
+    }
+}
+
+priv fn text_of(v: std.json.Value, key: str) -> str { match v.get_view(key) { .Some(x) => x.as_str() ?? "", .None => "" } }
+priv fn num_of(v: std.json.Value, key: str) -> u64 { match v.get_view(key) { .Some(x) => x.as_u64() ?? 0, .None => 0 } }
+priv fn pos_of(v: std.json.Value, key: str) -> Pos { match v.get_view(key) { .Some(x) => Pos { line: num_of(x, "line"), ch: num_of(x, "character") }, .None => Pos {} } }
+priv fn range_of(v: std.json.Value, key: str) -> Range { match v.get_view(key) { .Some(x) => Range { start: pos_of(x, "start"), end: pos_of(x, "end") }, .None => Range {} } }
+
+priv fn Session.problems(mut s: Session, p: std.json.Value) {
+    let .Some(path) = from_uri(text_of(p, "uri")) else { return }
+    let items: Vec<Problem> = []
+    if p.get_view("diagnostics") is .Some(list) {
+        for i in 0..list.len() {
+            let .Some(d) = list.at_view(i) else { continue }
+            // Severity is optional, and an unlabelled problem is an error.
+            let severity: Severity = match num_of(d, "severity") { 2 => .Warning, 3 => .Info, 4 => .Hint, _ => .Error }
+            items.push(Problem { range: range_of(d, "range"), severity, message: text_of(d, "message"), source: text_of(d, "source") })
+        }
+    }
+    s.events.push(.Problems { path, items: move items })
+}
+
+/// Hover text comes as a string, a `{ value }`, or a list of either.
+priv fn marked(v: std.json.Value) -> str {
+    if v.as_str() is .Some(t) { return t.clone() }
+    if v.is_array() {
+        let all: Vec<str> = []
+        for i in 0..v.len() { if v.at_view(i) is .Some(x) { all.push(marked(x)) } }
+        return std.text.join(all, "\n")
+    }
+    text_of(v, "value")
+}
+
+/// A place, a list of places, or a list of links.
+priv fn places_of(v: std.json.Value) -> Vec<Place> {
+    let out: Vec<Place> = []
+    if v.is_array() { for i in 0..v.len() { if v.at_view(i) is .Some(x) && place_of(x) is .Some(p) { out.push(move p) } } } else if place_of(v) is .Some(p) { out.push(move p) }
+    out
+}
+
+priv fn place_of(v: std.json.Value) -> Option<Place> {
+    let link = v.get_view("targetUri") is .Some(_)
+    let .Some(path) = from_uri(text_of(v, if link { "targetUri" } else { "uri" })) else { return .None }
+    .Some(Place { path, range: range_of(v, if link { "targetSelectionRange" } else { "range" }) })
+}
+
+priv fn choices_of(v: std.json.Value) -> Vec<Choice> {
+    let out: Vec<Choice> = []
+    if !v.is_array() { return match v.get_view("items") { .Some(x) => if x.is_array() { choices_of(x) } else { out }, .None => out } }
+    for i in 0..v.len() {
+        let .Some(x) = v.at_view(i) else { continue }
+        let label = text_of(x, "label")
+        let edit = match x.get_view("textEdit") { .Some(e) => text_of(e, "newText"), .None => "" }
+        let plain = text_of(x, "insertText")
+        out.push(Choice { label: label.clone(), detail: text_of(x, "detail"), insert: if !edit.is_empty() { edit } else if !plain.is_empty() { plain } else { label } })
+    }
+    out
+}

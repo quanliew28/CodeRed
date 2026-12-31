@@ -1,0 +1,92 @@
+namespace probes.concurrency
+
+fn square_all(n: u64) -> u64 needs { std.tasks.Tasks } {
+    let xs: Vec<u64> = []
+    for i in 0..n { xs.push(i) }
+    let ys = std.tasks.par_map(xs) { x => x * x }
+    let t: u64 = 0
+    for y in ys { t += y }
+    t
+}
+
+test "threads: PoolTasks width and par_map" {
+    provide { std.tasks.PoolTasks } {
+        assert std.tasks.Tasks.width() > 1
+        assert square_all(1000) == 332833500
+    }
+}
+
+test "atomics and mutex across forks" {
+    provide { std.tasks.PoolTasks } {
+        let hits = std.sync.Atomic.new(0u64)
+        let m = std.sync.Mutex.new(0u64)
+        scope {
+            let a = fork { for _i in 0..1000 { let _ = hits.fetch_add(1, std.sync.Ordering.SeqCst); m.with { mut v => v += 1 } } }
+            let b = fork { for _i in 0..1000 { let _ = hits.fetch_add(1, std.sync.Ordering.SeqCst); m.with { mut v => v += 1 } } }
+            a.join_ok()
+            b.join_ok()
+        }
+        assert hits.load(std.sync.Ordering.SeqCst) == 2000
+        assert std.sync.Mutex.into_inner(move m) == 2000
+    }
+}
+
+test "channel between tasks" {
+    provide { std.tasks.PoolTasks } {
+        let ch: std.sync.Channel<u64> = std.sync.Channel.new(4)
+        let total: u64 = 0
+        scope {
+            let p = fork {
+                for i in 0..100 { ch.send(i) }
+                std.sync.Channel.close(ch)
+            }
+            while true {
+                let v = try { ch.recv()? } catch { std.sync.ChannelClosed { .. } => break }
+                total += v
+            }
+            p.join_ok()
+        }
+        std.sync.Channel.release(move ch)
+        assert total == 4950
+    }
+}
+
+test "async: all returns both results" {
+    provide { std.tasks.PoolTasks } {
+        let (a, b) = all { 1u64 + 1, 2u64 + 2 }
+        assert a + b == 6
+    }
+}
+
+test "cancellation: CancelSource stops a polling worker" {
+    provide { std.tasks.PoolTasks } {
+        let src = std.tasks.CancelSource.new()
+        let tok = src.token()
+        scope {
+            let w = fork {
+                let spins: u64 = 0
+                while !tok.is_cancelled() {
+                    let _ = tok.wait_timeout(1000000)
+                    spins += 1
+                }
+                spins
+            }
+            src.cancel()
+            let _ = w.join_ok()
+        }
+        assert src.is_cancelled()
+        src.close()
+    }
+}
+
+test "cancellation: with_timeout interrupts sleep" {
+    provide { std.tasks.PoolTasks } {
+        let start = std.perf.now_ns()
+        let r = try {
+            with_timeout(std.time.millis(30)) { std.tasks.sleep(std.time.millis(5000))? }
+            false
+        } catch { std.tasks.Timeout { .. } | std.tasks.Cancelled { .. } => true }
+        assert r
+        assert std.perf.now_ns() - start < 2000000000
+    }
+}

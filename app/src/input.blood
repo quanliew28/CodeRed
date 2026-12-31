@@ -1,0 +1,319 @@
+/// Turns keys, text and the mouse into commands and edits.
+namespace codered
+
+pub fn App.input(mut a: App, move e: ui.InputEvent) needs { std.sys.Fs, std.os.Libc } {
+    match move e.kind {
+        .Down { button, clicks } => a.press(e.x, e.y, e.mods, clicks.to_u64(), button)
+        .Move => a.drag(e.x, e.y)
+        .Up { .. } | .Cancel => { a.grab = .None; a.stale = true }
+        .Leave => { a.canvas.mouse_x = -1.0; a.canvas.mouse_y = -1.0; a.stale = true }
+        .Wheel { dx, dy, precise } => { let k: f32 = if precise { 1.0 } else { a.line_h() * 3.0 }; a.wheel(e.x, e.y, dx * k, dy * k) }
+        .Key { key, .. } => a.press_key(key, e.mods)
+        .Text { text } => { a.preedit = ""; a.put(text) }
+        .Composing { text, .. } => { a.preedit = text; a.typed_at = a.now; a.stale = true }
+        .Focus => { a.focused = true; a.stale = true; a.check_disk(); a.load_tree() }
+        .Blur => { a.focused = false; a.preedit = ""; a.stale = true }
+        _ => ()
+    }
+}
+
+/// Text from the keyboard or an input method.
+pub fn App.put(mut a: App, text: str) {
+    if a.question is .Some(_) || text.is_empty() { return }
+    a.tip = ""
+    a.with_doc { mut d => {
+        // One key at a time closes brackets; a whole phrase goes in as it is.
+        if std.text.next_grapheme(text, 0) == text.len() { let _ = d.type_text(text) } else { let _ = d.insert(text) }
+    } }
+}
+
+pub fn App.press_key(mut a: App, key: ui.KeyIn, m: ui.Mods) needs { std.sys.Fs, std.os.Libc } {
+    // While an input method is composing, the keys are its own.
+    if !a.preedit.is_empty() { return }
+    let had_tip = !a.tip.is_empty()
+    a.tip = ""
+    if had_tip && key is .Escape { a.stale = true; return }
+    a.stale = true
+    a.typed_at = a.now
+    if a.question is .Some(q) {
+        let last = q.answers.len() - 1
+        match key { .Enter => a.answer(0), .Escape => a.answer(last), _ => () }
+        return
+    }
+    let c = chord(key, m)
+    if a.focus == (Focus.In { field: .Palette }) && a.picker_key(c) { return }
+    if a.keys.get_cloned(c) is .Some(cmd) { a.run(cmd); return }
+    if a.focus is .Tree && a.tree_key(c) { return }
+    let find = a.focus == (Focus.In { field: .Find })
+    let with = a.focus == (Focus.In { field: .Replace })
+    if find || with {
+        match c {
+            "enter" => { if with { a.replace_one() } else { a.find_step(false) }; return }
+            "shift+enter" => { a.find_step(true); return }
+            "alt+cmd+enter" => { a.replace_all(); return }
+            "tab" | "shift+tab" => { if a.finder.replacing { a.focus = .In { field: if find { .Replace } else { .Find } } }; return }
+            "escape" => { a.close_find(); return }
+            _ => ()
+        }
+    }
+    a.edit_key(key, m, c)
+}
+
+/// The keys every text field and the editor share.
+priv fn App.edit_key(mut a: App, key: ui.KeyIn, m: ui.Mods, c: str) {
+    let mac = std.os.target() is .MacOs
+    let s = m.shift
+    let word = if mac { m.opt } else { m.ctrl }
+    let page = std.num.max((a.frame().groups[a.group].text.h / a.line_h()).to_u64(), 2) - 1
+    let motion: Option<codered.core.Motion> = match key {
+        .Left => .Some(if mac && m.cmd { .Home } else if word { .WordLeft } else { .Left })
+        .Right => .Some(if mac && m.cmd { .End } else if word { .WordRight } else { .Right })
+        .Up => .Some(if mac && m.cmd { .DocStart } else { .Up { n: 1 } })
+        .Down => .Some(if mac && m.cmd { .DocEnd } else { .Down { n: 1 } })
+        .PageUp => .Some(.Up { n: page })
+        .PageDown => .Some(.Down { n: page })
+        .Home => .Some(if m.cmd || m.ctrl { .DocStart } else { .Home })
+        .End => .Some(if m.cmd || m.ctrl { .DocEnd } else { .End })
+        _ => .None
+    }
+    if motion is .Some(go) { a.with_doc { mut d => d.move_by(go, s) }; return }
+    let editor = a.focus is .Editor
+    match key {
+        // The space bar comes as a key and never as text.
+        .Space => if !m.cmd && !m.ctrl { a.put(" ") }
+        .Enter => if editor && !m.cmd && !m.ctrl { a.with_doc { mut d => { let _ = d.newline() } } }
+        .Tab => if editor { a.with_doc { mut d => { let _ = if s { d.outdent_lines() } else { d.tab() } } } }
+        .Backspace => a.with_doc { mut d => { let _ = if mac && m.cmd { d.delete_line_left() } else if word { d.delete_word_left() } else { d.backspace() } } }
+        .Delete => a.with_doc { mut d => { let _ = if mac && m.cmd { d.delete_line_right() } else if word { d.delete_word_right() } else { d.delete_right() } } }
+        .Escape => if editor {
+            let gave = false
+            a.with_doc { mut d => gave = d.collapse() }
+            if !gave && a.finder.open { a.close_find() }
+        }
+        .Char { .. } => if mac && m.ctrl && !m.cmd {
+            // The Mac's own text keys.
+            match c {
+                "ctrl+a" => a.with_doc { mut d => d.move_by(.Home, false) }
+                "ctrl+e" => a.with_doc { mut d => d.move_by(.End, false) }
+                "ctrl+f" => a.with_doc { mut d => d.move_by(.Right, false) }
+                "ctrl+b" => a.with_doc { mut d => d.move_by(.Left, false) }
+                "ctrl+n" => a.with_doc { mut d => d.move_by(.Down { n: 1 }, false) }
+                "ctrl+p" => a.with_doc { mut d => d.move_by(.Up { n: 1 }, false) }
+                "ctrl+d" => a.with_doc { mut d => { let _ = d.delete_right() } }
+                "ctrl+h" => a.with_doc { mut d => { let _ = d.backspace() } }
+                "ctrl+k" => a.with_doc { mut d => { let _ = d.delete_line_right() } }
+                _ => ()
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn App.picker_key(mut a: App, c: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let (n, at) = match a.picker { .Some(p) => (p.picks.len(), p.at), .None => return false }
+    let to = match c {
+        "escape" => { a.close_picker(); return true }
+        "enter" => { a.take_pick(at); return true }
+        "down" | "ctrl+n" => if n > 0 { (at + 1) % n } else { 0 }
+        "up" | "ctrl+p" => if n > 0 { (at + n - 1) % n } else { 0 }
+        "pagedown" => if n > 0 { std.num.min(at + 13, n - 1) } else { 0 }
+        "pageup" => if at > 13 { at - 13 } else { 0 }
+        _ => return false
+    }
+    a.point_pick(to)
+    true
+}
+
+priv fn App.point_pick(mut a: App, to: u64) {
+    let held = std.mem.take(mut a.picker)
+    let .Some(p) = move held else { return }
+    let q = move p
+    q.at = to
+    if to < q.top { q.top = to }
+    if to >= q.top + 14 { q.top = to - 13 }
+    a.picker = .Some(move q)
+}
+
+priv fn App.tree_key(mut a: App, c: str) -> bool needs { std.sys.Fs } {
+    let n = a.rows.len()
+    let at = a.row ?? 0
+    if n == 0 { return false }
+    let to = match c {
+        "down" => std.num.min(at + 1, n - 1)
+        "up" => if at > 0 { at - 1 } else { 0 }
+        "home" => 0
+        "end" => n - 1
+        "enter" | "space" | "cmd+down" => { a.pick_row(at); return true }
+        "right" => { if a.rows[at].dir && !a.rows[at].open { a.pick_row(at); return true }; std.num.min(at + 1, n - 1) }
+        "left" => {
+            if a.rows[at].dir && a.rows[at].open { a.pick_row(at); return true }
+            let up = at
+            while up > 0 && a.rows[up].depth >= a.rows[at].depth { up -= 1 }
+            if a.rows[at].depth == 0 { at } else { up }
+        }
+        "escape" => { a.focus = .Editor; return true }
+        _ => return false
+    }
+    a.row = .Some(to)
+    let y = to.to_f32() * ROW_H
+    let h = a.frame().side.h - TABS_H
+    if y < a.tree_top { a.tree_top = y } else if y + ROW_H > a.tree_top + h { a.tree_top = y + ROW_H - h }
+    true
+}
+
+// --- the mouse -------------------------------------------------------------------------------------------
+
+/// The offset in the text of group `g` nearest to a point.
+pub fn App.offset_at(a: App, g: u64, x: f32, y: f32) -> u64 {
+    let f = a.frame().groups[g]
+    let tab = a.groups[g].tabs[a.groups[g].at]
+    let .Some(i) = a.index(tab.file) else { return 0 }
+    let down = std.f64.max((y - f.text.y).to_f64() + tab.top, 0.0)
+    let line = std.num.min((down / a.line_h().to_f64()).to_u64(), a.files[i].doc.buf.line_count() - 1)
+    let col = std.f32.max((x - f.text.x + tab.left) / a.cell + 0.5, 0.0).to_u64()
+    a.files[i].doc.buf.line_start(line) + codered.core.at_visual(a.line_text(i, line), col, a.files[i].doc.indent.size)
+}
+
+priv fn App.press(mut a: App, x: f32, y: f32, m: ui.Mods, clicks: u64, button: ui.Button) needs { std.sys.Fs, std.os.Libc } {
+    a.canvas.mouse_x = x
+    a.canvas.mouse_y = y
+    a.tip = ""
+    a.stale = true
+    a.typed_at = a.now
+    let .Some(s) = a.canvas.hit(x, y) else { return }
+    if button is .Middle { if s.act is .Tab { group, at } | .CloseTab { group, at } { a.close_tab(group, at) }; return }
+    if !(button is .Left) { return }
+    match s.act {
+        .None => ()
+        .Shade => a.close_picker()
+        .SideEdge => a.grab = .Side
+        .Text { group } => a.press_text(group, x, y, m, clicks)
+        .Thumb { group } => {
+            let f = a.frame().groups[group].text
+            let tab = a.groups[group].tabs[a.groups[group].at]
+            if a.index(tab.file) is .Some(i) && a.thumb_top(tab, f, i) is .Some(top) { a.grab = .Thumb { group, by: y - top } }
+        }
+        .Tab { group, at } => { a.group = group; a.groups[group].at = at; a.focus = .Editor }
+        .CloseTab { group, at } => a.close_tab(group, at)
+        .Row { at } => a.pick_row(at)
+        .Pick { at } => a.take_pick(at)
+        .Run { cmd } => a.run(cmd)
+        .Field { field } => a.focus = .In { field }
+        .Flag { n } => { match n { 0 => a.finder.case = !a.finder.case, 1 => a.finder.word = !a.finder.word, _ => a.finder.regex = !a.finder.regex }; a.find_typed() }
+        .CloseFind => a.close_find()
+        .ReplaceOne => a.replace_one()
+        .ReplaceAll => a.replace_all()
+        .Answer { at } => a.answer(at)
+        .Recent { at } => {
+            let path = a.recent[at].clone()
+            if (try std.sys.Fs.stat(path)) is .Ok(st) && st.kind is .Dir { a.open_folder(path) } else { let _ = a.open(path) }
+        }
+    }
+}
+
+priv fn App.thumb_top(a: App, tab: Tab, area: ui.Rect, i: u64) -> Option<f32> {
+    for s in a.canvas.spots { if s.act is .Thumb { .. } && inside(s.at, a.canvas.mouse_x, a.canvas.mouse_y) { return .Some(s.at.y) } }
+    let _ = (tab, area, i)
+    .None
+}
+
+priv fn App.press_text(mut a: App, g: u64, x: f32, y: f32, m: ui.Mods, clicks: u64) {
+    a.group = g
+    a.focus = .Editor
+    let at = a.offset_at(g, x, y)
+    let .Some(i) = a.here() else { return }
+    let gutter = x < a.frame().groups[g].text.x
+    let unit = if gutter { 3 } else { (clicks + 2) % 3 + 1 }
+    let (from, to) = a.unit_at(i, at, unit)
+    if m.shift { let s = a.files[i].doc.cursor(); a.files[i].doc.set_sel(s.anchor, at); a.grab = .Text { group: g, unit: 1, from: s.anchor, to: s.anchor }; return }
+    if m.opt {
+        let sels = a.files[i].doc.sels.clone()
+        sels.push(codered.core.Sel { anchor: from, head: to })
+        let last = sels.len() - 1
+        a.files[i].doc.select(move sels, last)
+        a.files[i].doc.seal()
+        return
+    }
+    a.files[i].doc.set_sel(from, to)
+    a.grab = .Text { group: g, unit, from, to }
+}
+
+/// The character, word or line at `at`.
+priv fn App.unit_at(a: App, i: u64, at: u64, unit: u64) -> (u64, u64) {
+    match unit {
+        1 => (at, at)
+        2 => a.files[i].doc.word_at(at)
+        _ => { let l = a.files[i].doc.buf.line_of(at); (a.files[i].doc.buf.line_start(l), a.files[i].doc.buf.line_start(l + 1)) }
+    }
+}
+
+priv fn App.drag(mut a: App, x: f32, y: f32) {
+    let was = a.canvas.hit(a.canvas.mouse_x, a.canvas.mouse_y)
+    a.canvas.mouse_x = x
+    a.canvas.mouse_y = y
+    match a.grab {
+        .None => {
+            // Only what lights up under the pointer needs painting again.
+            let now = a.canvas.hit(x, y)
+            let same = match (was, now) { (.Some(p), .Some(q)) => p.act == q.act, (.None, .None) => true, _ => false }
+            if !same { a.stale = true }
+        }
+        .Side => { a.side_w = std.f32.clamp(x - ACTIVITY_W, 150.0, std.f32.max(a.w * 0.6, 150.0)); a.stale = true }
+        .Thumb { group, by } => if group >= a.groups.len() || a.groups[group].tabs.is_empty() { a.grab = .None } else { a.drag_thumb(group, y - by) }
+        .Text { group, unit, from, to } => {
+            if group >= a.groups.len() || a.groups[group].tabs.is_empty() { a.grab = .None; return }
+            let at = a.offset_at(group, x, y)
+            let .Some(i) = a.here() else { return }
+            let (lo, hi) = a.unit_at(i, at, unit)
+            if lo < from { a.files[i].doc.set_sel(to, lo) } else { a.files[i].doc.set_sel(from, std.num.max(hi, to)) }
+            a.reveal()
+        }
+    }
+}
+
+priv fn App.wheel(mut a: App, x: f32, y: f32, dx: f32, dy: f32) {
+    let f = a.frame()
+    if a.picker is .Some(_) || a.question is .Some(_) { return }
+    if a.side_open && inside(f.side, x, y) { a.tree_top += dy; a.stale = true; return }
+    for g in 0..f.groups.len() {
+        if !inside(f.groups[g].all, x, y) || a.groups[g].tabs.is_empty() { continue }
+        let n = a.groups[g].at
+        let was = a.groups[g].tabs[n]
+        a.groups[g].tabs[n].top += dy.to_f64()
+        // A mostly vertical swipe stays vertical.
+        if std.f32.abs(dx) > std.f32.abs(dy) { a.groups[g].tabs[n].left += dx }
+        a.clamp(g)
+        if a.groups[g].tabs[n].top != was.top || a.groups[g].tabs[n].left != was.left { a.stale = true }
+    }
+}
+
+pub fn App.pointer(a: App) -> Pointer {
+    match a.grab {
+        .Side => .Across, .Text { .. } => .Beam, .Thumb { .. } => .Arrow
+        .None => match a.canvas.hit(a.canvas.mouse_x, a.canvas.mouse_y) { .Some(s) => s.pointer, .None => .Arrow }
+    }
+}
+
+// --- played keys -----------------------------------------------------------------------------------------
+
+priv fn key_named(name: str) -> ui.KeyIn {
+    match name {
+        "enter" => .Enter, "escape" => .Escape, "tab" => .Tab, "backspace" => .Backspace, "delete" => .Delete, "space" => .Space
+        "left" => .Left, "right" => .Right, "up" => .Up, "down" => .Down, "home" => .Home, "end" => .End, "pageup" => .PageUp, "pagedown" => .PageDown
+        "f8" => .F { n: 8 }, "f12" => .F { n: 12 }
+        _ => .Char { ch: std.text.decode_char(name, 0).c }
+    }
+}
+
+/// Presses keys written as "cmd+shift+p =word escape"; `=word` is typed as text. For tests, and for
+/// `--keys`, which makes the screenshots in the docs.
+pub fn App.play(mut a: App, script: str) needs { std.sys.Fs, std.os.Libc } {
+    for one in script.split(" ") {
+        if one.is_empty() { continue }
+        if one.len() > 1 && one.starts_with("=") { for ch in one[1..].chars() { a.put(std.text.from_scalar(ch)) }; continue }
+        let m = ui.Mods {}
+        let name = ""
+        for p in one.split("+") { match p { "cmd" => m.cmd = true, "shift" => m.shift = true, "alt" => m.opt = true, "ctrl" => m.ctrl = true, _ => name = p.clone() } }
+        a.press_key(key_named(name), m)
+    }
+}

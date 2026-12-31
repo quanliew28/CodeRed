@@ -1,0 +1,78 @@
+/// Files on disk: reading them without guessing, writing them without losing anything.
+namespace codered
+
+/// What a file looked like when it was last read or written here.
+@derive(Copy, Eq)
+pub struct Stamp { pub modified: i64 = 0, pub len: u64 = 0 }
+
+pub struct Loaded { pub text: Vec<u8>, pub bom: bool, pub stamp: Stamp, pub read_only: bool, pub damaged: bool }
+
+pub enum SaveError { Changed, ReadOnly, Failed { why: str } }
+
+priv const BOM: [u8; 3] = b"\xEF\xBB\xBF"
+
+pub fn explain(e: std.sys.IoError) -> str {
+    match e.kind {
+        .NotFound => "It doesn't exist."
+        .Denied | .NotPermitted => "You don't have permission."
+        .IsDir => "It's a folder."
+        .NotDir => "Part of the path isn't a folder."
+        .Other { code } => "The system reported error $code."
+        _ => "The system reported ${e.kind}."
+    }
+}
+
+pub fn stamp_of(path: str) -> Stamp needs { std.sys.Fs } fails { std.sys.IoError } {
+    let s = std.sys.Fs.stat(path)?
+    Stamp { modified: s.modified.ns, len: s.len }
+}
+
+/// Reads a file. Text that isn't UTF-8 is shown with its bad bytes replaced and can't be saved,
+/// since saving it would write the replacements.
+pub fn load(path: str) -> Loaded needs { std.sys.Fs } fails { std.sys.IoError } {
+    let s = std.sys.Fs.stat(path)?
+    if s.kind is .Dir { fail std.sys.IoError { kind: .IsDir, path: path.clone() } }
+    let raw = std.sys.Fs.read(path)?
+    let stamp = Stamp { modified: s.modified.ns, len: raw.len() }
+    let bom = raw.len() >= 3 && raw[0] == BOM[0] && raw[1] == BOM[1] && raw[2] == BOM[2]
+    if bom { raw = raw.view_of()[3..].to_vec() }
+    let good = (try std.bytes.validate_utf8(raw)).is_ok()
+    if !good { raw = std.bytes.of_str(std.text.from_utf8_lossy(raw)) }
+    Loaded { text: move raw, bom, stamp, read_only: !good || (s.mode & 0x92) == 0, damaged: !good }
+}
+
+/// Writes `text` beside the file and moves it into place, so the old contents stay until the new
+/// ones are safely down. Follows a symlink to the file it means and keeps the permission bits.
+/// With `expect`, fails `Changed` when somebody else wrote the file in between.
+pub fn save(path: str, text: [u8], bom: bool, expect: Option<Stamp>) -> Stamp needs { std.sys.Fs, std.os.Libc } fails { SaveError } {
+    let real = (try std.sys.Fs.resolve(path)).ok() ?? path.clone()
+    let old = try std.sys.Fs.stat(real)
+    if old is .Ok(s) {
+        if s.kind is .Dir { fail .Failed { why: "It's a folder." } }
+        if (s.mode & 0x92) == 0 { fail .ReadOnly }
+        if expect is .Some(e) && (e.modified != s.modified.ns || e.len != s.len) { fail .Changed }
+    } else if expect is .Some(_) { fail .Changed }
+    let all = Vec.with_capacity<u8>(text.len() + 3)
+    if bom { all.push_bytes(BOM) }
+    all.push_bytes(text)
+    try { std.os.save_atomic(real, all)? } catch { e => { fail .Failed { why: "The system reported $e." } } }
+    try { stamp_of(real)? } catch { e => { fail .Failed { why: explain(e) } } }
+}
+
+pub fn base_name(path: str) -> str {
+    let at = path.len()
+    while at > 0 && path.byte(at - 1) != '/' { at -= 1 }
+    if at == path.len() { path.clone() } else { path[at..].clone() }
+}
+
+pub fn parent_of(path: str) -> str {
+    let at = path.len()
+    while at > 0 && path.byte(at - 1) != '/' { at -= 1 }
+    if at <= 1 { "/" } else { path[..at - 1].clone() }
+}
+
+pub fn extension(name: str) -> str {
+    let at = name.len()
+    while at > 0 && name.byte(at - 1) != '.' { at -= 1 }
+    if at <= 1 { "" } else { std.text.ascii_lower_str(name[at..].clone()) }
+}

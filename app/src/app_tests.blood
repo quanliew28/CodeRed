@@ -1,0 +1,662 @@
+/// Drives the workbench as the window does, with keys, text and clicks, on real files.
+namespace codered
+
+priv fn chmod(path: str, mode: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let c = std.sys.command("chmod")
+    std.sys.arg(mut c, mode)
+    std.sys.arg(mut c, path)
+    let _ = std.sys.Process.run_status(c)?
+}
+
+priv fn App.keys(mut a: App, text: str) needs { std.sys.Fs, std.os.Libc } { a.play(text) }
+
+priv fn App.types(mut a: App, text: str) needs { std.sys.Fs, std.os.Libc } {
+    for ch in text.chars() {
+        if ch == ' ' { a.keys("space") } else { a.input(ui.InputEvent { kind: .Text { text: std.text.from_scalar(ch) }, x: 0.0, y: 0.0, rect: rect(0.0, 0.0, 0.0, 0.0), mods: ui.Mods {}, time_ns: 0 }) }
+    }
+}
+
+priv fn App.click(mut a: App, x: f32, y: f32, clicks: u32 = 1) needs { std.sys.Fs, std.os.Libc } {
+    a.input(ui.InputEvent { kind: .Down { button: .Left, clicks }, x, y, rect: rect(0.0, 0.0, 0.0, 0.0), mods: ui.Mods {}, time_ns: 0 })
+    a.input(ui.InputEvent { kind: .Up { button: .Left }, x, y, rect: rect(0.0, 0.0, 0.0, 0.0), mods: ui.Mods {}, time_ns: 0 })
+}
+
+/// Clicks the first thing that means `act`.
+priv fn App.press_on(mut a: App, act: Act) -> bool needs { std.sys.Fs, std.os.Libc } {
+    a.paint()
+    for s in a.canvas.spots { if s.act == act { let r = s.at; a.click(r.x + r.w / 2.0, r.y + r.h / 2.0); return true } }
+    false
+}
+
+priv fn write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.write_atomic(path, std.bytes.of_str(text))? }
+priv fn got(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } { std.text.from_utf8_lossy(std.sys.Fs.read(path)?) }
+priv fn App.text(a: App) -> str { match a.here() { .Some(i) => a.files[i].doc.buf.all(), .None => "" } }
+
+/// Runs a test in its own folder with its own settings.
+priv fn at_work(f: (mut App, str) -> ()) needs { std.sys.Fs, std.sys.Env, std.os.Libc } fails { std.sys.IoError } {
+    let td = std.r#test.TempDir.with_prefix("codered")?
+    defer std.r#test.TempDir.close_quiet(move td)
+    let root = std.sys.Fs.resolve(std.r#test.TempDir.path(td))?
+    std.sys.Fs.make_dir_all("$root/work/sub")?
+    let a = App.new("$root/home")
+    a.now = 1000 * MS
+    a.set_root("$root/work")
+    f(mut a, "$root/work")
+}
+
+test "open, type, save, and the file on disk has it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.txt", "one\ntwo\n")).is_ok()
+            assert a.open("$dir/a.txt")
+            a.keys("cmd+down")
+            a.types("three (3")
+            assert a.text() == "one\ntwo\nthree (3)"
+            assert a.files[0].doc.dirty()
+            a.paint()
+            assert (try got("$dir/a.txt")).ok() == .Some("one\ntwo\n")
+            a.keys("cmd+s")
+            assert !a.files[0].doc.dirty()
+            assert (try got("$dir/a.txt")).ok() == .Some("one\ntwo\nthree (3)")
+            a.keys("cmd+z")
+            assert a.files[0].doc.dirty()
+        }?
+    }
+}
+
+test "byte order mark and CRLF survive" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try std.sys.Fs.write_atomic("$dir/w.txt", b"\xEF\xBB\xBFone\r\ntwo\r\n")).is_ok()
+            assert a.open("$dir/w.txt")
+            a.keys("end enter")
+            a.types("x")
+            a.keys("cmd+s")
+            assert (try std.sys.Fs.read("$dir/w.txt")).ok() == .Some(b"\xEF\xBB\xBFone\r\nx\r\ntwo\r\n".to_vec())
+            a.run(.EolSwap)
+            a.keys("cmd+s")
+            assert (try std.sys.Fs.read("$dir/w.txt")).ok() == .Some(b"\xEF\xBB\xBFone\nx\ntwo\n".to_vec())
+        }?
+    }
+}
+
+test "text that isn't UTF-8 is shown and never written" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try std.sys.Fs.write_atomic("$dir/b.bin", b"ab\xFF\xFEcd")).is_ok()
+            assert a.open("$dir/b.bin")
+            a.types("zzz")
+            assert a.text() == "ab\u{FFFD}\u{FFFD}cd"
+            a.run(.EolSwap)
+            assert !a.save(0, true)
+            assert (try std.sys.Fs.read("$dir/b.bin")).ok() == .Some(b"ab\xFF\xFEcd".to_vec())
+        }?
+    }
+}
+
+test "saving keeps the permission bits and goes through a link" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/run.sh", "echo\n")).is_ok()
+            assert (try chmod("$dir/run.sh", "755")).is_ok()
+            assert (try std.sys.Fs.symlink("$dir/run.sh", "$dir/link.sh")).is_ok()
+            assert a.open("$dir/link.sh")
+            a.types("# ")
+            a.keys("cmd+s")
+            assert (try got("$dir/run.sh")).ok() == .Some("# echo\n")
+            assert (try std.sys.Fs.stat("$dir/run.sh")) is .Ok(s) && (s.mode & 0o777) == 0o755
+            for e in (try std.sys.Fs.list(dir)).ok() ?? Vec.new<std.sys.DirEntry>() { if e.name == "link.sh" { assert e.kind is .Symlink } }
+            // The same file by its other name is the same tab.
+            assert a.open("$dir/run.sh")
+            assert a.files.len() == 1
+        }?
+    }
+}
+
+test "read-only files and unwritable folders refuse without losing the text" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/r.txt", "keep")).is_ok()
+            assert (try chmod("$dir/r.txt", "444")).is_ok()
+            assert a.open("$dir/r.txt")
+            a.types("no")
+            assert a.text() == "keep"
+            assert (try write("$dir/sub/s.txt", "keep")).is_ok()
+            assert a.open("$dir/sub/s.txt")
+            a.types("my ")
+            assert (try chmod("$dir/sub", "555")).is_ok()
+            a.keys("cmd+s")
+            let i = a.here() ?? 9
+            assert a.files[i].doc.dirty()
+            assert a.text() == "my keep"
+            assert !a.toast.is_empty()
+            assert (try got("$dir/sub/s.txt")).ok() == .Some("keep")
+            assert (try chmod("$dir/sub", "755")).is_ok()
+            a.keys("cmd+s")
+            assert (try got("$dir/sub/s.txt")).ok() == .Some("my keep")
+            assert !a.open("$dir/nothing.txt")
+            assert !a.open(dir)
+            let n = a.files.len()
+            a.new_file()
+            a.types("new")
+            let id = a.files[n].id
+            a.save_to(id, .Some("$dir/no/such/place.txt"))
+            assert a.text() == "new"
+            assert a.files[n].path.is_empty()
+            assert a.files[n].doc.dirty()
+        }?
+    }
+}
+
+test "somebody else's write is never overwritten unasked" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/c.txt", "first")).is_ok()
+            assert a.open("$dir/c.txt")
+            // Nothing changed here, so the new text is simply taken.
+            assert (try write("$dir/c.txt", "second!")).is_ok()
+            a.check_disk()
+            assert a.text() == "second!"
+            assert !a.files[0].doc.dirty()
+            a.types("mine ")
+            assert (try write("$dir/c.txt", "theirs once more")).is_ok()
+            a.keys("cmd+s")
+            assert a.question is .Some(_)
+            assert (try got("$dir/c.txt")).ok() == .Some("theirs once more")
+            a.keys("escape")
+            assert a.text() == "mine second!"
+            a.keys("cmd+s")
+            assert a.press_on(.Answer { at: 0 })
+            assert (try got("$dir/c.txt")).ok() == .Some("mine second!")
+            a.types("x")
+            assert (try write("$dir/c.txt", "third time")).is_ok()
+            a.check_disk()
+            assert a.text() == "mine xsecond!"
+            a.keys("cmd+s")
+            assert a.press_on(.Answer { at: 1 })
+            assert a.text() == "third time"
+            // Deleted on disk: the tab may hold the only copy.
+            assert (try std.sys.Fs.remove("$dir/c.txt")).is_ok()
+            a.check_disk()
+            assert a.files[0].doc.dirty()
+            a.keys("cmd+w")
+            assert a.question is .Some(_)
+        }?
+    }
+}
+
+test "closing asks, and calling it off loses nothing" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            for n in ["a", "b"] { assert (try write("$dir/$n", n)).is_ok(); assert a.open("$dir/$n"); a.types("changed ") }
+            a.quit()
+            // Don't save the first, then cancel at the second.
+            a.answer(1)
+            assert !a.quitting
+            a.keys("escape")
+            assert a.leaving is .None
+            assert a.files[0].doc.dirty()
+            assert a.files[1].doc.dirty()
+            a.group = 0
+            a.groups[0].at = 0
+            a.keys("cmd+w")
+            assert a.question is .Some(_)
+            a.keys("enter")
+            assert a.files.len() == 1
+            assert (try got("$dir/a")).ok() == .Some("changed a")
+            a.quit()
+            a.answer(1)
+            assert a.quitting
+            assert (try got("$dir/b")).ok() == .Some("b")
+        }?
+    }
+}
+
+test "saving an untitled file asks where, and never makes two tabs of one file" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.keys("cmd+n")
+            a.types("fn main() {")
+            a.keys("cmd+s")
+            assert a.wants.len() == 1
+            assert a.wants[0] is .SaveAs { .. }
+            a.wants.clear()
+            a.save_to(a.files[0].id, .None)
+            assert a.files[0].doc.dirty()
+            a.save_to(a.files[0].id, .Some("$dir/new.rs"))
+            assert (try got("$dir/new.rs")).ok() == .Some("fn main() {}")
+            assert a.files[0].name == "new.rs"
+            assert a.files[0].paint.language == "Rust"
+            a.keys("cmd+n")
+            a.types("other")
+            let id = a.files[1].id
+            a.save_to(id, .Some("$dir/new.rs"))
+            assert a.files.len() == 1
+            assert (try got("$dir/new.rs")).ok() == .Some("other")
+        }?
+    }
+}
+
+test "palette, quick open and go to line" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/alpha.txt", "1\n2\n3\n4\n")).is_ok()
+            assert (try write("$dir/sub/beta.txt", "b")).is_ok()
+            a.keys("cmd+p")
+            a.types("beta")
+            a.paint()
+            assert a.canvas.words().contains("beta.txt")
+            a.keys("enter")
+            assert a.text() == "b"
+            a.keys("cmd+p")
+            a.types("alph")
+            a.keys("enter ctrl+g")
+            a.types("3")
+            a.keys("enter")
+            assert a.files[a.here() ?? 0].doc.cursor().head == 4
+            a.keys("cmd+shift+p")
+            a.types("delete line")
+            a.keys("enter")
+            assert a.text() == "1\n2\n4\n"
+            a.keys("cmd+shift+p escape")
+            assert a.picker is .None
+        }?
+    }
+}
+
+test "find and replace" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.new_file()
+            a.pasted("cat Cat cats dog cat")
+            a.keys("cmd+up cmd+f")
+            a.types("cat")
+            assert a.finder.hits.len() == 4
+            a.keys("enter")
+            assert a.files[0].doc.cursor() == (codered.core.Sel { anchor: 4, head: 7 })
+            assert a.press_on(.Flag { n: 1 })
+            assert a.finder.hits.len() == 3
+            assert a.press_on(.Flag { n: 0 })
+            assert a.finder.hits.len() == 2
+            a.keys("cmd+alt+f tab")
+            a.types("cow")
+            assert a.press_on(.ReplaceAll)
+            assert a.text() == "cow Cat cats dog cow"
+            a.keys("escape")
+            assert !a.finder.open
+            a.keys("cmd+z")
+            assert a.text() == "cat Cat cats dog cat"
+            assert dir.len() > 0
+        }?
+    }
+}
+
+test "clicks land on the right character, tabs and all" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, _dir =>
+            a.new_file()
+            a.pasted("\tab\n日本 word\nlast")
+            a.paint()
+            let f = a.frame().groups[0].text
+            let lh = a.line_h()
+            a.click(f.x + a.cell * 5.0, f.y + lh * 0.5)
+            assert a.files[0].doc.cursor().head == 2
+            // Two wide characters are four cells and six bytes.
+            a.click(f.x + a.cell * 4.0, f.y + lh * 1.5)
+            assert a.files[0].doc.cursor().head == 4 + 6
+            a.click(f.x + a.cell * 6.4, f.y + lh * 1.5, 2)
+            assert a.files[0].doc.buf.text(a.files[0].doc.cursor().from(), a.files[0].doc.cursor().to()) == "word"
+            a.click(f.x + 700.0, f.y + lh * 30.0)
+            assert a.files[0].doc.cursor().head == a.files[0].doc.buf.len()
+        }?
+    }
+}
+
+test "explorer opens folders and files, splits share a document" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/sub/x.json", "{}")).is_ok()
+            assert (try write("$dir/z.txt", "z")).is_ok()
+            a.load_tree()
+            assert a.rows.len() == 2
+            assert a.press_on(.Row { at: 0 })
+            assert a.rows.len() == 3
+            assert a.press_on(.Row { at: 1 })
+            assert a.text() == "{}"
+            a.keys("cmd+\\")
+            assert a.groups.len() == 2
+            a.types("9")
+            a.paint()
+            assert a.files.len() == 1
+            a.keys("cmd+w")
+            assert a.groups.len() == 1
+            assert a.question is .None
+            a.keys("cmd+w")
+            assert a.question is .Some(_)
+        }?
+    }
+}
+
+test "settings and keys take effect when saved" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, _dir =>
+            a.keys("cmd+,")
+            assert a.text().contains("editor.fontSize")
+            a.keys("cmd+a")
+            a.pasted("{ // mine\n \"editor.fontSize\": 20, \"workbench.colorTheme\": \"CodeRed Light\", }")
+            a.keys("cmd+s")
+            assert a.settings.font_size == 20.0
+            assert !a.theme.dark
+            a.run(.Keys)
+            a.keys("cmd+a")
+            a.pasted("[{ \"key\": \"cmd+j\", \"command\": \"undo\" }]")
+            a.keys("cmd+s cmd+n")
+            a.types("q")
+            a.keys("cmd+j")
+            assert a.text() == ""
+        }?
+    }
+}
+
+test "composing text shows, and only goes in when it's finished" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, _dir =>
+            a.new_file()
+            let none = rect(0.0, 0.0, 0.0, 0.0)
+            a.input(ui.InputEvent { kind: .Composing { text: "にほ", caret: 0 }, x: 0.0, y: 0.0, rect: none, mods: ui.Mods {}, time_ns: 0 })
+            a.keys("enter")
+            a.paint()
+            assert a.text() == ""
+            assert a.canvas.words().contains("にほ")
+            a.input(ui.InputEvent { kind: .Text { text: "日本" }, x: 0.0, y: 0.0, rect: none, mods: ui.Mods {}, time_ns: 0 })
+            assert a.text() == "日本"
+            assert a.preedit.is_empty()
+        }?
+    }
+}
+
+test "a million lines paint as few" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, _dir =>
+            let big = "let x = 1\n".repeat(1_000_000)
+            a.files.push(File { id: 77, path: "", name: "big.js", doc: codered.core.Doc.from_str(big), paint: Highlight.new("big.js") })
+            a.groups[0].tabs.push(Tab { file: 77 })
+            a.paint()
+            let few = a.canvas.words().len()
+            a.keys("cmd+down")
+            a.paint()
+            assert few < 6000
+            assert a.canvas.words().len() < 6000
+            assert a.canvas.words().contains("1000001")
+        }?
+    }
+}
+
+test "a far jump paints at once, then the colours catch up" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            // One comment opened on the first line runs through the whole file.
+            assert (try write("$dir/long.c", "/* open\n".concat("int x = 1;\n".repeat(20_000)))).is_ok()
+            assert a.open("$dir/long.c")
+            a.paint()
+            let before = a.files[0].paint.lexed
+            a.keys("cmd+down")
+            a.paint()
+            assert a.files[0].paint.lexed - before < 1000
+            let red = a.theme.tone(.Comment)
+            let turns: u64 = 0
+            while a.nap() == 1 {
+                let had = a.files[0].paint.lexed
+                a.tick(a.now)
+                assert a.files[0].paint.lexed - had < 1000
+                turns += 1
+                assert turns < 200
+            }
+            assert turns > 10
+            a.paint()
+            let seen = false
+            for l in a.canvas.layers { for t in l.texts { if t.text.contains("int") { seen = true; assert t.color == red } } }
+            assert seen
+        }?
+    }
+}
+
+/// Every way in, at random: nothing may trap, and views and cursors stay in range.
+test "random use" (seed: u64) {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            let x = seed * 7919 + 17
+            for n in ["a.md", "b.blood", "c.css"] { assert (try write("$dir/$n", "# *hé* `x`\n\tfn a() { \"日本\" }\r\n/* c */ .x { y: 1 }\n")).is_ok(); assert a.open("$dir/$n") }
+            let all = commands()
+            for _ in 0..1500 {
+                x = (x * 1103515245 + 12345) % 2147483648
+                let r = x / 65536
+                match r % 8 {
+                    0 | 1 => { let c = all[r / 8 % all.len()].cmd; a.run(c) }
+                    2 => a.types("a(é ")
+                    3 => a.keys(["enter", "tab", "backspace", "escape", "alt+left", "shift+down", "delete", "cmd+z", "up", "shift+cmd+right"][r / 8 % 10])
+                    4 => a.click((r * 37 % 1200).to_f32(), (r * 91 % 800).to_f32(), (r % 3 + 1).to_u32())
+                    5 => a.pasted("one\r\ntwo\t日")
+                    6 => if a.question is .Some(_) { a.answer(r / 8 % 3) }
+                    _ => a.input(ui.InputEvent { kind: .Wheel { dx: 5.0, dy: (r % 900).to_f32() - 400.0, precise: true }, x: 700.0, y: 300.0, rect: rect(0.0, 0.0, 0.0, 0.0), mods: ui.Mods {}, time_ns: 0 })
+                }
+                a.quitting = false
+                a.wants.clear()
+                a.paint()
+                assert a.group < a.groups.len()
+                for g in a.groups { assert g.tabs.is_empty() || g.at < g.tabs.len(); for t in g.tabs { assert a.index(t.file) is .Some(_) } }
+                for f in a.files { for s in f.doc.sels { assert s.to() <= f.doc.buf.len() } }
+            }
+        }?
+    }
+}
+
+test "a save that fails while quitting calls the quitting off" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.txt", "a")).is_ok()
+            assert (try write("$dir/b.txt", "b")).is_ok()
+            assert a.open("$dir/a.txt")
+            a.types("1")
+            assert a.open("$dir/b.txt")
+            a.types("2")
+            assert (try chmod("$dir/b.txt", "444")).is_ok()
+            a.run(.Quit)
+            a.answer(1)
+            a.answer(0)
+            assert !a.quitting
+            assert a.open("$dir/a.txt")
+            a.types("precious")
+            a.save_to(a.files[1].id, .Some("$dir/c.txt"))
+            assert !a.quitting
+        }?
+    }
+}
+
+test "replacing after somebody else's write uses the new text" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.txt", "foo bar\n")).is_ok()
+            assert a.open("$dir/a.txt")
+            a.keys("cmd+f")
+            a.types("foo")
+            a.paint()
+            assert (try write("$dir/a.txt", "xx foo bar bazz\n")).is_ok()
+            a.check_disk()
+            a.paint()
+            a.finder.with = field("Q")
+            a.replace_all()
+            assert a.text() == "xx Q bar bazz\n"
+        }?
+    }
+}
+
+test "finding after the file shrank on disk" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.txt", "0123456789 foo\n")).is_ok()
+            assert a.open("$dir/a.txt")
+            a.keys("cmd+f")
+            a.types("foo")
+            a.paint()
+            assert (try write("$dir/a.txt", "x\n")).is_ok()
+            a.check_disk()
+            a.paint()
+            a.replace_all()
+            assert a.text() == "x\n"
+        }?
+    }
+}
+
+test "closing a tab in the middle of a drag" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.txt", "x\n".repeat(500))).is_ok()
+            assert a.open("$dir/a.txt")
+            a.paint()
+            let done = false
+            for s in a.canvas.spots { if !done && s.act is .Thumb { .. } {
+                let r = s.at
+                a.input(ui.InputEvent { kind: .Down { button: .Left, clicks: 1 }, x: r.x + 2.0, y: r.y + 2.0, rect: rect(0.0, 0.0, 0.0, 0.0), mods: ui.Mods {}, time_ns: 0 })
+                done = true
+            } }
+            assert done
+            a.keys("cmd+w")
+            a.input(ui.InputEvent { kind: .Move, x: 500.0, y: 300.0, rect: rect(0.0, 0.0, 0.0, 0.0), mods: ui.Mods {}, time_ns: 0 })
+        }?
+    }
+}
+
+test "a command leaves the picker" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.txt", "a\n")).is_ok()
+            assert a.open("$dir/a.txt")
+            a.keys("cmd+p cmd+f escape")
+            assert a.picker is .None
+            assert a.focus is .Editor
+        }?
+    }
+}
+
+test "quick open with a recent file in a neighbouring folder" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try std.sys.Fs.make_dir_all("${dir}é")).is_ok()
+            assert (try write("${dir}é/s.txt", "s")).is_ok()
+            assert a.open("${dir}é/s.txt")
+            a.keys("cmd+p")
+        }?
+    }
+}
+
+test "deleting text brings the other split back into range" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.txt", "x\n".repeat(500))).is_ok()
+            assert a.open("$dir/a.txt")
+            a.keys("cmd+down")
+            a.run(.Split)
+            a.keys("cmd+a backspace")
+            a.paint()
+            assert a.groups[0].tabs[0].top == 0.0
+        }?
+    }
+}
+
+test "rows scrolled out of sight can't be clicked" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            for i in 0..80 { assert (try write("$dir/f${i + 100}.txt", "x")).is_ok() }
+            a.load_tree()
+            a.tree_top = 40.0
+            a.paint()
+            a.click(ACTIVITY_W + 60.0, 25.0)
+            assert a.files.len() == 0
+        }?
+    }
+}
+
+test "taking a key from one command leaves another command's alone" {
+    let two = "[{\"key\":\"cmd+d\",\"command\":\"editor.action.copyLinesDownAction\"},{\"key\":\"cmd+d\",\"command\":\"-editor.action.addSelectionToNextFindMatch\"}]"
+    assert bindings(commands(), two).get_cloned(tidy("cmd+d")) == Option<Cmd>.Some(.CopyDown)
+    let one = "[{\"key\":\"cmd+d\",\"command\":\"-editor.action.addSelectionToNextFindMatch\"}]"
+    assert !bindings(commands(), one).contains(tidy("cmd+d"))
+}
+
+test "a folder can't start a server, only the user's settings can" {
+    let s = Settings.parse("{ \"codered.languageServers\": { \"c\": [\"clangd\", \"--log=error\"], \"rust\": \"rust-analyzer\", \"python\": 5 } }")
+    assert s.servers.len() == 2
+    assert s.servers[0].1 == ["rust-analyzer"]
+    assert s.servers[1].1 == ["clangd", "--log=error"]
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try std.sys.Fs.make_dir_all("$dir/.vscode")).is_ok()
+            assert (try write("$dir/.vscode/settings.json", "{ \"codered.languageServers\": { \"c\": \"evil\" } }")).is_ok()
+            assert (try write("$dir/a.c", "int x;\n")).is_ok()
+            assert a.open("$dir/a.c")
+            a.tick(a.now)
+            assert a.talks.is_empty()
+            assert a.listen_wait() is .None
+        }?
+    }
+}
+
+/// Turns the loop as the window does until `done`, for ten seconds at most.
+priv fn App.turn(mut a: App, mut live: Vec<Live>, done: App -> bool) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let end = std.sys.Clock.now() + 10_000 * MS
+    while !done(a) && std.sys.Clock.now() < end { a.tick(std.sys.Clock.now()); a.pump(mut live); std.sys.Clock.sleep(std.time.millis(3)) }
+}
+
+test "clangd's problems show, follow edits, and lead to definitions" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        if (try std.sys.Fs.stat("/usr/bin/clangd")).is_err() { let _ = try std.sys.Stdio.write_out("skipped: no clangd\n"); return }
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.c", "int twice(int n) { return n * 2; }\nint main(void) { return twice(oops); }\n")).is_ok()
+            a.settings.servers = [("c", ["/usr/bin/clangd"])]
+            let live: Vec<Live> = []
+            assert a.open("$dir/a.c")
+            a.turn(mut live) { a => a.files[0].problems.len() > 0 }
+            assert a.files[0].problems.len() == 1
+            a.keys("f8")
+            assert a.files[0].doc.cursor().head == 65
+            a.paint()
+            assert a.canvas.words().contains("oops")
+            a.keys("shift+alt+right")
+            a.types("21")
+            a.turn(mut live) { a => a.files[0].problems.is_empty() }
+            assert a.files[0].problems.is_empty()
+            a.keys("alt+left alt+left f12")
+            a.turn(mut live) { a => a.files[0].doc.cursor().head == 4 }
+            assert a.files[0].doc.cursor().head == 4
+            a.keys("cmd+i")
+            a.turn(mut live) { a => !a.tip.is_empty() }
+            assert a.tip.contains("twice")
+            a.paint()
+            a.keys("escape")
+            assert a.tip.is_empty()
+            end_all(move live)
+        }?
+    }
+}
+
+test "a server that isn't there is said once, and editing goes on" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.c", "int x;\n")).is_ok()
+            for program in ["/no/such/server", "/usr/bin/true"] {
+                a.talks.clear()
+                a.settings.servers = [("c", [program.clone()])]
+                a.toast = ""
+                assert a.open("$dir/a.c")
+                a.files[0].told = 0
+                let live: Vec<Live> = []
+                a.turn(mut live) { a => !a.toast.is_empty() }
+                assert a.toast.contains(program)
+                assert a.listen_wait() is .None
+                a.types("y")
+                end_all(move live)
+            }
+        }?
+    }
+}

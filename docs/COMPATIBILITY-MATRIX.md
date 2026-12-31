@@ -1,0 +1,236 @@
+# Compatibility matrix
+
+**Generated from `docs/compat/features.json`. Do not edit the tables by hand:** change the JSON and regenerate with the script below, run from the repository root.
+
+Progress is computed **per area** as the number of features with status `TESTED` or `VERIFIED` divided by the number of features in that area's inventory. `IMPLEMENTED` and `PARTIAL` do not count. There is deliberately no blended total. The percentages measure this inventory, not all of VS Code.
+
+Statuses: NOT STARTED, RESEARCHED, IN PROGRESS, IMPLEMENTED, TESTED, VERIFIED, PARTIAL, BLOCKED. Priorities: P0 (needed for a usable editor) to P3 (later).
+
+<details><summary>Regeneration script</summary>
+
+```sh
+python3 - <<'PY'
+import json
+F=json.load(open("docs/compat/features.json"))
+A=list(dict.fromkeys(f["area"] for f in F))
+o=["| Area | Features | TESTED or VERIFIED | Progress |","|---|---|---|---|"]
+for a in A:
+    x=[f for f in F if f["area"]==a]; d=sum(f["status"] in("TESTED","VERIFIED") for f in x)
+    o.append(f"| {a} | {len(x)} | {d} | {100*d//len(x)}% |")
+for a in A:
+    o+=["",f"## {a}","","| id | P | Status | Description | Limitations |","|---|---|---|---|---|"]
+    o+=[f'| `{f["id"]}` | {f["priority"]} | {f["status"]} | {f["description"]} | {"; ".join(f["limitations"])} |' for f in F if f["area"]==a]
+p="docs/COMPATIBILITY-MATRIX.md"
+m="<!-- "+"generated -->"
+head=open(p).read().split(m)[0]
+open(p,"w").write(head+m+"\n\n"+"\n".join(o)+"\n")
+PY
+```
+
+</details>
+
+<!-- generated -->
+
+| Area | Features | TESTED or VERIFIED | Progress |
+|---|---|---|---|
+| core | 61 | 40 | 65% |
+| ui | 22 | 6 | 27% |
+| workbench | 53 | 13 | 24% |
+| extensions | 6 | 0 | 0% |
+| platform | 12 | 1 | 8% |
+| performance | 11 | 9 | 81% |
+
+## core
+
+| id | P | Status | Description | Limitations |
+|---|---|---|---|---|
+| `core.buffer.piece-table` | P0 | TESTED | Piece tree storage with line index |  |
+| `core.buffer.load-eol` | P0 | TESTED | EOL detection and normalisation on load | Mixed endings are kept as they are; VS Code makes them uniform on load |
+| `core.buffer.bom` | P1 | TESTED | Preserve UTF-8 BOM |  |
+| `core.buffer.snapshot` | P1 | TESTED | Immutable snapshots for save and background work |  |
+| `core.buffer.utf16` | P0 | TESTED | UTF-16 position conversion for LSP and APIs |  |
+| `core.buffer.validate-position` | P0 | TESTED | Position and range validation, surrogate safety |  |
+| `core.document.edits` | P0 | TESTED | Atomic multi-range edits with inverse edits |  |
+| `core.document.eol-change` | P2 | TESTED | Change EOL sequence, undoable |  |
+| `core.document.indent-guess` | P1 | PARTIAL | Detect tabs or spaces and tab size | Simpler counting than upstream's guessIndentation |
+| `core.document.encodings` | P2 | PARTIAL | Open and save non-UTF-8 encodings | UTF-8 only; anything else opens read-only and is never written |
+| `core.document.large-file` | P2 | TESTED | Large file mode limits expensive features | 100 MB measured; 1 GB not tried |
+| `core.cursor.move-char` | P0 | TESTED | Character movement with surrogate and grapheme safety |  |
+| `core.cursor.move-vertical` | P0 | TESTED | Up and down keep the visible column |  |
+| `core.cursor.home-end` | P0 | TESTED | Smart Home, End, document start and end |  |
+| `core.cursor.page` | P1 | TESTED | Page up and down |  |
+| `core.cursor.word-move` | P0 | TESTED | Word left and right with word separators |  |
+| `core.cursor.word-part` | P3 | NOT STARTED | camelCase and snake_case part movement |  |
+| `core.cursor.word-delete` | P0 | TESTED | Delete word left and right |  |
+| `core.cursor.mouse` | P0 | TESTED | Click, drag, double and triple click selection |  |
+| `core.cursor.undo-cursor` | P2 | RESEARCHED | Cursor undo and redo |  |
+| `core.selection.basic` | P0 | TESTED | Directed selections, select all, collapse |  |
+| `core.selection.line` | P1 | TESTED | Expand line selection |  |
+| `core.selection.smart-expand` | P2 | NOT STARTED | Expand and shrink selection by syntax |  |
+| `core.selection.column` | P2 | NOT STARTED | Column (box) selection |  |
+| `core.selection.multi-cursor` | P0 | TESTED | Multiple cursors with overlap merging |  |
+| `core.selection.add-above-below` | P1 | TESTED | Add cursor above and below |  |
+| `core.selection.add-next-match` | P0 | TESTED | Cmd+D add next occurrence and skip |  |
+| `core.selection.all-matches` | P1 | TESTED | Select all occurrences |  |
+| `core.selection.line-ends` | P2 | RESEARCHED | Cursors at ends of selected lines |  |
+| `core.edit.typing` | P0 | TESTED | Type and replace selection at all cursors |  |
+| `core.edit.backspace-delete` | P0 | TESTED | Backspace and Delete, indent-aware |  |
+| `core.edit.enter-indent` | P0 | TESTED | Enter keeps indentation |  |
+| `core.edit.auto-indent-rules` | P2 | NOT STARTED | Language indent and onEnter rules |  |
+| `core.edit.auto-close` | P1 | TESTED | Auto close brackets and quotes, over-type, pair delete |  |
+| `core.edit.surround` | P2 | RESEARCHED | Surround selection |  |
+| `core.edit.tab-indent` | P0 | TESTED | Tab, indent and outdent |  |
+| `core.edit.auto-whitespace-trim` | P2 | RESEARCHED | Remove unused auto indentation |  |
+| `core.edit.clipboard` | P0 | VERIFIED | Cut, copy, paste, empty-selection line copy, multi-cursor paste |  |
+| `core.edit.move-lines` | P1 | TESTED | Move lines up and down |  |
+| `core.edit.copy-lines` | P1 | TESTED | Copy lines and duplicate selection |  |
+| `core.edit.delete-insert-lines` | P1 | TESTED | Delete line, insert line above and below |  |
+| `core.edit.join-sort-case` | P3 | RESEARCHED | Join, sort, unique, transpose, case transforms |  |
+| `core.edit.comment` | P1 | TESTED | Toggle line and block comments |  |
+| `core.edit.ime` | P1 | PARTIAL | IME composition | Tested with made-up composition events; not tried with a real input method |
+| `core.undo.basic` | P0 | VERIFIED | Undo and redo restoring text and selections |  |
+| `core.undo.grouping` | P0 | VERIFIED | Typing and delete coalescence rules |  |
+| `core.undo.dirty-version` | P0 | TESTED | Clean state restored by undo to saved version |  |
+| `core.undo.multi-file` | P3 | NOT STARTED | Workspace-wide undo element |  |
+| `core.search.find` | P0 | TESTED | Literal find with case option, next and previous, wrap |  |
+| `core.search.whole-word` | P1 | TESTED | Whole word matching |  |
+| `core.search.regex` | P1 | PARTIAL | Regular expression and multiline find | Longest alternative wins, where JavaScript takes the first; no lookaround or backreferences |
+| `core.search.replace` | P0 | TESTED | Replace and replace all as one undo step |  |
+| `core.search.replace-patterns` | P2 | RESEARCHED | Capture groups, case modifiers, preserve case |  |
+| `core.search.in-selection` | P2 | RESEARCHED | Find in selection |  |
+| `core.syntax.highlight` | P0 | TESTED | Incremental syntax highlighting | Lexers, not TextMate grammars. Markdown, HTML and CSS are basic |
+| `core.syntax.textmate` | P3 | NOT STARTED | TextMate grammar compatibility |  |
+| `core.syntax.semantic-tokens` | P3 | NOT STARTED | Semantic highlighting |  |
+| `core.syntax.brackets` | P1 | TESTED | Bracket matching and jump |  |
+| `core.syntax.bracket-colors` | P3 | NOT STARTED | Bracket pair colorisation |  |
+| `core.syntax.language-detect` | P1 | PARTIAL | Language from file name and first line | By file name only |
+| `core.syntax.folding` | P2 | NOT STARTED | Code folding |  |
+
+## ui
+
+| id | P | Status | Description | Limitations |
+|---|---|---|---|---|
+| `ui.view.virtualized` | P0 | TESTED | Render only visible lines |  |
+| `ui.view.cursor-render` | P0 | VERIFIED | Caret and selection painting |  |
+| `ui.view.line-numbers` | P0 | TESTED | Line numbers and gutter |  |
+| `ui.view.scrollbars` | P1 | PARTIAL | Scrollbars, smooth and horizontal scrolling | Vertical only |
+| `ui.view.word-wrap` | P1 | NOT STARTED | Word wrap |  |
+| `ui.view.current-line` | P2 | TESTED | Current line highlight |  |
+| `ui.view.whitespace` | P3 | NOT STARTED | Render whitespace and control characters |  |
+| `ui.view.indent-guides` | P2 | NOT STARTED | Indent guides |  |
+| `ui.view.rulers` | P3 | NOT STARTED | Rulers |  |
+| `ui.view.minimap` | P2 | NOT STARTED | Minimap |  |
+| `ui.view.overview-ruler` | P3 | NOT STARTED | Overview ruler |  |
+| `ui.view.sticky-scroll` | P3 | NOT STARTED | Sticky scroll |  |
+| `ui.view.decorations` | P1 | PARTIAL | Range decorations tracked through edits | Matches, brackets and problems |
+| `ui.view.selection-highlight` | P2 | NOT STARTED | Highlight occurrences of selection |  |
+| `ui.view.unicode-width` | P1 | TESTED | Tabs, wide characters, emoji widths |  |
+| `ui.view.ligatures-fonts` | P2 | PARTIAL | Font family, size, ligatures | Font family can be set; ligatures aren't controlled |
+| `ui.view.zoom` | P2 | IMPLEMENTED | Zoom |  |
+| `ui.view.themes` | P1 | PARTIAL | Light and dark colour themes | One dark and one light theme; no custom colours |
+| `ui.view.theme-import` | P3 | NOT STARTED | Load VS Code theme JSON |  |
+| `ui.view.high-dpi` | P0 | VERIFIED | Sharp text on high-DPI displays |  |
+| `ui.view.accessibility` | P2 | NOT STARTED | Screen reader support | The editor paints itself, so a screen reader sees an empty window |
+| `ui.view.rtl` | P3 | PARTIAL | Right-to-left and bidi text | Joined scripts are shaped, but lines always run left to right |
+
+## workbench
+
+| id | P | Status | Description | Limitations |
+|---|---|---|---|---|
+| `workbench.find.widget` | P0 | TESTED | Find and replace widget |  |
+| `workbench.tabs.basic` | P0 | VERIFIED | Editor tabs with dirty marks, close, reorder |  |
+| `workbench.tabs.preview` | P2 | NOT STARTED | Preview tabs |  |
+| `workbench.tabs.split` | P2 | PARTIAL | Editor groups and splits | Side by side only, four at most; both sides share one cursor |
+| `workbench.tabs.breadcrumbs` | P3 | NOT STARTED | Breadcrumbs |  |
+| `workbench.explorer.tree` | P0 | PARTIAL | File explorer tree | Browses and opens; can't create, rename or delete |
+| `workbench.explorer.ops` | P1 | NOT STARTED | Create, rename, delete, move files |  |
+| `workbench.explorer.decorations` | P3 | NOT STARTED | Git and problem badges |  |
+| `workbench.layout.sidebar-panel` | P1 | PARTIAL | Side bar, activity bar, panel layout | Side bar only |
+| `workbench.layout.statusbar` | P1 | TESTED | Status bar with position, EOL, encoding, language |  |
+| `workbench.layout.zen-fullscreen` | P3 | IMPLEMENTED | Zen mode and full screen | Full screen only |
+| `workbench.palette.commands` | P0 | TESTED | Command palette |  |
+| `workbench.palette.quick-open` | P0 | PARTIAL | Fuzzy quick open of files | Ignores .gitignore; stops at 50,000 files |
+| `workbench.palette.goto-line` | P1 | TESTED | Go to line |  |
+| `workbench.palette.goto-symbol` | P2 | NOT STARTED | Go to symbol |  |
+| `workbench.command.registry` | P0 | TESTED | Command registry |  |
+| `workbench.command.keybindings` | P0 | VERIFIED | Keybinding resolution and chords |  |
+| `workbench.command.user-keybindings` | P2 | PARTIAL | User keybindings.json with removals | No `when` clauses and no two-step chords |
+| `workbench.command.context-keys` | P1 | RESEARCHED | When-clause context keys |  |
+| `workbench.command.menus` | P1 | NOT STARTED | Menu bar and context menus |  |
+| `workbench.config.layers` | P1 | PARTIAL | Default, user, workspace, folder settings | User settings only, eight keys and the language servers |
+| `workbench.config.language-overrides` | P2 | RESEARCHED | Per-language settings |  |
+| `workbench.config.settings-ui` | P3 | NOT STARTED | Settings editor |  |
+| `workbench.config.editorconfig` | P3 | NOT STARTED | EditorConfig files |  |
+| `workbench.file.open-save` | P0 | VERIFIED | Open, save, save as, new untitled |  |
+| `workbench.file.conflict` | P0 | TESTED | Detect on-disk changes before save |  |
+| `workbench.file.atomic-save` | P0 | VERIFIED | Atomic write preserving permissions | Extended attributes and hard links are lost |
+| `workbench.file.watch` | P1 | PARTIAL | File watching and reload | Looks every two seconds and on focus |
+| `workbench.file.hot-exit` | P1 | RESEARCHED | Backup dirty buffers and restore |  |
+| `workbench.file.auto-save` | P2 | NOT STARTED | Auto save |  |
+| `workbench.file.save-participants` | P2 | RESEARCHED | Trim whitespace, final newline, format on save |  |
+| `workbench.workspace.folder` | P0 | TESTED | Open folder |  |
+| `workbench.workspace.multi-root` | P3 | NOT STARTED | Multi-root workspaces |  |
+| `workbench.workspace.session` | P1 | PARTIAL | Restore open editors and window state | Remembers recent files and folders, not open tabs |
+| `workbench.workspace.trust` | P2 | PARTIAL | Workspace trust | Nothing in a folder can run a program, so there's no trust prompt |
+| `workbench.workspace.search` | P1 | NOT STARTED | Search and replace across files |  |
+| `workbench.workspace.ignore` | P1 | NOT STARTED | Respect gitignore and excludes |  |
+| `workbench.terminal.integrated` | P1 | NOT STARTED | Integrated terminal |  |
+| `workbench.tasks.run` | P2 | NOT STARTED | Tasks |  |
+| `workbench.debug.dap` | P3 | NOT STARTED | Debugger via DAP |  |
+| `workbench.scm.git-status` | P1 | NOT STARTED | Git status, stage, commit |  |
+| `workbench.scm.diff-editor` | P2 | NOT STARTED | Diff editor |  |
+| `workbench.scm.gutter` | P2 | NOT STARTED | Gutter change marks |  |
+| `workbench.lang.lsp-client` | P1 | TESTED | Language server client | Sends whole texts; one server per language |
+| `workbench.lang.diagnostics` | P1 | TESTED | Diagnostics and Problems view | No problems list |
+| `workbench.lang.completion` | P1 | IN PROGRESS | Completion | The protocol part works; there's no list in the editor yet |
+| `workbench.lang.hover-signature` | P2 | PARTIAL | Hover and signature help | Hover by key; no signature help |
+| `workbench.lang.navigation` | P2 | PARTIAL | Go to definition and references | Definition only |
+| `workbench.lang.rename-actions` | P2 | NOT STARTED | Rename and code actions |  |
+| `workbench.lang.format` | P2 | NOT STARTED | Format document and selection |  |
+| `workbench.lang.snippets` | P2 | NOT STARTED | Snippets |  |
+| `workbench.output.notifications` | P2 | PARTIAL | Notifications and output channels | One short message at a time |
+| `workbench.window.multi` | P2 | NOT STARTED | Multiple windows |  |
+
+## extensions
+
+| id | P | Status | Description | Limitations |
+|---|---|---|---|---|
+| `extensions.host.process` | P2 | RESEARCHED | Isolated extension host with RPC |  |
+| `extensions.host.activation` | P3 | NOT STARTED | Activation events |  |
+| `extensions.api.vscode-js` | P3 | NOT STARTED | Run VS Code JavaScript extensions |  |
+| `extensions.api.declarative` | P2 | NOT STARTED | Declarative contributions: themes, grammars, snippets, keymaps |  |
+| `extensions.api.native-plugins` | P3 | NOT STARTED | Sandboxed WebAssembly or process plugins |  |
+| `extensions.marketplace.openvsx` | P3 | NOT STARTED | Install from Open VSX |  |
+
+## platform
+
+| id | P | Status | Description | Limitations |
+|---|---|---|---|---|
+| `platform.macos.app` | P0 | PARTIAL | macOS app bundle and window | Bundle is signed for this Mac only, and has no icon |
+| `platform.macos.menus-dialogs` | P1 | PARTIAL | Native menu bar and file dialogs | Open and save panels are written but weren't tried by hand; menus are the toolkit's |
+| `platform.macos.signing` | P2 | NOT STARTED | Signing and notarisation |  |
+| `platform.linux.app` | P1 | NOT STARTED | Linux Wayland and X11 | Never built there |
+| `platform.windows.app` | P2 | NOT STARTED | Windows 11 | Never built there |
+| `platform.cli.open` | P1 | PARTIAL | Command line open files, folders, line:column | Opens files and folders; starts a new window each time |
+| `platform.url.protocol` | P3 | NOT STARTED | URL protocol and file associations |  |
+| `platform.update.auto` | P3 | NOT STARTED | Auto update |  |
+| `platform.remote.ssh` | P3 | NOT STARTED | Remote development |  |
+| `platform.i18n` | P3 | NOT STARTED | Localisation |  |
+| `platform.telemetry.none` | P1 | VERIFIED | No telemetry or unrequested network calls |  |
+| `platform.crash.recovery` | P1 | NOT STARTED | No data loss on crash |  |
+
+## performance
+
+| id | P | Status | Description | Limitations |
+|---|---|---|---|---|
+| `performance.startup` | P0 | TESTED | Cold start to first frame |  |
+| `performance.typing-latency` | P0 | TESTED | Keystroke to painted frame |  |
+| `performance.scroll` | P0 | TESTED | Frame time while scrolling |  |
+| `performance.idle-cpu` | P1 | TESTED | Idle CPU near zero |  |
+| `performance.memory` | P1 | TESTED | Resident memory with a project open |  |
+| `performance.binary-size` | P2 | TESTED | Application size |  |
+| `performance.large-file-open` | P1 | TESTED | Open 100 MB file |  |
+| `performance.large-edit` | P1 | TESTED | Edit cost independent of file size |  |
+| `performance.long-line` | P1 | RESEARCHED | Very long lines stay responsive |  |
+| `performance.multi-cursor-scale` | P2 | NOT STARTED | 10k cursors edit latency |  |
+| `performance.search-scale` | P2 | TESTED | Find in large file and folder |  |

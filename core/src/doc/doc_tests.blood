@@ -1,0 +1,447 @@
+namespace codered.core
+
+/// A document from text with its selections drawn in: `|` is a cursor, `<` an anchor whose head is
+/// the next `|`, and a `|` whose anchor comes later ends at `>`.
+priv fn doc(s: str) -> Doc {
+    let text: Vec<u8> = []
+    let sels: Vec<Sel> = []
+    let anchor: Option<u64> = .None
+    let head: Option<u64> = .None
+    for b in std.bytes.of_str(s) {
+        if b == '|' {
+            if anchor is .Some(a) { sels.push(Sel { anchor: a, head: text.len() }); anchor = .None } else { head = .Some(text.len()); sels.push(Sel.at(text.len())) }
+        } else if b == '<' { anchor = .Some(text.len()) } else if b == '>' { let n = sels.len() - 1; sels[n].anchor = text.len() } else { text.push(b) }
+    }
+    let d = Doc.new(move text)
+    d.indent = Indent {}
+    if sels.len() > 0 { let last = sels.len() - 1; d.select(move sels, last) }
+    d
+}
+
+/// The other way around.
+priv fn draw(d: Doc) -> str {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    for s in d.sels {
+        out.push_bytes(d.buf.read(at, s.from()))
+        if !s.is_empty() && s.anchor < s.head { out.push('<'); out.push_bytes(d.buf.read(s.from(), s.to())) }
+        out.push('|')
+        if !s.is_empty() && s.anchor > s.head { out.push_bytes(d.buf.read(s.from(), s.to())); out.push('>') }
+        at = s.to()
+    }
+    out.push_bytes(d.buf.read(at, d.buf.len()))
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn typed(mut d: Doc, text: str) { for c in text.chars() { let _ = d.type_text(std.text.from_scalar(c)) } }
+
+test "typing and undo go word by word" {
+    let d = doc("|")
+    typed(mut d, "one two  three")
+    assert draw(d) == "one two  three|"
+    let _ = d.undo()
+    assert draw(d) == "one two |" || draw(d) == "one two  |" || draw(d) == "one two|"
+    while d.undo() {}
+    assert draw(d) == "|" && !d.dirty()
+    while d.redo() {}
+    assert draw(d) == "one two  three|" && d.dirty()
+}
+
+test "a space joins the word after it, as upstream" {
+    let d = doc("|")
+    typed(mut d, "ab cd")
+    let _ = d.undo()
+    assert draw(d) == "ab|"
+    let _ = d.undo()
+    assert draw(d) == "|"
+}
+
+test "moving the cursor ends an undo" {
+    let d = doc("|")
+    typed(mut d, "ab")
+    d.move_by(.Left, false)
+    typed(mut d, "x")
+    assert draw(d) == "ax|b"
+    let _ = d.undo()
+    assert draw(d) == "a|b"
+}
+
+test "dirty follows undo back to the saved text" {
+    let d = doc("a|")
+    typed(mut d, "b")
+    d.mark_saved()
+    assert !d.dirty()
+    typed(mut d, "c")
+    assert d.dirty()
+    let _ = d.undo()
+    assert !d.dirty() && draw(d) == "ab|"
+    let _ = d.undo()
+    assert d.dirty()
+}
+
+test "read-only documents don't change" {
+    let d = doc("ab|")
+    d.read_only = true
+    typed(mut d, "c")
+    assert !d.backspace() && !d.delete_lines() && d.buf.all() == "ab"
+}
+
+test "brackets close, step over, and go together" {
+    let d = doc("|")
+    typed(mut d, "f(")
+    assert draw(d) == "f(|)"
+    typed(mut d, "x)")
+    assert draw(d) == "f(x)|"
+    typed(mut d, "(")
+    let _ = d.backspace()
+    assert draw(d) == "f(x)|"
+    // Not before a word, and no quote after one.
+    let e = doc("|word")
+    typed(mut e, "(")
+    assert draw(e) == "(|word"
+    let q = doc("don|")
+    typed(mut q, "'t")
+    assert draw(q) == "don't|"
+    // A closer the user typed is not stepped over.
+    let u = doc("|)")
+    typed(mut u, ")")
+    assert draw(u) == ")|)"
+}
+
+test "a bracket wraps the selection" {
+    let d = doc("a <bc| d")
+    typed(mut d, "(")
+    assert draw(d) == "a (<bc|) d"
+}
+
+test "enter keeps and deepens indentation" {
+    let d = doc("    a|")
+    let _ = d.newline()
+    assert draw(d) == "    a\n    |"
+    let e = doc("  if {|}")
+    let _ = e.newline()
+    assert draw(e) == "  if {\n      |\n  }"
+    let c = Doc.from_str("a\r\nb\r\n")
+    c.set_cursor(1)
+    let _ = c.newline()
+    assert c.buf.all() == "a\r\n\r\nb\r\n"
+}
+
+test "tab and backspace work in stops" {
+    let d = doc("ab|")
+    let _ = d.tab()
+    assert draw(d) == "ab  |"
+    let e = doc("      |x")
+    let _ = e.backspace()
+    assert draw(e) == "    |x"
+    let _ = e.backspace()
+    assert draw(e) == "|x"
+    let f = doc("<a\n\nb|")
+    let _ = f.tab()
+    assert draw(f) == "    <a\n\n    b|"
+    let _ = f.outdent_lines()
+    assert draw(f) == "<a\n\nb|"
+}
+
+test "backspace takes an accent, but a whole emoji" {
+    let d = doc("e\u{301}|")
+    let _ = d.backspace()
+    assert draw(d) == "e|"
+    let e = doc("x👩‍👩‍👧|")
+    let _ = e.backspace()
+    assert draw(e) == "x|"
+    let c = Doc.from_str("a\r\nb")
+    c.set_cursor(3)
+    let _ = c.backspace()
+    assert c.buf.all() == "ab"
+}
+
+test "left and right go by character" {
+    let d = doc("|e\u{301}漢👩‍👩‍👧\r\nb")
+    let stops: Vec<u64> = []
+    for _ in 0..6 { d.move_by(.Right, false); stops.push(d.cursor().head) }
+    let n = std.bytes.of_str("e\u{301}漢👩‍👩‍👧").len()
+    assert stops == [3u64, 6, n, n + 2, n + 3, n + 3]
+    for _ in 0..5 { d.move_by(.Left, false) }
+    assert d.cursor().head == 0
+    let s = doc("a<bc|d")
+    s.move_by(.Left, false)
+    assert draw(s) == "a|bcd"
+}
+
+/// Every stop of `m` from one end of a line to the other.
+priv fn stops(text: str, m: Motion, from: u64) -> str {
+    let d = Doc.from_str(text)
+    d.set_cursor(from)
+    let marks: Vec<u64> = [from]
+    for _ in 0..40 { let was = d.cursor().head; d.move_by(m, false); if d.cursor().head == was { break }; marks.push(d.cursor().head) }
+    marks.sort()
+    let out = ""
+    let at: u64 = 0
+    for k in marks { out.push(d.buf.text(at, k)); out.push("|"); at = k }
+    out.push(d.buf.text(at, d.buf.len()))
+    out
+}
+
+// From upstream's wordOperations.test.ts.
+test "word left, simple" {
+    let t = "    \tMy First Line\t "
+    assert stops(t, .WordLeft, t.len()) == "|    \t|My |First |Line\t |"
+}
+
+test "word left, marks" {
+    let t = "    /* Just some   more   text a+= 3 +5-3 + 7 */  "
+    assert stops(t, .WordLeft, t.len()) == "|    |/* |Just |some   |more   |text |a|+= |3 |+|5-|3 |+ |7 |*/  |"
+}
+
+test "word end right, marks" {
+    let t = "    /* Just some   more   text a+= 3 +5-3 + 7 */  "
+    assert stops(t, .WordRight, 0) == "|    /*| Just| some|   more|   text| a|+=| 3| +5|-3| +| 7| */|  |"
+}
+
+test "deleting words" {
+    let d = doc("foo.bar  |")
+    let _ = d.delete_word_left()
+    assert draw(d) == "foo.bar|"
+    let _ = d.delete_word_left()
+    assert draw(d) == "foo.|"
+    let e = doc("a|   b c")
+    let _ = e.delete_word_right()
+    assert draw(e) == "a|b c"
+    let f = doc("a| b c")
+    let _ = f.delete_word_right()
+    assert draw(f) == "a|b c"
+}
+
+test "up and down keep their column" {
+    let d = doc("abcdef|\nab\n\tcdef\n")
+    d.move_by(.Down { n: 1 }, false)
+    assert draw(d) == "abcdef\nab|\n\tcdef\n"
+    d.move_by(.Down { n: 1 }, false)
+    assert draw(d) == "abcdef\nab\n\tcd|ef\n"
+    d.move_by(.Up { n: 2 }, false)
+    assert draw(d) == "abcdef|\nab\n\tcdef\n"
+    d.move_by(.Up { n: 1 }, false)
+    assert d.cursor().head == 0
+}
+
+test "home goes to the text first" {
+    let d = doc("    ab|c")
+    d.move_by(.Home, false)
+    assert draw(d) == "    |abc"
+    d.move_by(.Home, false)
+    assert draw(d) == "|    abc"
+    d.move_by(.Home, true)
+    assert draw(d) == "<    |abc"
+}
+
+test "lines move, copy, go" {
+    let d = doc("a\nb|\nc")
+    let _ = d.move_lines(true)
+    assert draw(d) == "a\nc\nb|"
+    let _ = d.move_lines(false)
+    let _ = d.move_lines(false)
+    assert draw(d) == "b|\na\nc"
+    assert !d.move_lines(false)
+    let _ = d.copy_lines(true)
+    assert draw(d) == "b\nb|\na\nc"
+    let _ = d.delete_lines()
+    assert draw(d) == "b\n|a\nc"
+    let w = doc("a\n<b\nc\n|d\ne")
+    let _ = w.move_lines(true)
+    assert draw(w) == "a\nd\n<b\nc\n|e"
+    let _ = w.move_lines(false)
+    assert draw(w) == "a\n<b\nc\n|d\ne"
+    let m = Doc.from_str("a\nbb\r\nc")
+    m.set_cursor(1)
+    let _ = m.move_lines(true)
+    assert m.buf.all() == "bb\na\r\nc" && m.cursor().head == 4
+    let e = doc("a\nb|")
+    let _ = e.delete_lines()
+    assert draw(e) == "a|"
+    let f = doc("  x|y")
+    let _ = f.open_line(true)
+    assert draw(f) == "  xy\n  |"
+}
+
+test "comments toggle" {
+    let d = doc("  <a\n    b|\n")
+    let _ = d.toggle_comment("//")
+    assert d.buf.all() == "  // a\n  //   b\n"
+    let _ = d.toggle_comment("//")
+    assert d.buf.all() == "  a\n    b\n"
+}
+
+test "many cursors type and delete together" {
+    let d = doc("a|\nb|\nc|")
+    typed(mut d, "x1")
+    assert draw(d) == "ax1|\nbx1|\ncx1|"
+    let _ = d.undo()
+    assert draw(d) == "a|\nb|\nc|"
+    let _ = d.backspace()
+    assert draw(d) == "|\n|\n|"
+    assert d.collapse() && d.sels.len() == 1
+    let e = doc("ab|\nabc\na")
+    e.add_cursor(true)
+    e.add_cursor(true)
+    assert draw(e) == "ab|\nab|c\na|"
+}
+
+test "cmd+d keeps to words, then goes around" {
+    let d = doc("foo food fo|o\nfoo")
+    assert d.add_next() && draw(d) == "foo food <foo|\nfoo"
+    assert d.add_next() && draw(d) == "foo food <foo|\n<foo|"
+    assert d.add_next() && draw(d) == "<foo| food <foo|\n<foo|"
+    assert !d.add_next()
+    let e = doc("<foo| food FOO")
+    assert e.add_next() && draw(e) == "<foo| <foo|d FOO"
+    let f = doc("a|b ab abc")
+    assert f.select_same() && draw(f) == "<ab| <ab| abc"
+}
+
+test "cmd+d on a line feed leaves crlf alone" {
+    let d = Doc.from_str("a\r\nb\nc\r\nd\n")
+    d.set_sel(4, 5)
+    assert d.add_next() && d.sels.len() == 2 && d.sels[1] == Sel { anchor: 9, head: 10 }
+    assert !d.add_next()
+}
+
+test "clipboard" {
+    let d = doc("one|\ntwo")
+    let c = d.cut()
+    assert c.whole_line && c.text == "one\n" && draw(d) == "|two"
+    d.move_by(.End, false)
+    let _ = d.paste(c)
+    assert draw(d) == "one\ntwo|"
+    let e = doc("<a| <b|")
+    let k = e.cut()
+    assert k.text == "a\nb" && draw(e) == "| |"
+    let _ = e.paste(k)
+    assert draw(e) == "a| b|"
+}
+
+priv fn found(t: str, q: Query) -> u64 { q.compile().find_all(std.bytes.of_str(t), 100).len() }
+
+test "finding" {
+    let t = "Foo foo food fOo a.b axb"
+    assert found(t, Query { text: "foo" }) == 4
+    assert found(t, Query { text: "foo", match_case: true }) == 2
+    assert found(t, Query { text: "foo", whole_word: true }) == 3
+    assert found(t, Query { text: "a.b" }) == 1
+    assert found(t, Query { text: "a.b", regex: true }) == 2
+    assert found(t, Query { text: "x*", regex: true }) == 1
+    assert Query { text: "(", regex: true }.compile() is .Bad { .. }
+    assert found(t, Query {}) == 0
+}
+
+test "replacing all is one undo" {
+    let d = doc("aXbXc|")
+    let hits = Query { text: "x" }.compile().find_all(d.buf.read(0, d.buf.len()), 100)
+    assert d.replace_hits(hits, "--") && draw(d) == "a--b--c|"
+    let _ = d.undo()
+    assert draw(d) == "aXbXc|"
+}
+
+test "brackets match over nesting" {
+    let d = doc("a(b(c)d|)e")
+    assert d.match_bracket(1000) == Option<(u64, u64)>.Some((7, 1))
+    d.set_cursor(1)
+    assert d.match_bracket(1000) == Option<(u64, u64)>.Some((1, 7))
+    assert d.match_bracket(3) is .None
+}
+
+test "indentation and endings are guessed" {
+    assert Doc.from_str("a\n  b\n    c\n  d\n").indent == Indent { tabs: false, size: 2 }
+    assert Doc.from_str("a\n\tb\n\t\tc\n").indent.tabs
+    assert Doc.from_str("a\r\nb\r\nc\n").eol == Eol.CrLf
+}
+
+/// Any command, at random.
+priv fn poke(mut d: Doc, mut r: std.rand.Rng) {
+    let len = d.buf.len()
+    match r.below(30) {
+        0 | 1 | 2 => { let _ = d.type_text(["a", "(", "\"", "漢", "😀", "}"][r.below(6)]) }
+        3 => { let _ = d.type_text(" ") }
+        4 => { let _ = d.newline() }
+        5 | 6 => { let _ = d.backspace() }
+        7 => { let _ = d.delete_right() }
+        8 => { let _ = d.delete_word_left() }
+        9 => { let _ = d.delete_word_right() }
+        10 => { let _ = d.tab() }
+        11 => { let _ = d.outdent_lines() }
+        12 => { let _ = d.move_lines(r.below(2) == 0) }
+        13 => { let _ = d.copy_lines(r.below(2) == 0) }
+        14 => { if len > 200 { let _ = d.delete_lines() } }
+        15 => { let _ = d.toggle_comment("//") }
+        16 => { let _ = d.insert("x\r\ny\rz\n") }
+        17 => { let c = d.copied(); let _ = d.paste(c) }
+        18 => { let _ = d.open_line(r.below(2) == 0) }
+        19 => d.add_cursor(r.below(2) == 0)
+        20 => { let _ = d.add_next() }
+        21 => { let _ = d.undo() }
+        22 => { let _ = d.redo() }
+        23 | 24 => d.set_sel(r.below(len + 1), r.below(len + 1))
+        25 => d.set_cursor(r.below(len + 1))
+        26 => d.move_by([Motion.Left, .Right, .WordLeft, .WordRight, .Home, .End][r.below(6)], r.below(2) == 0)
+        27 => d.move_by([Motion.Up { n: 1 }, .Down { n: 1 }, .Up { n: 9 }, .Down { n: 9 }][r.below(4)], r.below(2) == 0)
+        28 => { let _ = d.delete_line_left() }
+        _ => { let _ = d.collapse() }
+    }
+    if d.sels.len() > 8 || d.buf.len() > 4000 { let _ = d.collapse(); let _ = d.collapse() }
+    if d.buf.len() > 4000 { d.set_sel(0, 3000); let _ = d.backspace() }
+}
+
+priv fn sound(d: Doc) {
+    assert d.buf.audit() == ""
+    assert d.sels.len() > 0 && d.main < d.sels.len()
+    for i in 0..d.sels.len() {
+        let s = d.sels[i]
+        assert s.to() <= d.buf.len()
+        assert d.snap(s.anchor) == s.anchor && d.snap(s.head) == s.head
+        if i > 0 { assert d.sels[i - 1].to() <= s.from() }
+    }
+    let all = d.buf.read(0, d.buf.len())
+    assert (try std.text.from_utf8_slice(all)).is_ok()
+}
+
+test "any commands, then all the way back and forth" (seed: u64) {
+    for round in 0..40 {
+        let r = std.rand.seeded(seed * 1000 + round)
+        let start = "fn main() {\r\n    let 漢字 = \"é😀\"\n\tif x { y }\n}\n"
+        let d = Doc.from_str(start)
+        for _ in 0..150 { poke(mut d, mut r); sound(d) }
+        let end = d.buf.all()
+        while d.redo() {}
+        let top = d.buf.all()
+        while d.undo() { sound(d) }
+        assert d.buf.all() == start && !d.dirty()
+        while d.redo() { sound(d) }
+        assert d.buf.all() == top
+        let _ = end
+    }
+}
+
+test "every punctuation mark is found as itself" {
+    for b in b"`~!@#$%^&*()-=+[{]}\\|;:'\",.<>/?" {
+        let m = std.text.from_scalar(b.to_u32())
+        for word in [m.clone(), "ab${m}cd"] {
+            let hits = Query { text: word.clone() }.compile().find_all(std.bytes.of_str("xx ab${m}cd yy"), 10)
+            assert hits.len() == 1
+            assert hits[0].to - hits[0].from == word.len()
+        }
+    }
+    let d = Doc.from_str("<div> mydiv div </div>")
+    assert d.replace_hits(Query { text: "<DIV" }.compile().find_all(d.buf.read(0, d.buf.len()), 100), "<span")
+    assert d.buf.all() == "<span> mydiv div </div>"
+}
+
+test "moving the cursor ends whole-word selecting" {
+    let d = Doc.from_str("foo foobar foo")
+    d.set_cursor(0)
+    let _ = d.add_next()
+    d.move_by(.DocStart, false)
+    d.move_by(.Right, true)
+    d.move_by(.Right, true)
+    let _ = d.add_next()
+    assert d.sels.len() == 2
+}

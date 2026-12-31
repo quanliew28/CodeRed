@@ -1,0 +1,476 @@
+/// A piece table held in a size-balanced random tree.
+///
+/// The file as loaded (`orig`) never changes and typed text is only ever appended (`added`), so a
+/// piece, which names a run of one of the two, stays valid for the life of the buffer. Nodes live in
+/// one `Vec` and point at each other by index; slot 0 is the empty tree. Each node sums the bytes,
+/// line feeds and UTF-16 units below it, so finding a line or a column is one walk down.
+///
+/// Offsets are bytes. A line ends at `\n`; a `\r` before it belongs to the ending (see `line_end`).
+/// Counting only `\n` keeps the sums additive when an edit lands between `\r` and `\n`.
+namespace codered.core
+
+/// The most bytes one piece covers. It bounds the scan inside a piece.
+pub const PIECE_MAX: u64 = 65536
+
+/// Bytes, line feeds and UTF-16 units in some text.
+@derive(Copy, Eq, Show)
+pub struct Measure { pub bytes: u64 = 0, pub lines: u64 = 0, pub utf16: u64 = 0 }
+
+pub fn Measure.plus(a: Measure, b: Measure) -> Measure {
+    Measure { bytes: a.bytes + b.bytes, lines: a.lines + b.lines, utf16: a.utf16 + b.utf16 }
+}
+
+pub fn Measure.minus(a: Measure, b: Measure) -> Measure {
+    Measure { bytes: a.bytes - b.bytes, lines: a.lines - b.lines, utf16: a.utf16 - b.utf16 }
+}
+
+/// A run of one of the two stores.
+@derive(Copy, Eq)
+pub struct Piece { pub added: bool = false, pub start: u64 = 0, pub size: Measure = Measure {} }
+
+@derive(Copy)
+priv struct Node {
+    piece: Piece = Piece {}
+    left: u32 = 0
+    right: u32 = 0
+    /// Nodes in this subtree, itself included.
+    count: u64 = 0
+    sum: Measure = Measure {}
+}
+
+/// The pieces of one moment. Reads the same text whatever is edited later, until a `compact`.
+pub struct Snapshot { priv pieces: Vec<Piece>, priv epoch: u64, pub size: Measure }
+
+pub struct Buffer {
+    priv orig: Vec<u8>
+    priv added: Vec<u8>
+    priv nodes: Vec<Node>
+    priv free: Vec<u32>
+    priv root: u32
+    priv rng: u64
+    priv epoch: u64
+}
+
+/// Counts the bytes, line feeds and UTF-16 units of UTF-8 text.
+pub fn measure(d: [u8]) -> Measure {
+    let lines: u64 = 0
+    let utf16: u64 = 0
+    for b in d {
+        // Every byte but a continuation starts a scalar; four-byte scalars take two units.
+        if b == '\n' { lines += 1 }
+        if b < 0x80 || b >= 0xC0 { utf16 += 1 }
+        if b >= 0xF0 { utf16 += 1 }
+    }
+    Measure { bytes: d.len(), lines, utf16 }
+}
+
+priv fn is_cont(b: u8) -> bool { b >= 0x80 && b < 0xC0 }
+
+/// The end of a piece starting at `from`: at most `PIECE_MAX` on, never inside a character.
+priv fn chunk_end(d: [u8], from: u64) -> u64 {
+    let end = from + PIECE_MAX
+    if end >= d.len() { return d.len() }
+    while end > from + 1 && is_cont(d[end]) { end -= 1 }
+    end
+}
+
+/// Takes over `text`, which must be UTF-8.
+pub fn Buffer.new(move text: Vec<u8>) -> Buffer {
+    let b = Buffer { orig: move text, added: [], nodes: [], free: [], root: 0, rng: 0x9E3779B97F4A7C15, epoch: 0 }
+    b.nodes.push(Node {})
+    let pieces: Vec<Piece> = []
+    let at: u64 = 0
+    while at < b.orig.len() {
+        let end = chunk_end(b.orig, at)
+        pieces.push(Piece { added: false, start: at, size: measure(b.orig[at..end]) })
+        at = end
+    }
+    let n = pieces.len()
+    b.root = b.build(pieces, 0, n)
+    b
+}
+
+pub fn Buffer.from_str(s: str) -> Buffer { Buffer.new(std.bytes.of_str(s)) }
+
+priv fn Buffer.build(mut b: Buffer, pieces: Vec<Piece>, from: u64, to: u64) -> u32 {
+    if from >= to { return 0 }
+    let mid = from + (to - from) / 2
+    let at = b.make(pieces[mid])
+    let l = b.build(pieces, from, mid)
+    let r = b.build(pieces, mid + 1, to)
+    b.nodes[at.to_u64()].left = l
+    b.nodes[at.to_u64()].right = r
+    b.fix(at)
+    at
+}
+
+priv fn Buffer.make(mut b: Buffer, piece: Piece) -> u32 {
+    let node = Node { piece, count: 1, sum: piece.size }
+    if b.free.len() > 0 {
+        let last = b.free.len() - 1
+        let at = b.free[last]
+        b.free.truncate(last)
+        b.nodes[at.to_u64()] = node
+        return at
+    }
+    b.nodes.push(node)
+    (b.nodes.len() - 1).to_u32()
+}
+
+/// Adds up a node from its children.
+priv fn Buffer.fix(mut b: Buffer, at: u32) {
+    let n = b.nodes[at.to_u64()]
+    let l = b.nodes[n.left.to_u64()]
+    let r = b.nodes[n.right.to_u64()]
+    let count = l.count + r.count + 1
+    let sum = l.sum.plus(n.piece.size).plus(r.sum)
+    b.nodes[at.to_u64()].count = count
+    b.nodes[at.to_u64()].sum = sum
+}
+
+priv fn Buffer.dice(mut b: Buffer, n: u64) -> u64 {
+    let x = b.rng
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    b.rng = x
+    x % n
+}
+
+/// Joins two trees, everything in `l` before everything in `r`. Which root wins is drawn in
+/// proportion to size, which keeps the expected depth logarithmic without rotations.
+priv fn Buffer.join(mut b: Buffer, l: u32, r: u32) -> u32 {
+    if l == 0 { return r }
+    if r == 0 { return l }
+    let lc = b.nodes[l.to_u64()].count
+    let rc = b.nodes[r.to_u64()].count
+    if b.dice(lc + rc) < lc {
+        let inner = b.nodes[l.to_u64()].right
+        let x = b.join(inner, r)
+        b.nodes[l.to_u64()].right = x
+        b.fix(l)
+        l
+    } else {
+        let inner = b.nodes[r.to_u64()].left
+        let x = b.join(l, inner)
+        b.nodes[r.to_u64()].left = x
+        b.fix(r)
+        r
+    }
+}
+
+/// Cuts a tree at byte `at`, cutting the piece there in two when it has to.
+priv fn Buffer.split(mut b: Buffer, t: u32, at: u64) -> (u32, u32) {
+    if t == 0 { return (0, 0) }
+    let n = b.nodes[t.to_u64()]
+    let before = b.nodes[n.left.to_u64()].sum.bytes
+    if at <= before {
+        let (x, y) = b.split(n.left, at)
+        b.nodes[t.to_u64()].left = y
+        b.fix(t)
+        return (x, t)
+    }
+    let inside = at - before
+    if inside >= n.piece.size.bytes {
+        let (x, y) = b.split(n.right, inside - n.piece.size.bytes)
+        b.nodes[t.to_u64()].right = x
+        b.fix(t)
+        return (t, y)
+    }
+    let (p, q) = b.cut(n.piece, inside)
+    b.nodes[t.to_u64()].piece = p
+    b.nodes[t.to_u64()].right = 0
+    b.fix(t)
+    let fresh = b.make(q)
+    (t, b.join(fresh, n.right))
+}
+
+priv fn Buffer.cut(b: Buffer, p: Piece, inside: u64) -> (Piece, Piece) {
+    let d = b.bytes_of(p)
+    // Only the shorter side is scanned.
+    let head = if inside * 2 <= d.len() { measure(d[..inside]) } else { p.size.minus(measure(d[inside..])) }
+    (Piece { size: head, ..p }, Piece { added: p.added, start: p.start + inside, size: p.size.minus(head) })
+}
+
+priv fn Buffer.bytes_of(b: Buffer, p: Piece) -> [u8] {
+    if p.added { b.added[p.start..p.start + p.size.bytes] } else { b.orig[p.start..p.start + p.size.bytes] }
+}
+
+priv fn Buffer.release(mut b: Buffer, t: u32) {
+    if t == 0 { return }
+    let n = b.nodes[t.to_u64()]
+    b.release(n.left)
+    b.release(n.right)
+    b.free.push(t)
+}
+
+pub fn Buffer.size(b: Buffer) -> Measure { b.nodes[b.root.to_u64()].sum }
+
+pub fn Buffer.len(b: Buffer) -> u64 { b.size().bytes }
+
+/// How many lines there are. An empty buffer has one, and so does the end after a last `\n`.
+pub fn Buffer.line_count(b: Buffer) -> u64 { b.size().lines + 1 }
+
+/// Puts `text` at byte `at`, which must be between characters. `text` must be UTF-8.
+pub fn Buffer.insert(mut b: Buffer, at: u64, text: [u8]) requires at <= b.len() {
+    if text.is_empty() { return }
+    if b.extend(at, text) { return }
+    let base = b.added.len()
+    b.added.push_bytes(text)
+    let fresh: u32 = 0
+    let from: u64 = 0
+    while from < text.len() {
+        let end = chunk_end(text, from)
+        let one = b.make(Piece { added: true, start: base + from, size: measure(text[from..end]) })
+        fresh = b.join(fresh, one)
+        from = end
+    }
+    let root = b.root
+    let (l, r) = b.split(root, at)
+    let lf = b.join(l, fresh)
+    b.root = b.join(lf, r)
+}
+
+/// Typing: when the piece ending at `at` is also the end of the store, it just grows.
+priv fn Buffer.extend(mut b: Buffer, at: u64, text: [u8]) -> bool {
+    if at == 0 { return false }
+    let t = b.root
+    let left = at
+    let path: Vec<u32> = []
+    while true {
+        if t == 0 { return false }
+        let n = b.nodes[t.to_u64()]
+        path.push(t)
+        let before = b.nodes[n.left.to_u64()].sum.bytes
+        if left <= before { t = n.left; continue }
+        left -= before
+        if left > n.piece.size.bytes { left -= n.piece.size.bytes; t = n.right; continue }
+        if left < n.piece.size.bytes || !n.piece.added || n.piece.start + n.piece.size.bytes != b.added.len() { return false }
+        if n.piece.size.bytes + text.len() > PIECE_MAX { return false }
+        break
+    }
+    let m = measure(text)
+    b.added.push_bytes(text)
+    let grown = b.nodes[t.to_u64()].piece.size.plus(m)
+    b.nodes[t.to_u64()].piece.size = grown
+    for i in path {
+        let sum = b.nodes[i.to_u64()].sum.plus(m)
+        b.nodes[i.to_u64()].sum = sum
+    }
+    true
+}
+
+/// Takes out bytes `from..to`. Both must be between characters.
+pub fn Buffer.delete(mut b: Buffer, from: u64, to: u64) requires from <= to && to <= b.len() {
+    if from == to { return }
+    let root = b.root
+    let (rest, r) = b.split(root, to)
+    let (l, mid) = b.split(rest, from)
+    b.release(mid)
+    b.root = b.join(l, r)
+}
+
+pub fn Buffer.replace(mut b: Buffer, from: u64, to: u64, text: [u8]) requires from <= to && to <= b.len() {
+    b.delete(from, to)
+    b.insert(from, text)
+}
+
+/// Appends bytes `from..to` to `out`.
+pub fn Buffer.read_into(b: Buffer, from: u64, to: u64, mut out: Vec<u8>) requires from <= to && to <= b.len() {
+    b.walk(b.root, from, to, mut out)
+}
+
+priv fn Buffer.walk(b: Buffer, t: u32, from: u64, to: u64, mut out: Vec<u8>) {
+    if t == 0 || from >= to { return }
+    let n = b.nodes[t.to_u64()]
+    let before = b.nodes[n.left.to_u64()].sum.bytes
+    let after = before + n.piece.size.bytes
+    if from < before { b.walk(n.left, from, std.num.min(to, before), mut out) }
+    if from < after && to > before {
+        let d = b.bytes_of(n.piece)
+        let lo = if from > before { from - before } else { 0 }
+        out.push_bytes(d[lo..std.num.min(to, after) - before])
+    }
+    if to > after { b.walk(n.right, if from > after { from - after } else { 0 }, to - after, mut out) }
+}
+
+pub fn Buffer.read(b: Buffer, from: u64, to: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(to - from)
+    b.read_into(from, to, mut out)
+    out
+}
+
+/// The text of `from..to`. A cut character reads as U+FFFD.
+pub fn Buffer.text(b: Buffer, from: u64, to: u64) -> str { std.text.from_utf8_lossy(b.read(from, to)) }
+
+pub fn Buffer.all(b: Buffer) -> str { b.text(0, b.len()) }
+
+/// The piece holding byte `at`, and where in the buffer it starts. At the end, the last piece.
+priv fn Buffer.find(b: Buffer, at: u64) -> (Piece, Measure) {
+    let t = b.root
+    let left = at
+    let seen = Measure {}
+    while true {
+        let n = b.nodes[t.to_u64()]
+        let l = b.nodes[n.left.to_u64()].sum
+        if left < l.bytes { t = n.left; continue }
+        let start = seen.plus(l)
+        if left - l.bytes < n.piece.size.bytes || n.right == 0 { return (n.piece, start) }
+        left -= l.bytes + n.piece.size.bytes
+        seen = start.plus(n.piece.size)
+        t = n.right
+    }
+    (Piece {}, Measure {})
+}
+
+pub fn Buffer.byte_at(b: Buffer, at: u64) -> u8 requires at < b.len() {
+    let (p, start) = b.find(at)
+    b.bytes_of(p)[at - start.bytes]
+}
+
+/// Everything before byte `at`, counted: its line is `.lines`, its UTF-16 offset `.utf16`.
+pub fn Buffer.measure_to(b: Buffer, at: u64) -> Measure requires at <= b.len() {
+    let (p, start) = b.find(at)
+    start.plus(measure(b.bytes_of(p)[..at - start.bytes]))
+}
+
+pub fn Buffer.line_of(b: Buffer, at: u64) -> u64 { b.measure_to(at).lines }
+
+/// Where line `line` (from 0) starts. Past the last line, the end of the buffer.
+pub fn Buffer.line_start(b: Buffer, line: u64) -> u64 {
+    if line == 0 { return 0 }
+    if line >= b.line_count() { return b.len() }
+    let t = b.root
+    let left = line
+    let bytes: u64 = 0
+    while true {
+        let n = b.nodes[t.to_u64()]
+        let l = b.nodes[n.left.to_u64()].sum
+        if left <= l.lines { t = n.left; continue }
+        left -= l.lines
+        bytes += l.bytes
+        if left <= n.piece.size.lines {
+            let d = b.bytes_of(n.piece)
+            let at: u64 = 0
+            while left > 0 {
+                at = std.bytes.find_byte(d, at, d.len(), '\n') + 1
+                left -= 1
+            }
+            return bytes + at
+        }
+        left -= n.piece.size.lines
+        bytes += n.piece.size.bytes
+        t = n.right
+    }
+    bytes
+}
+
+/// Where the text of `line` ends, before its `\n` or `\r\n`.
+pub fn Buffer.line_end(b: Buffer, line: u64) -> u64 {
+    if line + 1 >= b.line_count() { return b.len() }
+    let end = b.line_start(line + 1) - 1
+    if end > b.line_start(line) && b.byte_at(end - 1) == '\r' { end - 1 } else { end }
+}
+
+pub fn Buffer.line(b: Buffer, line: u64) -> str { b.text(b.line_start(line), b.line_end(line)) }
+
+/// The byte at UTF-16 offset `units`. Inside a surrogate pair, the start of its character.
+pub fn Buffer.from_utf16(b: Buffer, units: u64) -> u64 {
+    if units >= b.size().utf16 { return b.len() }
+    let t = b.root
+    let left = units
+    let bytes: u64 = 0
+    while true {
+        let n = b.nodes[t.to_u64()]
+        let l = b.nodes[n.left.to_u64()].sum
+        if left < l.utf16 { t = n.left; continue }
+        left -= l.utf16
+        bytes += l.bytes
+        if left < n.piece.size.utf16 { return bytes + utf16_to_byte(b.bytes_of(n.piece), left) }
+        left -= n.piece.size.utf16
+        bytes += n.piece.size.bytes
+        t = n.right
+    }
+    bytes
+}
+
+/// The byte of UTF-16 unit `units` in `d`, rounding down inside a pair.
+pub fn utf16_to_byte(d: [u8], units: u64) -> u64 {
+    let at: u64 = 0
+    let seen: u64 = 0
+    while at < d.len() {
+        let c = d[at]
+        let (size, wide): (u64, u64) = if c < 0x80 { (1, 1) } else if c < 0xE0 { (2, 1) } else if c < 0xF0 { (3, 1) } else { (4, 2) }
+        if seen + wide > units { return at }
+        seen += wide
+        at += size
+    }
+    d.len()
+}
+
+pub fn Buffer.snapshot(b: Buffer) -> Snapshot {
+    let out: Vec<Piece> = Vec.with_capacity(b.piece_count())
+    b.collect(b.root, mut out)
+    Snapshot { pieces: move out, epoch: b.epoch, size: b.size() }
+}
+
+priv fn Buffer.collect(b: Buffer, t: u32, mut out: Vec<Piece>) {
+    if t == 0 { return }
+    let n = b.nodes[t.to_u64()]
+    b.collect(n.left, mut out)
+    out.push(n.piece)
+    b.collect(n.right, mut out)
+}
+
+/// The text a snapshot was taken of, or `.None` if the buffer was compacted since.
+pub fn Buffer.read_snapshot(b: Buffer, s: Snapshot) -> Option<Vec<u8>> {
+    if s.epoch != b.epoch { return .None }
+    let out = Vec.with_capacity<u8>(s.size.bytes)
+    for p in s.pieces { out.push_bytes(b.bytes_of(p)) }
+    .Some(move out)
+}
+
+/// Rewrites the text as one clean store, dropping deleted bytes. Ends every snapshot.
+pub fn Buffer.compact(mut b: Buffer) {
+    let next = Buffer.new(b.read(0, b.len()))
+    next.epoch = b.epoch + 1
+    b = move next
+}
+
+pub fn Buffer.piece_count(b: Buffer) -> u64 { b.nodes[b.root.to_u64()].count }
+
+/// Bytes held, live or not.
+pub fn Buffer.stored(b: Buffer) -> u64 { b.orig.len() + b.added.len() }
+
+pub fn Buffer.depth(b: Buffer) -> u64 { b.depth_of(b.root) }
+
+priv fn Buffer.depth_of(b: Buffer, t: u32) -> u64 {
+    if t == 0 { return 0 }
+    let n = b.nodes[t.to_u64()]
+    1 + std.num.max(b.depth_of(n.left), b.depth_of(n.right))
+}
+
+/// Recounts everything and says what's wrong, or "" when the tree is sound. For tests.
+pub fn Buffer.audit(b: Buffer) -> str {
+    let bad = ""
+    let live = b.audit_node(b.root, mut bad)
+    if bad.is_empty() && live + b.free.len() + 1 != b.nodes.len() { bad = "nodes leaked: $live live of ${b.nodes.len()}" }
+    bad
+}
+
+priv fn Buffer.audit_node(b: Buffer, t: u32, mut bad: str) -> u64 {
+    if t == 0 { return 0 }
+    let n = b.nodes[t.to_u64()]
+    let count = b.audit_node(n.left, mut bad) + b.audit_node(n.right, mut bad) + 1
+    let store = if n.piece.added { b.added.len() } else { b.orig.len() }
+    if n.piece.start + n.piece.size.bytes > store { bad = "piece past its store"; return count }
+    let d = b.bytes_of(n.piece)
+    if d.is_empty() { bad = "empty piece" }
+    if d.len() > PIECE_MAX { bad = "piece too long" }
+    if d.len() > 0 && is_cont(d[0]) { bad = "piece starts inside a character" }
+    if measure(d) != n.piece.size { bad = "piece measured wrong" }
+    let sum = b.nodes[n.left.to_u64()].sum.plus(n.piece.size).plus(b.nodes[n.right.to_u64()].sum)
+    if sum != n.sum { bad = "sum wrong" }
+    if count != n.count { bad = "count wrong" }
+    count
+}

@@ -1,0 +1,152 @@
+/// The display list: the workbench paints itself into plain data, the window replays it, and clicks
+/// are looked up in the areas it recorded. Nothing here needs a window, so tests drive the real
+/// thing. (The approach is Vein's; see docs/VEIN-AUDIT.md.)
+namespace codered
+
+@derive(Copy, Eq)
+pub struct Type { pub face: u8, pub pt: f32 }
+
+pub const T_UI: Type = Type { face: 0, pt: 12.5 }
+pub const T_BOLD: Type = Type { face: 2, pt: 12.5 }
+pub const T_SMALL: Type = Type { face: 0, pt: 11.0 }
+pub const T_HEAD: Type = Type { face: 2, pt: 11.0 }
+pub const T_BIG: Type = Type { face: 2, pt: 30.0 }
+pub const T_LEAD: Type = Type { face: 0, pt: 14.0 }
+pub const UI_TYPES: [Type; 6] = [T_UI, T_BOLD, T_SMALL, T_HEAD, T_BIG, T_LEAD]
+
+@derive(Copy, Eq)
+pub enum Pointer { Arrow, Hand, Beam, Across }
+
+/// What a click means.
+@derive(Copy, Eq)
+pub enum Act {
+    None, Shade, SideEdge
+    Text { group: u64 }
+    Thumb { group: u64 }
+    Tab { group: u64, at: u64 }
+    CloseTab { group: u64, at: u64 }
+    Row { at: u64 }
+    Pick { at: u64 }
+    Run { cmd: Cmd }
+    Field { field: Field }
+    Flag { n: u64 }
+    CloseFind, ReplaceOne, ReplaceAll
+    Answer { at: u64 }
+    Recent { at: u64 }
+}
+
+pub struct TextOp { pub text: str, pub x: f32, pub y: f32, pub ty: Type, pub color: ui.Color }
+pub struct IconOp { pub name: str, pub at: ui.Rect, pub pt: f32, pub color: ui.Color }
+
+/// A clipped sheet: rectangles, then text, then icons. Later sheets lie on top.
+pub struct Layer {
+    pub clip: ui.Rect
+    pub bg: Option<ui.Color> = .None
+    pub floating: bool = false
+    pub rects: Vec<ui.PaintRect> = []
+    pub texts: Vec<TextOp> = []
+    pub icons: Vec<IconOp> = []
+}
+
+@derive(Copy)
+pub struct Spot { pub at: ui.Rect, pub act: Act, pub pointer: Pointer }
+
+priv struct Widths { ty: Type, ascii: Vec<f32> }
+
+pub struct Canvas {
+    pub layers: Vec<Layer> = []
+    pub spots: Vec<Spot> = []
+    priv widths: Vec<Widths> = []
+    pub mouse_x: f32 = -1.0
+    pub mouse_y: f32 = -1.0
+    /// Where text is going in, for the input method's window.
+    pub caret: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 1.0, h: 16.0 }
+}
+
+pub fn rect(x: f32, y: f32, w: f32, h: f32) -> ui.Rect { ui.Rect { x, y, w: std.f32.max(w, 0.0), h: std.f32.max(h, 0.0) } }
+pub fn inside(r: ui.Rect, x: f32, y: f32) -> bool { x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h }
+
+pub fn Canvas.begin(mut c: Canvas) { c.layers.clear(); c.spots.clear() }
+pub fn Canvas.sheet(mut c: Canvas, clip: ui.Rect, bg: Option<ui.Color>) { c.layers.push(Layer { clip, bg }) }
+pub fn Canvas.float(mut c: Canvas, clip: ui.Rect, bg: ui.Color) { c.layers.push(Layer { clip, bg: .Some(bg), floating: true }) }
+
+pub fn Canvas.fill(mut c: Canvas, at: ui.Rect, color: ui.Color, radius: f32 = 0.0) {
+    if at.w > 0.0 && at.h > 0.0 { let n = c.layers.len() - 1; c.layers[n].rects.push(ui.PaintRect { at, fill: color, radius }) }
+}
+
+pub fn Canvas.outline(mut c: Canvas, at: ui.Rect, fill: ui.Color, border: ui.Color, radius: f32) {
+    let n = c.layers.len() - 1
+    c.layers[n].rects.push(ui.PaintRect { at, fill, radius, border_w: 1.0, border_color: border })
+}
+
+pub fn Canvas.text(mut c: Canvas, x: f32, y: f32, text: str, ty: Type, color: ui.Color) {
+    if text.is_empty() { return }
+    let n = c.layers.len() - 1
+    c.layers[n].texts.push(TextOp { text: text.clone(), x, y, ty, color })
+}
+
+pub fn line_box(ty: Type) -> f32 { ty.pt * 1.21 }
+
+/// Text in the middle of `at`'s height, cut with an ellipsis at its right edge. Returns its width.
+pub fn Canvas.label(mut c: Canvas, at: ui.Rect, text: str, ty: Type, color: ui.Color) -> f32 {
+    let s = c.elide(text, ty, at.w)
+    c.text(at.x, at.y + (at.h - line_box(ty)) / 2.0, s, ty, color)
+    c.width(s, ty)
+}
+
+pub fn Canvas.icon(mut c: Canvas, at: ui.Rect, name: str, pt: f32, color: ui.Color) {
+    let n = c.layers.len() - 1
+    c.layers[n].icons.push(IconOp { name: name.clone(), at, pt, color })
+}
+
+/// Makes `at` clickable, as far as the sheet shows it, and says whether the pointer is on it.
+/// Later areas win.
+pub fn Canvas.spot(mut c: Canvas, whole: ui.Rect, act: Act, pointer: Pointer) -> bool {
+    let k = c.layers[c.layers.len() - 1].clip
+    let x = std.f32.max(whole.x, k.x)
+    let y = std.f32.max(whole.y, k.y)
+    let at = rect(x, y, std.f32.min(whole.x + whole.w, k.x + k.w) - x, std.f32.min(whole.y + whole.h, k.y + k.h) - y)
+    c.spots.push(Spot { at, act, pointer })
+    inside(at, c.mouse_x, c.mouse_y)
+}
+
+pub fn Canvas.hit(c: Canvas, x: f32, y: f32) -> Option<Spot> {
+    let i = c.spots.len()
+    while i > 0 { i -= 1; if inside(c.spots[i].at, x, y) { return .Some(c.spots[i]) } }
+    .None
+}
+
+pub fn Canvas.learn(mut c: Canvas, ty: Type, move ascii: Vec<f32>) { c.widths.push(Widths { ty, ascii: move ascii }) }
+pub fn Canvas.measured(c: Canvas) -> bool { c.widths.len() > 0 }
+
+pub fn Canvas.width(c: Canvas, text: str, ty: Type) -> f32 {
+    let table: Option<u64> = .None
+    for i in 0..c.widths.len() { if c.widths[i].ty == ty { table = .Some(i) } }
+    let sum: f32 = 0.0
+    for ch in text.chars() {
+        let u: u32 = ch
+        sum += if u >= 32 && u < 127 && table is .Some(i) { c.widths[i].ascii[u.to_u64() - 32] } else if u < 0x1100 { ty.pt * 0.6 } else { ty.pt }
+    }
+    sum
+}
+
+pub fn Canvas.elide(c: Canvas, text: str, ty: Type, max: f32) -> str {
+    if c.width(text, ty) <= max { return text.clone() }
+    let out = ""
+    let used = ty.pt
+    for ch in text.chars() {
+        let one = std.text.from_scalar(ch)
+        used += c.width(one, ty)
+        if used > max { break }
+        out.push(one)
+    }
+    out.push("…")
+    out
+}
+
+/// All text on the canvas, for tests.
+pub fn Canvas.words(c: Canvas) -> str {
+    let out = ""
+    for l in c.layers { for t in l.texts { out.push(t.text); out.push("\n") } }
+    out
+}

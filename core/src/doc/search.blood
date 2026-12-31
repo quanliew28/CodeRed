@@ -1,0 +1,137 @@
+/// Finding text: plain, whole word, any case, or a regular expression.
+namespace codered.core
+
+@derive(Copy, Eq, Show)
+pub struct Hit { pub from: u64, pub to: u64 }
+
+@derive(Eq)
+pub struct Query { pub text: str = "", pub match_case: bool = false, pub whole_word: bool = false, pub regex: bool = false }
+
+pub enum Searcher { Empty, Bad { why: str }, Plain { needle: str, word: bool }, Pattern { m: regex.Matcher, word: bool } }
+
+pub fn Query.compile(q: Query) -> Searcher {
+    if q.text.is_empty() { return .Empty }
+    if !q.regex && q.match_case { return .Plain { needle: q.text.clone(), word: q.whole_word } }
+    let body = if q.regex { q.text.clone() } else { escape(q.text) }
+    let flags = if q.match_case { "(?m)" } else { "(?im)" }
+    let made = try regex.Matcher.compile("$flags$body", regex.CompileOptions { budget: .Runtime })
+    match move made {
+        .Ok(m) => .Pattern { m: move m, word: q.whole_word }
+        .Err(_) => .Bad { why: "Invalid regular expression" }
+    }
+}
+
+/// `s` as a pattern that matches only itself. Only what's special is escaped: `\<` would mean the
+/// start of a word.
+priv fn escape(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(s) {
+        for m in b"\\.+*?()|[]{}^$" { if b == m { out.push_byte('\\') } }
+        out.push_byte(b)
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// The first match at or after `from` in `d`.
+pub fn Searcher.find(s: Searcher, d: [u8], from: u64) -> Option<Hit> {
+    let at = from
+    while at <= d.len() {
+        let (hit, word) = match s {
+            .Empty | .Bad { .. } => return .None
+            .Plain { needle, word } => {
+                let i = std.bytes.find(d, at, d.len(), needle)
+                if i >= d.len() { return .None }
+                (Hit { from: i, to: i + needle.len() }, word)
+            }
+            .Pattern { m, word } => {
+                let .Some(span) = m.find_bytes_at(d, at) else { return .None }
+                (Hit { from: span.lo, to: span.hi }, word)
+            }
+        }
+        // An empty match, as of `x*`, is nothing to show or replace.
+        if hit.to > hit.from && (!word || is_whole(d, hit)) { return .Some(hit) }
+        at = hit.from + 1
+        while at < d.len() && is_cont(d[at]) { at += 1 }
+    }
+    .None
+}
+
+priv fn edge(d: [u8], at: u64) -> bool {
+    if at == 0 || at >= d.len() { return true }
+    let i = at - 1
+    while i > 0 && is_cont(d[i]) { i -= 1 }
+    let a = if d[i] < 0x80 { kind_of(d[i].to_u32()) } else { Kind.Word }
+    let b = if d[at] < 0x80 { kind_of(d[at].to_u32()) } else { Kind.Word }
+    a != b || !(a is .Word)
+}
+
+priv fn is_whole(d: [u8], h: Hit) -> bool { edge(d, h.from) && edge(d, h.to) }
+
+/// Every match, up to `limit`.
+pub fn Searcher.find_all(s: Searcher, d: [u8], limit: u64) -> Vec<Hit> {
+    let out: Vec<Hit> = []
+    let at: u64 = 0
+    while out.len() < limit {
+        let .Some(h) = s.find(d, at) else { break }
+        out.push(h)
+        at = h.to
+    }
+    out
+}
+
+/// Replaces all of `hits`, which are sorted and apart, in one undo.
+pub fn Doc.replace_hits(mut d: Doc, hits: Vec<Hit>, with: str) -> bool {
+    let changes = [Change { from: h.from, to: h.to, text: std.bytes.of_str(with) } for h in hits]
+    d.apply_keeping(move changes, .Other)
+}
+
+/// Cmd+D: selects the word at the cursor, then each time the next place with the same text.
+/// Started from a bare cursor it keeps to whole words in the same case; else it takes any case.
+pub fn Doc.add_next(mut d: Doc) -> bool {
+    let bare = false
+    for s in d.sels { if s.is_empty() { bare = true } }
+    if bare {
+        let next: Vec<Sel> = []
+        for s in d.sels { if s.is_empty() { let (a, z) = d.word_at(s.head); next.push(Sel { anchor: a, head: z }) } else { next.push(s) } }
+        let main = d.main
+        d.select(move next, main)
+        d.sealed = true
+        d.word_mode = true
+        return true
+    }
+    let s = d.cursor()
+    let text = d.buf.text(s.from(), s.to())
+    let q = Query { text: text.clone(), match_case: d.word_mode, whole_word: d.word_mode }
+    let all = q.compile().find_all(d.buf.read(0, d.buf.len()), std.u64.MAX)
+    // The first match after the last one added that isn't selected yet, going around.
+    let n = all.len()
+    let start: u64 = 0
+    while start < n && all[start].from < s.to() { start += 1 }
+    for i in 0..n {
+        let h = all[(start + i) % n]
+        // A lone `\n` also turns up inside `\r\n`, where nothing can be selected.
+        let taken = d.snap(h.from) != h.from
+        for x in d.sels { if h.from < x.to() && x.from() < h.to { taken = true } }
+        if taken { continue }
+        let sels = d.sels.clone()
+        sels.push(Sel { anchor: h.from, head: h.to })
+        let last = sels.len() - 1
+        d.select(move sels, last)
+        return true
+    }
+    false
+}
+
+/// Selects every place with the same text as the main selection.
+pub fn Doc.select_same(mut d: Doc) -> bool {
+    if d.cursor().is_empty() { let s = d.cursor(); d.select([s], 0); let _ = d.add_next() }
+    let s = d.cursor()
+    if s.is_empty() { return false }
+    let q = Query { text: d.buf.text(s.from(), s.to()), match_case: d.word_mode, whole_word: d.word_mode }
+    let all = q.compile().find_all(d.buf.read(0, d.buf.len()), std.u64.MAX)
+    if all.is_empty() { return false }
+    let main: u64 = 0
+    for i in 0..all.len() { if all[i].from == s.from() { main = i } }
+    d.select([Sel { anchor: h.from, head: h.to } for h in all], main)
+    true
+}

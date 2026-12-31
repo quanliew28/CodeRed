@@ -1,0 +1,136 @@
+/// Language servers: which file talks to which, and what becomes of the answers. A server runs only
+/// if the user's own settings name it; nothing in a folder can start one.
+namespace codered
+
+/// Bigger files aren't sent, since each change sends the whole text.
+priv const SEND_MAX: u64 = 2_000_000
+/// Quiet time after typing before the text is sent.
+priv const SETTLE: u64 = 250 * MS
+
+pub struct Talk { pub language: str, pub command: Vec<str>, pub dir: str, pub session: codered.lsp.Session }
+
+/// VS Code's name for a language.
+pub fn language_id(label: str) -> str {
+    match label {
+        "C++" => "cpp", "JavaScript JSX" => "javascriptreact", "TypeScript JSX" => "typescriptreact"
+        "Shell Script" => "shellscript", "Plain Text" => "plaintext"
+        _ => std.text.ascii_lower_str(label)
+    }
+}
+
+/// Tells the servers what has changed here since the last time. Starts nothing itself: whoever has
+/// the processes looks for talks without one.
+pub fn App.talk(mut a: App) {
+    for i in 0..a.files.len() {
+        if a.files[i].path.is_empty() || a.files[i].damaged || a.files[i].doc.buf.len() > SEND_MAX { continue }
+        if a.files[i].told == a.files[i].doc.version { continue }
+        let language = language_id(a.files[i].paint.language)
+        let .Some(t) = a.talk_for(language, a.files[i].path) else { continue }
+        if a.files[i].told > 0 && a.now - std.num.min(a.typed_at, a.now) < SETTLE { continue }
+        let path = a.files[i].path.clone()
+        let version = a.files[i].doc.version
+        let text = a.files[i].doc.buf.all()
+        if a.files[i].told == 0 { a.talks[t].session.opened(path, language, version, text) } else { a.talks[t].session.changed(path, version, text) }
+        a.files[i].told = version
+    }
+}
+
+priv fn App.talk_for(mut a: App, language: str, path: str) -> Option<u64> {
+    for t in 0..a.talks.len() { if a.talks[t].language == language { return .Some(t) } }
+    for (name, command) in a.settings.servers {
+        if name != language || command.is_empty() { continue }
+        let dir = if a.root.is_empty() { parent_of(path) } else { a.root.clone() }
+        a.talks.push(Talk { language: language.clone(), command: command.clone(), dir: dir.clone(), session: codered.lsp.Session.new(dir, 0) })
+        return .Some(a.talks.len() - 1)
+    }
+    .None
+}
+
+/// The talk a file is part of, once the server knows the file.
+priv fn App.talk_of(a: App, i: u64) -> Option<u64> {
+    if a.files[i].told == 0 { return .None }
+    let language = language_id(a.files[i].paint.language)
+    for t in 0..a.talks.len() { if a.talks[t].language == language { return .Some(t) } }
+    .None
+}
+
+/// Before file `i` closes, or goes on under another name.
+pub fn App.untell(mut a: App, i: u64) {
+    if a.talk_of(i) is .Some(t) { let path = a.files[i].path.clone(); a.talks[t].session.closed(path) }
+    a.files[i].told = 0
+    a.files[i].problems.clear()
+}
+
+pub fn App.tell_saved(mut a: App, i: u64) { if a.talk_of(i) is .Some(t) { let path = a.files[i].path.clone(); a.talks[t].session.saved(path) } }
+
+/// Where the cursor is, as the protocol counts.
+priv fn File.place(f: File) -> codered.lsp.Pos {
+    let head = f.doc.cursor().head
+    let line = f.doc.buf.line_of(head)
+    codered.lsp.Pos { line, ch: f.doc.buf.measure_to(head).utf16 - f.doc.buf.measure_to(f.doc.buf.line_start(line)).utf16 }
+}
+
+pub fn App.ask_server(mut a: App, definition: bool) {
+    let .Some(i) = a.here() else { return }
+    let .Some(t) = a.talk_of(i) else { a.say("No language server is running for ${a.files[i].paint.language}. Name one in settings.json under \"codered.languageServers\"."); return }
+    // The question is about the text as it is now.
+    a.typed_at = a.now - std.num.min(a.now, SETTLE)
+    a.talk()
+    let path = a.files[i].path.clone()
+    let p = a.files[i].place()
+    a.question_id = if definition { a.talks[t].session.definition(path, p) } else { a.talks[t].session.hover(path, p) }
+    a.asked_at = a.now
+}
+
+/// Takes in what the servers said.
+pub fn App.listen(mut a: App) needs { std.sys.Fs } {
+    for t in 0..a.talks.len() {
+        for e in std.mem.take(mut a.talks[t].session.events) {
+            a.stale = true
+            match e {
+                .Ready => ()
+                .Problems { path, items } => {
+                    let real = (try std.sys.Fs.resolve(path)).ok() ?? path.clone()
+                    for i in 0..a.files.len() { if a.files[i].path == real { a.files[i].problems = items.clone() } }
+                }
+                .Hover { id, text } => if id == a.question_id { a.question_id = 0; a.tip = text.trim().clone(); if a.tip.is_empty() { a.say("Nothing is known about this.") } }
+                .Places { id, places } => if id == a.question_id {
+                    a.question_id = 0
+                    if places.is_empty() { a.say("No definition was found.") } else {
+                        let p = places[0].range.start
+                        if a.open(places[0].path) { a.go_to(p.line, p.ch + 1) }
+                    }
+                }
+                .Refused { id, why } => if id == a.question_id { a.question_id = 0; a.say("The language server refused. $why") }
+                .Choices { .. } => ()
+                .Down { why } => if !why.is_empty() { a.say("$why (${a.talks[t].command[0]})") }
+            }
+        }
+    }
+}
+
+/// How soon to look for answers, in milliseconds; `.None` when nobody's there to answer.
+pub fn App.listen_wait(a: App) -> Option<u64> {
+    let some = false
+    for t in a.talks { if !(t.session.phase is .Down) { some = true } }
+    if !some { return .None }
+    let since = (a.now - std.num.min(std.num.max(a.typed_at, a.asked_at), a.now)) / MS
+    .Some(if since < 10_000 { 30 } else { 500 })
+}
+
+/// The problem under the cursor, or the next one after it when `next`.
+pub fn App.problem(a: App, next: bool) -> Option<codered.lsp.Problem> {
+    let .Some(i) = a.here() else { return .None }
+    let p = a.files[i].place()
+    let first: Option<codered.lsp.Problem> = .None
+    let after: Option<codered.lsp.Problem> = .None
+    for x in a.files[i].problems {
+        let s = x.range.start
+        if !next { if !before(p, s) && !before(x.range.end, p) { return .Some(x.clone()) }; continue }
+        if match first { .Some(f) => before(s, f.range.start), .None => true } { first = .Some(x.clone()) }
+        if before(p, s) && match after { .Some(f) => before(s, f.range.start), .None => true } { after = .Some(x.clone()) }
+    }
+    if after is .Some(_) { after } else { first }
+}
+
+priv fn before(x: codered.lsp.Pos, y: codered.lsp.Pos) -> bool { x.line < y.line || (x.line == y.line && x.ch < y.ch) }

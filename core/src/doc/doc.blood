@@ -1,0 +1,593 @@
+/// A document: the buffer, its selections and its history. Every change to the text goes through
+/// `Doc.apply`, so history, selections and versions can't drift apart.
+namespace codered.core
+
+/// A selection in bytes. `head` is the end that moves; with both ends equal it's a plain cursor.
+@derive(Copy, Eq, Show)
+pub struct Sel {
+    pub anchor: u64 = 0
+    pub head: u64 = 0
+    /// The visual column vertical movement is aiming for.
+    pub goal: Option<u64> = .None
+}
+
+pub fn Sel.at(at: u64) -> Sel { Sel { anchor: at, head: at } }
+pub fn Sel.from(s: Sel) -> u64 { std.num.min(s.anchor, s.head) }
+pub fn Sel.to(s: Sel) -> u64 { std.num.max(s.anchor, s.head) }
+pub fn Sel.is_empty(s: Sel) -> bool { s.anchor == s.head }
+
+/// Bytes `from..to` replaced by `text`.
+pub struct Change { pub from: u64, pub to: u64, pub text: Vec<u8> }
+
+@derive(Copy, Eq, Show)
+pub enum Eol { Lf, CrLf }
+
+pub fn Eol.text(e: Eol) -> str { match e { .Lf => "\n", .CrLf => "\r\n" } }
+
+@derive(Copy, Eq, Show)
+pub struct Indent { pub tabs: bool = false, pub size: u64 = 4 }
+
+/// What an edit was, which decides whether the next one joins it in a single undo.
+@derive(Copy, Eq, Show)
+pub enum Op { Other, Typing, FirstSpace, MoreSpace, DeleteLeft, DeleteRight }
+
+priv struct Edit { at: u64, removed: Vec<u8>, added: Vec<u8> }
+
+priv struct Step {
+    edits: Vec<Edit>
+    before: Vec<Sel>
+    after: Vec<Sel>
+    id_before: u64
+    id_after: u64
+}
+
+pub struct Doc {
+    pub buf: Buffer
+    /// Sorted and apart from each other. Never empty.
+    pub sels: Vec<Sel>
+    /// The selection the view follows.
+    pub main: u64 = 0
+    pub eol: Eol = .Lf
+    pub indent: Indent = Indent {}
+    pub read_only: bool = false
+    /// Goes up with every change, undo and redo included.
+    pub version: u64 = 1
+    /// Where the change with this version started: everything before it is as it was.
+    pub changed_from: u64 = 0
+    priv undos: Vec<Step> = []
+    priv redos: Vec<Step> = []
+    priv last: Op = .Other
+    /// The next edit starts a new undo whatever it is.
+    priv sealed: bool = true
+    priv state: u64 = 1
+    priv states: u64 = 1
+    priv saved: u64 = 1
+    /// Closing brackets put in for the user, which typing the same one steps over.
+    priv closers: Vec<u64> = []
+    /// Cmd+D began on a bare cursor, so it keeps to whole words.
+    priv word_mode: bool = false
+}
+
+pub fn Doc.new(move text: Vec<u8>) -> Doc {
+    let buf = Buffer.new(move text)
+    let eol = guess_eol(buf)
+    let indent = guess_indent(buf)
+    Doc { buf: move buf, sels: [Sel {}], eol, indent }
+}
+
+pub fn Doc.from_str(s: str) -> Doc { Doc.new(std.bytes.of_str(s)) }
+
+/// Whichever ending most of the first lines have.
+priv fn guess_eol(b: Buffer) -> Eol {
+    let head = b.read(0, std.num.min(b.len(), PIECE_MAX))
+    let lf: u64 = 0
+    let crlf: u64 = 0
+    for i in 0..head.len() {
+        if head[i] == '\n' { if i > 0 && head[i - 1] == '\r' { crlf += 1 } else { lf += 1 } }
+    }
+    if crlf > lf { .CrLf } else { .Lf }
+}
+
+/// Tabs or spaces, and how many: the most common step between one line's indentation and the next.
+priv fn guess_indent(b: Buffer) -> Indent {
+    let head = b.read(0, std.num.min(b.len(), PIECE_MAX))
+    let tabs: u64 = 0
+    let spaced: u64 = 0
+    let steps: Vec<u64> = Vec.filled(9, 0)
+    let before: u64 = 0
+    let at: u64 = 0
+    while at < head.len() {
+        let end = std.bytes.find_byte(head, at, head.len(), '\n')
+        let i = at
+        while i < end && head[i] == ' ' { i += 1 }
+        if at < end && head[at] == '\t' { tabs += 1 }
+        else if i < end && head[i] != '\r' && head[i] != '\t' {
+            let n = i - at
+            if n > 0 { spaced += 1 }
+            let step = if n > before { n - before } else { before - n }
+            if step >= 2 && step <= 8 { steps[step] += 1 }
+            before = n
+        }
+        at = end + 1
+    }
+    if tabs > spaced { return Indent { tabs: true, size: 4 } }
+    let best: u64 = 0
+    for n in [2u64, 4, 8, 3, 6, 5, 7] { if steps[n] > 0 && (best == 0 || steps[n] > steps[best]) { best = n } }
+    if best == 0 { Indent {} } else { Indent { tabs: false, size: best } }
+}
+
+pub fn Doc.dirty(d: Doc) -> bool { d.state != d.saved }
+/// The text as it is now is what's on disk.
+pub fn Doc.mark_saved(mut d: Doc) { d.saved = d.state; d.sealed = true }
+/// What's on disk is no longer any state of this document.
+pub fn Doc.mark_unsaved(mut d: Doc) { d.saved = 0 }
+pub fn Doc.can_undo(d: Doc) -> bool { d.undos.len() > 0 }
+pub fn Doc.can_redo(d: Doc) -> bool { d.redos.len() > 0 }
+pub fn Doc.cursor(d: Doc) -> Sel { d.sels[d.main] }
+/// The next edit gets an undo of its own.
+pub fn Doc.seal(mut d: Doc) { d.sealed = true }
+
+// --- changing the text ---------------------------------------------------------------------------
+
+/// Where `at` ends up after `changes`. At the edge of one, `stick_after` says which side it keeps to.
+pub fn through(changes: Vec<Change>, at: u64, stick_after: bool) -> u64 {
+    let grown: u64 = 0
+    let shrunk: u64 = 0
+    for c in changes {
+        if at < c.from || (at == c.from && !stick_after) { break }
+        if at < c.to {
+            return c.from + grown - shrunk + if stick_after { c.text.len() } else { 0 }
+        }
+        grown += c.text.len()
+        shrunk += c.to - c.from
+    }
+    at + grown - shrunk
+}
+
+/// Makes `changes`, which are sorted, apart, and in terms of the text before any of them, and
+/// selects `after`, in terms of the text after all of them. False when nothing was done.
+pub fn Doc.apply(mut d: Doc, move changes: Vec<Change>, move after: Vec<Sel>, main: u64, op: Op) -> bool {
+    if d.read_only || changes.is_empty() { return false }
+    let first = changes[0].from
+    d.closers = [through(changes, at, true) for at in d.closers if !touched(changes, at)]
+    let before = d.sels.clone()
+    let edits: Vec<Edit> = Vec.with_capacity(changes.len())
+    let grown: u64 = 0
+    let shrunk: u64 = 0
+    for c in move changes {
+        let at = c.from + grown - shrunk
+        let removed = d.buf.read(at, at + (c.to - c.from))
+        d.buf.replace(at, at + (c.to - c.from), c.text)
+        grown += c.text.len()
+        shrunk += c.to - c.from
+        edits.push(Edit { at, removed: move removed, added: c.text.clone() })
+    }
+    d.select(move after, main)
+    d.redos.clear()
+    d.states += 1
+    let joins = !d.sealed && d.undos.len() > 0 && !splits(d.last, op) && d.state != d.saved
+    if joins {
+        let top = d.undos.len() - 1
+        // One cursor typing is one growing edit, not an edit for each key.
+        let grows = edits.len() == 1 && edits[0].removed.is_empty() && d.undos[top].edits.len() == 1 && edits[0].at == d.undos[top].edits[0].at + d.undos[top].edits[0].added.len()
+        if grows { d.undos[top].edits[0].added.push_bytes(edits[0].added) }
+        else { for e in move edits { d.undos[top].edits.push(move e) } }
+        d.undos[top].after = d.sels.clone()
+        d.undos[top].id_after = d.states
+    } else {
+        d.undos.push(Step { edits: move edits, before: move before, after: d.sels.clone(), id_before: d.state, id_after: d.states })
+    }
+    d.state = d.states
+    d.last = op
+    d.sealed = op is .Other
+    d.version += 1
+    d.changed_from = first
+    true
+}
+
+priv fn touched(changes: Vec<Change>, at: u64) -> bool {
+    for c in changes { if c.from <= at && at < c.to { return true } }
+    false
+}
+
+/// Whether a new undo starts between two edits: typing joins typing and deleting joins deleting the
+/// same way, but a word and the space before it don't go together with the word before.
+priv fn splits(prev: Op, next: Op) -> bool {
+    match prev {
+        .Other => true
+        .DeleteLeft | .DeleteRight => prev != next
+        .Typing => !(next is .Typing)
+        .FirstSpace => next is .DeleteLeft | .DeleteRight | .Other
+        .MoreSpace => !(next is .FirstSpace | .MoreSpace)
+    }
+}
+
+pub fn Doc.undo(mut d: Doc) -> bool {
+    if d.read_only { return false }
+    let s = d.undos.pop() catch { std.NotFound => return false }
+    let first = std.u64.MAX
+    let i = s.edits.len()
+    while i > 0 {
+        i -= 1
+        let e = s.edits[i]
+        d.buf.replace(e.at, e.at + e.added.len(), e.removed)
+        first = std.num.min(first, e.at)
+    }
+    d.state = s.id_before
+    d.arrive(s.before.clone(), first)
+    d.redos.push(move s)
+    true
+}
+
+pub fn Doc.redo(mut d: Doc) -> bool {
+    if d.read_only { return false }
+    let s = d.redos.pop() catch { std.NotFound => return false }
+    let first = std.u64.MAX
+    for e in s.edits {
+        d.buf.replace(e.at, e.at + e.removed.len(), e.added)
+        first = std.num.min(first, e.at)
+    }
+    d.state = s.id_after
+    d.arrive(s.after.clone(), first)
+    d.undos.push(move s)
+    true
+}
+
+priv fn Doc.arrive(mut d: Doc, move sels: Vec<Sel>, first: u64) {
+    d.select(move sels, 0)
+    d.main = d.sels.len() - 1
+    d.version += 1
+    d.changed_from = first
+    d.closers.clear()
+    d.sealed = true
+}
+
+/// Sets the selections: keeps them off the inside of characters and `\r\n`, sorts them and joins
+/// those that overlap. `main` indexes the given list.
+pub fn Doc.select(mut d: Doc, move sels: Vec<Sel>, main: u64) {
+    if sels.is_empty() { return }
+    for i in 0..sels.len() { let s = sels[i]; sels[i] = Sel { anchor: d.snap(s.anchor), head: d.snap(s.head), goal: s.goal } }
+    let kept = sels[std.num.min(main, sels.len() - 1)]
+    if sels.len() > 1 { sels.sort_by({ (a: Sel, b: Sel) -> Ordering => match a.from().cmp(b.from()) { .Equal => a.to().cmp(b.to()), o => o } }) }
+    let out: Vec<Sel> = Vec.with_capacity(sels.len())
+    for s in sels {
+        if out.len() > 0 {
+            let p = out[out.len() - 1]
+            // Neighbours that only touch stay apart, unless one of them is a bare cursor.
+            if s.from() < p.to() || (s.from() == p.to() && (s.is_empty() || p.is_empty())) {
+                let lo = p.from()
+                let hi = std.num.max(p.to(), s.to())
+                out[out.len() - 1] = if p.head < p.anchor || (p.is_empty() && s.head < s.anchor) { Sel { anchor: hi, head: lo } } else { Sel { anchor: lo, head: hi } }
+                continue
+            }
+        }
+        out.push(s)
+    }
+    d.main = 0
+    for i in 0..out.len() { if out[i].from() <= kept.from() { d.main = i } }
+    d.sels = move out
+}
+
+pub fn Doc.set_cursor(mut d: Doc, at: u64) { d.set_sel(at, at) }
+
+pub fn Doc.set_sel(mut d: Doc, anchor: u64, head: u64) {
+    d.select([Sel { anchor, head }], 0)
+    d.sealed = true
+    d.word_mode = false
+}
+
+/// The nearest place at or before `at` a cursor may stand: between characters, not inside `\r\n`.
+pub fn Doc.snap(d: Doc, at: u64) -> u64 {
+    let i = std.num.min(at, d.buf.len())
+    while i > 0 && i < d.buf.len() && is_cont(d.buf.byte_at(i)) { i -= 1 }
+    if i > 0 && i < d.buf.len() && d.buf.byte_at(i) == '\n' && d.buf.byte_at(i - 1) == '\r' { i - 1 } else { i }
+}
+
+/// `text` with every line ending turned into this document's.
+pub fn Doc.with_eol(d: Doc, text: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text[i]
+        if c == '\n' || c == '\r' {
+            out.push_bytes(d.eol.text())
+            if c == '\r' && i + 1 < text.len() && text[i + 1] == '\n' { i += 1 }
+        } else { out.push(c) }
+        i += 1
+    }
+    out
+}
+
+/// Replaces every selection, the n-th with the n-th text (or all with the only one).
+pub fn Doc.replace_sels(mut d: Doc, texts: Vec<Vec<u8>>, op: Op) -> bool {
+    let changes: Vec<Change> = []
+    for i in 0..d.sels.len() {
+        let s = d.sels[i]
+        changes.push(Change { from: s.from(), to: s.to(), text: texts[if texts.len() == 1 { 0 } else { i }].clone() })
+    }
+    d.apply_after(move changes, op)
+}
+
+/// `apply` with a cursor left behind each change.
+priv fn Doc.apply_after(mut d: Doc, move changes: Vec<Change>, op: Op) -> bool {
+    let after: Vec<Sel> = []
+    let grown: u64 = 0
+    let shrunk: u64 = 0
+    for c in changes {
+        after.push(Sel.at(c.from + grown - shrunk + c.text.len()))
+        grown += c.text.len()
+        shrunk += c.to - c.from
+    }
+    let main = d.main
+    d.apply(move changes, move after, main, op)
+}
+
+/// `apply` with every selection carried along.
+pub fn Doc.apply_keeping(mut d: Doc, move changes: Vec<Change>, op: Op) -> bool {
+    let after = [Sel { anchor: through(changes, s.anchor, true), head: through(changes, s.head, true) } for s in d.sels]
+    let main = d.main
+    d.apply(move changes, move after, main, op)
+}
+
+/// Puts text in as it is, as an input method or a paste does.
+pub fn Doc.insert(mut d: Doc, text: str) -> bool {
+    let one = d.with_eol(text)
+    d.replace_sels([move one], .Other)
+}
+
+// --- typing --------------------------------------------------------------------------------------
+
+priv fn closer_of(c: str) -> str {
+    match c { "(" => ")", "[" => "]", "{" => "}", "\"" => "\"", "'" => "'", "`" => "`", _ => "" }
+}
+
+/// The byte at `at`; past the end, a line feed.
+pub fn Doc.byte_or(d: Doc, at: u64) -> u8 { if at < d.buf.len() { d.buf.byte_at(at) } else { '\n' } }
+
+/// One typed character: closes brackets and quotes, steps over closers it put in itself, wraps a
+/// selection.
+pub fn Doc.type_text(mut d: Doc, text: str) -> bool {
+    if text.is_empty() || d.read_only { return false }
+    if text == "\n" { return d.newline() }
+    let bare = true
+    for s in d.sels { if !s.is_empty() { bare = false } }
+    if bare && text.len() == 1 && d.closers.len() > 0 {
+        let over = true
+        for s in d.sels { if !d.closers.contains(s.head) || d.byte_or(s.head) != text.byte(0) { over = false } }
+        if over {
+            let moved = [Sel.at(s.head + 1) for s in d.sels]
+            d.closers = [at for at in d.closers if !has_cursor(d.sels, at)]
+            let main = d.main
+            d.select(move moved, main)
+            return true
+        }
+    }
+    let close = closer_of(text)
+    if !close.is_empty() {
+        let quote = close == text
+        if !bare {
+            // Wraps what's selected and keeps it selected.
+            let changes: Vec<Change> = []
+            let after: Vec<Sel> = []
+            let grown: u64 = 0
+            for s in d.sels {
+                let inner = d.buf.read(s.from(), s.to())
+                let out = std.bytes.of_str(text)
+                out.push_bytes(inner)
+                if !s.is_empty() { out.push_bytes(close) }
+                let lead = grown + 1
+                after.push(Sel { anchor: s.anchor + lead, head: s.head + lead })
+                grown += if s.is_empty() { 1 } else { 2 }
+                changes.push(Change { from: s.from(), to: s.to(), text: move out })
+            }
+            let main = d.main
+            return d.apply(move changes, move after, main, .Other)
+        }
+        let fits = true
+        for s in d.sels {
+            let next = d.byte_or(s.head)
+            if !(next == ' ' || next == '\t' || next == '\n' || next == '\r' || next == ')' || next == ']' || next == '}' || next == ',' || next == ';' || next == ':') { fits = false }
+            // A quote after a word is an apostrophe, or ends a string.
+            if quote && s.head > 0 && (kind_of(d.char_before(s.head)) is .Word || d.byte_or(s.head - 1) == text.byte(0)) { fits = false }
+        }
+        if fits {
+            let both = text.clone()
+            both.push(close)
+            let changes = [Change { from: s.head, to: s.head, text: std.bytes.of_str(both) } for s in d.sels]
+            let after: Vec<Sel> = []
+            for i in 0..d.sels.len() { after.push(Sel.at(d.sels[i].head + i * 2 + 1)) }
+            let put = [s.head for s in after]
+            let main = d.main
+            d.sealed = true
+            let ok = d.apply(move changes, move after, main, .Typing)
+            if ok { d.closers.append_copy(put) }
+            return ok
+        }
+    }
+    let op = if text == " " { if d.last is .FirstSpace | .MoreSpace { Op.MoreSpace } else { Op.FirstSpace } } else { Op.Typing }
+    let one = d.with_eol(text)
+    d.replace_sels([move one], op)
+}
+
+priv fn has_cursor(sels: Vec<Sel>, at: u64) -> bool {
+    for s in sels { if s.head == at { return true } }
+    false
+}
+
+/// One level of indentation, or enough spaces to reach the next stop from visual column `col`.
+pub fn Doc.tab_text(d: Doc, col: u64) -> str {
+    if d.indent.tabs { return "\t" }
+    let out = ""
+    for _ in 0..d.indent.size - col % d.indent.size { out.push(" ") }
+    out
+}
+
+/// Enter: keeps the indentation, one level deeper after an opening bracket, and gives a closing
+/// bracket right after the cursor a line of its own.
+pub fn Doc.newline(mut d: Doc) -> bool {
+    let changes: Vec<Change> = []
+    let after: Vec<Sel> = []
+    let grown: u64 = 0
+    let shrunk: u64 = 0
+    for s in d.sels {
+        let from = s.from()
+        let start = d.buf.line_start(d.buf.line_of(from))
+        let lead = start
+        while lead < from && (d.buf.byte_at(lead) == ' ' || d.buf.byte_at(lead) == '\t') { lead += 1 }
+        let white = d.buf.read(start, lead)
+        let text = std.bytes.of_str(d.eol.text())
+        text.push_bytes(white)
+        let prev: u8 = if from > start { d.buf.byte_at(from - 1) } else { 0 }
+        let next = d.byte_or(s.to())
+        let opens = prev == '{' || prev == '(' || prev == '['
+        if opens { text.push_bytes(d.tab_text(0)) }
+        let caret = text.len()
+        if opens && ((prev == '{' && next == '}') || (prev == '(' && next == ')') || (prev == '[' && next == ']')) {
+            text.push_bytes(d.eol.text())
+            text.push_bytes(white)
+        }
+        after.push(Sel.at(from + grown - shrunk + caret))
+        grown += text.len()
+        shrunk += s.to() - from
+        changes.push(Change { from, to: s.to(), text: move text })
+    }
+    let main = d.main
+    d.sealed = true
+    d.apply(move changes, move after, main, .Typing)
+}
+
+/// Tab: indents the lines of a selection over several lines, else fills up to the next stop.
+pub fn Doc.tab(mut d: Doc) -> bool {
+    for s in d.sels { if d.buf.line_of(s.from()) != d.buf.line_of(s.to()) { return d.indent_lines() } }
+    let texts = [std.bytes.of_str(d.tab_text(d.visual_col(s.from()))) for s in d.sels]
+    d.replace_sels(texts, .Other)
+}
+
+// --- deleting ------------------------------------------------------------------------------------
+
+/// Deletes the selections, or for bare cursors whatever lies between them and `motion`.
+priv fn Doc.delete_by(mut d: Doc, op: Op, reach: Reach) -> bool {
+    let changes: Vec<Change> = []
+    let floor: u64 = 0
+    let any = false
+    for s in d.sels { if !s.is_empty() { any = true } }
+    for s in d.sels {
+        let (from, to) = if !s.is_empty() { (s.from(), s.to()) } else if any { (s.head, s.head) } else { d.reach(s.head, reach) }
+        let lo = std.num.max(from, floor)
+        if to <= lo { continue }
+        changes.push(Change { from: lo, to, text: [] })
+        floor = to
+    }
+    if changes.is_empty() { return false }
+    let after = [Sel.at(through(changes, s.from(), true)) for s in d.sels]
+    let main = d.main
+    d.apply(move changes, move after, main, if any { Op.Other } else { op })
+}
+
+@derive(Copy)
+priv enum Reach { Left, Right, WordLeft, WordRight, LineLeft, LineRight }
+
+priv fn Doc.reach(d: Doc, at: u64, r: Reach) -> (u64, u64) {
+    match r {
+        .Left => (d.delete_left_from(at), at)
+        .Right => (at, d.next_pos(at))
+        .WordLeft => (d.delete_word_left_from(at), at)
+        .WordRight => (at, d.delete_word_right_to(at))
+        .LineLeft => {
+            let start = d.buf.line_start(d.buf.line_of(at))
+            (if start == at { d.prev_pos(at) } else { start }, at)
+        }
+        .LineRight => {
+            let end = d.buf.line_end(d.buf.line_of(at))
+            (at, if end == at { d.next_pos(at) } else { end })
+        }
+    }
+}
+
+/// Backspace: a pair just opened goes whole, indentation goes a level at a time.
+pub fn Doc.backspace(mut d: Doc) -> bool {
+    let pair = true
+    for s in d.sels {
+        if !s.is_empty() || s.head == 0 || !d.closers.contains(s.head) { pair = false; break }
+        let open = d.buf.text(s.head - 1, s.head)
+        if closer_of(open).is_empty() || closer_of(open) != d.buf.text(s.head, s.head + 1) { pair = false }
+    }
+    if pair {
+        let changes = [Change { from: s.head - 1, to: s.head + 1, text: [] } for s in d.sels]
+        return d.apply_after(move changes, .DeleteLeft)
+    }
+    d.delete_by(.DeleteLeft, .Left)
+}
+
+pub fn Doc.delete_right(mut d: Doc) -> bool { d.delete_by(.DeleteRight, .Right) }
+pub fn Doc.delete_word_left(mut d: Doc) -> bool { d.delete_by(.Other, .WordLeft) }
+pub fn Doc.delete_word_right(mut d: Doc) -> bool { d.delete_by(.Other, .WordRight) }
+pub fn Doc.delete_line_left(mut d: Doc) -> bool { d.delete_by(.Other, .LineLeft) }
+pub fn Doc.delete_line_right(mut d: Doc) -> bool { d.delete_by(.Other, .LineRight) }
+
+priv fn Doc.delete_left_from(d: Doc, at: u64) -> u64 {
+    if at == 0 { return 0 }
+    let start = d.buf.line_start(d.buf.line_of(at))
+    if at == start { return d.prev_pos(at) }
+    let head = d.buf.text(start, at)
+    let blank = true
+    for b in std.bytes.of_str(head) { if b != ' ' && b != '\t' { blank = false } }
+    if blank && head.byte(head.len() - 1) == ' ' {
+        let col = d.visual_col(at)
+        let stop = (col - 1) / d.indent.size * d.indent.size
+        let i = at
+        while i > start && d.buf.byte_at(i - 1) == ' ' && col > stop { i -= 1; col -= 1 }
+        return i
+    }
+    let g = std.text.prev_grapheme(head, head.len())
+    // An accent comes off its letter, but an emoji goes whole.
+    let last = head.len() - 1
+    while is_cont(head.byte(last)) { last -= 1 }
+    let whole = std.text.decode_char(head, g).c >= 0x2000
+    start + if whole { g } else { last }
+}
+
+// --- clipboard -----------------------------------------------------------------------------------
+
+/// What copy takes: the selections, or with nothing selected the whole lines of the cursors.
+pub struct Clip { pub text: str, pub whole_line: bool, pub parts: Vec<str> }
+
+pub fn Doc.copied(d: Doc) -> Clip {
+    let any = false
+    for s in d.sels { if !s.is_empty() { any = true } }
+    let parts: Vec<str> = []
+    let last = std.u64.MAX
+    for s in d.sels {
+        if any { if !s.is_empty() { parts.push(d.buf.text(s.from(), s.to())) }; continue }
+        let line = d.buf.line_of(s.head)
+        if line == last { continue }
+        last = line
+        let text = d.buf.line(line)
+        text.push(d.eol.text())
+        parts.push(move text)
+    }
+    let text = std.text.join(parts, if any { d.eol.text() } else { "" })
+    Clip { text: move text, whole_line: !any, parts: move parts }
+}
+
+pub fn Doc.cut(mut d: Doc) -> Clip {
+    let c = d.copied()
+    if c.whole_line { let _ = d.delete_lines() } else { let _ = d.delete_by(.Other, .Left) }
+    c
+}
+
+/// Pastes. A whole copied line goes in above the cursor's; as many parts as cursors go one to each.
+pub fn Doc.paste(mut d: Doc, clip: Clip) -> bool {
+    let bare = d.sels.len() == 1 && d.sels[0].is_empty()
+    if clip.whole_line && bare {
+        let at = d.buf.line_start(d.buf.line_of(d.sels[0].head))
+        let text = d.with_eol(clip.text)
+        return d.apply_keeping([Change { from: at, to: at, text: move text }], .Other)
+    }
+    if clip.parts.len() == d.sels.len() && clip.parts.len() > 1 {
+        let texts = [d.with_eol(p) for p in clip.parts]
+        return d.replace_sels(texts, .Other)
+    }
+    let one = d.with_eol(clip.text)
+    d.replace_sels([move one], .Other)
+}

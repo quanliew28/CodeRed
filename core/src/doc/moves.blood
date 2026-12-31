@@ -1,0 +1,285 @@
+/// Where cursors go: by character, word, line and page.
+namespace codered.core
+
+@derive(Copy, Eq, Show)
+pub enum Motion {
+    Left, Right, WordLeft, WordRight, Home, End, DocStart, DocEnd
+    Up { n: u64 }
+    Down { n: u64 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Space, Word, Mark }
+
+/// VS Code's default `editor.wordSeparators`.
+priv const MARKS: str = "`~!@#$%^&*()-=+[{]}\\|;:'\",.<>/?"
+
+pub fn kind_of(c: u32) -> Kind {
+    if c == ' ' || c == '\t' || c == '\n' || c == '\r' { return .Space }
+    if c < 0x80 { for m in std.bytes.of_str(MARKS) { if m.to_u32() == c { return .Mark } } }
+    .Word
+}
+
+/// The cells `c` takes in a monospaced grid.
+pub fn cells(c: u32) -> u64 {
+    if c < 0x300 { 1 } else { std.text.grapheme_width(std.text.from_scalar(c)) }
+}
+
+/// The visual column at the end of `text`, with tab stops every `tab` cells.
+pub fn visual_len(text: str, tab: u64) -> u64 {
+    let col: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let b = text.byte(at)
+        if b == '\t' { col += tab - col % tab; at += 1; continue }
+        // Plain ASCII followed by ASCII can't combine with anything.
+        if b < 0x80 && (at + 1 == text.len() || text.byte(at + 1) < 0x80) { col += 1; at += 1; continue }
+        let next = std.text.next_grapheme(text, at)
+        col += std.text.grapheme_width(text[at..next])
+        at = next
+    }
+    col
+}
+
+/// The byte in `text` nearest to visual column `want`.
+pub fn at_visual(text: str, want: u64, tab: u64) -> u64 {
+    let col: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let b = text.byte(at)
+        let next = if b < 0x80 && (at + 1 == text.len() || text.byte(at + 1) < 0x80) { at + 1 } else { std.text.next_grapheme(text, at) }
+        let w = if b == '\t' { tab - col % tab } else if next == at + 1 { 1 } else { std.text.grapheme_width(text[at..next]) }
+        if col + w > want { return if (want - col) * 2 >= w { next } else { at } }
+        col += w
+        at = next
+    }
+    text.len()
+}
+
+pub fn Doc.visual_col(d: Doc, at: u64) -> u64 { visual_len(d.buf.text(d.buf.line_start(d.buf.line_of(at)), at), d.indent.size) }
+
+/// One user-visible character on, or over a line ending.
+pub fn Doc.next_pos(d: Doc, at: u64) -> u64 {
+    let len = d.buf.len()
+    if at >= len { return len }
+    let b = d.buf.byte_at(at)
+    if b == '\n' { return at + 1 }
+    if b == '\r' { return if at + 1 < len && d.buf.byte_at(at + 1) == '\n' { at + 2 } else { at + 1 } }
+    if b < 0x80 && (at + 1 >= len || d.buf.byte_at(at + 1) < 0x80) { return at + 1 }
+    // A character is rarely more than a few dozen bytes.
+    let end = d.snap(std.num.min(d.buf.line_end(d.buf.line_of(at)), at + 256))
+    let text = d.buf.text(at, end)
+    at + std.text.next_grapheme(text, 0)
+}
+
+pub fn Doc.prev_pos(d: Doc, at: u64) -> u64 {
+    if at == 0 { return 0 }
+    let b = d.buf.byte_at(at - 1)
+    if b == '\n' { return if at > 1 && d.buf.byte_at(at - 2) == '\r' { at - 2 } else { at - 1 } }
+    let start = d.buf.line_start(d.buf.line_of(at))
+    if b < 0x80 { return at - 1 }
+    let from = std.num.max(start, d.snap(if at > 256 { at - 256 } else { 0 }))
+    let text = d.buf.text(from, at)
+    from + std.text.prev_grapheme(text, text.len())
+}
+
+pub fn Doc.char_before(d: Doc, at: u64) -> u32 {
+    if at == 0 { return '\n' }
+    let i = at - 1
+    while i > 0 && is_cont(d.buf.byte_at(i)) { i -= 1 }
+    std.text.decode_char(d.buf.text(i, at), 0).c
+}
+
+/// A run of one kind of character, and the kind beyond it in the direction of the search.
+@derive(Copy)
+priv struct Word { from: u64, to: u64, kind: Kind, beyond: Kind }
+
+priv fn kind_at(t: str, at: u64) -> (Kind, u64) {
+    if at >= t.len() { return (.Space, 0) }
+    let c = std.text.decode_char(t, at)
+    (kind_of(c.c), c.len)
+}
+
+priv fn kind_before(t: str, at: u64) -> (Kind, u64) {
+    let i = at - 1
+    while i > 0 && is_cont(t.byte(i)) { i -= 1 }
+    let (k, n) = kind_at(t, i)
+    (k, n)
+}
+
+priv fn word_before(t: str, at: u64) -> Option<Word> {
+    let to = at
+    while to > 0 { let (k, n) = kind_before(t, to); if k is .Space { to -= n } else { break } }
+    if to == 0 { return .None }
+    let (kind, _) = kind_before(t, to)
+    let from = to
+    while from > 0 { let (k, n) = kind_before(t, from); if k == kind { from -= n } else { break } }
+    // The word may go on past where the search started.
+    while to < t.len() { let (k, n) = kind_at(t, to); if k == kind { to += n } else { break } }
+    let beyond = if from == 0 { Kind.Space } else { let (k, _) = kind_before(t, from); k }
+    .Some(Word { from, to, kind, beyond })
+}
+
+priv fn word_after(t: str, at: u64) -> Option<Word> {
+    let from = at
+    while from < t.len() { let (k, n) = kind_at(t, from); if k is .Space { from += n } else { break } }
+    if from >= t.len() { return .None }
+    let (kind, _) = kind_at(t, from)
+    let to = from
+    while to < t.len() { let (k, n) = kind_at(t, to); if k == kind { to += n } else { break } }
+    let (beyond, _) = kind_at(t, to)
+    .Some(Word { from, to, kind, beyond })
+}
+
+priv fn lone_mark(w: Word) -> bool { w.kind is .Mark && w.to - w.from == 1 && w.beyond is .Word }
+
+/// Upstream's `cursorWordLeft`: the start of the word before, over a lone mark in front of it.
+pub fn Doc.word_left(d: Doc, at: u64) -> u64 {
+    let line = d.buf.line_of(at)
+    let col = at - d.buf.line_start(line)
+    if col == 0 { if line == 0 { return 0 }; line -= 1; col = d.buf.line_end(line) - d.buf.line_start(line) }
+    let start = d.buf.line_start(line)
+    let t = d.buf.line(line)
+    let w = word_before(t, col)
+    if w is .Some(x) && lone_mark(x) && d.sels.len() == 1 { w = word_before(t, x.from) }
+    start + match w { .Some(x) => x.from, .None => 0 }
+}
+
+/// Upstream's `cursorWordEndRight`: the end of the word after, over a lone mark in front of it.
+pub fn Doc.word_right(d: Doc, at: u64) -> u64 {
+    let line = d.buf.line_of(at)
+    if at < d.buf.line_end(line) { return d.word_end(line, at) }
+    if line + 1 >= d.buf.line_count() { return d.buf.len() }
+    d.word_end(line + 1, d.buf.line_start(line + 1))
+}
+
+priv fn Doc.word_end(d: Doc, line: u64, at: u64) -> u64 {
+    let start = d.buf.line_start(line)
+    let t = d.buf.line(line)
+    let w = word_after(t, at - start)
+    if w is .Some(x) && lone_mark(x) { w = word_after(t, x.to) }
+    start + match w { .Some(x) => x.to, .None => t.len() }
+}
+
+/// Two or more blanks before the cursor go on their own; else back to the word's start.
+pub fn Doc.delete_word_left_from(d: Doc, at: u64) -> u64 {
+    let start = d.buf.line_start(d.buf.line_of(at))
+    if at == start { return d.prev_pos(at) }
+    let i = at
+    while i > start && (d.buf.byte_at(i - 1) == ' ' || d.buf.byte_at(i - 1) == '\t') { i -= 1 }
+    if at - i >= 2 { return i }
+    match word_before(d.buf.text(start, d.buf.line_end(d.buf.line_of(at))), at - start) { .Some(w) => start + w.from, .None => start }
+}
+
+pub fn Doc.delete_word_right_to(d: Doc, at: u64) -> u64 {
+    let line = d.buf.line_of(at)
+    let end = d.buf.line_end(line)
+    if at >= end { return d.next_pos(at) }
+    let i = at
+    while i < end && (d.buf.byte_at(i) == ' ' || d.buf.byte_at(i) == '\t') { i += 1 }
+    if i > at { return i }
+    d.word_end(line, at)
+}
+
+/// The word around `at`, for a double click; between words, the run of marks or blanks there.
+pub fn Doc.word_at(d: Doc, at: u64) -> (u64, u64) {
+    let line = d.buf.line_of(at)
+    let start = d.buf.line_start(line)
+    let t = d.buf.line(line)
+    if t.is_empty() { return (at, at) }
+    let col = std.num.min(at - start, t.len())
+    let kind = if col < t.len() { let (k, _) = kind_at(t, col); k } else { let (k, _) = kind_before(t, col); k }
+    // Right at the end of a word the word wins over what follows it.
+    if !(kind is .Word) && col > 0 { let (k, _) = kind_before(t, col); if k is .Word { kind = k } }
+    let from = col
+    while from > 0 { let (k, n) = kind_before(t, from); if k == kind { from -= n } else { break } }
+    let to = col
+    while to < t.len() { let (k, n) = kind_at(t, to); if k == kind { to += n } else { break } }
+    (start + from, start + to)
+}
+
+pub fn Doc.move_by(mut d: Doc, m: Motion, extend: bool) {
+    let next = [d.moved(s, m, extend) for s in d.sels]
+    let main = d.main
+    d.select(move next, main)
+    d.sealed = true
+    d.word_mode = false
+}
+
+priv fn Doc.moved(d: Doc, s: Sel, m: Motion, extend: bool) -> Sel {
+    let goal: Option<u64> = .None
+    let head = match m {
+        .Left => if extend || s.is_empty() { d.prev_pos(s.head) } else { s.from() }
+        .Right => if extend || s.is_empty() { d.next_pos(s.head) } else { s.to() }
+        .WordLeft => d.word_left(s.head)
+        .WordRight => d.word_right(s.head)
+        .Home => {
+            // First to the text, then to the margin, then back.
+            let start = d.buf.line_start(d.buf.line_of(s.head))
+            let end = d.buf.line_end(d.buf.line_of(s.head))
+            let i = start
+            while i < end && (d.buf.byte_at(i) == ' ' || d.buf.byte_at(i) == '\t') { i += 1 }
+            if s.head == i { start } else { i }
+        }
+        .End => d.buf.line_end(d.buf.line_of(s.head))
+        .DocStart => 0
+        .DocEnd => d.buf.len()
+        .Up { n } => {
+            let from = if extend { s.head } else { s.from() }
+            let col = s.goal ?? d.visual_col(from)
+            goal = .Some(col)
+            let line = d.buf.line_of(from)
+            if line == 0 { 0 } else { d.at_col(if line > n { line - n } else { 0 }, col) }
+        }
+        .Down { n } => {
+            let from = if extend { s.head } else { s.to() }
+            let col = s.goal ?? d.visual_col(from)
+            goal = .Some(col)
+            let line = d.buf.line_of(from)
+            if line + 1 >= d.buf.line_count() { d.buf.len() } else { d.at_col(std.num.min(line + n, d.buf.line_count() - 1), col) }
+        }
+    }
+    Sel { anchor: if extend { s.anchor } else { head }, head, goal }
+}
+
+/// The offset on `line` nearest to visual column `col`.
+pub fn Doc.at_col(d: Doc, line: u64, col: u64) -> u64 { d.buf.line_start(line) + at_visual(d.buf.line(line), col, d.indent.size) }
+
+/// Adds a cursor on the line above the first, or below the last.
+pub fn Doc.add_cursor(mut d: Doc, below: bool) {
+    let s = if below { d.sels[d.sels.len() - 1] } else { d.sels[0] }
+    let line = d.buf.line_of(s.head)
+    if (below && line + 1 >= d.buf.line_count()) || (!below && line == 0) { return }
+    let col = s.goal ?? d.visual_col(s.head)
+    let at = d.at_col(if below { line + 1 } else { line - 1 }, col)
+    let sels = d.sels.clone()
+    sels.push(Sel { anchor: at, head: at, goal: .Some(col) })
+    let last = sels.len() - 1
+    d.select(move sels, last)
+    d.sealed = true
+    d.word_mode = false
+}
+
+/// Escape: back to one cursor, then to no selection. False when there was nothing to give up.
+pub fn Doc.collapse(mut d: Doc) -> bool {
+    let s = d.cursor()
+    d.word_mode = false
+    if d.sels.len() > 1 { d.select([s], 0); return true }
+    if !s.is_empty() { d.select([Sel.at(s.head)], 0); return true }
+    false
+}
+
+pub fn Doc.select_all(mut d: Doc) { d.set_sel(0, d.buf.len()) }
+
+/// Grows each selection to whole lines, one more each time.
+pub fn Doc.select_lines(mut d: Doc) {
+    let next: Vec<Sel> = []
+    for s in d.sels {
+        let to = d.buf.line_start(d.buf.line_of(s.to()) + 1)
+        next.push(Sel { anchor: d.buf.line_start(d.buf.line_of(s.from())), head: to })
+    }
+    let main = d.main
+    d.select(move next, main)
+    d.sealed = true
+    d.word_mode = false
+}

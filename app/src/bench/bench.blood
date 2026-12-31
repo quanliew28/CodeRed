@@ -1,0 +1,111 @@
+/// Measures the editor's own work. Run by `scripts/dev bench`; prints Markdown tables.
+/// It paints to the display list; the GPU's share isn't included.
+namespace codered.bench
+
+priv fn ms(ns: u64) -> str {
+    let us = ns / 1000
+    let frac = us % 1000
+    "${us / 1000}.${if frac < 10 { "00" } else if frac < 100 { "0" } else { "" }}$frac"
+}
+
+/// Median, 95th, 99th and worst of `took`.
+priv fn spread(mut took: Vec<u64>) -> str {
+    took.sort()
+    let n = took.len()
+    "${ms(took[n / 2])} | ${ms(took[n * 95 / 100])} | ${ms(took[n * 99 / 100])} | ${ms(took[n - 1])}"
+}
+
+priv fn say(text: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$text\n") }
+
+priv fn now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() }
+
+priv fn make(size: u64) -> str {
+    let lines = ["pub fn total(items: Vec<u64>) -> u64 {\n", "    let sum: u64 = 0 // adds them up\n", "    for x in items { sum += x * 2 }\n", "    if sum > 1000 { say(\"plenty: 日本 é\") }\n", "    sum\n", "}\n", "\n"]
+    let out = std.text.with_capacity(size + 64)
+    let i: u64 = 0
+    while out.len() < size { out.push(lines[i % lines.len()]); i += 1 }
+    out
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.sys.Env.var("CODERED_BENCH_DIR") ?? "/tmp"
+        say("| File | Work | Median ms | p95 ms | p99 ms | Worst ms |\n|---|---|---|---|---|---|")
+        for (name, size) in [("10 KB", 10_000u64), ("1 MB", 1_000_000), ("10 MB", 10_000_000), ("100 MB", 100_000_000)] {
+            let path = "$dir/codered-bench.blood"
+            let made = try std.sys.Fs.write_atomic(path, std.bytes.of_str(make(size)))
+            if made is .Err(_) { say("Can't write $path"); return 1 }
+            measure(name, size, path)
+            let _ = try std.sys.Fs.remove(path)
+        }
+        0
+    }
+}
+
+priv fn measure(name: str, size: u64, path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let reps: u64 = if size >= 100_000_000 { 5 } else { 20 }
+    let took: Vec<u64> = []
+    for _ in 0..reps {
+        let a = codered.App.new("")
+        let t = now()
+        let _ = a.open(path)
+        a.paint()
+        took.push(now() - t)
+    }
+    say("| $name | Open and first paint | ${spread(mut took)} |")
+
+    let a = codered.App.new("")
+    let _ = a.open(path)
+    a.paint()
+    let x: u64 = 12345
+    took.clear()
+    a.go_to(a.files[0].doc.buf.line_count() / 2, 1)
+    for i in 0u64..1000 {
+        let t = now()
+        a.put(if i % 40 == 39 { "\n" } else { "x" })
+        a.paint()
+        took.push(now() - t)
+    }
+    say("| $name | Type a character and repaint, mid-file | ${spread(mut took)} |")
+
+    took.clear()
+    for _ in 0..1000 {
+        x = (x * 1103515245 + 12345) % 2147483648
+        a.groups[0].tabs[0].top = (x % a.files[0].doc.buf.line_count()).to_f64() * 20.0
+        let t = now()
+        a.paint()
+        took.push(now() - t)
+    }
+    say("| $name | Repaint after a jump to a random line | ${spread(mut took)} |")
+
+    took.clear()
+    for _ in 0..2000 {
+        x = (x * 1103515245 + 12345) % 2147483648
+        let len = a.files[0].doc.buf.len()
+        let at = a.files[0].doc.snap(x * 7 % len)
+        a.files[0].doc.set_cursor(at)
+        let t = now()
+        if x / 65536 % 3 == 0 { let _ = a.files[0].doc.backspace() } else { let _ = a.files[0].doc.insert("ab\nc") }
+        took.push(now() - t)
+    }
+    say("| $name | Edit at a random place | ${spread(mut took)} |")
+
+    took.clear()
+    for _ in 0..2000 { let t = now(); let _ = a.files[0].doc.undo(); took.push(now() - t) }
+    say("| $name | Undo one of those | ${spread(mut took)} |")
+
+    took.clear()
+    for _ in 0..reps {
+        let q = codered.core.Query { text: "plenty", match_case: true, whole_word: false, regex: false }
+        let s = q.compile()
+        let t = now()
+        let hits = s.find_all(a.files[0].doc.buf.read(0, a.files[0].doc.buf.len()), 19_999)
+        took.push(now() - t)
+        if hits.is_empty() { say("no hits?") }
+    }
+    say("| $name | Find up to 19,999 matches | ${spread(mut took)} |")
+
+    took.clear()
+    for _ in 0..reps { let t = now(); let _ = a.save(0, true); took.push(now() - t) }
+    say("| $name | Save, flushed to disk | ${spread(mut took)} |")
+}

@@ -1,0 +1,253 @@
+# Upstream audit: behavioural contracts from Code - OSS
+
+Source: `microsoft/vscode` at `2b340e82846db589c2575b1aee8aa9edb49c1479` (MIT). All paths below are relative to `src/vs/` unless they start with `src/`. Line numbers are for that commit. Behaviour described here was read from source; none of it was run.
+
+Positions in VS Code are 1-based `(lineNumber, column)` where column counts **UTF-16 code units**. CodeRed's buffer (`core/src/buffer/buffer.blood`) stores **UTF-8 byte offsets** and counts UTF-16 units per piece. Every rule below that says "column" must be converted at the model boundary (LSP and extension APIs need UTF-16).
+
+## 1. Piece tree and text loading
+
+Sources: `editor/common/model/pieceTreeTextBuffer/{pieceTreeBase,pieceTreeTextBuffer,pieceTreeTextBufferBuilder,rbTreeBase}.ts`.
+
+Loading (`pieceTreeTextBufferBuilder.ts`):
+- A UTF-8 BOM at the start of the first chunk is stripped and remembered; it is written back on save.
+- A chunk ending in `\r` or a high surrogate holds that unit back and prefixes it to the next chunk.
+- EOL choice (`_getEOL`): with no line break, use the default (`files.eol`); if `cr + crlf > total / 2` choose `\r\n`; otherwise `\n`. Note lone `\r` counts towards CRLF.
+- EOL normalisation (default on): if the file contains any break that differs from the chosen one, **every** `\r\n|\r|\n` is rewritten to the chosen EOL. A mixed-EOL file is therefore normalised on load.
+- Every inserted text is also rewritten to the buffer EOL (`PieceTreeTextBuffer.applyEdits`).
+
+Tree:
+- Red-black tree; each node keeps the left subtree's length and line-feed count. Original chunks are immutable; typed text is appended to one change buffer, and an insert at the end of the last change grows that piece (`insert`, `appendToNode`).
+- Pieces are split so none exceeds 65535 units, never between a surrogate pair or after a `\r` (`createNewPieces`).
+- When EOL is not guaranteed `\n`, edits must never leave `\r` and `\n` in two pieces as two line breaks: `validateCRLFWithPrevNode`, `validateCRLFWithNextNode`, `fixCRLF`, and the in-insert cases. (CodeRed avoids this by counting only `\n`.)
+- `createSnapshot` gives an immutable reader used for save and backup.
+
+Edits (`applyEdits`):
+- Edits in one batch are expressed against the pre-edit document. Overlapping ranges throw; touching ranges are allowed.
+- They are applied bottom-up (sorted by range end descending; equal ranges keep caller order in the result).
+- Inverse edits are computed in the same pass; they are what undo stores (`TextChange{oldPosition, oldText, newPosition, newText}`).
+- Batches of 1000 or more untracked edits are collapsed into one.
+
+## 2. Position validation and surrogates
+
+Source: `editor/common/model/textModel.ts` `_validatePosition` (about line 1028), `validateRange` (about line 1090).
+- NaN becomes 1; fractions are floored.
+- `line < 1` gives `(1,1)`; `line > lineCount` gives end of document; column is clamped to `[1, lineLength + 1]`.
+- A position between a high and low surrogate moves **left**, before the pair.
+- A non-empty range with an end inside a pair is widened to cover the pair (start moves left, end moves right). An empty range is only moved left.
+- `getOffsetAt` uses the relaxed form (no surrogate adjustment).
+- Character-wise movement and Backspace step over whole code points; Backspace uses `strings.getLeftDeleteOffset`, which also removes emoji plus modifiers or ZWJ sequences as one unit (`cursorDeleteOperations.ts`). Arrow keys use `nextCharLength`/`prevCharLength` from `base/common/strings.ts`.
+
+## 3. Cursor and selection
+
+Sources: `editor/common/cursor/{cursor,cursorCollection,oneCursor,cursorMoveOperations}.ts`, `editor/common/core/cursorColumns.ts`, `editor/common/cursorCommon.ts`.
+- A selection is `(selectionStart = anchor, position = active)`; direction matters and is preserved.
+- Left/right without Shift on a non-empty selection collapses to its start/end without moving further. With Shift the anchor stays.
+- Up/down on a selection without Shift starts from the selection start (up) or end (down).
+- Vertical movement works in **visible columns**: tab advances to the next tab stop, full-width characters and (roughly detected) emoji count 2. The difference between wanted and reached column is kept in `leftoverVisibleColumns`, so a short line does not lose the column. Horizontal movement resets it to 0.
+- Up on the first line moves to column 1; Down on the last line moves to the line end. At the document's first/last position the leftover is cleared.
+- Home: first non-whitespace column; if already there, column 1. A whitespace-only line goes to column 1. End: last column, and sets the leftover to "max" (stick to end) when the command asks for sticky.
+- Multiple cursors are normalised after every change (`CursorCollection.normalize`, option `multiCursorMergeOverlapping`, default true): sorted by start; merged if ranges **overlap**, or if they **touch and at least one is empty**. The survivor is the lower index (primary wins); direction follows the survivor, unless the loser was the last added cursor.
+- When several cursors' edit operations overlap, the cursor with the higher index is dropped (`CommandExecutor._getLoserCursorMap`).
+- Escape: with several cursors, keep the primary; then collapse its selection.
+
+## 4. Word operations
+
+Sources: `editor/common/core/{wordHelper,wordCharacterClassifier}.ts`, `editor/common/cursor/cursorWordOperations.ts`, `editor/contrib/wordOperations/browser/wordOperations.ts`.
+- Default `editor.wordSeparators`: `` `~!@#$%^&*()-=+[{]}\|;:'",.<>/? `` (`USUAL_WORD_SEPARATORS`). `_` is a word character.
+- Three classes: Regular, Whitespace (space and tab only), WordSeparator. A "word" is a maximal run of one non-whitespace class; separator runs are words too. Optional `editor.wordSegmenterLocales` uses `Intl.Segmenter` (default empty).
+- A separate regexp (`DEFAULT_WORD_REGEXP`, numbers like `-1.5` count as one word; languages can override) is used for "word at position", which drives Cmd+D, double-click expansion through `getConfiguredWordAtPosition`, and completion.
+- Word left (Cmd/Ctrl+Left; Alt+Left on macOS; `cursorWordLeft`, type WordStartFast): at column 1 go to the previous line end, then to the start of the previous word. With a single cursor, if that "word" is one separator followed by a regular character, skip it too.
+- Word right (`cursorWordEndRight` / `cursorWordRight`, type WordEnd): at line end move to the next line first, then to the end of the next word, with the same single-separator skip.
+- Delete word left (`deleteWordLeft`, WordStart, with whitespace heuristics): if there are 2 or more spaces/tabs before the caret, delete just that whitespace; otherwise delete to the previous word start (to column 1, or join with the previous line, if there is none). An auto-closing pair around the caret is deleted as a pair.
+- Delete word right (`deleteWordRight`, WordEnd): if there is any whitespace right of the caret, delete only that; otherwise delete to the next word end, joining lines at the end of a line.
+- Word-part variants split camelCase, snake_case and kebab-case.
+
+## 5. Multi-cursor and Cmd+D
+
+Source: `editor/contrib/multicursor/browser/multicursor.ts`.
+- Cmd+D (`addSelectionToNextFindMatch`):
+  1. With several cursors that do not all hold the same text: only expand each empty one to its word, and stop.
+  2. Starting a session from a single empty selection: search is **whole word and case sensitive**; the first press selects the word under the caret and adds nothing.
+  3. Starting from a non-empty selection: whole word and case follow the find widget options (`editor.selectedTextMatchMode`, default `findOptions`); both default off, so substrings match, case insensitively.
+  4. Each later press searches forward from the end of the **last added** selection, wrapping.
+  5. The session ends when selection changes by other means, editor blurs, or options change.
+- Cmd+K Cmd+D moves the last selection to the next match (skip). Cmd+Shift+L selects all matches, keeping the match under the original cursor primary. Cmd+F2 does the same for the current word.
+- Cursor undo (Cmd+U, `editor/contrib/cursorUndo`) is separate from text undo.
+- Add cursor above/below: Alt+Cmd+Up/Down on macOS, pushes an undo stop first. Shift+Alt+I puts a cursor at the end of each selected line.
+- Paste with n cursors: if the clipboard has n lines (or came from n cursors), one per cursor, else the whole text at each (`editor.multiCursorPaste`, default `spread`).
+
+## 6. Edit operations
+
+Sources: `editor/common/cursor/{cursorTypeOperations,cursorTypeEditOperations,cursorDeleteOperations}.ts`, `editor/browser/coreCommands.ts`.
+- Typing order of interceptors: Enter, auto-indent, over-type of auto-closed character, auto-close pair, surround selection, electric character, plain insert.
+- Enter keeps the current line's leading whitespace (at least), then applies language indent/onEnter rules (`editor.autoIndent`, default `full`).
+- Auto-inserted whitespace is removed on the next edit if the line is still only that whitespace (`trimAutoWhitespace`, default true; `textModel._pushEditOperations`).
+- Backspace inside leading indentation deletes back to the previous indent stop (`useTabStops`, default true).
+- Copy/cut with an empty selection takes the whole line (`emptySelectionClipboard`, default true); pasting such a clip inserts above the current line. Cut of the last line also removes the preceding break.
+- Tab with a non-empty multi-line selection indents lines; with an empty selection on a blank line it goes to the computed indent; otherwise inserts to the next indent stop. Shift+Tab outdents.
+
+## 7. Undo and redo
+
+Sources: `editor/common/model/editStack.ts`, `platform/undoRedo/common/undoRedoService.ts`, `editor/common/cursor/{cursor,cursorTypeEditOperations,cursorDeleteOperations}.ts`, `editor/browser/coreCommands.ts`.
+
+Model: an **open** stack element absorbs every further `pushEditOperations` on that model, appending compressed changes, until something calls `pushStackElement()` (which closes it). There is **no timer**. An element records before/after cursor states, before/after EOL and version ids.
+
+`EditOperationType` = Other, DeletingLeft, DeletingRight, TypingOther, TypingFirstSpace, TypingConsecutiveSpace.
+
+Close the current element **before** an edit when:
+1. Typing a plain character: typed `" "` gets FirstSpace if the previous type was not a space type, else ConsecutiveSpace; anything else is TypingOther. Then, in order: previous is typing and new is not: close. Previous is FirstSpace: **do not** close. Otherwise close if the normalised types differ (both space types normalise to "space").
+   - Result: `abc def` gives stops before the space (`abc` | ` def`), and a single space stays grouped with the word after it. With two or more spaces, the spaces form their own group and the next word starts another.
+2. Previous type was Other or a deletion and now typing: types differ, so close (by rule 1).
+3. Backspace: close if the previous type is not DeletingLeft, or any cursor's deletion spans lines. Delete key: same with DeletingRight.
+4. Enter, auto-indent, auto-close open character, surround, over-type with interceptors: close before. Plain over-type of an auto-closed character follows rule 1 with TypingOther.
+5. Paste: close before **and after**. Cut: before and after. Tab, Shift+Tab: before and after. Line operations (move, copy, delete, sort, comment, join, case transforms): `pushUndoStop` around them.
+6. Any cursor movement or selection command (arrows, Home/End, word moves, click, select all, cancel selection) closes the element, even with no edit (`coreCommands.ts`, 21 `pushStackElement()` calls). Add-cursor and replace/replace-all do too.
+7. Any model change not made by the cursor controller (including undo/redo) resets the previous type to Other.
+- IME composition edits are TypingOther, so a composition session stays in one element.
+- Saving does **not** close the element in the model code read here; save participants push their own stops.
+
+Undo/redo:
+- Undo applies the inverse changes and restores the **before** selections, EOL and alternative version id; redo restores the after state. Dirty state clears when the alternative version id equals the saved one (`textFileEditorModel.onModelContentChanged`), so undoing back to the saved text makes the file clean.
+- A new edit discards the redo stack.
+- EOL change (`pushEOL`) is undoable.
+- Multi-file edits (rename) are one workspace element, undone together.
+
+## 8. Move and copy lines
+
+Sources: `editor/contrib/linesOperations/browser/{moveLinesCommand,copyLinesCommand,linesOperations}.ts`.
+- Affected lines: all lines touched by the selection; if it ends at column 1 of a later line, that last line is excluded.
+- Move: the neighbouring line is moved to the other side of the block; selection travels with the text. No-op at the first/last line. Indentation is re-adjusted from language rules when `autoIndent` is `full`.
+- Copy down (Shift+Alt+Down) inserts the copy above and leaves the selection on the **lower** copy; copy up leaves it on the upper. Duplicating an empty line moves the caret down for copy down.
+- Each command is wrapped in undo stops; with several cursors, cursors on the same lines are handled once.
+- Keys: move Alt+Up/Down; copy Shift+Alt+Up/Down (Linux Ctrl+Shift+Alt); delete line Cmd+Shift+K; insert line below/above Cmd+Enter / Cmd+Shift+Enter; indent/outdent Cmd+] / Cmd+[.
+
+## 9. Indentation guessing
+
+Source: `editor/common/model/indentationGuesser.ts`. Defaults: tabSize 4, insertSpaces true, detectIndentation true.
+- Look at the first 10000 lines; skip blank lines. A line with any tab in its indent counts as tabs; else one with **2 or more** spaces counts as spaces.
+- `insertSpaces` is decided by the majority; a tie keeps the default.
+- For each non-blank line compute the space difference from the previous non-blank line (after the common prefix; mixed remainders score nothing). Skip "alignment" lines (previous line ends with `,` and the indent aligns under text), unless the difference equals the default tab size.
+- Only when inserting spaces: pick tabSize among `[2,4,6,8,3,5,7]` by highest count (first wins ties); if 4 wins but 2 occurs at least 2/3 as often, pick 2.
+
+## 10. Viewport rendering
+
+Sources: `editor/common/viewLayout/{linesLayout,viewLayout,viewLineRenderer,viewLinesViewportData}.ts`, `editor/common/viewModel/`, `editor/browser/viewParts/`.
+- Only lines intersecting `[scrollTop, scrollTop + height]` are laid out (`getLinesViewportData`); line heights and inserted view zones give each line's offset.
+- The view model maps model lines to view lines (wrapping, folding, hidden areas); cursors are kept in both coordinate spaces.
+- A line stops rendering after `editor.stopRenderingLineAfter` = 10000 characters.
+- Very large files (over 20 MB or 300 000 lines) disable tokenisation and some features (`textModel.ts` `LARGE_FILE_*`); over 50 MB is not synced to workers/extensions.
+- The viewport pixel-offset wrap (`bigNumbersDelta`, step 500 000 px) is a browser workaround; CodeRed only needs f64 scroll offsets.
+
+## 11. Decorations
+
+Sources: `editor/common/model/intervalTree.ts`, `textModel.ts` (`deltaDecorations`), `editor/common/model.ts` (`TrackedRangeStickiness`).
+- Decorations are ranges in an interval tree with lazy deltas, updated on every edit (`acceptReplace`), so queries cost O(log n + k).
+- Stickiness: AlwaysGrowsWhenTypingAtEdges (default), NeverGrows, GrowsOnlyWhenTypingBefore, GrowsOnlyWhenTypingAfter. `forceMoveMarkers` pushes markers at the insertion point.
+- Find matches, diagnostics, selection highlights and bracket matches are decorations; cursor commands use tracked ranges to recompute selections.
+
+## 12. Find and replace
+
+Sources: `editor/common/model/textModelSearch.ts`, `editor/contrib/find/browser/{findModel,replacePattern,replaceAllCommand}.ts`.
+- Regex is compiled global, Unicode mode; multiline mode only if the pattern can match a newline. Plain non-multiline queries use `indexOf`.
+- Whole word means: each side of the match is at the text edge, or a separator/whitespace/`\r`/`\n`, or the match itself starts/ends with one.
+- Zero-length matches must advance by one **code point** to avoid looping. `\n` in a query matches CRLF; `\r` never matches.
+- Widget: highlights capped at 19999; re-search delayed 240 ms after document edits; next/previous wrap around (option `find.loop`).
+- Replace: `$n`, `$&`, `\n`, `\t`, case modifiers `\u \U \l \L` in regex mode; optional preserve case. Replace All is one undo step.
+
+## 13. Commands
+
+Source: `platform/commands/common/commands.ts`.
+- Registry maps string id to a stack of handlers; the **latest registration wins** and disposing it restores the previous one. Aliases are commands that forward. Arguments can carry type constraints.
+- Workbench execution activates extensions listening on `onCommand:<id>` before running (`workbench/services/commands/common/commandService.ts`, not read).
+
+## 14. Keybinding resolution
+
+Sources: `platform/keybinding/common/{keybindingResolver,keybindingsRegistry,abstractKeybindingService}.ts`.
+- Default rules are sorted ascending by weight (EditorCore 0, EditorContrib 100, Workbench 200, BuiltinExtension 300, External 400), then command id, then secondary index. User rules are appended after all defaults.
+- A user rule `-command` removes matching **default** rules (same keys if given; its `when` must be implied by the default's).
+- Lookup is by the first chord; among candidates scan **from last to first** and take the first whose `when` is true. So later and user rules win; there is no "most specific" scoring.
+- If the winner has more chords than pressed, enter chord mode. Chord mode ends after 5 s, on focus loss, or on an unmatched key (which is swallowed, with a status message).
+- A rule with an empty command unbinds and lets the key through; negative rules never dispatch.
+
+## 15. Context keys
+
+Sources: `platform/contextkey/common/{contextkey,scanner,contextkeys}.ts`, `editor/common/editorContextKeys.ts`.
+- `when` grammar: `or := and ('||' and)*`, `and := term ('&&' term)*`, `term := '!' primary | primary`; primaries: `true`, `false`, parentheses, `key`, `== != < <= > >=`, `=~ /regex/flags`, `in`, `not in`.
+- Keys are scoped by focus target: child contexts inherit and may shadow parent values. A missing key is falsy.
+
+## 16. Configuration
+
+Sources: `platform/configuration/common/{configurationModels,configurationRegistry}.ts`.
+- Merge order, later wins: defaults, application, user (local then remote), workspace, (layout, memory), then folder over workspace. Policy values override the result (policy application not traced in this audit).
+- Objects merge key by key; arrays and primitives replace.
+- `"[lang]": {...}` overrides are merged over the consolidated value for that language (`ConfigurationModel.override`).
+- Each setting has a scope (application, machine, window, resource, language-overridable); a setting out of scope in a file is ignored.
+- Format is JSON with comments and trailing commas.
+
+## 17. Save and conflict detection
+
+Sources: `workbench/services/textfile/common/textFileEditorModel.ts`, `platform/files/common/{files,fileService}.ts`.
+- On load keep `mtime`, `size`, `etag = mtime.toString(29) + size.toString(31)`, encoding, BOM, EOL.
+- Write is refused with `FILE_MODIFIED_SINCE` only if the disk mtime is newer than the loaded mtime **and** `etag(loaded mtime, disk size)` differs from the loaded etag; if the sizes match and the bytes are equal it is allowed (`fileService.validateWriteFile`, about line 520).
+- On that error the model enters conflict mode: auto/focus/window-change saves are skipped until an explicit save or a choice (compare, overwrite, revert). Overwrite passes `ETAG_DISABLED`.
+- A failed write keeps the document dirty.
+- External change on a clean model reloads it; on a dirty model it is left alone and caught at save. A delete marks the model orphaned (verified with `exists` after 100 ms).
+- Save pipeline: save participants (format, trim trailing whitespace, final newline), then snapshot write. Saves of one file are serialised.
+- Dirty content is backed up (hot exit) with the original mtime/etag so restore keeps conflict detection.
+
+## 18. Extension host RPC
+
+Sources: `workbench/services/extensions/common/{rpcProtocol,extensionHostProtocol,proxyIdentifier}.ts`, `workbench/api/common/extHost.protocol.ts` (not read).
+- Separate process; message passing with numeric request ids and numeric proxy ids, method names as strings, JSON arguments with side-band binary buffers.
+- Message types: request (with/without cancellation), Acknowledged, Cancel, reply OK (empty, JSON, buffer), reply error.
+- Receiver acknowledges every request at once; if nothing is acknowledged for 3 s the host is reported unresponsive.
+- Cancellation is a separate message that trips a token on the callee. URIs are transformed for remote.
+- The extension API (`vscode.d.ts`) is Node/JavaScript. Running real extensions needs a JavaScript runtime; this is out of reach for a pure Blood process and must be a separate host if attempted.
+
+## Upstream mapping
+
+Blood replacements are namespace directories as planned (the buffer currently lives at `core/src/buffer/`). Status here is a starting point; `docs/compat/features.json` is authoritative. "Known differences" lists intended or observed ones.
+
+| Original (commit 2b340e8) | Responsibility | Blood replacement | Implementation | Tests | Known differences |
+|---|---|---|---|---|---|
+| `editor/common/model/pieceTreeTextBuffer/*` | text storage, line index | `src/buffer` | in progress (not reviewed) | present in `core/src/buffer/buffer_tests.blood` (not run by this audit) | size-balanced random tree, UTF-8 byte offsets, counts only `\n` |
+| `pieceTreeTextBufferBuilder.ts` | BOM, EOL detection/normalisation | `src/buffer`, `src/model/document` | not started | none | TBD |
+| `editor/common/model/textModel.ts` | validation, edits, options | `src/model/document` | not started | none | |
+| `editor/common/cursor/cursor*.ts`, `core/cursorColumns.ts` | selection, movement | `src/model/cursor`, `src/model/selection` | not started | none | UTF-8 offsets; graphemes may differ |
+| `cursor/cursorWordOperations.ts`, `core/wordCharacterClassifier.ts` | word move/delete | `src/model/cursor` | not started | none | no `Intl.Segmenter` |
+| `cursor/cursorType*Operations.ts`, `cursorDeleteOperations.ts` | typing, deleting, paste | `src/model/document` | not started | none | |
+| `model/editStack.ts`, `platform/undoRedo/*` | undo grouping | `src/model/history` | not started | none | single-document first |
+| `contrib/multicursor/*` | Cmd+D etc. | `src/model/selection`, `src/model/search` | not started | none | |
+| `contrib/linesOperations/*` | move/copy/delete lines | `src/model/document` | not started | none | no language indent rules at first |
+| `model/indentationGuesser.ts` | indent detection | `src/model/document` | not started | none | |
+| `model/textModelSearch.ts`, `contrib/find/*` | find/replace | `src/model/search` | not started | none | regex dialect is Blood `pkg/regex`, not JS |
+| `model/intervalTree.ts` | decorations | `src/model` | not started | none | |
+| `languages/*`, TextMate | tokenisation | `src/syntax` | not started | none | Blood `pkg/syntax` first; no TextMate grammars |
+| `platform/files/*`, `workbench/services/textfile/*` | save, conflicts, backup | `src/workspace` | not started | none | |
+| `platform/commands/*`, `keybinding/*`, `contextkey/*` | commands, keys, when | `src/command` | not started | none | |
+| `platform/configuration/*` | settings | `src/workspace` | not started | none | |
+| `editor/common/viewLayout/*`, `browser/viewParts/*` | rendering | `src/ui` | not started | none | Blood `pkg/ui`, no DOM |
+| `workbench/*` shell | tabs, explorer, panels | `src/app`, `src/ui` | not started | none | |
+| `workbench/services/extensions/*` | extension host | none planned yet | not started | none | |
+
+## Upstream tests to port
+
+Paths relative to `src/vs/editor/`. Porting these copies MIT code: keep the notice (see `THIRD_PARTY_NOTICES.md`). Convert columns from UTF-16 to bytes for non-ASCII cases.
+
+**Piece tree** `test/common/model/pieceTreeTextBuffer/pieceTreeTextBuffer.test.ts` (88 tests): inserts/deletes `:215`; random `\r` bugs `:429,:457,:487,:518,:547`; line prefix sums `:578`; offset to position `:831`; get text in range `:859`; CRLF `:1054` (delete CR in CRLF `:1057,:1068`); CRLF line starts `:1294` (`:1297,:1305`); random chunk bugs `:1516,:1534,:1557,:1576`; random chunks `:1668,:1705`; buffer API `:1742`; search cache `:1838`; snapshot immutability `:2001,:2023,:2045`; chunk-based search `:2067`.
+
+**Model and edits** `test/common/model/textModel.test.ts`: guess indentation `:241`; validatePosition `:779`; surrogates `:810,:839`; NaN `:855`; floats `:869,:884`; validateRange surrogates `:893,:923`. `editableTextModel.test.ts` (62 tests): applyEdits `:109`, CRLF normalisation `:1123`.
+
+**Cursor** `test/browser/controller/cursor.test.ts` (209 tests): movement `:190-:352`, `:537`; undo after EOL change `:1557`; unicode undo `:1576`; empty selections on stack `:1597`; backspace `:1836,:2742,:2760`; multi-cursor paste `:1894,:1971`; auto-whitespace `:3038-:3244`; Enter `:3479-:3913`; **undo stops suite `:5986`**: delete-left/typing `:6027`, delete-left/right `:6063`, delete-right/typing `:6103`, delete-right/left `:6136`, space `:6174`, typing plus EOL `:6204`, multi-cursor undo `:6230`, consecutive spaces `:6253`, single space `:6287`; paste `:6384-:6438`. Also `cursorMoveCommand.test.ts` (55 tests).
+
+**Word operations** `contrib/wordOperations/test/browser/wordOperations.test.ts`: cursorWordLeft `:119-:259`; word start/end left `:275-:327`; word right `:341-:497`; accessibility `:512,:526`; deleteWordLeft/Right `:540-:700`; start/end variants and line-boundary bugs `:716-:874`; deleteInsideWord `:892-:1018`.
+
+**Multi-cursor** `contrib/multicursor/test/browser/multicursor.test.ts`: insert below on last line `:72`; multiline and CRLF Cmd+D `:154,:237`; touching ranges `:188`; collapsed/non-collapsed starts `:299-:434`; case insensitive `:463`.
+
+**Find** `contrib/find/test/browser/findModel.test.ts`: incremental `:91`; next/prev `:356-:789`; `^ $ .*` `:838-:1224`; replace `:1276-:1556`; selectAll `:1647,:1689`; lookahead and captures `:1773-:2044`; preserve case `:2075`; looping `:2215,:2295`. `test/common/model/textModelSearch.test.ts`: basic `:77-:157`; multiline `:174-:326`; whole word `:343,:360`; CRLF `:559,:582`; zero-length `:780,:799`. `replacePattern.test.ts` (8 tests).
+
+**Lines** `contrib/linesOperations/test/browser/moveLinesCommand.test.ts` (16), `copyLinesCommand.test.ts` (10). **Columns** `test/common/core/cursorColumns.test.ts` (5).
+
+## Not verified
+
+No upstream test or code was executed. `commandService.ts`, `extHost.protocol.ts`, the view renderer internals, configuration policy application and hot-exit restore were not read in detail. `coreCommands.ts` line numbers and behaviour come from grep and partial reading.

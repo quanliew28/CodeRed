@@ -1,0 +1,224 @@
+/// Colours for the lines on screen. The lexer's state is kept at every `STRIDE`th line, so painting
+/// starts from the checkpoint above the view and an edit only drops the checkpoints below it.
+namespace codered
+
+priv const STRIDE: u64 = 32
+/// Longer lines stay plain, as upstream's `maxTokenizationLineLength` has it.
+pub const LEX_MAX: u64 = 20_000
+/// A view further than this below the last checkpoint is coloured from a fresh start, so a jump
+/// never waits. `catch_up` then works towards it between frames.
+priv const LEAP: u64 = 400
+/// Lines `catch_up` takes at a time, a few milliseconds' work.
+priv const SLICE: u64 = 256
+/// Beyond this the fresh start stays: whole minutes of lexing aren't worth one long comment.
+priv const REACH: u64 = 200_000
+
+@derive(Copy, Eq)
+priv enum Own { None, Markdown, Html, Css }
+
+priv struct Mark { lexer: syntax.Lexer, mode: u8 }
+
+pub struct Highlight {
+    pub language: str
+    priv own: Own
+    priv fresh: Mark
+    /// The state at the start of line `i * STRIDE`.
+    priv marks: Vec<Mark>
+    /// Lines lexed so far, for tests and benchmarks.
+    pub lexed: u64 = 0
+    /// The line to catch up to; 0 when there's nothing to do.
+    priv goal: u64 = 0
+}
+
+/// (extensions or names, what to show, what the lexer calls it, line comment)
+priv const LANGUAGES: [(str, str, str, str); 27] = [
+    ("blood", "Blood", "blood", "//"), ("rs", "Rust", "rust", "//"), ("c h", "C", "c", "//")
+    ("cc cpp cxx hpp hh hxx m mm", "C++", "cpp", "//"), ("py pyi", "Python", "python", "#")
+    ("js mjs cjs", "JavaScript", "js", "//"), ("jsx", "JavaScript JSX", "jsx", "//")
+    ("ts mts cts", "TypeScript", "ts", "//"), ("tsx", "TypeScript JSX", "tsx", "//")
+    ("json jsonc", "JSON", "json", "//"), ("sh bash zsh", "Shell Script", "sh", "#")
+    ("md markdown", "Markdown", "", ""), ("html htm xml svg vue", "HTML", "", "")
+    ("css scss less", "CSS", "", ""), ("swift", "Swift", "swift", "//"), ("kt kts", "Kotlin", "kotlin", "//")
+    ("sql", "SQL", "sql", "--"), ("yaml yml", "YAML", "yaml", "#"), ("toml", "TOML", "toml", "#")
+    ("diff patch", "Diff", "diff", ""), ("go", "Go", "generic", "//"), ("java", "Java", "generic", "//")
+    ("rb", "Ruby", "generic", "#"), ("ini cfg conf", "Ini", "toml", ";"), ("makefile dockerfile", "Makefile", "sh", "#")
+    ("txt log", "Plain Text", "", ""), ("lock", "Plain Text", "", "")
+]
+
+priv fn row_of(name: str) -> Option<u64> {
+    let ext = extension(name)
+    let whole = std.text.ascii_lower_str(name)
+    for i in 0..LANGUAGES.len() {
+        for w in LANGUAGES[i].0.split(" ") { if w == ext || w == whole { return .Some(i) } }
+    }
+    .None
+}
+
+pub fn Highlight.new(name: str) -> Highlight {
+    let row = row_of(name)
+    let label = match row { .Some(i) => LANGUAGES[i].1.clone(), .None => "Plain Text" }
+    let lexer = syntax.start(match row { .Some(i) => LANGUAGES[i].2.clone(), .None => "" })
+    let own: Own = match label { "Markdown" => .Markdown, "HTML" => .Html, "CSS" => .Css, _ => .None }
+    Highlight { language: label, own, fresh: Mark { lexer: move lexer, mode: 0 }, marks: [] }
+}
+
+pub fn comment_mark(name: str) -> str { match row_of(name) { .Some(i) => LANGUAGES[i].3.clone(), .None => "" } }
+
+/// Forgets what an edit on `line` may have changed.
+pub fn Highlight.edited(mut h: Highlight, line: u64) { let keep = line / STRIDE + 1; if h.marks.len() > keep { h.marks.truncate(keep) } }
+
+pub fn Highlight.behind(h: Highlight) -> bool { h.goal > 0 }
+
+/// Lexes one slice towards the last far view. True when it got there and the view should repaint.
+pub fn Highlight.catch_up(mut h: Highlight, buf: codered.core.Buffer) -> bool {
+    if h.goal == 0 { return false }
+    let goal = h.goal
+    let have = (h.marks.len() - 1) * STRIDE
+    let to = std.num.min(have + SLICE, buf.line_count())
+    let _ = h.spans(buf, std.num.max(have, to - std.num.min(to, 1)), to)
+    let now = (h.marks.len() - 1) * STRIDE
+    let done = goal <= now + LEAP || now == have
+    h.goal = if done { 0 } else { goal }
+    done
+}
+
+/// Spans of each line in `from..to`, in bytes of the line.
+pub fn Highlight.spans(mut h: Highlight, buf: codered.core.Buffer, from: u64, to: u64) -> Vec<Vec<syntax.Span>> {
+    let out: Vec<Vec<syntax.Span>> = []
+    if h.marks.is_empty() { h.marks.push(h.fresh.clone()) }
+    let have = (h.marks.len() - 1) * STRIDE
+    let line = std.num.min(from / STRIDE * STRIDE, have)
+    let far = from > have + LEAP
+    if far { line = from / STRIDE * STRIDE }
+    h.goal = if far && from - have <= REACH { from } else { 0 }
+    let at = if far { h.fresh.clone() } else { h.marks[line / STRIDE].clone() }
+    while line < to {
+        if !far && line % STRIDE == 0 && line / STRIDE == h.marks.len() { h.marks.push(at.clone()) }
+        let start = buf.line_start(line)
+        let end = buf.line_end(line)
+        let spans: Vec<syntax.Span> = []
+        if end - start <= LEX_MAX {
+            let text = buf.text(start, end)
+            match h.own {
+                .None => syntax.lex_line(mut at.lexer, text, mut spans)
+                .Markdown => at.mode = markdown(text, at.mode, mut spans)
+                .Html => at.mode = html(text, at.mode, mut spans)
+                .Css => at.mode = css(text, at.mode, mut spans)
+            }
+        }
+        h.lexed += 1
+        if line >= from { out.push(move spans) }
+        line += 1
+    }
+    out
+}
+
+priv fn put(mut out: Vec<syntax.Span>, start: u64, end: u64, tone: syntax.Tone) { if end > start { out.push(syntax.Span { start, end, tone }) } }
+
+priv fn until(t: str, from: u64, stop: str) -> Option<u64> { (try t.find_from(stop, from)).ok() }
+
+/// Mode 1 is inside a fence.
+priv fn markdown(t: str, mode: u8, mut out: Vec<syntax.Span>) -> u8 {
+    let body = t.trim()
+    if body.starts_with("```") || body.starts_with("~~~") { put(mut out, 0, t.len(), .Comment); return 1 - mode }
+    if mode == 1 { put(mut out, 0, t.len(), .StringLit); return 1 }
+    if body.starts_with("#") { put(mut out, 0, t.len(), .Keyword); return 0 }
+    if body.starts_with(">") { put(mut out, 0, t.len(), .Comment); return 0 }
+    let at: u64 = 0
+    while at < t.len() && t.byte(at) == ' ' { at += 1 }
+    if at + 1 < t.len() && (t.byte(at) == '-' || t.byte(at) == '*' || t.byte(at) == '+') && t.byte(at + 1) == ' ' { put(mut out, at, at + 1, .Keyword); at += 2 }
+    while at < t.len() {
+        let b = t.byte(at)
+        if b == '`' && until(t, at + 1, "`") is .Some(e) { put(mut out, at, e + 1, .StringLit); at = e + 1; continue }
+        if b == '*' && at + 1 < t.len() && t.byte(at + 1) == '*' && until(t, at + 2, "**") is .Some(e) { put(mut out, at, e + 2, .Number); at = e + 2; continue }
+        if b == '[' && until(t, at + 1, "](") is .Some(m) && until(t, m + 2, ")") is .Some(e) {
+            put(mut out, at + 1, m, .Function)
+            put(mut out, m + 2, e, .Type)
+            at = e + 1
+            continue
+        }
+        at += 1
+    }
+    0
+}
+
+priv fn namey(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == ':' || b >= 0x80 }
+
+/// Mode 1 is inside a comment, 2 inside a tag.
+priv fn html(t: str, mode: u8, mut out: Vec<syntax.Span>) -> u8 {
+    let at: u64 = 0
+    let m = mode
+    while at < t.len() {
+        if m == 1 {
+            let e = until(t, at, "-->")
+            put(mut out, at, match e { .Some(i) => i + 3, .None => t.len() }, .Comment)
+            let .Some(i) = e else { return 1 }
+            at = i + 3
+            m = 0
+            continue
+        }
+        let b = t.byte(at)
+        if m == 0 {
+            if b == '&' && until(t, at, ";") is .Some(e) && e - at < 12 { put(mut out, at, e + 1, .Constant); at = e + 1; continue }
+            if b != '<' { at += 1; continue }
+            if at + 4 <= t.len() && t.byte(at + 1) == '!' && t.byte(at + 2) == '-' { m = 1; continue }
+            let s = at
+            at += 1
+            while at < t.len() && (t.byte(at) == '/' || t.byte(at) == '!' || t.byte(at) == '?') { at += 1 }
+            put(mut out, s, at, .Punctuation)
+            let n = at
+            while at < t.len() && namey(t.byte(at)) { at += 1 }
+            put(mut out, n, at, .Keyword)
+            m = 2
+            continue
+        }
+        if b == '>' { put(mut out, at, at + 1, .Punctuation); at += 1; m = 0; continue }
+        if b == '"' || b == '\'' {
+            let e = until(t, at + 1, if b == '"' { "\"" } else { "'" }) ?? t.len() - 1
+            put(mut out, at, e + 1, .StringLit)
+            at = e + 1
+            continue
+        }
+        if namey(b) { let s = at; while at < t.len() && namey(t.byte(at)) { at += 1 }; put(mut out, s, at, .Function); continue }
+        at += 1
+    }
+    m
+}
+
+/// Bit 0 is inside a comment, the rest count the braces around.
+priv fn css(t: str, mode: u8, mut out: Vec<syntax.Span>) -> u8 {
+    let at: u64 = 0
+    let m = mode
+    let value = false
+    while at < t.len() {
+        if m % 2 == 1 {
+            let e = until(t, at, "*/")
+            put(mut out, at, match e { .Some(i) => i + 2, .None => t.len() }, .Comment)
+            let .Some(i) = e else { return m }
+            at = i + 2
+            m -= 1
+            continue
+        }
+        let b = t.byte(at)
+        if b == '/' && at + 1 < t.len() && t.byte(at + 1) == '*' { put(mut out, at, at + 2, .Comment); m += 1; at += 2; continue }
+        if b == '{' { if m < 250 { m += 2 }; value = false; at += 1; continue }
+        if b == '}' { if m >= 2 { m -= 2 }; value = false; at += 1; continue }
+        if b == ';' { value = false; at += 1; continue }
+        if b == ':' && m >= 2 { value = true; at += 1; continue }
+        if b == '"' || b == '\'' {
+            let e = until(t, at + 1, if b == '"' { "\"" } else { "'" }) ?? t.len() - 1
+            put(mut out, at, e + 1, .StringLit)
+            at = e + 1
+            continue
+        }
+        if namey(b) || b == '.' || b == '#' || b == '@' {
+            let s = at
+            at += 1
+            while at < t.len() && t.byte(at) != ':' && (namey(t.byte(at)) || (value && t.byte(at) == '.') || t.byte(at) == '%') { at += 1 }
+            put(mut out, s, at, if b == '@' { .Keyword } else if value { if (b >= '0' && b <= '9') || b == '#' || b == '.' { .Number } else { .Constant } } else if m >= 2 { .Function } else { .Type })
+            continue
+        }
+        at += 1
+    }
+    m
+}

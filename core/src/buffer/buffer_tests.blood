@@ -1,0 +1,177 @@
+/// The buffer against a plain byte vector: slow, simple, and easy to believe.
+namespace codered.core
+
+priv const SCRAPS: [str; 16] = ["a", "\n", "\r\n", "\r", "é", "漢字", "😀", "👩‍👩‍👧", "e\u{301}", "\t", "fn main() {\n", "    ", "x\ny\nz", "\n\n", "}\r\n", "0123456789abcdef"]
+
+priv fn floor(d: [u8], at: u64) -> u64 {
+    let i = at
+    while i > 0 && i < d.len() && is_cont(d[i]) { i -= 1 }
+    i
+}
+
+/// Checks one offset every way it can be asked for.
+priv fn agree_at(b: Buffer, want: [u8], at: u64) {
+    let m = measure(want[..at])
+    assert b.measure_to(at) == m
+    assert b.from_utf16(m.utf16) == at
+    let start = b.line_start(m.lines)
+    assert start <= at
+    assert measure(want[..start]).lines == m.lines
+    assert start == 0 || want[start - 1] == '\n'
+    let end = b.line_end(m.lines)
+    assert end >= start
+    assert end == want.len() || want[end] == '\n' || (want[end] == '\r' && want[end + 1] == '\n')
+    if at < want.len() { assert b.byte_at(at) == want[at] }
+}
+
+priv fn agree(b: Buffer, want: [u8]) {
+    assert b.audit() == ""
+    assert b.size() == measure(want)
+    assert b.read(0, b.len()) == want.to_vec()
+}
+
+priv fn splice(want: Vec<u8>, from: u64, to: u64, text: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(want.len() + text.len())
+    out.push_bytes(want.view_of()[..from])
+    out.push_bytes(text)
+    out.push_bytes(want.view_of()[to..])
+    out
+}
+
+/// Random edits, each compared in part, and every 16th in full. Returns how many were made.
+priv fn torture(seed: u64, steps: u64, limit: u64) -> u64 {
+    let r = std.rand.seeded(seed)
+    let want: Vec<u8> = []
+    for _ in 0..r.below(40) { want.push_bytes(SCRAPS[r.below(16)]) }
+    let b = Buffer.new(want.clone())
+    let done: u64 = 0
+    let caret: u64 = 0
+    for step in 0..steps {
+        let kind = r.below(10)
+        if kind < 4 {
+            // Typing: go on from where the last insertion ended.
+            let s = SCRAPS[r.below(16)]
+            let at = floor(want, std.num.min(caret, want.len()))
+            b.insert(at, s)
+            want = splice(want, at, at, s)
+            caret = at + s.len()
+        } else if kind < 7 && want.len() < limit {
+            let at = floor(want, r.below(want.len() + 1))
+            let s = SCRAPS[r.below(16)]
+            b.insert(at, s)
+            want = splice(want, at, at, s)
+            caret = at + s.len()
+        } else if want.len() > 0 {
+            let from = floor(want, r.below(want.len() + 1))
+            let most = if want.len() >= limit { want.len() / 2 } else { 24 }
+            let to = floor(want, std.num.min(want.len(), from + r.below(most + 1)))
+            let s = if kind == 9 { SCRAPS[r.below(16)] } else { "" }
+            b.replace(from, to, s)
+            want = splice(want, from, to, s)
+            caret = from + s.len()
+        }
+        done += 1
+        assert b.len() == want.len()
+        agree_at(b, want, floor(want, r.below(want.len() + 1)))
+        if step % 16 == 0 { agree(b, want) }
+    }
+    agree(b, want)
+    done
+}
+
+test "random edits, short documents" (seed: u64) { assert torture(seed + 1000, 12_000, 400) == 12_000 }
+
+test "random edits, longer documents" (seed: u64) { assert torture(seed + 2000, 4_000, 20_000) == 4_000 }
+
+test "empty" {
+    let b = Buffer.from_str("")
+    assert b.len() == 0 && b.line_count() == 1 && b.line_start(0) == 0 && b.line_end(0) == 0
+    assert b.line(0) == "" && b.measure_to(0) == Measure {} && b.from_utf16(0) == 0
+    b.insert(0, "x")
+    assert b.all() == "x"
+    b.delete(0, 1)
+    agree(b, "")
+}
+
+test "start, middle, end, everything" {
+    let b = Buffer.from_str("bd")
+    b.insert(0, "a")
+    b.insert(2, "c")
+    b.insert(4, "e")
+    assert b.all() == "abcde"
+    b.delete(0, 5)
+    assert b.all() == "" && b.line_count() == 1
+    assert b.audit() == ""
+}
+
+test "line endings are kept as they are" {
+    let b = Buffer.from_str("one\r\ntwo\nthree\r\n")
+    assert b.line_count() == 4
+    assert b.line(0) == "one" && b.line(1) == "two" && b.line(2) == "three" && b.line(3) == ""
+    // Between \r and \n: the pair comes apart, and goes back together.
+    b.insert(4, "x")
+    assert b.line(0) == "one\rx"
+    b.delete(4, 5)
+    assert b.line(0) == "one"
+    assert b.all() == "one\r\ntwo\nthree\r\n"
+    // Joining a loose \r with a \n.
+    let c = Buffer.from_str("a\r")
+    c.insert(2, "\nb")
+    assert c.line_count() == 2 && c.line(0) == "a" && c.line(1) == "b"
+}
+
+test "utf-16 columns" {
+    let b = Buffer.from_str("a😀b\n漢é")
+    assert b.size().utf16 == 7
+    assert b.from_utf16(1) == 1 && b.from_utf16(3) == 5
+    assert b.from_utf16(2) == 1
+    assert b.from_utf16(99) == b.len()
+}
+
+test "a line longer than many pieces" {
+    let text = Vec.filled<u8>(1_000_000, 'x')
+    let b = Buffer.new(text.clone())
+    assert b.piece_count() == 16 && b.line_count() == 1 && b.line_end(0) == 1_000_000
+    b.insert(500_000, "\n")
+    assert b.line_count() == 2 && b.line_start(1) == 500_001
+    agree(b, splice(text, 500_000, 500_000, "\n"))
+}
+
+test "pieces never cut a character" {
+    // Three-byte characters don't divide the piece size, so each boundary has to move.
+    let text: Vec<u8> = []
+    for _ in 0..60_000 { text.push_bytes("漢") }
+    let b = Buffer.new(text.clone())
+    agree(b, text)
+    let c = Buffer.from_str("")
+    c.insert(0, text)
+    agree(c, text)
+}
+
+test "a snapshot outlives edits, not compaction" {
+    let b = Buffer.from_str("hello\nworld")
+    b.insert(5, "!")
+    let s = b.snapshot()
+    b.delete(0, 8)
+    b.insert(0, "new ")
+    assert b.read_snapshot(s) == Option<Vec<u8>>.Some(std.bytes.of_str("hello!\nworld"))
+    let before = b.all()
+    b.compact()
+    assert b.all() == before && b.piece_count() == 1 && b.stored() == b.len()
+    assert b.read_snapshot(s) is .None
+}
+
+test "typing grows one piece" {
+    let b = Buffer.from_str("()")
+    for i in 0..1000 { b.insert(1 + i, "x") }
+    assert b.piece_count() == 3 && b.len() == 1002
+}
+
+test "the tree stays shallow" {
+    let b = Buffer.from_str("")
+    for i in 0..20_000 { b.insert(0, if i % 2 == 0 { "ab" } else { "c\n" }) }
+    assert b.piece_count() == 20_000
+    // log2 is 14.3; a random tree is expected within about 3 times that.
+    assert b.depth() < 45
+    assert b.audit() == ""
+}
