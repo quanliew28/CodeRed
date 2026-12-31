@@ -6,6 +6,8 @@ Positions in VS Code are 1-based `(lineNumber, column)` where column counts **UT
 
 ## Declarative extensions
 
+`workbench/services/textMate/common/TMGrammars.ts` links contributed grammars to languages by ID, scope name and relative path. CodeRed currently loads single-line JSON match rules from packages that also declare their language's file suffixes.
+
 `workbench/contrib/snippets/browser/snippetsService.ts` checks that snippet paths stay inside the extension and requires a language for ordinary JSON. `workbench/services/themes/common/themeExtensionPoints.ts` describes theme labels, IDs, paths and base themes. CodeRed resolves each path before checking containment and uses ordinary light and dark colours for high-contrast bases.
 
 ## Snippets

@@ -99,7 +99,7 @@ PY
 | `core.search.replace-patterns` | P2 | RESEARCHED | Capture groups, case modifiers, preserve case |  |
 | `core.search.in-selection` | P2 | RESEARCHED | Find in selection |  |
 | `core.syntax.highlight` | P0 | TESTED | Incremental syntax highlighting | Lexers, not TextMate grammars. Markdown, HTML and CSS are basic |
-| `core.syntax.textmate` | P3 | NOT STARTED | TextMate grammar compatibility |  |
+| `core.syntax.textmate` | P3 | PARTIAL | TextMate grammar compatibility | Single-line JSON match rules with local includes; No begin/end, captures, injections or Oniguruma parity; Only for files without a native lexer |
 | `core.syntax.semantic-tokens` | P3 | NOT STARTED | Semantic highlighting |  |
 | `core.syntax.brackets` | P1 | TESTED | Bracket matching and jump |  |
 | `core.syntax.bracket-colors` | P3 | NOT STARTED | Bracket pair colorisation |  |
@@ -198,9 +198,9 @@ PY
 | `extensions.host.process` | P2 | RESEARCHED | Isolated extension host with RPC |  |
 | `extensions.host.activation` | P3 | NOT STARTED | Activation events |  |
 | `extensions.api.vscode-js` | P3 | NOT STARTED | Run VS Code JavaScript extensions |  |
-| `extensions.api.declarative` | P2 | PARTIAL | Declarative contributions: themes, grammars, snippets, keymaps | Profile-installed themes and snippets only; No grammars or keymaps yet |
+| `extensions.api.declarative` | P2 | PARTIAL | Declarative contributions: themes, grammars, snippets, keymaps | Profile-installed themes, snippets and simple grammar rules; No extension keymaps yet |
 | `extensions.api.native-plugins` | P3 | NOT STARTED | Sandboxed WebAssembly or process plugins |  |
-| `extensions.marketplace.openvsx` | P3 | PARTIAL | Install from Open VSX | Separate Python 3.9+ CLI; JSON themes and snippets only; No update or uninstall UI |
+| `extensions.marketplace.openvsx` | P3 | PARTIAL | Install from Open VSX | Separate Python 3.9+ CLI; JSON themes, snippets and grammars only; No update or uninstall UI |
 
 ## platform
 

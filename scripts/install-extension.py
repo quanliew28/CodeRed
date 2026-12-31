@@ -80,7 +80,8 @@ def stage(archive, folder, identifier, version):
     result = {k: manifest[k] for k in ("publisher", "name", "version", "license") if k in manifest}
     result["contributes"] = {}
     count = 0
-    for kind, fields in (("themes", ("label", "id", "uiTheme")), ("snippets", ("language",))):
+    for kind, fields in (("themes", ("label", "id", "uiTheme")), ("snippets", ("language",)),
+                         ("grammars", ("language", "scopeName"))):
         items = []
         for entry in manifest.get("contributes", {}).get(kind, []):
             path = entry["path"]
@@ -101,8 +102,16 @@ def stage(archive, folder, identifier, version):
             count += 1
         if items:
             result["contributes"][kind] = items
+    if "grammars" in result["contributes"]:
+        languages = manifest["contributes"].get("languages", [])
+        result["contributes"]["languages"] = [
+            {"id": entry["id"], "extensions": entry["extensions"]}
+            for entry in languages if isinstance(entry.get("id"), str)
+            and isinstance(entry.get("extensions"), list)
+            and all(isinstance(ext, str) for ext in entry["extensions"])
+        ]
     if not count:
-        raise ValueError("No supported JSON themes or snippets")
+        raise ValueError("No supported JSON themes, grammars or snippets")
     for name in archive.namelist():
         if re.fullmatch(r"extension/(license|notice|copying)(\.(md|txt))?", name, re.I):
             leaf = name.split("/")[1]
