@@ -35,7 +35,7 @@ Blood 0.0.28, pinned in `workspace.blood`. `scripts/dev` lists every command; it
 - `app/src/watching.blood` changes on disk as they happen: the window's loop holds the watcher, `App.heard` takes what it says and `App.heed` acts on it.
 - `app/src/settings.blood` the layers of settings; a new one also goes in `PER_LANGUAGE` or `OVERALL`, or it's reported as unused. `glob.blood` patterns, `import.blood` VS Code's settings.
 - `app/src/textmate.blood` grammars from extensions, `oniguruma.blood` their expressions in our engine's terms, `snippet_text.blood` and `snippets.blood` snippets.
-- `menubar/` the Mac's menu bar, the only native code of our own; what's in the menus is `app/src/menubar.blood`.
+- `menubar/` the Mac's menu bar, the only native code of our own; what's in the menus is `app/src/menubar.blood`. Elsewhere the same menus are painted in the window; `a.bar_here` turns that on in a test.
 - `assets/icon.svg` the icon. After a change, make `icon.png` from it with `sips -s format png`.
 - `probes/` a separate package that proves what the compiler can do.
 
@@ -63,7 +63,7 @@ Blood 0.0.28, pinned in `workspace.blood`. `scripts/dev` lists every command; it
 - Something `linear`, such as a child process, must be ended on every path or it won't compile.
 - In a regex, `\<` and `\>` mean word edges, so don't escape blindly.
 - A letter without Cmd, Option or Control reaches the app only as `.Text`, never as `.Key`. `--keys` does the same.
-- On a Mac the window's buttons lie over what we paint, so the layout starts at `title_h()`.
+- On a Mac the window's buttons lie over what we paint, so the layout starts at `a.title_h()`.
 - The window needs `tabbed: true`, or the system's Close item takes Cmd+W.
 
 - Shortcuts are written for the Mac in `command.blood`; `away_keys` has where Linux and Windows differ. Tests name the Mac's keys and `here_key` translates.
