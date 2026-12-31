@@ -198,7 +198,7 @@ PY
 | `extensions.host.process` | P2 | RESEARCHED | Isolated extension host with RPC |  |
 | `extensions.host.activation` | P3 | NOT STARTED | Activation events |  |
 | `extensions.api.vscode-js` | P3 | NOT STARTED | Run VS Code JavaScript extensions |  |
-| `extensions.api.declarative` | P2 | NOT STARTED | Declarative contributions: themes, grammars, snippets, keymaps |  |
+| `extensions.api.declarative` | P2 | PARTIAL | Declarative contributions: themes, grammars, snippets, keymaps | Profile-installed themes and snippets only; No grammars or keymaps yet |
 | `extensions.api.native-plugins` | P3 | NOT STARTED | Sandboxed WebAssembly or process plugins |  |
 | `extensions.marketplace.openvsx` | P3 | NOT STARTED | Install from Open VSX |  |
 

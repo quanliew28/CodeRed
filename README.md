@@ -75,6 +75,8 @@ The first time you open a folder, CodeRed asks whether you trust it. Until you s
 }
 ```
 
+**Declarative extensions** can supply JSON themes and snippets. Put each unpacked extension in its own profile subdirectory, for example `extensions/publisher.name/package.json`. Restart CodeRed and select the theme by label or ID. Extension scripts do not run.
+
 ## What's missing
 
 | | |
