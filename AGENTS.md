@@ -26,6 +26,7 @@ Blood 0.0.28, pinned in `workspace.blood`. `scripts/dev` lists every command; it
 - `core/src/encoding/` text that isn't UTF-8; `tables.blood` is made by `scripts/encodings.py`, not by hand. `app/src/encodings.blood` choosing one.
 - `app/src/around.blood` what's drawn around the text: guides, rulers, marks for blanks, matching text.
 - `app/src/minimap.blood` the file in small: laid out as upstream's `MinimapLayout`, coloured between frames by the window's loop.
+- `app/src/sticky.blood` the lines kept above the text, from a server's symbols or the folds; `App.show_at` keeps the cursor clear of them.
 - `app/src/tint.blood` bracket colours, worked out with the text's own in `highlight.blood`.
 - `app/src/finder.blood` the find box; `look.blood` searching the folder, and `swap.blood` replacing in it. An expression runs on PCRE in `core/src/doc/search.blood`, with the other engine only to find where to try.
 - `app/src/quick.blood` Quick Open: reading the folder and ranking in slices; `rank.blood` how well a name fits, which has to agree with upstream's fuzzyScorer.ts.

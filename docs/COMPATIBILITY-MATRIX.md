@@ -34,7 +34,7 @@ PY
 | Area | Features | TESTED or VERIFIED | Progress |
 |---|---|---|---|
 | core | 61 | 57 | 93% |
-| ui | 22 | 12 | 54% |
+| ui | 22 | 13 | 59% |
 | workbench | 53 | 31 | 58% |
 | extensions | 6 | 0 | 0% |
 | platform | 12 | 2 | 16% |
@@ -121,7 +121,7 @@ PY
 | `ui.view.rulers` | P3 | TESTED | Rulers |  |
 | `ui.view.minimap` | P2 | TESTED | Minimap | Words are bars, not tiny letters: `editor.minimap.renderCharacters` is reported as unused; No section headers from MARK comments or regions; Not shown in comparisons; Toggle Minimap lasts until the app closes and isn't written to settings |
 | `ui.view.overview-ruler` | P3 | NOT STARTED | Overview ruler |  |
-| `ui.view.sticky-scroll` | P3 | NOT STARTED | Sticky scroll |  |
+| `ui.view.sticky-scroll` | P3 | TESTED | Sticky scroll | No fold arrows, right-click menu or keyboard focus on the kept lines; A server's folding ranges aren't asked for: `foldingProviderModel` goes by indentation; Shift doesn't preview the block's last line; Toggle Editor Sticky Scroll lasts until the app closes and isn't written to settings |
 | `ui.view.decorations` | P1 | PARTIAL | Range decorations tracked through edits | Matches, brackets and problems |
 | `ui.view.selection-highlight` | P2 | TESTED | Highlight occurrences of selection | Either case only for plain Latin letters; The word at the cursor goes by its text, not by the language server |
 | `ui.view.unicode-width` | P1 | TESTED | Tabs, wide characters, emoji widths |  |

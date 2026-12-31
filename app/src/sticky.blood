@@ -1,0 +1,192 @@
+/// The lines that hold what's in view, kept at the top of the text while they're scrolled past.
+/// Follows upstream's stickyScrollProvider.ts and stickyScrollController.ts.
+namespace codered
+
+/// Symbols are asked for once typing has paused this long.
+priv const OUTLINE_WAIT: u64 = 350
+
+/// A line that's kept, and the last one of what it holds.
+@derive(Copy, Eq, Show)
+pub struct Stuck { pub line: u64, pub end: u64 }
+
+/// A question for symbols that's still open.
+@derive(std.Default)
+pub struct OutlineAsk { pub language: str = "", pub id: u64 = 0, pub version: u64 = 0 }
+
+/// The colours of the lines kept last.
+@derive(std.Default)
+pub struct StuckInk { version: u64 = 0, stage: u64 = 0, lines: Vec<(u64, Vec<syntax.Span>, Vec<Tint>)> = [] }
+
+/// Which lines are kept, outermost first, and how far the last is pushed up by the end of what it holds.
+/// `all` is what could be, by line and outer before inner, and `more` whether it ends a line after
+/// its last. `area` is how far down the text is scrolled, its height and that of a line.
+pub fn stuck(all: Vec<codered.core.Fold>, more: bool, shut: Vec<codered.core.Fold>, rows: codered.core.Rows, d: codered.core.Doc, area: (f64, f64, f64), most: u64) -> (Vec<Stuck>, f64) {
+    let (top, h, lh) = area
+    let out: Vec<Stuck> = []
+    let shift: f64 = 0.0
+    // Never more than a quarter of what's in view.
+    let most = std.num.min(most, std.f64.floor(h / lh * 0.25 + 0.5).to_u64())
+    let count = rows.count(d)
+    if most == 0 || count == 0 { return (out, shift) }
+    let first = rows.find(d, std.num.min((top / lh).to_u64(), count - 1)).0
+    let last = rows.find(d, std.num.min(((top + h) / lh).to_u64(), count - 1)).0
+    let around: Vec<u64> = []
+    for x in all {
+        if x.from > last + 1 { break }
+        while around.len() > 0 && (around[around.len() - 1] < x.from || around[around.len() - 1] < x.to) { around.truncate(around.len() - 1) }
+        let end = if more { x.to + 1 } else { x.to }
+        if end <= x.from + 1 || first > end + 1 { continue }
+        let at = around.len().to_f64() * lh
+        around.push(x.to)
+        if shut.any({ (s: codered.core.Fold) -> bool => x.from > s.from && end <= s.to + 2 }) { continue }
+        let begin = rows.of_line(x.from).to_f64() * lh - top
+        let bottom = rows.of_line(end).to_f64() * lh - top
+        if at > begin && at <= bottom {
+            out.push(Stuck { line: x.from, end })
+            if at + lh > bottom { shift = bottom - at - lh }
+        }
+        if out.len() == most { break }
+    }
+    (out, shift)
+}
+
+/// A server's symbols as what holds what: by line, outer before inner, one for each first line.
+pub fn outline_of(items: Vec<codered.lsp.Symbol>) -> Vec<codered.core.Fold> {
+    let all = [codered.core.Fold { from: s.at.start.line, to: s.whole.end.line } for s in items if s.whole.end.line > s.at.start.line]
+    all.sort_by({ (a: codered.core.Fold, b: codered.core.Fold) -> Ordering => match a.from.cmp(b.from) { .Equal => b.to.cmp(a.to), o => o } })
+    let out: Vec<codered.core.Fold> = []
+    for x in all { if out.is_empty() || out[out.len() - 1].from != x.from { out.push(x) } }
+    out
+}
+
+/// Whether what's kept is shown for file `i`.
+pub fn App.sticks(a: App, i: u64) -> bool { a.settings.of(language_id(a.files[i].paint.language)).sticky != a.sticky_flipped && !a.files[i].big() }
+
+/// What's kept in group `g`.
+pub fn App.stuck_in(mut a: App, g: u64) -> (Vec<Stuck>, f64) {
+    let .Some((i, k)) = a.lay(g) else { return ([], 0.0) }
+    if !a.sticks(i) || a.in_diff(g) { return ([], 0.0) }
+    let fmt = a.settings.of(language_id(a.files[i].paint.language))
+    let by_symbols = fmt.sticky_model == "outlineModel" && !a.files[i].outline.all.is_empty()
+    let area = (a.groups[g].tabs[a.groups[g].at].top, a.frame().groups[g].text.h.to_f64(), a.line_h().to_f64())
+    let f = a.files[i]
+    stuck(if by_symbols { f.outline.all } else { f.folds.all }, !by_symbols, f.folds.shut, a.groups[g].laid[k].rows, f.doc, area, fmt.sticky_lines)
+}
+
+priv fn File.ink(mut f: File, line: u64) -> (Vec<syntax.Span>, Vec<Tint>) {
+    let (spans, tints) = f.paint.glance(f.doc.buf, line, line + 1)
+    (if spans.is_empty() { [] } else { spans[0].clone() }, if tints.is_empty() { [] } else { tints[0].clone() })
+}
+
+pub fn App.paint_sticky(mut a: App, g: u64) {
+    let (lines, shift) = a.stuck_in(g)
+    let .Some((i, k)) = a.lay(g) else { return }
+    if lines.is_empty() { return }
+    // Colours stay as long as the text does.
+    let was = std.mem.take(mut a.groups[g].laid[k].stuck)
+    let new = StuckInk { version: a.files[i].doc.version, stage: a.files[i].paint.stage() }
+    for s in lines {
+        let had = false
+        if was.version == new.version && was.stage == new.stage { for l in was.lines { if l.0 == s.line { new.lines.push(l.clone()); had = true; break } } }
+        if !had { let (spans, tints) = a.files[i].ink(s.line); new.lines.push((s.line, move spans, move tints)) }
+    }
+    let t = a.theme
+    let f = a.frame().groups[g]
+    let fmt = a.settings.of(language_id(a.files[i].paint.language))
+    let tab = a.groups[g].tabs[a.groups[g].at]
+    let left = if fmt.sticky_across { tab.left } else { 0.0 }
+    let lh = a.line_h()
+    let ty = Type { face: a.code_face(), pt: a.settings.font_size }
+    let drop = (lh - line_box(ty)) / 2.0
+    let size = a.files[i].doc.indent.size
+    let wide = f.gutter.w + f.text.w - if f.map.w > 0.0 { 0.0 } else { BAR_ROOM }
+    let main_line = a.files[i].doc.buf.line_of(a.files[i].doc.cursor().head)
+    let from_col = (left / a.cell).to_u64()
+    let to_col = from_col + (f.text.w / a.cell).to_u64() + 2
+    let n = lines.len()
+    for q in 0..n {
+        let s = lines[q]
+        let up = if q + 1 == n { shift.to_f32() } else { 0.0 }
+        // Only what's below the line before it shows of one that's pushed up.
+        let clip = rect(f.gutter.x, f.text.y + q.to_f32() * lh, wide, lh + up)
+        if clip.h <= 0.0 { break }
+        let y = clip.y + up
+        a.canvas.sheet(clip, .Some(t.bg))
+        if a.canvas.spot(clip, .Sticky { group: g, line: s.line, end: s.end }, .Hand) { a.canvas.fill(clip, t.hover) }
+        let label = line_label(fmt.line_numbers, s.line, main_line, a.files[i].doc.buf.line_count())
+        if !label.is_empty() { let w = label.len().to_f32() * a.cell; a.canvas.text(f.gutter.x + f.gutter.w - w - a.cell * 2.0, y + drop, label, ty, if s.line == main_line { t.text } else { t.faint }) }
+        a.canvas.sheet(rect(f.text.x, clip.y, wide - f.gutter.w, clip.h), .None)
+        let text = a.line_text(i, s.line)
+        let whole = Strip { line: s.line, y, start: a.files[i].doc.buf.line_start(s.line), lo: 0, hi: text.len(), col: 0, indent: 0, first: true, last: true }
+        let inks = if fmt.tints { a.inks(new.lines[q].2, fmt.apart) } else { [] }
+        a.paint_line(text, new.lines[q].1, inks, whole, f.text.x - left, y + drop, from_col, to_col, size, ty)
+    }
+    let low = f.text.y + n.to_f32() * lh + shift.to_f32()
+    a.canvas.sheet(rect(f.gutter.x, low, wide, 1.0), .Some(t.line))
+    a.groups[g].laid[k].stuck = move new
+}
+
+/// A click on a line that's kept goes to it, and with Shift to the end of what it holds.
+pub fn App.press_sticky(mut a: App, g: u64, s: Stuck, x: f32, m: ui.Mods) {
+    if m.cmd || m.ctrl || m.opt { return }
+    a.group = g
+    a.focus = .Editor
+    let .Some((i, k)) = a.lay(g) else { return }
+    let last = a.files[i].doc.buf.line_count() - 1
+    if m.shift { a.files[i].doc.set_cursor(a.files[i].doc.buf.line_start(std.num.min(s.end, last))); a.center(); return }
+    let line = std.num.min(s.line, last)
+    let text = a.line_text(i, line)
+    let f = a.frame().groups[g]
+    let at: u64 = 0
+    // As upstream, to where the word pressed on starts, or to the line's start.
+    if x >= f.text.x {
+        let left = if a.settings.of(language_id(a.files[i].paint.language)).sticky_across { a.groups[g].tabs[a.groups[g].at].left } else { 0.0 }
+        let col = ((x - f.text.x + left) / a.cell).to_u64()
+        let start = a.files[i].doc.buf.line_start(line)
+        let byte = a.files[i].doc.at_col(line, col) - start
+        if byte < text.len() { for l in a.groups[g].laid[k].stuck.lines { if l.0 == s.line { for p in l.1 { if p.start <= byte { at = if byte < p.end { p.start } else { p.end } } } } } }
+    }
+    a.files[i].doc.set_cursor(a.files[i].doc.buf.line_start(line) + std.num.min(at, text.len()))
+    a.reveal()
+}
+
+/// Asks for the symbols of what's in view, once the text has rested.
+pub fn App.ask_outlines(mut a: App) {
+    for g in 0..a.groups.len() {
+        if a.groups[g].tabs.is_empty() { continue }
+        let .Some(i) = a.index(a.groups[g].tabs[a.groups[g].at].file) else { continue }
+        if a.files[i].outline.version == a.files[i].doc.version || a.files[i].outline_due.id > 0 || !a.sticks(i) { continue }
+        if a.settings.of(language_id(a.files[i].paint.language)).sticky_model != "outlineModel" { continue }
+        if a.files[i].outline.version > 0 && a.now < a.typed_at + OUTLINE_WAIT * MS { continue }
+        let .Some(t) = a.talk_of(i) else { continue }
+        if !(a.talks[t].session.phase is .Ready) || !a.talks[t].session.can.contains("documentSymbolProvider") { continue }
+        a.send_now()
+        let path = a.files[i].path.clone()
+        a.files[i].outline_due = OutlineAsk { language: a.talks[t].language.clone(), id: a.talks[t].session.symbols(path), version: a.files[i].doc.version }
+        a.asked_at = a.now
+    }
+}
+
+/// Takes an answer, or none if it was refused. False when it's to another question.
+pub fn App.take_outline(mut a: App, language: str, id: u64, items: Vec<codered.lsp.Symbol>) -> bool {
+    for i in 0..a.files.len() {
+        if id == 0 || a.files[i].outline_due.id != id || a.files[i].outline_due.language != language { continue }
+        let version = a.files[i].outline_due.version
+        a.files[i].outline_due = OutlineAsk {}
+        // What was said of a text that has changed since would be off by some lines.
+        if version == a.files[i].doc.version { a.files[i].take_outline(outline_of(items)); a.stale = true }
+        return true
+    }
+    false
+}
+
+priv fn File.take_outline(mut f: File, all: Vec<codered.core.Fold>) {
+    let o = std.mem.take(mut f.outline)
+    o.follow(f.doc)
+    o.all = all.clone()
+    o.version = f.doc.version
+    f.outline = move o
+}
+
+/// A server is gone, and its answers with it.
+pub fn App.drop_outlines(mut a: App, language: str) { for i in 0..a.files.len() { if a.files[i].outline_due.language == language { a.files[i].outline_due = OutlineAsk {} } } }
