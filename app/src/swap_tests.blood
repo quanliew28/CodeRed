@@ -135,3 +135,91 @@ test "only the files asked for are searched" {
         }?
     }
 }
+
+test "a replacement through the folder is undone and done again, but not over later changes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.txt", "cat\r\nand cat\r\n")).is_ok()
+            assert (try write("$dir/bom.txt", "\u{FEFF}cat é\n")).is_ok()
+            assert (try write("$dir/c.txt", "cat\n")).is_ok()
+            for n in ["open", "dirty"] { assert (try write("$dir/$n.txt", "cat\n")).is_ok(); assert a.open("$dir/$n.txt") }
+            a.put("my ")
+            a.sought("cat", "dög")
+            a.ask_swap()
+            assert a.question is .Some(q) && q.detail.contains("Undo Replace in Files")
+            a.answer(0)
+            a.worked()
+            assert raw("$dir/a.txt") == "dög\r\nand dög\r\n" && raw("$dir/open.txt") == "dög\n" && a.files[1].doc.buf.all() == "my dög\n"
+            // Somebody else writes one of them. Theirs stays.
+            assert (try write("$dir/c.txt", "dög, and more\n")).is_ok()
+            a.run(.UnswapFiles)
+            assert raw("$dir/a.txt") == "cat\r\nand cat\r\n" && raw("$dir/bom.txt") == "\u{FEFF}cat é\n" && raw("$dir/open.txt") == "cat\n"
+            assert raw("$dir/c.txt") == "dög, and more\n" && a.toast.contains("in 4 files. c.txt has changed since")
+            assert a.files[0].doc.buf.all() == "cat\n" && !a.files[0].doc.dirty()
+            assert a.files[1].doc.buf.all() == "my cat\n" && a.files[1].doc.dirty() && raw("$dir/dirty.txt") == "cat\n"
+            a.run(.ReswapFiles)
+            assert raw("$dir/a.txt") == "dög\r\nand dög\r\n" && raw("$dir/bom.txt") == "\u{FEFF}dög é\n" && raw("$dir/open.txt") == "dög\n" && a.files[1].doc.buf.all() == "my dög\n"
+            // Unsaved typing since then is never undone with it.
+            a.focus = .Editor
+            a.keys("cmd+down")
+            a.put("!")
+            a.run(.UnswapFiles)
+            assert a.files[1].doc.buf.all() == "my dög\n!" && raw("$dir/a.txt") == "cat\r\nand cat\r\n"
+            a.run(.UnswapFiles)
+            assert a.toast == "There's no replacement to undo."
+        }?
+    }
+}
+
+test "a file that was replaced while shut is undone in its editor once it's opened" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.txt", "one é\ntwo\n")).is_ok()
+            a.sought("é", "è")
+            a.ask_swap()
+            a.answer(0)
+            a.worked()
+            assert a.open("$dir/a.txt") && a.files[0].doc.buf.all() == "one è\ntwo\n" && !a.files[0].doc.dirty()
+            a.keys("cmd+z")
+            assert a.files[0].doc.buf.all() == "one é\ntwo\n" && a.files[0].doc.dirty() && raw("$dir/a.txt") == "one è\ntwo\n"
+            a.keys("cmd+shift+z")
+            assert a.files[0].doc.buf.all() == "one è\ntwo\n" && !a.files[0].doc.dirty()
+        }?
+    }
+}
+
+test "while replacing, a match opens as what replacing will make of it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.txt", "cat\r\nplain\r\na cat\r\n")).is_ok()
+            assert (try write("$dir/b.txt", "cat\n")).is_ok()
+            a.sought("cat", "d\\no")
+            a.look.regex = true
+            a.look_again(false)
+            a.worked()
+            a.take_look(2)
+            assert a.files.len() == 1 && a.files[0].name == "a.txt (Replace Preview)" && a.files[0].doc.read_only && a.in_diff(0)
+            assert a.files[0].doc.buf.all() == "d\no\nplain\na d\no\n" && a.files[0].base.text == std.bytes.of_str("cat\nplain\na cat\n")
+            // On the second match, past the line that the first one adds.
+            assert a.files[0].doc.buf.line_of(a.files[0].doc.cursor().head) == 3
+            a.paint()
+            assert a.canvas.words().contains("plain")
+            // What's typed into the box shows at once, and the file itself isn't touched.
+            a.focus = .In { field: .LookWith }
+            a.keys("cmd+a =dog")
+            assert a.files[0].doc.buf.all() == "dog\nplain\na dog\n" && raw("$dir/a.txt") == "cat\r\nplain\r\na cat\r\n"
+            // Another file takes its place, and it goes once the replacing is done.
+            a.take_look(4)
+            assert a.files.len() == 1 && a.files[0].name == "b.txt (Replace Preview)"
+            a.ask_swap()
+            a.answer(0)
+            a.worked()
+            assert a.files.is_empty() && raw("$dir/a.txt") == "dog\r\nplain\r\na dog\r\n"
+            // Without replacing it's the file.
+            a.sought("dog", "")
+            a.look.replacing = false
+            a.take_look(1)
+            assert a.files.len() == 1 && a.files[0].path.ends_with("/a.txt") && !a.in_diff(0)
+        }?
+    }
+}

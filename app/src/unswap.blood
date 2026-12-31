@@ -1,0 +1,126 @@
+/// Undoing a replacement through the folder. Each file is put back only if nobody has changed it
+/// since; upstream keeps such files on its undo stack by the same rule.
+namespace codered
+
+/// How much old text is remembered, all replacements together, and how many of them.
+const SWAPS_HOLD: u64 = 50_000_000
+priv const SWAPS_MOST: u64 = 50
+
+/// A file as it was before, and its stamp just after. A file that had unsaved text wasn't written:
+/// it's undone in its editor, if that is still at `version`.
+pub struct Unswap { pub path: str, pub bytes: Option<Vec<u8>> = .None, pub stamp: Stamp = Stamp {}, pub file: u64 = 0, pub version: u64 = 0 }
+
+pub struct SwapDeed { pub label: str, pub files: Vec<Unswap> }
+
+priv fn SwapDeed.weight(d: SwapDeed) -> u64 { let n: u64 = 0; for f in d.files { if f.bytes is .Some(b) { n += b.len() } }; n }
+
+/// Remembers one file of the replacement under way.
+pub fn App.keep_swap(mut a: App, move u: Unswap) {
+    if u.bytes is .Some(b) {
+        if a.swap_held + b.len() > SWAPS_HOLD { u.bytes = .None } else { a.swap_held += b.len() }
+    }
+    a.swap_now.push(move u)
+}
+
+/// The replacement is over. Gives how many files were too much to remember.
+pub fn App.end_swap(mut a: App, label: str) -> u64 {
+    let files = std.mem.take(mut a.swap_now)
+    a.swap_held = 0
+    if files.is_empty() { return 0 }
+    let lost: u64 = 0
+    for f in files { if f.bytes is .None && f.file == 0 { lost += 1 } }
+    a.swaps_undone = []
+    a.swaps.push(SwapDeed { label: label.clone(), files: move files })
+    let held: u64 = 0
+    for d in a.swaps { held += d.weight() }
+    while a.swaps.len() > 1 && (held > SWAPS_HOLD || a.swaps.len() > SWAPS_MOST) { held -= a.swaps[0].weight(); let _ = try a.swaps.remove(0) }
+    lost
+}
+
+/// Turns the text into `to` with one edit, over no more than what differs.
+fn become(mut doc: codered.core.Doc, to: Vec<u8>) {
+    let now = doc.buf.read(0, doc.buf.len())
+    let most = std.num.min(now.len(), to.len())
+    let from: u64 = 0
+    while from < most && now[from] == to[from] { from += 1 }
+    // Never inside a character or a line's end.
+    while from > 0 && ((from < now.len() && now[from] & 0xC0 == 0x80) || (from < to.len() && to[from] & 0xC0 == 0x80) || now[from - 1] == 13) { from -= 1 }
+    if from == now.len() && from == to.len() { return }
+    let tail: u64 = 0
+    while tail < most - from && now[now.len() - tail - 1] == to[to.len() - tail - 1] { tail += 1 }
+    while tail > 0 && (now[now.len() - tail] & 0xC0 == 0x80 || now[now.len() - tail] == 10) { tail -= 1 }
+    doc.seal()
+    let _ = doc.apply_keeping([codered.core.Change { from, to: now.len() - tail, text: to[from..to.len() - tail].to_vec() }], .Other)
+    doc.seal()
+}
+
+/// For a file that's being opened: if a replacement wrote it last, its text with that to be undone.
+pub fn App.with_swap(a: App, path: str, l: Loaded) -> Option<codered.core.Doc> {
+    if l.damaged { return .None }
+    let i = a.swaps.len()
+    while i > 0 {
+        i -= 1
+        for f in a.swaps[i].files {
+            if f.path != path || f.stamp != l.stamp { continue }
+            let .Some(b) = f.bytes else { continue }
+            let (was, fine) = codered.core.decode(l.encoding, b)
+            if !fine { return .None }
+            let doc = codered.core.Doc.new(move was)
+            become(mut doc, l.text)
+            doc.set_cursor(0)
+            doc.mark_saved()
+            return .Some(move doc)
+        }
+    }
+    .None
+}
+
+/// Undoes the last replacement, or does the last undone one again.
+pub fn App.unswap(mut a: App, again: bool) needs { std.sys.Fs, std.os.Libc } {
+    if a.look.swapping is .Some(_) { return }
+    a.stale = true
+    let last = if again { try a.swaps_undone.pop() } else { try a.swaps.pop() }
+    let .Ok(d) = move last else { a.say(if again { "There's no replacement to redo." } else { "There's no replacement to undo." }); return }
+    let back: Vec<Unswap> = []
+    let wrong: Vec<str> = []
+    for f in d.files { match a.put_swap(f, again) { .Ok(u) => back.push(Unswap { path: u.path.clone(), bytes: u.bytes.clone(), stamp: u.stamp, file: u.file, version: u.version }), .Err(e) => wrong.push(e.clone()) } }
+    let n = back.len()
+    let said = "${if again { "Redid" } else { "Undid" }} '${d.label}' in ${times(n, "file")}."
+    if !wrong.is_empty() { said.push(" ${wrong[0]}${if wrong.len() > 1 { " And ${wrong.len() - 1} more." } else { "" }}") }
+    if n > 0 { let turned = SwapDeed { label: d.label.clone(), files: move back }; if again { a.swaps.push(move turned) } else { a.swaps_undone.push(move turned) } }
+    a.say(said)
+    a.git_soon()
+    // The list is of a text that's gone.
+    if a.look.what.buf.len() > 0 { a.look_again(false) }
+}
+
+/// Puts one file back, and gives what turns it round again. `Err` says why it was left alone.
+priv fn App.put_swap(mut a: App, f: Unswap, again: bool) -> Result<Unswap, str> needs { std.sys.Fs, std.os.Libc } {
+    let name = base_name(f.path)
+    let since = "$name has changed since, and was left alone."
+    let open: Option<u64> = .None
+    for i in 0..a.files.len() { if a.files[i].path == f.path { open = .Some(i) } }
+    if f.file > 0 {
+        let .Some(i) = open else { return .Err(since) }
+        if a.files[i].id != f.file || a.files[i].doc.version != f.version { return .Err(since) }
+        if !(if again { a.files[i].doc.redo() } else { a.files[i].doc.undo() }) { return .Err(since) }
+        a.edited(i)
+        return .Ok(Unswap { path: f.path.clone(), file: f.file, version: a.files[i].doc.version })
+    }
+    let .Some(was) = f.bytes else { return .Err("$name was too large to remember.") }
+    if open is .Some(i) && a.files[i].doc.dirty() { return .Err(since) }
+    let got = try { let s = stamp_of(f.path)?; (s, std.sys.Fs.read(f.path)?) }
+    let (stamp, now) = match move got { .Ok(x) => x, .Err(e) => { return .Err("Can't read $name. ${explain(e)}") } }
+    if stamp != f.stamp && now != was { return .Err(since) }
+    let done = try save(f.path, was, .Some(stamp))
+    let after = match done { .Ok(s) => s, .Err(e) => { return .Err(match e { .Changed => since, .ReadOnly => "$name is read-only.", .Failed { why } => "Couldn't save $name. $why" }) } }
+    if open is .Some(i) {
+        let (text, _) = codered.core.decode(a.files[i].encoding, was)
+        become(mut a.files[i].doc, text)
+        a.edited(i)
+        a.files[i].doc.mark_saved()
+        a.files[i].stamp = after
+        a.after_save(i)
+    }
+    .Ok(Unswap { path: f.path.clone(), bytes: .Some(move now), stamp: after })
+}

@@ -35,7 +35,7 @@ PY
 |---|---|---|---|
 | core | 61 | 57 | 93% |
 | ui | 22 | 13 | 59% |
-| workbench | 53 | 36 | 67% |
+| workbench | 53 | 37 | 69% |
 | extensions | 6 | 0 | 0% |
 | platform | 12 | 3 | 25% |
 | performance | 11 | 10 | 90% |
@@ -172,7 +172,7 @@ PY
 | `workbench.workspace.multi-root` | P3 | NOT STARTED | Multi-root workspaces |  |
 | `workbench.workspace.session` | P1 | VERIFIED | Restore open editors and window state | Undo history isn't kept; one window |
 | `workbench.workspace.trust` | P2 | TESTED | Workspace trust | One answer for each folder; there's no page that lists them; Files opened without a folder are trusted |
-| `workbench.workspace.search` | P1 | PARTIAL | Search and replace across files | Files over 16 MB are left out and counted; Include patterns outside the folder, such as ../x or an absolute path, find nothing; Files that aren't open are replaced on disk, without an undo; upstream keeps one; Opening a match while replacing shows the file, not a comparison; Open files with unsaved changes are changed but not saved, where upstream saves them; No search editor and no tree view |
+| `workbench.workspace.search` | P1 | TESTED | Search and replace across files | Files over 16 MB are left out and counted; Include patterns outside the folder, such as ../x or an absolute path, find nothing; Undoing a replacement in every file is a command of its own; Cmd+Z in an editor undoes that file only, where upstream asks which; Open files with unsaved changes are changed but not saved, where upstream saves them; No search editor and no tree view |
 | `workbench.workspace.ignore` | P1 | TESTED | Respect gitignore and excludes | Git's own global ignore file and ignore files above the folder aren't read |
 | `workbench.terminal.integrated` | P1 | TESTED | Integrated terminal | No splits, links, search or profiles; Uses the editor's font and size; Shells don't come back after a restart; Not tried on Windows |
 | `workbench.tasks.run` | P2 | TESTED | Tasks with always, prompt and never save policies for named files | No input, config or command variables; Nothing runs by itself when a folder opens; Task types from extensions are refused; Basic PowerShell and cmd quoting tested as strings; Windows shell execution not yet verified |

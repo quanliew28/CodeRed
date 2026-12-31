@@ -179,6 +179,11 @@ pub struct App {
     /// What the explorer did, to be undone, and what was undone.
     pub deeds: Vec<Deed> = []
     pub undone: Vec<Deed> = []
+    /// Replacements through the folder, those undone, and the one under way with what it holds.
+    pub swaps: Vec<SwapDeed> = []
+    pub swaps_undone: Vec<SwapDeed> = []
+    pub swap_now: Vec<Unswap> = []
+    pub swap_held: u64 = 0
     pub carry: Carry = Carry {}
     /// On their way to the Trash once that's been agreed to.
     pub doomed: Vec<str> = []
@@ -317,7 +322,6 @@ pub fn App.open(mut a: App, given: str) -> bool needs { std.sys.Fs } {
 pub fn App.peek(mut a: App, given: str) -> bool needs { std.sys.Fs } {
     if !a.settings.preview { return a.open(given) }
     let path = real_path(given)
-    let g = a.group
     let id: u64 = 0
     for f in a.files { if f.path == path { id = f.id } }
     if id == 0 {
@@ -325,9 +329,16 @@ pub fn App.peek(mut a: App, given: str) -> bool needs { std.sys.Fs } {
         id = a.files[i].id
         a.remember(path)
     }
+    a.peek_at(id)
+    true
+}
+
+/// Puts an open file in front for a look.
+pub fn App.peek_at(mut a: App, id: u64) {
+    let g = a.group
     a.stale = true
     a.focus = .Editor
-    for k in 0..a.groups[g].tabs.len() { if a.groups[g].tabs[k].file == id { a.groups[g].at = k; return true } }
+    for k in 0..a.groups[g].tabs.len() { if a.groups[g].tabs[k].file == id { a.groups[g].at = k; return } }
     for k in 0..a.groups[g].tabs.len() {
         if !a.groups[g].tabs[k].preview { continue }
         let was = a.groups[g].tabs[k].file
@@ -336,12 +347,11 @@ pub fn App.peek(mut a: App, given: str) -> bool needs { std.sys.Fs } {
         a.groups[g].tabs[k] = Tab { file: id, preview: true }
         a.groups[g].at = k
         if !a.is_shown(was) && a.index(was) is .Some(i) { a.untell(i); let _ = try a.files.remove(i) }
-        return true
+        return
     }
     a.show(id)
     let at = a.groups[g].at
     a.groups[g].tabs[at].preview = true
-    true
 }
 
 /// The tab in front stays from now on.
@@ -362,7 +372,9 @@ pub fn App.follow(mut a: App, path: str) -> bool needs { std.sys.Fs } {
 pub fn App.load_file(mut a: App, path: str) -> Option<u64> needs { std.sys.Fs } {
     let usual = a.settings.of(language_id(a.highlighter(base_name(path), path, "").language)).encoding
     let l = try { load(path, "", usual)? } catch { e => { a.say("Can't open ${base_name(path)}. ${explain(e)}"); return .None } }
-    let doc = codered.core.Doc.new(move l.text)
+    // What a replacement did to it can be undone here, as if it had been open.
+    let kept = a.with_swap(path, l)
+    let doc = match move kept { .Some(d) => d, .None => codered.core.Doc.new(move l.text) }
     doc.read_only = l.read_only
     let f = a.settings.of(language_id(a.highlighter(base_name(path), path, first_line(doc.buf)).language))
     if doc.buf.len() == 0 { f.start(mut doc) } else if !f.detect_indentation { doc.indent = f.indent() } else if f.indent() != (codered.core.Indent {}) { doc.guess_indent(f.indent()) }
@@ -1084,7 +1096,7 @@ pub fn App.with_doc(mut a: App, f: (mut codered.core.Doc) -> ()) {
                 .Find => { let v = a.finder.what.version; f(mut a.finder.what); if a.finder.what.version != v { a.find_typed() } }
                 .Replace => f(mut a.finder.with)
                 .Look => { let v = a.look.what.version; f(mut a.look.what); if a.look.what.version != v { a.look_again(true) } }
-                .LookWith => f(mut a.look.with)
+                .LookWith => { let v = a.look.with.version; f(mut a.look.with); if a.look.with.version != v { a.renew_swaps() } }
                 .LookOnly => { let v = a.look.only.version; f(mut a.look.only); if a.look.only.version != v { a.look_again(true) } }
                 .LookBut => { let v = a.look.but.version; f(mut a.look.but); if a.look.but.version != v { a.look_again(true) } }
                 .Message => f(mut a.git.message)
@@ -1310,6 +1322,8 @@ pub fn App.run(mut a: App, cmd: Cmd) needs { std.sys.Fs, std.os.Libc } {
         .FindInFiles => a.open_look(false)
         .ReplaceInFiles => a.open_look(true)
         .LookDetails => a.show_details()
+        .UnswapFiles => a.unswap(false)
+        .ReswapFiles => a.unswap(true)
         .NextResult => a.step_look(false)
         .PrevResult => a.step_look(true)
         .Explorer => { a.side_open = true; a.panel = .Files; a.focus = .Tree; if a.row is .None && a.rows.len() > 0 { a.row = .Some(0) } }
