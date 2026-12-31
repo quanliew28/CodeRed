@@ -44,7 +44,7 @@ pub enum Field { Palette, Find, Replace, Name, Look, LookWith, LookOnly, LookBut
 @derive(Copy, Eq)
 pub enum Focus { Editor, Tree, Dock, Scm, Debug, Term, In { field: Field } }
 
-pub struct Row { pub path: str, pub name: str, pub depth: u64, pub dir: bool, pub open: bool }
+pub struct Row { pub path: str, pub name: str, pub depth: u64, pub dir: bool, pub open: bool, pub ignored: bool = false }
 
 pub enum Choice { File { path: str }, Into { path: str }, Chosen { path: str }, Do { cmd: Cmd }, Line { line: u64, col: u64 }, Symbol { path: str, line: u64, ch: u64 }, Branch { name: str, remote: bool }, NewBranch { name: str }, RunTask { name: str }, Launch { name: str, plain: bool }, Fix { at: u64 }, Typed { what: str, text: str } }
 pub struct Pick { pub label: str, pub detail: str, pub key: str = "", pub choice: Choice }
@@ -65,11 +65,11 @@ pub enum Then { Close, Quit, Folder { path: str } }
 pub struct Leaving { pub files: Vec<u64>, pub dropped: Vec<u64> = [], pub then: Then }
 
 @derive(Copy, Eq)
-pub enum Answer { Save, Discard, Cancel, Overwrite, Reload, Import, Trash, Replace, Trust, Distrust, GitDiscard, GitSaveAll, GitCommit, GitCommitAll, GitPublish, TermPaste, TermLine, TaskRestart, TaskEnd, TaskSave, TaskSkip, LookSwap }
+pub enum Answer { Save, Discard, Cancel, Overwrite, Reload, Import, Trash, Replace, Trust, Distrust, GitDiscard, GitSaveAll, GitCommit, GitCommitAll, GitPublish, TermPaste, TermLine, TaskRestart, TaskEnd, TaskSave, TaskSkip, LookSwap, PasteFiles, MoveFiles }
 pub struct Question { pub file: u64, pub title: str, pub detail: str, pub answers: Vec<(str, Answer)> }
 
 /// What only the window can do.
-pub enum Want { ClipSet { text: str }, ClipGet, OpenFile, OpenFolder, SaveAs { file: u64 }, FullScreen, Font, Trash { path: str }, Reveal { path: str } }
+pub enum Want { ClipSet { text: str }, ClipGet, FilesSet { paths: Vec<str> }, FilesGet, OpenFile, OpenFolder, SaveAs { file: u64 }, FullScreen, Font, Trash { path: str }, Reveal { path: str } }
 
 @derive(Copy)
 pub enum Grab { None, Text { group: u64, unit: u64, from: u64, to: u64 }, Side, Dock, Thumb { group: u64, by: f32 }, Across { group: u64, by: f32 }, Box { group: u64, from: (u64, u64) }, Term { unit: u64, line: u64, from: u64, to: u64 }, TermMouse }
@@ -146,6 +146,19 @@ pub struct App {
     pub menu: Option<Menu> = .None
     /// What the question about deleting is about.
     pub going: str = ""
+    /// More rows of the explorer that are chosen, and where choosing them began.
+    pub picked: Vec<str> = []
+    pub pick_from: str = ""
+    /// Files that were cut or copied, and those a question is about.
+    pub parcel: Vec<str> = []
+    pub parcel_cut: bool = false
+    pub parcel_here: bool = false
+    pub hand: Vec<str> = []
+    pub hand_to: str = ""
+    pub carry: Carry = Carry {}
+    /// On their way to the Trash once that's been agreed to.
+    pub doomed: Vec<str> = []
+    pub lift: Option<Drag> = .None
     /// The person's own folder.
     pub user_home: str = ""
     /// The file picker's list is behind what's typed.
@@ -569,7 +582,8 @@ pub fn App.answer(mut a: App, n: u64) needs { std.sys.Fs, std.os.Libc } {
     let .Some(q) = move held else { return }
     if n >= q.answers.len() { return }
     if q.answers[n].1 is .Import { a.import(); return }
-    if q.answers[n].1 is .Trash { let path = a.going.clone(); a.wants.push(.Trash { path }); return }
+    if q.answers[n].1 is .Trash { a.trash_now(); return }
+    if q.answers[n].1 is .PasteFiles | .MoveFiles { a.hand_over(q.answers[n].1 is .MoveFiles); return }
     match q.answers[n].1 {
         .Trust | .Distrust => { a.set_trust(q.answers[n].1 is .Trust); return }
         .LookSwap => { a.start_swap(); return }
@@ -590,7 +604,7 @@ pub fn App.answer(mut a: App, n: u64) needs { std.sys.Fs, std.os.Libc } {
     let .Some(i) = a.index(q.file) else { return }
     match q.answers[n].1 {
         .Replace => { let path = a.going.clone(); a.save_to(q.file, .Some(path)) }
-        .Cancel | .Import | .Trash | .Trust | .Distrust | .GitDiscard | .GitCommit | .GitCommitAll | .GitSaveAll | .GitPublish | .TermPaste | .TermLine | .TaskRestart | .TaskEnd | .TaskSave | .TaskSkip | .LookSwap => a.leaving = .None
+        .Cancel | .Import | .Trash | .Trust | .Distrust | .GitDiscard | .GitCommit | .GitCommitAll | .GitSaveAll | .GitPublish | .TermPaste | .TermLine | .TaskRestart | .TaskEnd | .TaskSave | .TaskSkip | .LookSwap | .PasteFiles | .MoveFiles => a.leaving = .None
         // Only an untitled file, or one with a new question, still has a way on from here. Anything
         // else that couldn't be saved calls the leaving off, or it would happen much later.
         .Save => if a.save(i, false) { a.go_on() } else if !a.files[i].path.is_empty() && a.question is .None { a.leaving = .None }
@@ -636,17 +650,19 @@ pub fn App.inside(a: App, path: str) -> str {
 pub fn App.load_tree(mut a: App) needs { std.sys.Fs } {
     let keep: Option<str> = match a.row { .Some(i) => if i < a.rows.len() { .Some(a.rows[i].path.clone()) } else { .None }, .None => .None }
     let rows: Vec<Row> = []
-    if !a.root.is_empty() { a.list_into(a.root, 0, mut rows) }
+    if !a.root.is_empty() { { let g = Ignores {}; a.list_into(a.root, 0, .None, false, mut g, mut rows) } }
     a.rows = move rows
     a.row = .None
     if keep is .Some(p) { for i in 0..a.rows.len() { if a.rows[i].path == p { a.row = .Some(i) } } }
     a.stale = true
 }
 
-priv fn App.list_into(a: App, dir: str, depth: u64, mut out: Vec<Row>) needs { std.sys.Fs } {
+/// `ignored` when Git ignores the folder, and so all that's in it.
+priv fn App.list_into(a: App, dir: str, depth: u64, up: Option<u64>, ignored: bool, mut g: Ignores, mut out: Vec<Row>) needs { std.sys.Fs } {
     let items = (try std.sys.Fs.list(dir)).ok() ?? Vec.new<std.sys.DirEntry>()
     let found: Vec<(bool, str, str)> = []
     let names = [e.name.clone() for e in items]
+    let layer: Option<u64> = if ignored { .None } else { a.git_rules(mut g, dir, names, up) }
     for e in items {
         let path = join(dir, e.name)
         if hidden(a.settings.exclude, a.inside(path), names) { continue }
@@ -657,9 +673,11 @@ priv fn App.list_into(a: App, dir: str, depth: u64, mut out: Vec<Row>) needs { s
     for (is_dir, _, name) in found {
         let path = join(dir, name)
         let open = is_dir && a.opened.contains(path)
-        out.push(Row { path: path.clone(), name: name.clone(), depth, dir: is_dir, open })
+        let off = ignored || g.has(layer, a.inside(path), is_dir)
+        if off && a.settings.hide_ignored { continue }
+        out.push(Row { path: path.clone(), name: name.clone(), depth, dir: is_dir, open, ignored: off })
         // A link back up would never end.
-        if open && depth < 40 { a.list_into(path, depth + 1, mut out) }
+        if open && depth < 40 { a.list_into(path, depth + 1, layer, off, mut g, mut out) }
     }
 }
 
@@ -1124,6 +1142,7 @@ pub fn App.run(mut a: App, cmd: Cmd) needs { std.sys.Fs, std.os.Libc } {
         .Quit => a.quit()
         .Undo => a.with_doc { mut d => { let _ = d.undo() } }
         .Redo => a.with_doc { mut d => { let _ = d.redo() } }
+        .Copy | .Cut | .Paste | .SelectAll if a.focus is .Tree => a.tree_edit(cmd)
         .Copy | .Cut => a.copy_out(cmd is .Cut)
         .Paste => a.wants.push(.ClipGet)
         .SelectAll => if a.focus is .Term { a.term_all() } else { a.with_doc { mut d => d.select_all() } }
@@ -1297,6 +1316,7 @@ pub fn App.tick(mut a: App, now: u64) needs { std.sys.Fs, std.os.Libc } {
     if now >= a.kept.at { a.kept.at = now + 500 * MS; let _ = a.keep(false) }
     a.listen()
     a.hint_tick()
+    a.step_carry()
     a.check_work()
     a.talk()
     a.ask_trust(false)
@@ -1332,7 +1352,7 @@ pub fn App.caret_on(a: App) -> bool {
 
 /// How many milliseconds nothing will happen by itself.
 pub fn App.nap(a: App) -> u64 {
-    if a.behind() || a.look.busy() { return 1 }
+    if a.behind() || a.look.busy() || !a.carry.todo.is_empty() { return 1 }
     if a.running { return 8 }
     if !a.debug.talk.is_empty() { return if a.debug.stopped { 20 } else { 8 } }
     // A shell is listened to closely while there's something to hear.

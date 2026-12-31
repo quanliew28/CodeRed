@@ -1,0 +1,286 @@
+/// Files in the explorer taken from one place to another: several rows chosen at once, cut, copy
+/// and paste, and dragging. Nothing that's already there is ever written over.
+namespace codered
+
+/// What one turn of the loop copies at most, so that the window keeps moving.
+priv const COPY_FILES: u64 = 40
+priv const COPY_BYTES: u64 = 32_000_000
+
+/// Copying that's under way. `todo` is worked off from the end.
+@derive(std.Default)
+pub struct Carry {
+    pub todo: Vec<(str, str)> = []
+    /// What was asked for, where it went.
+    pub made: Vec<str> = []
+    pub failed: u64 = 0
+    /// What was wrong with the first that failed.
+    pub why: str = ""
+}
+
+/// Rows being dragged: from where the button went down, and `on` once it has moved.
+pub struct Drag { pub at: u64, pub clicks: u64, pub x: f32, pub y: f32, pub on: bool = false, pub to: str = "" }
+
+pub fn plural(n: u64, what: str) -> str { if n == 1 { "1 $what" } else { "$n ${what}s" } }
+
+// --- choosing several ------------------------------------------------------------------------------------
+
+/// What the explorer's commands are about: every row chosen when the current one is among them.
+/// What lies in a chosen folder goes with it and isn't named.
+pub fn App.chosen_all(a: App) -> Vec<str> {
+    let .Some(r) = a.chosen() else { return [] }
+    if !a.picked.contains(r.path) { return [r.path] }
+    let out: Vec<str> = []
+    for x in a.rows {
+        if !a.picked.contains(x.path) { continue }
+        let inner = false
+        for p in out { if within(x.path, p) { inner = true } }
+        if !inner { out.push(x.path.clone()) }
+    }
+    out
+}
+
+pub fn App.is_picked(a: App, i: u64) -> bool { a.row == Option<u64>.Some(i) || a.picked.contains(a.rows[i].path) }
+
+/// Every row from where the choosing began to `to`.
+pub fn App.pick_to(mut a: App, to: u64) {
+    if to >= a.rows.len() { return }
+    let from = to
+    if a.pick_from.is_empty() && a.chosen() is .Some(r) { a.pick_from = r.path }
+    for i in 0..a.rows.len() { if a.rows[i].path == a.pick_from { from = i } }
+    a.picked = [a.rows[i].path.clone() for i in std.num.min(from, to)..std.num.max(from, to) + 1]
+    a.row = .Some(to)
+    a.stale = true
+}
+
+/// Takes one row in, or out again.
+pub fn App.pick_too(mut a: App, i: u64) {
+    if i >= a.rows.len() { return }
+    let path = a.rows[i].path.clone()
+    if a.picked.is_empty() && a.chosen() is .Some(r) { a.picked.push(r.path) }
+    if a.picked.contains(path) { a.picked = [p.clone() for p in a.picked if p != path] } else { a.picked.push(path.clone()) }
+    a.pick_from = path
+    a.row = .Some(i)
+    a.stale = true
+}
+
+pub fn App.pick_one(mut a: App) { a.picked = []; a.pick_from = "" }
+
+// --- cut, copy and paste ---------------------------------------------------------------------------------
+
+/// The editing commands while the explorer has the keyboard.
+pub fn App.tree_edit(mut a: App, cmd: Cmd) {
+    match cmd {
+        .Cut | .Copy => {
+            let all = a.chosen_all()
+            if all.is_empty() { return }
+            a.parcel = all.clone()
+            a.parcel_cut = cmd is .Cut
+            a.wants.push(.FilesSet { paths: all })
+        }
+        .Paste => a.wants.push(.FilesGet)
+        .SelectAll => { a.picked = [r.path.clone() for r in a.rows]; if a.row is .None && !a.rows.is_empty() { a.row = .Some(0) } }
+        _ => ()
+    }
+    a.stale = true
+}
+
+/// The folder that things go into: the chosen one, or the one the chosen file is in.
+priv fn App.paste_dir(a: App, what: Vec<str>) -> str {
+    let .Some(r) = a.chosen() else { return a.root.clone() }
+    if r.dir && !(what.len() == 1 && what[0] == r.path) { r.path } else { parent_of(r.path) }
+}
+
+/// What the system's clipboard had. Files from another program are asked about first, as upstream does.
+pub fn App.pasted_files(mut a: App, paths: Vec<str>) needs { std.sys.Fs, std.os.Libc } {
+    if paths.is_empty() || a.root.is_empty() || a.naming is .Some(_) { return }
+    let to = a.paste_dir(paths)
+    if paths == a.parcel {
+        if a.parcel_cut { a.parcel_cut = false; a.move_files(paths, to) } else { a.copy_files(paths, to) }
+        return
+    }
+    a.hand = [p.clone() for p in paths]
+    a.hand_to = to
+    if !a.settings.ask_paste { a.copy_files(paths, a.hand_to.clone()); return }
+    a.question = .Some(Question { file: 0, title: if paths.len() == 1 { "Paste ${base_name(paths[0])} here?" } else { "Paste these ${paths.len()} items here?" }, detail: some_names(paths), answers: [("Paste", .PasteFiles), ("Cancel", .Cancel)] })
+    a.stale = true
+}
+
+/// The answer to that question, or to the one about moving.
+pub fn App.hand_over(mut a: App, moving: bool) needs { std.sys.Fs, std.os.Libc } {
+    let what = std.mem.take(mut a.hand)
+    let to = a.hand_to.clone()
+    if moving { a.move_files(what, to) } else { a.copy_files(what, to) }
+}
+
+pub fn some_names(paths: Vec<str>) -> str {
+    if paths.len() == 1 { return "" }
+    let out = [base_name(paths[i]) for i in 0..std.num.min(paths.len(), 10)]
+    if paths.len() > 10 { out.push("and ${paths.len() - 10} more") }
+    std.text.join(out, ", ")
+}
+
+/// A name for a copy, as upstream's `incrementFileName` has it: "a copy.txt", then "a copy 2.txt".
+pub fn next_name(name: str, dir: bool) -> str {
+    let dot = name.len()
+    if !dir { for i in 1..name.len() { if name.byte(i) == '.' { dot = i } } }
+    let (stem, end) = (name[..dot].clone(), name[dot..].clone())
+    if stem.len() > 5 && stem.ends_with(" copy") { return "$stem 2$end" }
+    let k = stem.len()
+    while k > 0 && stem.byte(k - 1) >= '0' && stem.byte(k - 1) <= '9' { k -= 1 }
+    if k < stem.len() && k > 6 && stem[..k].ends_with(" copy ") {
+        let n: Option<u64> = try std.num.parse_u64(stem[k..])
+        if n is .Some(v) && v < 1_000_000_000 { return "${stem[..k]}${if v == 0 { 1 } else { v + 1 }}$end" }
+    }
+    "$stem copy$end"
+}
+
+priv fn is_there(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.lstat(path)).is_ok() }
+
+/// Whether something of that name can't go into `to`, because `to` is it or lies in it.
+priv fn swallows(path: str, to: str) -> bool needs { std.sys.Fs } { let (p, t) = (real_path(path), real_path(to)); t == p || within(t, p) }
+
+/// Starts copying. A name that's taken gets another.
+pub fn App.copy_files(mut a: App, paths: Vec<str>, to: str) needs { std.sys.Fs } {
+    a.stale = true
+    for p in paths { if swallows(p, to) { a.say("${base_name(p)} can't be copied into itself."); return } }
+    let taken: Vec<str> = [d.clone() for (_, d) in a.carry.todo]
+    for p in paths {
+        let dir = match try std.sys.Fs.lstat(p) { .Ok(s) => s.kind is .Dir, .Err(e) => { a.carry_failed(p, explain(e)); continue } }
+        let name = base_name(p)
+        while is_there(join(to, name)) || taken.contains(join(to, name)) { name = next_name(name, dir) }
+        let new = join(to, name)
+        taken.push(new.clone())
+        a.carry.made.push(new.clone())
+        a.carry.todo.push((p.clone(), new))
+    }
+    a.open_dir(to)
+}
+
+priv fn App.carry_failed(mut a: App, path: str, why: str) {
+    a.carry.failed += 1
+    if a.carry.why.is_empty() { a.carry.why = "${base_name(path)}: $why" }
+}
+
+/// Copies a slice of what's left, and finishes up after the last.
+pub fn App.step_carry(mut a: App) needs { std.sys.Fs } {
+    if a.carry.todo.is_empty() && a.carry.failed == 0 && a.carry.made.is_empty() { return }
+    let files: u64 = 0
+    let bytes: u64 = 0
+    while files < COPY_FILES && bytes < COPY_BYTES {
+        let .Ok((from, to)) = try a.carry.todo.pop() else { break }
+        files += 1
+        let done = try {
+            let s = std.sys.Fs.lstat(from)?
+            match s.kind {
+                .Dir => {
+                    std.sys.Fs.create_dir(to)?
+                    for e in std.sys.Fs.list(from)? { a.carry.todo.push((join(from, e.name), join(to, e.name))) }
+                }
+                // A link stays a link to the same place.
+                .Symlink => std.sys.Fs.symlink(std.sys.Fs.read_link(from)?, to)?
+                .File => bytes += std.sys.Fs.copy_file_with(from, to, std.sys.CopyOptions { overwrite: .FailIfExists })?
+                _ => ()
+            }
+        }
+        if move done is .Err(e) { a.carry_failed(from, explain(e)) }
+    }
+    if !a.carry.todo.is_empty() { return }
+    let c = std.mem.take(mut a.carry)
+    a.load_tree()
+    if c.failed > 0 { a.say("${plural(c.failed, "item")} couldn't be copied. ${c.why}") }
+    a.pick_these(c.made)
+    // As upstream, one new file is shown.
+    if c.made.len() == 1 && c.failed == 0 && a.chosen() is .Some(r) && !r.dir && a.focus is .Tree { let _ = a.peek(r.path); a.focus = .Tree }
+}
+
+/// Chooses the rows of these paths, when they're in sight.
+priv fn App.pick_these(mut a: App, paths: Vec<str>) {
+    a.pick_one()
+    for i in 0..a.rows.len() { if paths.contains(a.rows[i].path) { a.row = .Some(i); if paths.len() > 1 { a.picked.push(a.rows[i].path.clone()) } } }
+    a.stale = true
+}
+
+/// Moves what can be moved, and says what couldn't. Open files follow, unsaved text and all.
+pub fn App.move_files(mut a: App, paths: Vec<str>, to: str) needs { std.sys.Fs, std.os.Libc } {
+    let made: Vec<str> = []
+    let failed: u64 = 0
+    let why = ""
+    for p in paths {
+        let new = join(to, base_name(p))
+        if new == p { continue }
+        let bad = if swallows(p, to) { "It can't go into itself." } else if is_there(new) { "There's already something of that name." } else { match try std.sys.Fs.rename(p, new) { .Ok(_) => "", .Err(e) => explain(e) } }
+        if bad.is_empty() { a.moved(p, new); made.push(new) } else { failed += 1; if why.is_empty() { why = "${base_name(p)}: $bad" } }
+    }
+    a.open_dir(to)
+    if !made.is_empty() { a.pick_these(made) }
+    if failed > 0 { a.say("${plural(failed, "item")} couldn't be moved. $why") }
+    a.git_soon()
+}
+
+// --- dragging --------------------------------------------------------------------------------------------
+
+/// The button went down on a row. What a click does waits until it comes up, so that a drag
+/// doesn't open anything.
+pub fn App.press_row(mut a: App, at: u64, x: f32, y: f32, m: ui.Mods, clicks: u64) {
+    if at >= a.rows.len() { return }
+    a.focus = .Tree
+    if m.shift { a.pick_to(at); return }
+    if if std.os.target() is .MacOs { m.cmd } else { m.ctrl } { a.pick_too(at); return }
+    a.lift = .Some(Drag { at, clicks, x, y })
+}
+
+pub fn App.drag_rows(mut a: App, x: f32, y: f32) {
+    let held = std.mem.take(mut a.lift)
+    let .Some(d) = move held else { return }
+    let q = move d
+    if !q.on && a.settings.drag_files && q.at < a.rows.len() && std.f32.max(std.f32.abs(x - q.x), std.f32.abs(y - q.y)) > 4.0 {
+        q.on = true
+        if !a.is_picked(q.at) { a.pick_one() }
+        a.row = .Some(q.at)
+    }
+    if q.on {
+        q.to = match a.canvas.hit(x, y) {
+            .Some(s) => match s.act {
+                .Row { at } => if at >= a.rows.len() { "" } else if a.rows[at].dir { a.rows[at].path.clone() } else { parent_of(a.rows[at].path) }
+                .TreeSpace => a.root.clone()
+                _ => ""
+            }
+            .None => ""
+        }
+        a.stale = true
+    }
+    a.lift = .Some(move q)
+}
+
+pub fn App.drop_rows(mut a: App, x: f32, y: f32, m: ui.Mods) needs { std.sys.Fs, std.os.Libc } {
+    let held = std.mem.take(mut a.lift)
+    let .Some(d) = move held else { return }
+    a.stale = true
+    if !d.on { a.pick_one(); a.do_act(.Row { at: d.at }, d.clicks); return }
+    let what = a.chosen_all()
+    if d.to.is_empty() {
+        // On text it's opened there.
+        if a.canvas.hit(x, y) is .Some(s) && s.act is .Text { group } { a.group = group; for p in what { if (try std.sys.Fs.stat(p)) is .Ok(f) && f.kind is .File { let _ = a.open(p) } } }
+        return
+    }
+    if if std.os.target() is .MacOs { m.opt } else { m.ctrl } { a.copy_files(what, d.to); return }
+    a.hand = [p.clone() for p in what if parent_of(p) != d.to && p != d.to]
+    a.hand_to = d.to.clone()
+    if a.hand.is_empty() { return }
+    if !a.settings.ask_drag { a.hand_over(true); return }
+    let n = a.hand.len()
+    a.question = .Some(Question { file: 0, title: if n == 1 { "Move ${base_name(a.hand[0])} into ${base_name(d.to)}?" } else { "Move these $n items into ${base_name(d.to)}?" }, detail: some_names(a.hand), answers: [("Move", .MoveFiles), ("Cancel", .Cancel)] })
+}
+
+/// What's being dragged, beside the pointer.
+pub fn App.paint_drag(mut a: App) {
+    let .Some(d) = a.lift else { return }
+    if !d.on { return }
+    let t = a.theme
+    let all = a.chosen_all()
+    let words = if all.len() == 1 { base_name(all[0]) } else { "${all.len()}" }
+    let w = std.f32.min(a.canvas.width(words, T_UI) + 18.0, 260.0)
+    let r = rect(std.f32.min(a.canvas.mouse_x + 12.0, std.f32.max(a.w - w - 4.0, 0.0)), a.canvas.mouse_y + 8.0, w, 22.0)
+    a.canvas.float(r, t.panel)
+    let _ = a.canvas.label(rect(r.x + 9.0, r.y, r.w - 16.0, r.h), words, T_UI, t.text)
+}

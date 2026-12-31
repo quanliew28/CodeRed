@@ -35,7 +35,7 @@ PY
 |---|---|---|---|
 | core | 61 | 55 | 90% |
 | ui | 22 | 11 | 50% |
-| workbench | 53 | 29 | 54% |
+| workbench | 53 | 30 | 56% |
 | extensions | 6 | 0 | 0% |
 | platform | 12 | 2 | 16% |
 | performance | 11 | 9 | 81% |
@@ -142,8 +142,8 @@ PY
 | `workbench.tabs.preview` | P2 | TESTED | Preview tabs | A preview's name is dimmer, not in italics |
 | `workbench.tabs.split` | P2 | PARTIAL | Editor groups and splits | Side by side only, four at most; both sides share one cursor |
 | `workbench.tabs.breadcrumbs` | P3 | NOT STARTED | Breadcrumbs |  |
-| `workbench.explorer.tree` | P0 | PARTIAL | File explorer tree | No multiple selection; Ignored files aren't dimmed |
-| `workbench.explorer.ops` | P1 | PARTIAL | Create, rename, delete, move files | No dragging, copying or pasting files; Windows Reveal supports drive paths only and needs native UI testing; No Windows Recycle Bin integration yet |
+| `workbench.explorer.tree` | P0 | TESTED | File explorer tree | Folders with one folder in them aren't drawn as one row; No typing to find a row; Ignored files are worked out from .gitignore files, not asked of Git |
+| `workbench.explorer.ops` | P1 | PARTIAL | Create, rename, delete, move files | Pasting to and from Finder and other programs is written but hasn't been tried by hand; A name that's taken stops a move instead of offering to replace; explorer.incrementalNaming isn't read; copies are named as with "simple"; A folder doesn't open by itself while something is dragged over it; No undo for what's done to files; Windows Reveal supports drive paths only and needs native UI testing; No Windows Recycle Bin integration yet |
 | `workbench.explorer.decorations` | P3 | PARTIAL | Git and problem badges | Git only: problems aren't shown in the explorer |
 | `workbench.layout.sidebar-panel` | P1 | PARTIAL | Side bar, activity bar, panel layout | Side bar on the left and panel below; neither can be moved or maximised |
 | `workbench.layout.statusbar` | P1 | TESTED | Status bar with position, EOL, encoding, language |  |
@@ -173,7 +173,7 @@ PY
 | `workbench.workspace.session` | P1 | VERIFIED | Restore open editors and window state | Undo history isn't kept; one window |
 | `workbench.workspace.trust` | P2 | TESTED | Workspace trust | One answer for each folder; there's no page that lists them; Files opened without a folder are trusted |
 | `workbench.workspace.search` | P1 | PARTIAL | Search and replace across files | Files over 16 MB are left out and counted; Include patterns outside the folder, such as ../x or an absolute path, find nothing; Files that aren't open are replaced on disk, without an undo; upstream keeps one; Opening a match while replacing shows the file, not a comparison; Open files with unsaved changes are changed but not saved, where upstream saves them; No search editor and no tree view |
-| `workbench.workspace.ignore` | P1 | TESTED | Respect gitignore and excludes | Git's own global ignore file and ignore files above the folder aren't read; The explorer still shows ignored files |
+| `workbench.workspace.ignore` | P1 | TESTED | Respect gitignore and excludes | Git's own global ignore file and ignore files above the folder aren't read |
 | `workbench.terminal.integrated` | P1 | TESTED | Integrated terminal | No splits, links, search or profiles; Uses the editor's font and size; Shells don't come back after a restart; Not tried on Windows |
 | `workbench.tasks.run` | P2 | TESTED | Tasks with always, prompt and never save policies for named files | No input, config or command variables; Nothing runs by itself when a folder opens; Task types from extensions are refused; Basic PowerShell and cmd quoting tested as strings; Windows shell execution not yet verified |
 | `workbench.debug.dap` | P3 | PARTIAL | Debugger via DAP | Standard I/O adapters only; No compound launches; Real adapter tested only on macOS |

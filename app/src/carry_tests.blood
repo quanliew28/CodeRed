@@ -1,0 +1,218 @@
+/// Several files at once in the explorer: chosen, copied, moved, dragged and thrown away.
+namespace codered
+
+priv fn file_says(path: str) -> str needs { std.sys.Fs } { (try std.sys.Fs.read_text(path)).ok() ?? "gone" }
+priv fn App.row_of(a: App, name: str) -> u64 { for i in 0..a.rows.len() { if a.rows[i].name == name { return i } }; 999 }
+priv fn App.tree(a: App) -> str { std.text.join(["${x.name}${if x.ignored { "~" } else { "" }}" for x in a.rows], " ") }
+priv fn App.named(a: App) -> str { std.text.join([base_name(p) for p in a.chosen_all()], " ") }
+priv fn App.spot_of(mut a: App, name: str) -> (f32, f32) {
+    a.paint()
+    let i = a.row_of(name)
+    for s in a.canvas.spots { if s.act == (Act.Row { at: i }) { return (s.at.x + 60.0, s.at.y + 8.0) } }
+    (0.0, 0.0)
+}
+priv fn App.mouse(mut a: App, move kind: ui.InputKind, at: (f32, f32), mods: ui.Mods) needs { std.sys.Fs, std.os.Libc } {
+    a.input(ui.InputEvent { kind, x: at.0, y: at.1, rect: rect(0.0, 0.0, 0.0, 0.0), mods, time_ns: 0 })
+}
+/// Presses on one row and lets go on another.
+priv fn App.drag_to(mut a: App, from: str, to: str, mods: ui.Mods) needs { std.sys.Fs, std.os.Libc } {
+    let p = a.spot_of(from)
+    a.mouse(.Down { button: .Left, clicks: 1 }, p, ui.Mods {})
+    let q = a.spot_of(to)
+    a.mouse(.Move, q, mods)
+    a.paint()
+    a.mouse(.Up { button: .Left }, q, mods)
+}
+priv fn held() -> ui.Mods { if std.os.target() is .MacOs { ui.Mods { cmd: true } } else { ui.Mods { ctrl: true } } }
+/// The system's clipboard hands over what was put there.
+priv fn App.clip_back(mut a: App) needs { std.sys.Fs, std.os.Libc } {
+    let got: Vec<str> = []
+    for w in a.wants { if w is .FilesSet { paths } { got = paths.clone() } }
+    a.pasted_files(got)
+    for _ in 0..100 { a.tick(a.now + 5 * MS) }
+}
+
+test "copies get upstream's names" {
+    for (name, dir, want) in [("a.txt", false, "a copy.txt"), ("a copy.txt", false, "a copy 2.txt"), ("a copy 9.txt", false, "a copy 10.txt"), ("a copy 0.txt", false, "a copy 1.txt"), ("a.b.c", false, "a.b copy.c"), (".env", false, ".env copy"), ("a.d", true, "a.d copy"), ("x copy", true, "x copy 2"), ("copy 2", true, "copy 2 copy"), ("7", true, "7 copy")] {
+        assert "$name: ${next_name(name, dir)}" == "$name: $want"
+    }
+}
+
+test "files are copied and moved, and nothing there is written over" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try std.sys.Fs.make_dir_all("$dir/one/deep")).is_ok()
+            assert (try std.sys.Fs.make_dir_all("$dir/two")).is_ok()
+            for (n, t) in [("one/deep/x.txt", "x"), ("one/y.txt", "y"), ("two/b.txt", "theirs"), ("a.txt", "a"), ("b.txt", "mine")] { assert (try write("$dir/$n", t)).is_ok() }
+            if !(std.os.target() is .Windows) { assert (try std.sys.Fs.symlink("y.txt", "$dir/one/link")).is_ok() }
+            a.set_root(dir)
+            a.load_tree()
+            a.settings = Settings {}
+
+            // A folder with all that's in it, next to itself.
+            a.focus = .Tree
+            a.row = .Some(a.row_of("one"))
+            a.keys("cmd+c cmd+v")
+            a.clip_back()
+            assert file_says("$dir/one copy/deep/x.txt") == "x" && file_says("$dir/one copy/y.txt") == "y" && file_says("$dir/one/y.txt") == "y"
+            if !(std.os.target() is .Windows) { assert (try std.sys.Fs.read_link("$dir/one copy/link")).ok() == .Some("y.txt") }
+            assert a.named() == "one copy"
+
+            // Cut moves, and an open file goes along with its unsaved text.
+            assert a.open("$dir/a.txt")
+            let i = a.here() ?? 9
+            a.files[i].doc.insert("new ")
+            a.focus = .Tree
+            a.row = .Some(a.row_of("a.txt"))
+            a.keys("cmd+x")
+            a.row = .Some(a.row_of("two"))
+            a.keys("cmd+v")
+            a.clip_back()
+            assert file_says("$dir/two/a.txt") == "a" && file_says("$dir/a.txt") == "gone"
+            assert a.files[i].path == real_path("$dir/two/a.txt") && a.files[i].doc.dirty()
+
+            // Something of that name stops a move and gives a copy another name.
+            a.row = .Some(a.row_of("b.txt"))
+            for k in 0..a.rows.len() { if a.rows[k].path == real_path("$dir/b.txt") { a.row = .Some(k) } }
+            let mine = real_path("$dir/b.txt")
+            a.move_files([mine.clone()], real_path("$dir/two"))
+            assert file_says("$dir/two/b.txt") == "theirs" && file_says("$dir/b.txt") == "mine" && a.toast.contains("already something")
+            a.copy_files([mine], real_path("$dir/two"))
+            for _ in 0..5 { a.tick(a.now + 5 * MS) }
+            assert file_says("$dir/two/b.txt") == "theirs" && file_says("$dir/two/b copy.txt") == "mine"
+
+            // Not into itself, nor below.
+            a.copy_files([real_path("$dir/one")], real_path("$dir/one/deep"))
+            a.move_files([real_path("$dir/one")], real_path("$dir/one/deep"))
+            assert file_says("$dir/one/y.txt") == "y" && a.toast.contains("itself")
+
+            // Files from another program are asked about.
+            a.row = .None
+            a.pasted_files(["$dir/two/b.txt"])
+            assert a.question is .Some(_)
+            a.keys("escape")
+            a.tick(a.now + 5 * MS)
+            assert file_says("$dir/b copy.txt") == "gone"
+            a.pasted_files(["$dir/two/b.txt"])
+            a.keys("enter")
+            for _ in 0..5 { a.tick(a.now + 5 * MS) }
+            assert file_says("$dir/b copy.txt") == "theirs" && file_says("$dir/b.txt") == "mine"
+
+            // While something is typed, the editor's own copying isn't disturbed.
+            a.focus = .Editor
+            a.wants.clear()
+            a.keys("cmd+a cmd+c")
+            assert a.wants.len() == 1 && a.wants[0] is .ClipSet { .. }
+        }?
+    }
+}
+
+test "rows are chosen together, dragged after asking, and thrown away after asking" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try std.sys.Fs.make_dir_all("$dir/box")).is_ok()
+            for n in ["a", "b", "c", "d"] { assert (try write("$dir/$n.txt", n)).is_ok() }
+            a.set_root(dir)
+            a.load_tree()
+            a.settings = Settings {}
+            a.side_open = true
+            a.panel = .Files
+
+            a.focus = .Tree
+            a.row = .Some(a.row_of("a.txt"))
+            a.keys("shift+down shift+down")
+            assert a.named() == "a.txt b.txt c.txt"
+            a.keys("shift+up")
+            assert a.named() == "a.txt b.txt"
+            let d = a.spot_of("d.txt")
+            a.mouse(.Down { button: .Left, clicks: 1 }, d, held())
+            a.mouse(.Up { button: .Left }, d, held())
+            assert a.named() == "a.txt b.txt d.txt"
+            a.mouse(.Down { button: .Left, clicks: 1 }, d, held())
+            a.mouse(.Up { button: .Left }, d, held())
+            assert a.files.is_empty()
+
+            // The row at hand isn't among them any more, so commands are about it alone.
+            assert a.named() == "d.txt"
+            a.keys("cmd+a")
+            assert a.named() == "box sub a.txt b.txt c.txt d.txt"
+            a.keys("escape")
+            a.row = .Some(a.row_of("a.txt"))
+            a.keys("shift+down")
+
+            // Dragging opens nothing, and moves only once that's agreed to.
+            a.drag_to("a.txt", "box", ui.Mods {})
+            assert a.files.is_empty() && a.question is .Some(_)
+            a.keys("escape")
+            assert file_says("$dir/a.txt") == "a" && file_says("$dir/box/a.txt") == "gone"
+            a.drag_to("a.txt", "box", ui.Mods {})
+            a.keys("enter")
+            assert file_says("$dir/a.txt") == "gone" && file_says("$dir/box/a.txt") == "a" && file_says("$dir/box/b.txt") == "b"
+            assert a.named() == "a.txt b.txt"
+
+            // With the key for it they're copied instead.
+            a.drag_to("c.txt", "box", if std.os.target() is .MacOs { ui.Mods { opt: true } } else { ui.Mods { ctrl: true } })
+            for _ in 0..5 { a.tick(a.now + 5 * MS) }
+            assert file_says("$dir/c.txt") == "c" && file_says("$dir/box/c.txt") == "c"
+
+            // Escape lets go of them, and letting go where they are does nothing.
+            let c = a.spot_of("d.txt")
+            a.mouse(.Down { button: .Left, clicks: 1 }, c, ui.Mods {})
+            let b = a.spot_of("box")
+            a.mouse(.Move, b, ui.Mods {})
+            a.keys("escape")
+            a.mouse(.Up { button: .Left }, b, ui.Mods {})
+            assert a.question is .None && file_says("$dir/d.txt") == "d"
+
+            // A plain click still opens.
+            a.mouse(.Down { button: .Left, clicks: 1 }, c, ui.Mods {})
+            assert a.files.is_empty() || a.files[a.files.len() - 1].name != "d.txt"
+            a.mouse(.Up { button: .Left }, c, ui.Mods {})
+            assert a.files[a.here() ?? 0].name == "d.txt"
+
+            // Throwing several away asks once, and names them.
+            a.focus = .Tree
+            a.wants.clear()
+            for k in 0..a.rows.len() { if a.rows[k].path == real_path("$dir/c.txt") { a.row = .Some(k) } }
+            a.keys("shift+down")
+            a.ask_delete()
+            assert a.question is .Some(q) && q.title.contains("2 items") && q.detail.contains("c.txt, d.txt")
+            assert a.wants.is_empty()
+            a.keys("escape")
+            assert a.wants.is_empty()
+            a.ask_delete()
+            a.keys("enter")
+            assert a.wants.len() == 2 && a.wants[0] is .Trash { .. } && a.wants[1] is .Trash { .. }
+
+            // Even without asking, unsaved work is asked about.
+            a.settings.ask_delete = false
+            a.wants.clear()
+            let i = a.here() ?? 0
+            a.files[i].doc.insert("!")
+            for k in 0..a.rows.len() { if a.rows[k].path == real_path("$dir/d.txt") { a.row = .Some(k) } }
+            a.focus = .Tree
+            a.ask_delete()
+            assert a.question is .Some(_) && a.wants.is_empty()
+        }?
+    }
+}
+
+test "what Git ignores is dimmed in the explorer, or left out" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try std.sys.Fs.make_dir_all("$dir/out/in")).is_ok()
+            for (n, t) in [("out/x.txt", ""), ("a.log", ""), ("b.txt", ""), (".gitignore", "*.log\nout/\n"), (".ignore", "b.txt\n")] { assert (try write("$dir/$n", t)).is_ok() }
+            a.set_root(dir)
+            a.settings = Settings.parse("")
+            a.load_tree()
+            // Without a repository the file means nothing.
+            assert a.tree() == "out sub .gitignore .ignore a.log b.txt"
+            assert (try std.sys.Fs.make_dir_all("$dir/.git")).is_ok()
+            a.open_dir(real_path("$dir/out"))
+            assert a.tree() == "out~ in~ x.txt~ sub .gitignore .ignore a.log~ b.txt"
+            a.settings.hide_ignored = true
+            a.load_tree()
+            assert a.tree() == "sub .gitignore .ignore b.txt"
+        }?
+    }
+}
