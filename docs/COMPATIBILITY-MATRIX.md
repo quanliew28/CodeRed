@@ -200,7 +200,7 @@ PY
 | `extensions.api.vscode-js` | P3 | NOT STARTED | Run VS Code JavaScript extensions |  |
 | `extensions.api.declarative` | P2 | PARTIAL | Declarative contributions: themes, grammars, snippets, keymaps | Profile-installed themes and snippets only; No grammars or keymaps yet |
 | `extensions.api.native-plugins` | P3 | NOT STARTED | Sandboxed WebAssembly or process plugins |  |
-| `extensions.marketplace.openvsx` | P3 | NOT STARTED | Install from Open VSX |  |
+| `extensions.marketplace.openvsx` | P3 | PARTIAL | Install from Open VSX | Separate Python 3.9+ CLI; JSON themes and snippets only; No update or uninstall UI |
 
 ## platform
 
