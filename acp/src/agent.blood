@@ -1,0 +1,64 @@
+/// A coding agent as a child process. Nothing here ever waits, so the window's loop can pump it.
+namespace codered.acp
+
+/// Has to be ended with `Agent.end`.
+pub struct Agent {
+    priv child: std.sys.IoChild
+    priv quiet: bool = false
+    /// The last of what it wrote beside the protocol, which says why it stopped.
+    priv last: str = ""
+}
+
+/// Runs `command`, a program and its arguments, in `dir`. No shell is involved. Without `env` it
+/// gets ours.
+pub fn Agent.start(command: Vec<str>, dir: str, env: Option<Vec<str>>) -> Agent needs { std.sys.Process } fails { std.sys.IoError } {
+    let c = std.sys.argv_command(command.clone())
+    c.cwd = dir.clone()
+    c.env = env.clone()
+    Agent { child: std.sys.spawn_io(c, std.sys.SpawnOptions.piped())? }
+}
+
+/// What it logs. Left unread it would fill the pipe and stop the agent.
+priv fn Agent.hear(mut v: Agent, mut s: Session) {
+    for _ in 0..16 {
+        if v.quiet { break }
+        let got = std.bytes.Bytes.new()
+        let n = try { v.child.read_stderr_within(mut got, 0)? } catch { e => { if !(e.kind is .TimedOut | .WouldBlock) { v.quiet = true }; break } }
+        if n == 0 { v.quiet = true; continue }
+        let text = std.text.from_utf8_lossy(got)
+        for line in text.split("\n") { if !line.trim().is_empty() { v.last = line.trim().clone() } }
+        s.events.push(.Said { text })
+    }
+}
+
+pub fn Agent.pump(mut v: Agent, mut s: Session) {
+    v.hear(mut s)
+    while !s.out.is_empty() {
+        let n = try { v.child.write_some(s.out)? } catch { e => { if e.kind is .WouldBlock { break }; v.gone(mut s); return } }
+        if n == 0 { break }
+        let rest = s.out.view_of()[n..].to_vec()
+        s.out = move rest
+    }
+    // Bounded, so a chatty agent can't hold up a frame.
+    for _ in 0..32 {
+        if s.phase is .Down { return }
+        let got = std.bytes.Bytes.new()
+        let n = try { v.child.read_stdout_within(mut got, 0)? } catch { e => { if !(e.kind is .TimedOut | .WouldBlock) { v.gone(mut s) }; return } }
+        if n == 0 { v.gone(mut s); return }
+        s.receive(got)
+    }
+}
+
+priv fn Agent.gone(mut v: Agent, mut s: Session) {
+    v.hear(mut s)
+    s.fail(if v.last.is_empty() { "The agent stopped." } else { "The agent stopped. It last said: ${v.last}" })
+}
+
+/// Closes its input, which asks it to leave, and ends it if it doesn't soon.
+pub fn Agent.end(move v: Agent) needs { std.sys.Process } {
+    let Agent { child, .. } = move v
+    let held = move child
+    held.close_stdin()
+    let _ = try held.wait_within(300_000_000)
+    std.sys.IoChild.abort(move held)
+}

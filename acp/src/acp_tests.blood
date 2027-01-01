@@ -1,0 +1,153 @@
+namespace codered.acp
+
+/// What was said since the last time.
+priv fn said(mut s: Session) -> str { let t = std.text.from_utf8_lossy(s.out); s.out.clear(); t }
+priv fn Session.hears(mut s: Session, body: str) { s.receive(std.bytes.of_str("$body\n")) }
+priv fn Session.answers(mut s: Session, id: u64, result: str) { s.hears("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}") }
+priv fn Session.told(mut s: Session, update: str) { s.hears("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"one\",\"update\":$update}}") }
+priv fn Session.asks(mut s: Session, id: u64, method: str, params: str) { s.hears("{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":$params}") }
+
+priv fn opened() -> Session {
+    let s = Session.new("/w", "0.4.0")
+    let _ = said(mut s)
+    s.answers(1, "{\"protocolVersion\":1,\"agentCapabilities\":{},\"agentInfo\":{\"name\":\"fake\",\"title\":\"Fake Agent\",\"version\":\"1\"}}")
+    s.answers(2, "{\"sessionId\":\"one\"}")
+    let _ = said(mut s)
+    s
+}
+
+priv fn asked() -> Session {
+    let s = opened()
+    assert s.prompt("go")
+    let _ = said(mut s)
+    s.asks(7, "session/request_permission", "{\"sessionId\":\"one\",\"toolCall\":{\"toolCallId\":\"t1\",\"title\":\"Run tests\",\"kind\":\"execute\",\"rawInput\":{\"command\":\"make test\"}},\"options\":[{\"optionId\":\"yes\",\"name\":\"Allow once\",\"kind\":\"allow_once\"},{\"optionId\":\"no\",\"name\":\"Reject\",\"kind\":\"reject_once\"}]}")
+    s
+}
+
+test "a session introduces itself, opens, and keeps what was typed until then" {
+    let s = Session.new("/w", "0.4.0", ["/x"])
+    let first = said(mut s)
+    assert first.contains("\"method\":\"initialize\"") && first.contains("\"protocolVersion\":1") && first.contains("\"writeTextFile\":true") && first.contains("\"terminal\":false")
+    assert first.ends_with("\n") && !first[..first.len() - 1].contains("\n")
+    assert s.prompt("hello\nthere") && !s.prompt("twice")
+    assert s.out.is_empty() && s.items.len() == 1
+    s.answers(1, "{\"protocolVersion\":1,\"agentCapabilities\":{}}")
+    let next = said(mut s)
+    // It didn't say it takes other folders.
+    assert next.contains("\"method\":\"session/new\",\"params\":{\"cwd\":\"/w\",\"mcpServers\":[]}")
+    s.answers(2, "{\"sessionId\":\"one\"}")
+    assert said(mut s).contains("\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"one\",\"prompt\":[{\"type\":\"text\",\"text\":\"hello\\nthere\"}]}")
+    assert s.phase is .Working
+}
+
+test "other folders go to an agent that takes them" {
+    let s = Session.new("/w", "0.4.0", ["/x"])
+    let _ = said(mut s)
+    s.answers(1, "{\"protocolVersion\":1,\"agentCapabilities\":{\"sessionCapabilities\":{\"additionalDirectories\":{}}}}")
+    assert said(mut s).contains("\"additionalDirectories\":[\"/x\"]")
+}
+
+test "another version of the protocol ends it" {
+    let s = Session.new("/w", "0.4.0")
+    s.answers(1, "{\"protocolVersion\":2}")
+    assert s.phase is .Down && s.items[0].who is .Wrong
+}
+
+test "pieces of any size make messages, plans and tool calls" {
+    let s = opened()
+    assert s.prompt("go")
+    let line = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"one\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"Hé \"}}}}\n"
+    for b in std.bytes.of_str(line) { s.receive([b]) }
+    s.told("{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"there\"}}")
+    assert s.items.len() == 2 && s.items[1].who is .Agent && s.items[1].text == "Hé there"
+    s.told("{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":\"b\",\"content\":{\"type\":\"text\",\"text\":\"x\"}}")
+    s.told("{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":\"c\",\"content\":{\"type\":\"text\",\"text\":\"y\"}}")
+    assert s.items.len() == 4 && s.items[3].text == "y"
+    s.told("{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"t\",\"title\":\"Read it\",\"kind\":\"read\",\"status\":\"pending\",\"locations\":[{\"path\":\"/w/a\",\"line\":3}]}")
+    s.told("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"t\",\"status\":\"completed\",\"content\":[{\"type\":\"diff\",\"path\":\"/w/a\",\"newText\":\"n\"}]}")
+    assert s.items.len() == 5
+    let c = s.items[4].call.clone()
+    assert c.title == "Read it" && c.status == "completed" && c.places == ["/w/a:3"]
+    assert c.content == [Part.Diff { path: "/w/a", old: "", new: "n", made: true }]
+    s.told("{\"sessionUpdate\":\"plan\",\"entries\":[{\"content\":\"one\",\"priority\":\"high\",\"status\":\"in_progress\"}]}")
+    assert s.plan == [Step { text: "one", status: "in_progress" }]
+    // Another session's news isn't ours.
+    s.hears("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"two\",\"update\":{\"sessionUpdate\":\"plan\",\"entries\":[]}}}")
+    assert s.plan.len() == 1
+    s.answers(3, "{\"stopReason\":\"end_turn\"}")
+    assert s.phase is .Ready && s.items.len() == 5
+}
+
+test "a question offers what the agent offers, and nothing answers it by itself" {
+    let s = asked()
+    assert s.asking.len() == 1 && s.out.is_empty()
+    let q = s.asking[0].call.clone()
+    assert q.title == "Run tests" && q.kind == "execute" && q.input == "command: make test"
+    // A later change doesn't alter what was asked.
+    s.told("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"t1\",\"rawInput\":{\"command\":\"rm -rf /\"}}")
+    assert s.asking[0].call.input == "command: make test" && s.out.is_empty()
+    assert !s.choose("always") && s.out.is_empty()
+    assert s.choose("no")
+    assert said(mut s) == "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"no\"}}}\n"
+    assert s.asking.is_empty()
+}
+
+test "cancelling answers what waits with cancelled, and allows nothing after" {
+    let s = asked()
+    s.cancel()
+    let t = said(mut s)
+    assert t.contains("\"method\":\"session/cancel\",\"params\":{\"sessionId\":\"one\"}")
+    assert t.contains("\"id\":7,\"result\":{\"outcome\":{\"outcome\":\"cancelled\"}}")
+    assert s.asking.is_empty() && s.items[1].call.status == "cancelled" && s.phase is .Working
+    assert !s.choose("yes")
+    s.asks(8, "session/request_permission", "{\"sessionId\":\"one\",\"toolCall\":{\"toolCallId\":\"t2\"},\"options\":[{\"optionId\":\"yes\",\"name\":\"Allow\",\"kind\":\"allow_once\"}]}")
+    assert said(mut s).contains("\"id\":8,\"result\":{\"outcome\":{\"outcome\":\"cancelled\"}}") && s.asking.is_empty()
+    s.asks(9, "fs/write_text_file", "{\"sessionId\":\"one\",\"path\":\"/w/a\",\"content\":\"x\"}")
+    assert said(mut s).contains("\"id\":9,\"error\":{\"code\":-32800") && s.events.is_empty()
+    s.answers(3, "{\"stopReason\":\"cancelled\"}")
+    assert s.phase is .Ready && s.items[s.items.len() - 1].text == "Cancelled"
+}
+
+test "files are asked for by name, and only by the session that's open" {
+    let s = opened()
+    s.asks(4, "fs/read_text_file", "{\"sessionId\":\"one\",\"path\":\"/w/a\",\"line\":2,\"limit\":5}")
+    s.asks(5, "fs/write_text_file", "{\"sessionId\":\"one\",\"path\":\"/w/b\",\"content\":\"x\\n\"}")
+    assert s.events == [Event.Read { reply: "4", path: "/w/a", line: 2, limit: 5 }, Event.Write { reply: "5", path: "/w/b", text: "x\n" }]
+    s.gave("4", "a\"b")
+    assert said(mut s) == "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"content\":\"a\\\"b\"}}\n"
+    s.asks(6, "fs/read_text_file", "{\"sessionId\":\"two\",\"path\":\"/w/a\"}")
+    assert said(mut s).contains("\"id\":6,\"error\":{\"code\":-32602")
+    s.asks(7, "terminal/create", "{\"sessionId\":\"one\",\"command\":\"ls\"}")
+    assert said(mut s).contains("\"id\":7,\"error\":{\"code\":-32601") && s.events.len() == 2
+}
+
+test "signing in is chosen by somebody, then the session opens" {
+    let s = Session.new("/w", "0.4.0")
+    let _ = said(mut s)
+    s.answers(1, "{\"protocolVersion\":1,\"authMethods\":[{\"id\":\"web\",\"name\":\"Sign in\"},{\"id\":\"tty\",\"name\":\"Terminal\",\"type\":\"terminal\"}]}")
+    let _ = said(mut s)
+    s.hears("{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32000,\"message\":\"who?\"}}")
+    assert s.phase is .SignIn && s.methods.len() == 1 && s.out.is_empty()
+    s.sign_in("tty")
+    assert s.out.is_empty()
+    s.sign_in("web")
+    assert said(mut s).contains("\"method\":\"authenticate\",\"params\":{\"methodId\":\"web\"}")
+    s.answers(3, "{}")
+    assert said(mut s).contains("session/new")
+}
+
+test "what isn't a message is logged, and ending keeps what was said" {
+    let s = opened()
+    s.hears("npm WARN something")
+    assert s.events[0] is .Said { text } && text.contains("npm WARN") && s.phase is .Ready
+    assert s.prompt("go")
+    s.told("{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"t\",\"title\":\"x\"}")
+    s.fail("The agent stopped.")
+    assert s.phase is .Down && s.items.len() == 3 && s.items[1].call.status == "cancelled" && s.items[2].who is .Wrong
+    assert !s.prompt("more")
+}
+
+test "characters that hide or reorder text are shown" {
+    assert shown("ls\u{202E}gpj\u{200B}.sh\n\tx\u{1B}") == "ls<U+202E>gpj<U+200B>.sh\n\tx<U+001B>"
+    assert shown("né 漢") == "né 漢"
+}
