@@ -159,6 +159,7 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # Read, but not all of it does what upstream does.
 PARTLY = {
+    'window.commandCenter': "No back and forward arrows beside it and no hover; where Linux and Windows have no painted menu strip (a compact or hidden menu bar) there is no command center.",
     'window.confirmBeforeClose': "The question has no \"Do not ask me again\" box.",
     'window.confirmSaveUntitledWorkspace': "The question has no \"Always discard untitled workspaces\" box.",
     'window.newWindowDimensions': "Only the Mac tells where a window is, so elsewhere \"inherit\" and \"offset\" give the size alone; \"maximized\" sizes the window to the free screen rather than maximizing it.",
@@ -214,7 +215,7 @@ PARTLY = {
     'workbench.editor.centeredLayoutFixedWidth': 'The centred column cannot be resized by dragging, so a fixed width is always the initial 900 points.',
     'debug.saveBeforeStart': 'Saving an untitled editor asks for its name without holding the session back.',
     'debug.onTaskErrors': 'The question has no "Remember my choice".',
-    'debug.toolBarLocation': '`commandCenter` shows the floating toolbar; there is no command center.',
+    'debug.toolBarLocation': '`commandCenter` shows the floating toolbar, not one beside the command center.',
     'debug.gutterMiddleClickAction': '`triggeredBreakpoint` does nothing, and neither does a middle click on a breakpoint.',
     'debug.showInStatusBar': "The launch configuration's folder isn't named.",
     'debug.console.fontFamily': 'Rows of a proportional font are wrapped by an approximate width.',
