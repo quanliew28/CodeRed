@@ -224,12 +224,12 @@ PY
 | `workbench.scm.graph` | P1 | TESTED | The graph of commits with incoming and outgoing changes, badges and paging | No ref picker or base branch; commits don't open to their files |
 | `workbench.explorer.timeline` | P1 | TESTED | Timeline of the file's commits, staged and uncommitted changes | No local history; the newest 200 commits |
 | `workbench.scm.commit-clone-worktree` | P1 | TESTED | Commit editor, action button, stash, diagnostics hook, checkout lists, clone, worktrees and working sets | No merge editor or askpass; A working set is the open files, not the arrangement of editor groups |
-| `workbench.localHistory` | P1 | TESTED | Local history: copies on save in the settings folder, compare, restore after asking, workbench.localHistory.* | No Timeline view; entries are reached from the Local History commands; Remote files are not kept |
+| `workbench.localHistory` | P1 | TESTED | Local history: copies on save in the settings folder, compare, restore after asking, workbench.localHistory.* | The Timeline lists entries but has no Rename or Delete on them; Remote files are not kept |
 | `workbench.quickOpen.memory` | P1 | TESTED | Command palette history, preserveInput and closeOnFocusLost |  |
 | `explorer.compactFolders` | P1 | TESTED | Compact folder rows, single-folder workspace unfolding and single-click editor focus | Folders sharing a row cannot be chosen one by one. |
 | `workbench.openEditors` | P1 | TESTED | Open Editors view with ordering and sizing settings | The view cannot be resized by dragging and has no context menu or group buttons. |
 | `workbench.lists` | P1 | TESTED | List and tree settings: clicking, scrolling, scroll bars, indent guides and sticky scroll | Some settings reach only the explorer; see docs/SETTINGS.md. |
-| `workbench.listFind` | P1 | TESTED | Type navigation and find with highlight or filter in the explorer | Only the explorer; find looks at rows that show. |
+| `workbench.listFind` | P1 | TESTED | Type navigation and find with highlight or filter in the explorer (closed folders included), search results, Source Control, Run and Debug, Testing, Problems, references and Open Editors | Timeline, the Source Control graph, peeked references and breadcrumb lists have no find box. |
 | `workbench.searchView` | P1 | TESTED | Search view settings: replace preview, seeding, decorations, actions position and following links | A folder that several links lead to is searched through one of them only. |
 | `workbench.searchTree` | P1 | TESTED | Search results as a tree of folders | Folder rows cannot be replaced. |
 | `workbench.quickSearch` | P1 | TESTED | Quick Search for text in files, and its preserveInput setting | No preview while moving through the results and no button to open them in the Search view. |

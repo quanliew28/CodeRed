@@ -102,13 +102,13 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `workbench.editorLargeFileConfirmation` | see source | Comparisons and remote files do not ask. |
 | `workbench.externalBrowser` |  | Taken from the user's settings only, never a workspace's, trusted or not; a browser that starts and then fails is not noticed, so the system's does not take over. |
 | `workbench.layoutControl.type` | both | The layout button opens a list of the layout commands in the command box, not upstream's dropdown or Customize Layout picker with its toggles. |
-| `workbench.list.defaultFindMatchType` | fuzzy | Only the explorer has find in the list, and it looks at the rows that show, not inside closed folders. |
-| `workbench.list.defaultFindMode` | highlight | Only the explorer has find in the list, and it looks at the rows that show, not inside closed folders. |
+| `workbench.list.defaultFindMatchType` | fuzzy | Timeline, the Source Control graph, peeked references and the breadcrumb lists have no find box. |
+| `workbench.list.defaultFindMode` | highlight | Timeline, the Source Control graph, peeked references and the breadcrumb lists have no find box; a folder in the filtered explorer cannot be shut. |
 | `workbench.list.horizontalScrolling` | false | Only the explorer scrolls sideways, and it shows no horizontal scroll bar. |
-| `workbench.list.keyboardNavigation` | highlight | Only the explorer has find in the list, and it looks at the rows that show, not inside closed folders. |
-| `workbench.list.multiSelectModifier` | ctrlCmd | The search results, Problems and breakpoints choose one row at a time. |
-| `workbench.list.typeNavigationMode` | automatic | The search results never have the keys, so typing does not go to names there. |
-| `workbench.localHistory.enabled` | true | Remote files are not kept, and the Timeline view does not list local history: entries are reached from the Local History commands. |
+| `workbench.list.keyboardNavigation` | highlight | Timeline, the Source Control graph, peeked references and the breadcrumb lists have no find box. |
+| `workbench.list.multiSelectModifier` | ctrlCmd | The Testing tree, the Timeline and the Source Control graph choose one row at a time. |
+| `workbench.list.typeNavigationMode` | automatic | The settings editor's table of contents never has the keys, so typing does not go to names there. |
+| `workbench.localHistory.enabled` | true | Remote files are not kept; the Timeline has no Rename or Delete on an entry. |
 | `workbench.navigationControl.enabled` | true | Where Linux and Windows have no painted menu strip (a compact or hidden menu bar) there are no arrows. |
 | `workbench.reduceMotion` | auto | On Windows the system's choice is not read, and a change elsewhere takes up to 30 seconds to be noticed. |
 | `workbench.secondarySideBar.defaultVisibility` | visibleInWorkspace | The secondary side bar holds the Chat view only; while the setting is not set and no agent is configured it stays closed, and a new installation does not show it in an empty window. |
