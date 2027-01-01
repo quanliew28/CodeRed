@@ -1,4 +1,7 @@
 /// A coding agent as a child process. Nothing here ever waits, so the window's loop can pump it.
+///
+/// It gets a process group of its own (a job on Windows), so that ending it ends what it started,
+/// as `npx` and other wrappers do. What leaves the group on purpose is out of reach.
 namespace codered.acp
 
 /// Has to be ended with `Agent.end`.
@@ -7,6 +10,8 @@ pub struct Agent {
     priv quiet: bool = false
     /// The last of what it wrote beside the protocol, which says why it stopped.
     priv last: str = ""
+    /// Turns since it left while there was still something to read.
+    priv left: u64 = 0
 }
 
 /// Runs `command`, a program and its arguments, in `dir`. No shell is involved. Without `env` it
@@ -15,7 +20,9 @@ pub fn Agent.start(command: Vec<str>, dir: str, env: Option<Vec<str>>) -> Agent 
     let c = std.sys.argv_command(command.clone())
     c.cwd = dir.clone()
     c.env = env.clone()
-    Agent { child: std.sys.spawn_io(c, std.sys.SpawnOptions.piped())? }
+    let how = std.sys.SpawnOptions.piped()
+    how.own_group = true
+    Agent { child: std.sys.spawn_io(c, how)? }
 }
 
 /// What it logs. Left unread it would fill the pipe and stop the agent.
@@ -39,14 +46,18 @@ pub fn Agent.pump(mut v: Agent, mut s: Session) {
         let rest = s.out.view_of()[n..].to_vec()
         s.out = move rest
     }
+    // Something it started can hold its pipes open after it has gone, so that's asked as well.
+    let left = (try v.child.try_wait()).ok() is .Some(.Some(_))
+    let dry = false
     // Bounded, so a chatty agent can't hold up a frame.
     for _ in 0..32 {
         if s.phase is .Down { return }
         let got = std.bytes.Bytes.new()
-        let n = try { v.child.read_stdout_within(mut got, 0)? } catch { e => { if !(e.kind is .TimedOut | .WouldBlock) { v.gone(mut s) }; return } }
+        let n = try { v.child.read_stdout_within(mut got, 0)? } catch { e => { if !(e.kind is .TimedOut | .WouldBlock) { v.gone(mut s); return }; dry = true; break } }
         if n == 0 { v.gone(mut s); return }
         s.receive(got)
     }
+    if left { v.left += 1; if dry || v.left > 64 { v.gone(mut s) } }
 }
 
 priv fn Agent.gone(mut v: Agent, mut s: Session) {
@@ -54,7 +65,8 @@ priv fn Agent.gone(mut v: Agent, mut s: Session) {
     s.fail(if v.last.is_empty() { "The agent stopped." } else { "The agent stopped. It last said: ${v.last}" })
 }
 
-/// Closes its input, which asks it to leave, and ends it if it doesn't soon.
+/// Closes its input, which asks it to leave, and ends it if it doesn't soon. Whatever it started
+/// and left running is ended too.
 pub fn Agent.end(move v: Agent) needs { std.sys.Process } {
     let Agent { child, .. } = move v
     let held = move child

@@ -382,3 +382,63 @@ test "chat: a whole turn with a program, from start to stop" {
         }?
     }
 }
+
+/// An agent that is a wrapper, as `npx` is: it starts something that goes on by itself, ignores
+/// its input, and keeps the agent's output open. `$HOW` says what the wrapper does then.
+priv const WRAPPER: str = r#"#!/bin/sh
+( trap '' HUP INT TERM; while :; do echo . >> "$BEAT"; sleep 0.02; done ) &
+while IFS= read -r line; do
+    case "$line" in
+        *'"method":"initialize"'*) printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}' ;;
+        *'"method":"session/new"'*)
+            printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}'
+            [ "$HOW" = leave ] && exit 3 ;;
+    esac
+done
+[ "$HOW" = stay ] && while :; do sleep 1; done
+"#
+
+/// Whether what the wrapper started is still at work.
+priv fn beating(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let before = read_file(path)
+    std.sys.Clock.sleep(std.time.millis(200))
+    read_file(path) != before
+}
+
+test "chat: ending an agent ends what it started, and nothing else" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        if std.os.target() is .Windows { return }
+        at_work { mut a, dir =>
+            assert (try write("$dir/../wrap.sh", WRAPPER)).is_ok()
+            // Somebody else's process, which has to outlive all of this.
+            let started = try std.sys.spawn_io(std.sys.argv_command(["/bin/sh", "-c", "sleep 30"]), std.sys.SpawnOptions.piped())
+            let .Ok(other) = move started else { assert false; return }
+            a.trust.all = false
+            let ways = ["stop", "trust", "close", "leave", "stay"]
+            for k in 0..ways.len() {
+                let way = ways[k].clone()
+                let beat = "$dir/../beat-$way"
+                a.settings.agents = [AgentSpec { name: "Fake", command: ["/bin/sh", "$dir/../wrap.sh"], env: [("HOW", way.clone()), ("BEAT", beat.clone())] }]
+                a.set_trust(true)
+                a.question = .None
+                assert a.start_agent()
+                let live: Vec<LiveAgent> = []
+                if way == "leave" {
+                    // It goes by itself, which is noticed though its output stays open.
+                    assert a.wait_chat(mut live) { x => !x.chat_running() }
+                } else {
+                    assert a.wait_chat(mut live) { x => x.chat.talk[0].session.phase is .Ready }
+                    assert beating(beat)
+                }
+                if way == "stop" || way == "stay" { a.run(.ChatStop); a.pump_chat(mut live); assert live.is_empty() }
+                if way == "trust" { a.set_trust(false); a.pump_chat(mut live); assert live.is_empty() }
+                // As when the window closes: nothing was stopped first.
+                end_agents(move live)
+                assert !beating(beat)
+                assert (try other.try_wait()).ok() is .Some(.None)
+                a.stop_agent()
+            }
+            std.sys.IoChild.abort(move other)
+        }?
+    }
+}
