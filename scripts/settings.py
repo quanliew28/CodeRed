@@ -159,6 +159,18 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # Read, but not all of it does what upstream does.
 PARTLY = {
+    'workbench.list.multiSelectModifier': 'Only the explorer selects several rows; the Open Editors and Source Control views do not.',
+    'workbench.list.openMode': 'The Run and Debug and Testing views and the pickers still act on one click.',
+    'workbench.tree.expandMode': 'The Run and Debug and Testing views still fold on one click.',
+    'workbench.tree.collapseRecursive': 'Only the explorer folds recursively, by this setting or by Alt.',
+    'workbench.list.scrollByPage': 'The command palette, other pickers and menus do not follow it.',
+    'workbench.list.smoothScrolling': 'The command palette, other pickers and menus do not follow it.',
+    'workbench.list.mouseWheelScrollSensitivity': 'The command palette, other pickers and menus do not follow it.',
+    'workbench.list.fastScrollSensitivity': 'The command palette, other pickers and menus do not follow it.',
+    'workbench.list.horizontalScrolling': 'Only the explorer scrolls sideways, and it shows no horizontal scroll bar.',
+    'workbench.tree.renderIndentGuides': 'Only the explorer draws indent guides.',
+    'workbench.tree.enableStickyScroll': 'Only the explorer keeps folders at the top.',
+    'workbench.tree.stickyScrollMaxItemCount': 'Only the explorer keeps folders at the top.',
     'explorer.compactFolders': 'Folders merged into one row cannot be chosen one by one, and they stay merged when a screen reader is in use.',
     'explorer.openEditors.visible': 'The Open Editors view cannot be resized by dragging to show more.',
     'workbench.quickOpen.closeOnFocusLost': 'With it off, the box stays open, but the rest of the window cannot be used until it is closed.',

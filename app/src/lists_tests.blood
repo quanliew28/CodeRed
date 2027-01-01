@@ -1,0 +1,255 @@
+/// `workbench.list.*` and `workbench.tree.*`: clicking, scrolling and what's drawn in trees.
+namespace codered
+
+priv fn App.ls_rows(a: App) -> str { std.text.join([x.name.clone() for x in a.rows], " ") }
+priv fn App.ls_set(mut a: App, json: str) needs { std.sys.Fs, std.sys.Process } { a.settings = Settings.parse(json); a.load_tree(); a.paint() }
+priv fn App.ls_row(a: App, name: str) -> u64 { for i in 0..a.rows.len() { if a.rows[i].name == name { return i } }; 999 }
+priv fn App.ls_spot(a: App, want: Act) -> ui.Rect {
+    let at = rect(-1.0, -1.0, 0.0, 0.0)
+    for s in a.canvas.spots { if s.act == want { at = s.at } }
+    at
+}
+/// A press and release at `x` from the left of the spot and half way down it.
+priv fn App.ls_click(mut a: App, want: Act, x: f32, clicks: u64, m: ui.Mods) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    a.paint()
+    let r = a.ls_spot(want)
+    assert r.w > 0.0
+    let (px, py) = (r.x + x, r.y + r.h / 2.0)
+    a.input(ui.InputEvent { kind: .Down { button: .Left, clicks: clicks.to_u32() }, x: px, y: py, rect: rect(0.0, 0.0, 0.0, 0.0), mods: m, time_ns: 0 })
+    a.input(ui.InputEvent { kind: .Up { button: .Left }, x: px, y: py, rect: rect(0.0, 0.0, 0.0, 0.0), mods: m, time_ns: 0 })
+}
+priv fn App.ls_wheel(mut a: App, over: ui.Rect, dx: f32, dy: f32, m: ui.Mods) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    a.input(ui.InputEvent { kind: .Wheel { dx, dy, precise: true }, x: over.x + 20.0, y: over.y + over.h / 2.0, rect: rect(0.0, 0.0, 0.0, 0.0), mods: m, time_ns: 0 })
+    a.paint()
+}
+/// Forty files after two folders, one inside the other.
+priv fn ls_many(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$dir/top/inner")?
+    for i in 10..50 { write("$dir/top/inner/f$i.txt", "")?; write("$dir/top/g$i.txt", "")? }
+}
+
+test "openMode doubleClick only chooses a file on one click" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.txt", "")).is_ok()
+            a.ls_set("{}")
+            a.ls_click(.Row { at: a.ls_row("a.txt") }, 80.0, 1, ui.Mods {})
+            assert a.groups[0].tabs.len() == 1
+            a.run(.CloseTab)
+            a.ls_set("{ \"workbench.list.openMode\": \"doubleClick\" }")
+            a.ls_click(.Row { at: a.ls_row("a.txt") }, 80.0, 1, ui.Mods {})
+            assert a.groups[0].tabs.is_empty()
+            assert a.row == .Some(a.ls_row("a.txt"))
+            a.ls_click(.Row { at: a.ls_row("a.txt") }, 80.0, 2, ui.Mods {})
+            assert a.groups[0].tabs.len() == 1
+            assert a.focus is .Editor
+            assert !a.groups[0].tabs[0].preview
+            a.run(.CloseTab)
+            a.ls_set("{ \"workbench.list.openMode\": \"triple\" }")
+            a.ls_click(.Row { at: a.ls_row("a.txt") }, 80.0, 1, ui.Mods {})
+            assert a.groups[0].tabs.len() == 1
+        }?
+    }
+}
+
+priv fn App.ls_chosen(mut a: App, m: ui.Mods) -> u64 needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    a.pick_one()
+    a.ls_click(.Row { at: a.ls_row("a.txt") }, 80.0, 1, ui.Mods {})
+    a.ls_click(.Row { at: a.ls_row("b.txt") }, 80.0, 1, m)
+    a.chosen_all().len()
+}
+
+test "multiSelectModifier says which key adds a row to the selection" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.txt", "")).is_ok()
+            assert (try write("$dir/b.txt", "")).is_ok()
+            let main = if std.os.target() is .MacOs { ui.Mods { cmd: true } } else { ui.Mods { ctrl: true } }
+            a.ls_set("{}")
+            assert a.ls_chosen(main) == 2
+            assert a.ls_chosen(ui.Mods { opt: true }) == 1
+            a.ls_set("{ \"workbench.list.multiSelectModifier\": \"alt\" }")
+            assert a.ls_chosen(ui.Mods { opt: true }) == 2
+            assert a.ls_chosen(main) == 1
+        }?
+    }
+}
+
+test "expandMode doubleClick folds a folder on the second click or its arrow" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/sub/x.txt", "")).is_ok()
+            a.ls_set("{}")
+            a.ls_click(.Row { at: 0 }, 80.0, 1, ui.Mods {})
+            assert a.ls_rows() == "sub x.txt"
+            a.ls_click(.Row { at: 0 }, 80.0, 1, ui.Mods {})
+            a.ls_set("{ \"workbench.tree.expandMode\": \"doubleClick\" }")
+            a.ls_click(.Row { at: 0 }, 80.0, 1, ui.Mods {})
+            assert a.ls_rows() == "sub"
+            a.ls_click(.Row { at: 0 }, 80.0, 2, ui.Mods {})
+            assert a.ls_rows() == "sub x.txt"
+            // The arrow needs one.
+            a.ls_click(.Row { at: 0 }, 14.0, 1, ui.Mods {})
+            assert a.ls_rows() == "sub"
+        }?
+    }
+}
+
+priv fn App.ls_tap(mut a: App, name: str, alt: bool) needs { std.sys.Fs, std.os.Libc, std.sys.Process } { a.ls_click(.Row { at: a.ls_row(name) }, 80.0, 1, ui.Mods { opt: alt }) }
+
+test "collapseRecursive shuts the folders inside too, and Alt turns it round" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try std.sys.Fs.make_dir_all("$dir/sub/in")).is_ok()
+            assert (try write("$dir/sub/in/x.txt", "")).is_ok()
+            assert (try write("$dir/sub/y.txt", "")).is_ok()
+            a.ls_set("{}")
+            a.ls_tap("sub", false); a.ls_tap("in", false)
+            a.ls_tap("sub", false); a.ls_tap("sub", false)
+            assert a.ls_rows() == "sub in x.txt y.txt"
+            a.ls_tap("sub", true); a.ls_tap("sub", false)
+            assert a.ls_rows() == "sub in y.txt"
+            // Alt on a shut folder opens all that's in it.
+            a.ls_tap("sub", false); a.ls_tap("sub", true)
+            assert a.ls_rows() == "sub in x.txt y.txt"
+            a.ls_set("{ \"workbench.tree.collapseRecursive\": true }")
+            a.ls_tap("sub", false); a.ls_tap("sub", false)
+            assert a.ls_rows() == "sub in y.txt"
+            a.ls_tap("in", false); a.ls_tap("sub", true); a.ls_tap("sub", false)
+            assert a.ls_rows() == "sub in x.txt y.txt"
+        }?
+    }
+}
+
+priv fn App.ls_by(mut a: App, json: str, alt: bool) -> f32 needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    a.ls_set(json)
+    a.tree_top = 0.0
+    a.ls_wheel(a.frame().side, 0.0, 10.0, ui.Mods { opt: alt })
+    a.tree_top
+}
+
+test "the wheel sensitivities and smoothScrolling change how a list scrolls" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try ls_many(dir)).is_ok()
+            a.open_dir("$dir/top/inner")
+            a.ls_set("{}")
+            let side = a.frame().side
+            assert a.ls_by("{}", false) == 10.0
+            assert a.ls_by("{}", true) == 50.0
+            assert a.ls_by("{ \"workbench.list.mouseWheelScrollSensitivity\": 3 }", false) == 30.0
+            assert a.ls_by("{ \"workbench.list.fastScrollSensitivity\": 2 }", true) == 20.0
+            assert a.ls_by("{ \"workbench.list.mouseWheelScrollSensitivity\": \"fast\" }", false) == 10.0
+            // Smoothly, it gets there in time.
+            assert a.ls_by("{ \"workbench.list.smoothScrolling\": true }", false) == 0.0
+            assert a.nap() <= 8
+            a.tick(a.now + 60_000_000)
+            assert a.tree_top > 0.0 && a.tree_top < 10.0
+            a.tick(a.now + 100_000_000)
+            assert a.tree_top == 10.0
+            assert a.lists.glide is .None
+        }?
+    }
+}
+
+priv fn App.ls_low(mut a: App, json: str) -> (f32, f32) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    a.ls_set(json)
+    a.tree_top = 0.0
+    let side = a.frame().side
+    a.canvas.mouse_x = side.x + 20.0
+    a.canvas.mouse_y = side.y + side.h / 2.0
+    a.paint()
+    let track = a.ls_spot(.ListTrack { which: .Tree })
+    assert track.h > 0.0
+    let (x, y) = (track.x + 5.0, track.y + track.h - 3.0)
+    a.input(ui.InputEvent { kind: .Down { button: .Left, clicks: 1 }, x, y, rect: rect(0.0, 0.0, 0.0, 0.0), mods: ui.Mods {}, time_ns: 0 })
+    a.input(ui.InputEvent { kind: .Up { button: .Left }, x, y, rect: rect(0.0, 0.0, 0.0, 0.0), mods: ui.Mods {}, time_ns: 0 })
+    (a.tree_top, track.h)
+}
+
+test "scrollByPage makes a click beside the scroll bar go one page" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try ls_many(dir)).is_ok()
+            a.open_dir("$dir/top/inner")
+            let (there, h) = a.ls_low("{}")
+            assert there > h
+            let (page, high) = a.ls_low("{ \"workbench.list.scrollByPage\": true }")
+            assert page == high
+        }?
+    }
+}
+
+test "horizontalScrolling lets a long name be scrolled to" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/${"long_name_".repeat(12)}.txt", "")).is_ok()
+            a.ls_set("{}")
+            a.ls_wheel(a.frame().side, 40.0, 0.0, ui.Mods {})
+            assert a.lists.tree_left == 0.0
+            a.ls_set("{ \"workbench.list.horizontalScrolling\": true }")
+            a.ls_wheel(a.frame().side, 40.0, 0.0, ui.Mods {})
+            assert a.lists.tree_left == 40.0
+            a.ls_wheel(a.frame().side, 0.0, 30.0, ui.Mods { shift: true })
+            assert a.lists.tree_left == 70.0
+            a.ls_wheel(a.frame().side, 100_000.0, 0.0, ui.Mods {})
+            assert a.lists.tree_left > 70.0 && a.lists.tree_left < 5000.0
+        }?
+    }
+}
+
+priv fn App.ls_guides(mut a: App, json: str, over: bool) -> u64 needs { std.sys.Fs, std.sys.Process } {
+    a.ls_set(json)
+    let side = a.frame().side
+    a.canvas.mouse_x = if over { side.x + 20.0 } else { -1.0 }
+    a.canvas.mouse_y = if over { side.y + side.h / 2.0 } else { -1.0 }
+    a.paint()
+    let n: u64 = 0
+    for l in a.canvas.layers { for r in l.rects { if r.at.w == 1.0 && r.at.h == ROW_H && r.at.x < side.x + side.w - 2.0 { n += 1 } } }
+    n
+}
+
+test "renderIndentGuides draws them never, under the pointer or always" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try std.sys.Fs.make_dir_all("$dir/sub/in")).is_ok()
+            assert (try write("$dir/sub/in/x.txt", "")).is_ok()
+            assert (try write("$dir/sub/y.txt", "")).is_ok()
+            a.open_dir("$dir/sub/in")
+            assert a.ls_guides("{}", false) == 0
+            assert a.ls_guides("{}", true) == 4
+            assert a.ls_guides("{ \"workbench.tree.renderIndentGuides\": \"always\" }", false) == 4
+            assert a.ls_guides("{ \"workbench.tree.renderIndentGuides\": \"none\" }", true) == 0
+            assert a.ls_guides("{ \"workbench.tree.renderIndentGuides\": \"some\" }", true) == 4
+            // The guide of the chosen row's folder shows without the pointer.
+            a.row = .Some(a.ls_row("x.txt"))
+            assert a.ls_guides("{}", false) == 1
+        }?
+    }
+}
+
+priv fn App.ls_kept(mut a: App, json: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    a.ls_set(json)
+    a.tree_top = 5.0 * ROW_H
+    a.paint()
+    std.text.join([a.rows[k.0].name.clone() for k in a.tree_sticky(a.frame().side.h - TABS_H)], " ")
+}
+
+test "sticky scroll keeps the folders over what's in view, as many as allowed" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try ls_many(dir)).is_ok()
+            a.open_dir("$dir/top/inner")
+            assert a.ls_kept("{}") == "top inner"
+            assert a.ls_kept("{ \"workbench.tree.stickyScrollMaxItemCount\": 1 }") == "top"
+            assert a.ls_kept("{ \"workbench.tree.stickyScrollMaxItemCount\": 0 }") == "top"
+            assert a.ls_kept("{ \"workbench.tree.enableStickyScroll\": false }") == ""
+            a.ls_set("{}")
+            a.tree_top = 5.0 * ROW_H
+            // A press on one goes to it.
+            a.ls_click(.StickyRow { at: 1 }, 80.0, 1, ui.Mods {})
+            assert a.tree_top == ROW_H
+            assert a.row == .Some(1)
+        }?
+    }
+}
