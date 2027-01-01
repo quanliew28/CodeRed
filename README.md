@@ -44,6 +44,7 @@ One codebase, with VS Code's own default keys for each system.
 Use `build/codered --profile "Work" PATH` to create or reopen a named profile. Each profile keeps its own settings, shortcuts, folder trust, recent files and recovery data. Names are case-sensitive and limited to 60 UTF-8 bytes. Omit the option to use your original profile.
 
 - Tabs, up to four editors side by side, a file explorer that creates, renames, copies, moves and deletes to the Trash and can undo it, Quick Open (`name:12` goes to a line) and a command palette
+- Several folders in one window, from VS Code's `.code-workspace` files or by adding them
 - Multiple cursors, moving and copying lines, comments, bracket pairs, full undo and redo
 - Word wrap, and folding by indentation and region comments
 - Find and replace with case, whole word and regular expressions, in a file or through the folder, where you see each change beforehand and can undo it all
@@ -93,7 +94,7 @@ Set `workbench.iconTheme` to a contributed icon theme ID for Explorer and tab ic
 
 ## From a terminal
 
-`codered file` opens it in the window whose folder holds it, or the one you used last. `codered folder` gets a window of its own. `-n`, `-r`, `-g file:line:column` and `--wait` mean what they do for `code`, so this makes it Git's editor:
+`codered file` opens it in the window whose folder holds it, or the one you used last. `codered folder` gets a window of its own. `codered one two` opens both folders in one window, and `codered --add folder` adds one to the window you used last. `-n`, `-r`, `-g file:line:column` and `--wait` mean what they do for `code`, so this makes it Git's editor:
 
     git config --global core.editor "codered --wait"
 

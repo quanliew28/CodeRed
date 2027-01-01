@@ -20,8 +20,11 @@ priv struct Hunt { typed: str, want: Sought, at: u64 = 0, among: Option<Vec<u64>
 pub struct Lister {
     /// Paths below the folder.
     pub files: Vec<str> = []
+    /// Which of the folders each is in. Empty with one folder.
+    pub of: Vec<u32> = []
     /// Being read, to take the place of `files`. The first time they go there right away.
     priv next: Vec<str> = []
+    priv next_of: Vec<u32> = []
     priv first: bool = false
     priv todo: Vec<(str, Option<u64>)> = []
     priv rules: Ignores = Ignores {}
@@ -44,6 +47,9 @@ pub struct Lister {
 
 pub fn Lister.busy(l: Lister) -> bool { l.running || l.due || l.hunt is .Some(_) }
 
+/// The folder that a file in the list is in.
+priv fn App.listed_in(a: App, i: u64) -> str { if i < a.lister.of.len() && a.lister.of[i].to_u64() < a.folders.len() { a.folders[a.lister.of[i].to_u64()].path.clone() } else { a.root.clone() } }
+
 /// Forgets the files, for another folder.
 pub fn App.drop_files(mut a: App) { a.lister = Lister {} }
 
@@ -62,11 +68,12 @@ pub fn App.list_some(mut a: App, folders: u64) needs { std.sys.Fs } {
     let l = std.mem.take(mut a.lister)
     if l.due {
         l.due = false
-        l.running = !a.root.is_empty()
+        l.running = !a.roots().is_empty()
         l.first = l.files.is_empty()
         l.next.clear()
+        l.next_of.clear()
         l.rules = Ignores {}
-        l.todo = if l.running { [(a.root.clone(), .None)] } else { [] }
+        l.todo = if l.running { [(r.clone(), .None) for r in a.roots()] } else { [] }
     }
     let was = l.running
     let left = folders
@@ -77,17 +84,19 @@ pub fn App.list_some(mut a: App, folders: u64) needs { std.sys.Fs } {
         let items = (try std.sys.Fs.list(n.0)).ok() ?? Vec.new<std.sys.DirEntry>()
         let names = [e.name.clone() for e in items]
         let layer = a.enter(mut l.rules, n.0, names, n.1)
+        let own: Option<u32> = match a.root_at(n.0) { .Some(k) => .Some(k.to_u32()), .None => .None }
         for e in items {
             let path = join(n.0, e.name)
             let below = a.inside(path)
-            if l.rules.has(layer, below, e.kind is .Dir) || hidden(a.settings.exclude, below, names) || hidden(a.settings.search_exclude, below, names) { continue }
+            if l.rules.has(layer, below, e.kind is .Dir) || a.passed_by(path, below, names) { continue }
+            if e.kind is .Dir && a.is_root(path) { continue }
             // Links aren't followed, so this ends.
-            match e.kind { .Dir => l.todo.push((path, layer)), .File => if l.first { l.files.push(below) } else { l.next.push(below) }, _ => () }
+            match e.kind { .Dir => l.todo.push((path, layer)), .File => { if own is .Some(k) { if l.first { l.of.push(k) } else { l.next_of.push(k) } }; if l.first { l.files.push(below) } else { l.next.push(below) } }, _ => () }
         }
         if (if l.first { l.files.len() } else { l.next.len() }) >= LIST_MAX { l.running = false }
         if !l.running { l.todo.clear() }
     }
-    if was && !l.running && !l.first { l.files = std.mem.take(mut l.next); l.fits_for = ""; l.hunt = .None }
+    if was && !l.running && !l.first { l.files = std.mem.take(mut l.next); l.of = std.mem.take(mut l.next_of); l.fits_for = ""; l.hunt = .None }
     a.lister = move l
 }
 
@@ -133,7 +142,7 @@ priv fn App.rank_some(mut a: App, count: u64) {
     while h.at < stop {
         let i = if h.among is .Some(v) { v[h.at] } else { h.at }
         h.at += 1
-        if r.one(i, a.lister.files[i], a.root, h.want, true, false) is .Some(x) { h.best.push(x); h.fits.push(i) }
+        if r.one(i, a.lister.files[i], a.listed_in(i), h.want, true, false) is .Some(x) { h.best.push(x); h.fits.push(i) }
         if h.best.len() >= SHOWN * 8 { best_first(mut h.best, a.lister.files); h.best.truncate(SHOWN) }
     }
     if h.at < n { a.lister.hunt = .Some(move h); return }
@@ -161,15 +170,15 @@ priv fn App.show_files(mut a: App) {
     let want = sought(name)
     let picks: Vec<Pick> = []
     let r = Ranker {}
-    let recent = [x.clone() for x in a.recent if a.root.is_empty() || within(x, a.root)]
+    let recent = [x.clone() for x in a.recent if a.bare() || a.holds(x)]
     let seen: Set<str> = Set.new()
     if want.is_empty() {
         for path in recent { let _ = seen.insert(path.clone()); picks.push(a.file_pick(path)) }
-        for f in a.lister.files { if picks.len() >= 200 { break }; let path = join(a.root, f); if !seen.contains(path) { picks.push(a.file_pick(path)) } }
+        for k in 0..a.lister.files.len() { if picks.len() >= 200 { break }; let path = join(a.listed_in(k), a.lister.files[k]); if !seen.contains(path) { picks.push(a.file_pick(path)) } }
     } else {
         if a.lister.there && a.lister.outside == a.typed_path(name) { let path = a.lister.outside.clone(); let _ = seen.insert(path.clone()); picks.push(a.file_pick(path)) }
         if a.settings.quick_history {
-            let below = [if a.root.is_empty() { x.clone() } else { a.inside(x) } for x in recent]
+            let below = [a.inside(x) for x in recent]
             let found = r.rank(below, a.root, want, .None, false, !want.has_folders())
             if a.settings.quick_recency { found.sort_by({ (x: Ranked, y: Ranked) -> Ordering => x.at.cmp(y.at) }) }
             for x in found {
@@ -181,7 +190,7 @@ priv fn App.show_files(mut a: App) {
         for x in a.lister.best {
             if picks.len() >= SHOWN { break }
             if x.at >= a.lister.files.len() { continue }
-            let path = join(a.root, a.lister.files[x.at])
+            let path = join(a.listed_in(x.at), a.lister.files[x.at])
             if !seen.contains(path) { picks.push(a.lit_pick(mut r, path, a.lister.files[x.at], want, true)) }
         }
     }
@@ -197,9 +206,11 @@ priv fn App.show_files(mut a: App) {
 /// A file with the letters that fit standing out.
 priv fn App.lit_pick(a: App, mut r: Ranker, path: str, below: str, want: Sought, loose: bool) -> Pick {
     let p = a.file_pick(path)
-    if r.score(below, a.root, want, loose, !loose && !want.has_folders()) > 0 {
+    if r.score(below, a.root_of(path), want, loose, !loose && !want.has_folders()) > 0 {
         p.lit = whole_letters(p.label, r.names)
-        p.lit_detail = whole_letters(p.detail, r.dirs)
+        // The folder's name stands before the rest when there are several.
+        let lead = p.detail.len() - std.num.min(a.inside(parent_of(path)).len(), p.detail.len())
+        p.lit_detail = whole_letters(p.detail, if a.folders.len() < 2 { r.dirs.clone() } else { [(x + lead, z + lead) for (x, z) in r.dirs] })
     }
     p
 }

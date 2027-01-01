@@ -35,7 +35,7 @@ PY
 |---|---|---|---|
 | core | 61 | 57 | 93% |
 | ui | 22 | 16 | 72% |
-| workbench | 53 | 37 | 69% |
+| workbench | 53 | 38 | 71% |
 | extensions | 6 | 0 | 0% |
 | platform | 12 | 3 | 25% |
 | performance | 11 | 10 | 90% |
@@ -157,7 +157,7 @@ PY
 | `workbench.command.user-keybindings` | P2 | TESTED | User keybindings.json with removals | Bindings for commands CodeRed doesn't have are ignored |
 | `workbench.command.context-keys` | P1 | TESTED | When-clause context keys | Names for features CodeRed doesn't have, such as notebooks and chat, are never set; config. knows the defaults of 44 common settings; for the rest, only what's written in a settings file; 'in' doesn't see the names in a setting's defaults, such as those of files.exclude |
 | `workbench.command.menus` | P1 | TESTED | Menu bar and context menus | No menus from settings or extensions; Off the Mac, pressing Alt alone doesn't go to the menu bar; Alt with a menu's letter and Alt+F10 do; window.menuBarVisibility: compact shows the bar as classic does |
-| `workbench.config.layers` | P1 | PARTIAL | Default, user, workspace, folder settings | Named profiles via --profile only; User, folder and language layers with a subset of settings; No multi-folder workspaces |
+| `workbench.config.layers` | P1 | PARTIAL | Default, user, workspace, folder settings | Named profiles via --profile only; User, workspace, folder and language layers with a subset of settings |
 | `workbench.config.language-overrides` | P2 | TESTED | Per-language settings | Only the nine settings that may differ by language |
 | `workbench.config.settings-ui` | P3 | NOT STARTED | Settings editor |  |
 | `workbench.config.editorconfig` | P3 | NOT STARTED | EditorConfig files |  |
@@ -169,7 +169,7 @@ PY
 | `workbench.file.auto-save` | P2 | TESTED | Auto save | A file closed while unsaved still asks, even with onFocusChange |
 | `workbench.file.save-participants` | P2 | PARTIAL | Trim whitespace, final newline, format on save | Of several code actions a server offers for one kind on save, only the first is done; editor.formatOnSaveMode isn't read; the whole file is formatted |
 | `workbench.workspace.folder` | P0 | TESTED | Open folder |  |
-| `workbench.workspace.multi-root` | P3 | NOT STARTED | Multi-root workspaces |  |
+| `workbench.workspace.multi-root` | P3 | TESTED | Multi-root workspaces | Git shows one repository at a time, that of the file being edited; New terminals start in the active file's folder; upstream asks which; The workspace's folders can't be dragged into another order; change the file for that; Search patterns such as ./folder/** aren't taken as a folder's name; Folders on other computers are left out, and then the list has to be changed by hand |
 | `workbench.workspace.session` | P1 | VERIFIED | Restore open editors and window state | Undo history isn't kept; one window |
 | `workbench.workspace.trust` | P2 | TESTED | Workspace trust | One answer for each folder; there's no page that lists them; Files opened without a folder are trusted |
 | `workbench.workspace.search` | P1 | TESTED | Search and replace across files | Files over 16 MB are left out and counted; Include patterns outside the folder, such as ../x or an absolute path, find nothing; Undoing a replacement in every file is a command of its own; Cmd+Z in an editor undoes that file only, where upstream asks which; Open files with unsaved changes are changed but not saved, where upstream saves them; No search editor and no tree view |
@@ -211,7 +211,7 @@ PY
 | `platform.macos.signing` | P2 | NOT STARTED | Signing and notarisation |  |
 | `platform.linux.app` | P1 | PARTIAL | Linux Wayland and X11 | Builds, passes the tests and renders headless on arm64; never used in a real window |
 | `platform.windows.app` | P2 | PARTIAL | Windows 11 | Uses pinned desktop fix; Native window unverified |
-| `platform.cli.open` | P1 | TESTED | Command line open files, folders, line:column | No --diff, --merge, --add or --remove: they're refused with a message; Text piped in with - isn't read; Of several folders only the last opens; A window comes to the front by itself only on the Mac; Files opened from Finder don't arrive |
+| `platform.cli.open` | P1 | TESTED | Command line open files, folders, line:column | No --diff or --merge: they're refused with a message; Text piped in with - isn't read; A window comes to the front by itself only on the Mac; Files opened from Finder don't arrive |
 | `platform.url.protocol` | P3 | NOT STARTED | URL protocol and file associations |  |
 | `platform.update.auto` | P3 | NOT STARTED | Auto update |  |
 | `platform.remote.ssh` | P3 | NOT STARTED | Remote development |  |

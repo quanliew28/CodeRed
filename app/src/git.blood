@@ -29,6 +29,8 @@ pub enum GitJob { Root, Status, Branches, Command, Commit, Original { file: u64 
 pub struct Git {
     /// The repository's top folder; empty when there's none or it isn't known.
     pub root: str = ""
+    /// The folder it was looked for in.
+    pub from: str = ""
     pub known: bool = false
     pub now: Status = Status {}
     pub message: codered.core.Doc
@@ -108,7 +110,7 @@ pub fn App.git(mut a: App, job: GitJob, args: Vec<str>, move input: Vec<u8> = []
     let env: Vec<(str, str)> = [("GIT_INDEX_FILE", ""), ("LANGUAGE", "en"), ("LC_ALL", "en_US.UTF-8"), ("LANG", "en_US.UTF-8"), ("GIT_PAGER", "cat"), ("GIT_TERMINAL_PROMPT", "0"), ("GIT_EDITOR", "true"), ("GIT_MERGE_AUTOEDIT", "no")]
     // Looking mustn't get in the way of a command given elsewhere.
     if !(job is .Command | .Commit) { env.push(("GIT_OPTIONAL_LOCKS", "0")) }
-    let dir = if a.git.root.is_empty() { a.root.clone() } else { a.git.root.clone() }
+    let dir = if a.git.root.is_empty() { a.git.from.clone() } else { a.git.root.clone() }
     a.errands.push(Errand { id: a.errand_ids, lane: lane.clone(), argv: move argv, dir, env: move env, input: move input })
     a.git.jobs.push((a.errand_ids, job))
     a.running = true
@@ -118,6 +120,7 @@ pub fn App.git(mut a: App, job: GitJob, args: Vec<str>, move input: Vec<u8> = []
 /// Looks whether the folder has a repository.
 pub fn App.start_git(mut a: App) {
     a.stop_git()
+    a.git.from = a.base_root()
     if a.root.is_empty() || !a.trusted() || !a.settings.git { return }
     let _ = a.git(.Root, ["rev-parse", "--show-toplevel"])
 }
@@ -132,7 +135,26 @@ pub fn App.stop_git(mut a: App) {
 /// Asks for the status soon; several calls make one question.
 pub fn App.git_soon(mut a: App) { if !a.git.root.is_empty() && a.git.due == 0 { a.git.due = a.now + 100 * MS } }
 
+/// With several folders, Git follows the file that's being edited or the row that's chosen. What was
+/// typed for one repository waits until it's that one's turn again.
+pub fn App.follow_git(mut a: App) {
+    if a.folders.len() < 2 || !a.git.busy.is_empty() { return }
+    let to = a.base_root()
+    if to == a.git.from { return }
+    for (_, j) in a.git.jobs { if j is .Commit | .Command { return } }
+    if !a.git.root.is_empty() && (to == a.git.root || within(to, a.git.root)) { a.git.from = to; return }
+    let text = a.git.message.buf.all()
+    let from = a.git.from.clone()
+    let said = ""
+    for m in a.git_drafts { if m.0 == to { said = m.1.clone() } }
+    a.git_drafts = [m.clone() for m in a.git_drafts if m.0 != from && m.0 != to]
+    if !text.is_empty() { a.git_drafts.push((from, text)) }
+    a.start_git()
+    a.git.message = field(said)
+}
+
 pub fn App.git_tick(mut a: App) {
+    a.follow_git()
     if a.git.root.is_empty() { return }
     // Other programs commit too. Asking costs time, so a slow repository is asked less often.
     if a.focused && a.git.due == 0 && a.now > a.git.asked + std.num.max(5_000 * MS, a.git.took * 20) { a.git.due = a.now }
@@ -169,11 +191,11 @@ pub fn App.errand_done(mut a: App, d: Done) needs { std.sys.Fs, std.os.Libc } {
             let said = std.text.from_utf8_lossy(d.out)
             let top = real_path(if said.ends_with("\r\n") { said[..said.len() - 2].clone() } else if said.ends_with("\n") { said[..said.len() - 1].clone() } else { said })
             // Git for Windows may report the long name of a folder opened by its DOS alias.
-            if std.os.target() is .Windows && top != a.root && (try std.sys.Fs.stat(top)) is .Ok(s) && (try std.sys.Fs.stat(a.root)) is .Ok(t) {
-                if std.sys.Stat.file_id(s) is .Some(_) && std.sys.Stat.file_id(s) == std.sys.Stat.file_id(t) { top = a.root.clone() }
+            if std.os.target() is .Windows && top != a.git.from && (try std.sys.Fs.stat(top)) is .Ok(s) && (try std.sys.Fs.stat(a.git.from)) is .Ok(t) {
+                if std.sys.Stat.file_id(s) is .Some(_) && std.sys.Stat.file_id(s) == std.sys.Stat.file_id(t) { top = a.git.from.clone() }
             }
             // A folder above has settings of its own, and nobody was asked about those.
-            if top != a.root && !(a.trust.all || a.settings.trust_all || a.trusts(top)) { a.git.problem = "The repository begins in a folder above, ${base_name(top)}. Open that one to use Git."; return }
+            if top != a.git.from && !(a.trust.all || a.settings.trust_all || a.trusts(top)) { a.git.problem = "The repository begins in a folder above, ${base_name(top)}. Open that one to use Git."; return }
             a.git.root = top
             a.git.due = a.now
             if a.git.due == 0 { a.git.due = 1 }

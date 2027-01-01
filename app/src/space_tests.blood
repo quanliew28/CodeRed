@@ -1,0 +1,261 @@
+/// Several folders in one window.
+namespace codered
+
+/// Two folders beside each other with a workspace file over them.
+priv fn two_folders(f: (mut App, str) -> ()) needs { std.sys.Fs, std.sys.Env, std.os.Libc } fails { std.sys.IoError } {
+    at_work { mut a, work =>
+        let dir = parent_of(work)
+        for d in ["one/src", "two/src"] { let _ = try std.sys.Fs.make_dir_all("$dir/$d") }
+        for (p, t) in [("one/src/a.txt", "apple\n"), ("one/b.txt", "pear\n"), ("two/src/c.txt", "apple pie\n"), ("two/skip.log", "apple\n"), ("two/.gitignore", "*.log\n"), ("team.code-workspace", "{\n\t// Ours.\n\t\"folders\": [\n\t\t{ \"path\": \"one\" },\n\t\t{ \"path\": \"./two/\", \"name\": \"Second\" },\n\t\t{ \"path\": \"one\" },\n\t],\n\t\"settings\": { \"editor.tabSize\": 3, \"editor.wordWrap\": \"on\" }\n}\n")] { let _ = try write("$dir/$p", t) }
+        a.set_root("$dir/team.code-workspace")
+        f(mut a, dir)
+    }?
+}
+
+priv fn tree(a: App) -> str { std.text.join(["${r.depth}${r.name}" for r in a.rows], " ") }
+
+test "a workspace file's folders are read as upstream reads them" {
+    let text = "{ \"folders\": [ { \"path\": \"a\" }, { \"path\": \"../b/./c\", \"name\": \"C\" }, { \"path\": \"/x\" }, { \"uri\": \"file:///y%20z\" }, { \"uri\": \"vscode-remote://box/q\" }, { \"name\": \"none\" }, ] }"
+    let .Some((all, far)) = stored_folders(text, "/w/in") else { assert false; return }
+    assert [s.path.clone() for s in all] == ["/w/in/a", "/w/b/c", "/x", "/y z"] && far == 1 && all[1].name == "C"
+    assert stored_folders("{ \"folders\": [", "/") is .None
+    assert tidy_path("/a/../../b") == "/b" && tidy_path("/") == "/" && tidy_path("C:/a/..") == "C:/" && tidy_path("/a//b/") == "/a/b"
+    for (dir, path, way) in [("/w", "/w/a", "a"), ("/w/in", "/w/b", "../b"), ("/w", "/w", "."), ("C:/w", "C:/v", "../v")] { assert way_to(dir, path) == .Some(way.clone()) }
+    assert way_to("C:/w", "D:/v") is .None
+}
+
+test "changing the folders leaves the rest of the file alone" {
+    let two: Vec<Stored> = [stored_for("/w/a", "", "/w", false), stored_for("/w/b", "B", "/w", false)]
+    let list = "[\n\t\t{\n\t\t\t\"path\": \"a\"\n\t\t},\n\t\t{\n\t\t\t\"name\": \"B\",\n\t\t\t\"path\": \"b\"\n\t\t}\n\t]"
+    assert with_folders("{\n\t// Mine: \"folders\"\n\t\"settings\": { \"folders\": [1, \"]\"] }, /* , */ \"folders\": [ { \"path\": \"}\" } ],\n}\n", two) == .Some("{\n\t// Mine: \"folders\"\n\t\"settings\": { \"folders\": [1, \"]\"] }, /* , */ \"folders\": $list,\n}\n")
+    assert with_folders("{ \"a\": 1 }", []) == .Some("{\n\t\"folders\": [], \"a\": 1 }")
+    assert with_folders("[1]", two) is .None
+    let .Some(new) = with_folders("", two) else { assert false; return }
+    assert stored_folders(new, "/w") is .Some((all, _)) && all == two
+}
+
+test "a workspace shows, finds and searches all its folders" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        two_folders { mut a, dir =>
+            assert [p.name.clone() for p in a.folders] == ["one", "Second"] && a.root == "$dir/one"
+            assert tree(a) == "0one 1src 1b.txt 0Second 1src 1.gitignore 1skip.log" || tree(a) == "0one 1src 1b.txt 0Second 1src 1.gitignore"
+            assert a.title() == "team (Workspace)" && a.context().facts.contains(("workspaceFolderCount", "2")) && a.context().facts.contains(("workbenchState", "workspace"))
+            a.paint()
+            // Quick Open says which folder a file is in.
+            a.keys("cmd+p =txt")
+            while a.lister.busy() { a.now += 200 * MS; a.quick() }
+            let .Some(p) = a.picker else { assert false; return }
+            let found = ["${x.label}|${x.detail}" for x in p.picks]
+            found.sort()
+            assert found == ["a.txt|one \u{2022} src", "b.txt|one", "c.txt|Second \u{2022} src"]
+            a.keys("escape")
+            // The search goes through both and heeds what each ignores.
+            a.keys("cmd+shift+f =apple enter")
+            a.now += 1000 * MS
+            for _ in 0..200 { a.seek() }
+            assert [f.path.clone() for f in a.look.found] == ["$dir/one/src/a.txt", "$dir/two/src/c.txt"]
+            a.paint()
+            // Paths are told from the folder they're in.
+            assert a.inside("$dir/two/src/c.txt") == "src/c.txt" && a.dir_label("$dir/two") == "Second" && a.inside("/else/x") == "/else/x"
+        }?
+    }
+}
+
+test "the workspace's settings lie between the user's and each folder's" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        two_folders { mut a, dir =>
+            assert (try std.sys.Fs.make_dir_all("$dir/two/.vscode")).is_ok() && (try std.sys.Fs.make_dir_all(a.home)).is_ok()
+            assert (try write("$dir/two/.vscode/settings.json", "{ \"editor.tabSize\": 7, \"workbench.colorTheme\": \"CodeRed Light\", \"files.exclude\": { \"**/src\": true } }")).is_ok()
+            assert (try write("${a.home}/settings.json", "{ \"editor.tabSize\": 2, \"editor.insertSpaces\": false, \"workbench.colorTheme\": \"CodeRed Dark\" }")).is_ok()
+            a.load_config()
+            assert a.format_at("$dir/one/x.txt", "plaintext").tab_size == 3 && a.format_at("$dir/two/x.txt", "plaintext").tab_size == 7
+            assert !a.format_at("$dir/two/x.txt", "plaintext").insert_spaces && a.format_at("$dir/two/x.txt", "plaintext").word_wrap == "on"
+            // What's for the whole window isn't a folder's to say.
+            assert a.theme.dark
+            assert tree(a).contains("0one 1src") && !tree(a).contains("0Second 1src")
+            // Saving the workspace file brings other folders and settings in at once.
+            assert a.open("$dir/team.code-workspace")
+            a.files[0].doc.select_all()
+            a.put("{ \"folders\": [ { \"path\": \"two\" } ], \"settings\": { \"editor.tabSize\": 5 } }")
+            a.keys("cmd+s")
+            assert [p.path.clone() for p in a.folders] == ["$dir/two"] && a.settings.of("plaintext").tab_size == 5
+        }?
+    }
+}
+
+test "adding a folder makes a workspace, and everything stays open" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            let more = "${parent_of(dir)}/more"
+            assert (try std.sys.Fs.make_dir_all(more)).is_ok() && (try write("$dir/a.txt", "one\n")).is_ok()
+            a.kept.owner = "me"
+            assert a.open("$dir/a.txt")
+            a.put("mine ")
+            assert a.keep(true)
+            a.add_folders([more.clone(), dir.clone()])
+            assert [p.path.clone() for p in a.folders] == [dir.clone(), more.clone()] && a.unnamed_space() && a.title().ends_with("Untitled (Workspace)")
+            assert a.files.len() == 1 && a.files[0].doc.buf.all() == "mine one\n" && a.last_root() == a.space
+            // What wasn't saved is kept under the workspace now, once.
+            assert a.has_unsaved(a.space) && !a.has_unsaved(dir)
+            let b = App.new(a.home)
+            b.set_root(a.space)
+            assert b.roots() == a.roots()
+
+            // Saved under a name, it has paths from there and the old file is gone.
+            let old = a.space.clone()
+            a.save_space("$dir/ours")
+            assert a.space == "$dir/ours.code-workspace" && (try std.sys.Fs.stat(old)).is_err() && a.title().ends_with("ours (Workspace)")
+            assert ((try got(a.space)).ok() ?? "").contains("\"path\": \".\"") && ((try got(a.space)).ok() ?? "").contains("\"path\": \"../more\"")
+            assert a.roots() == [dir.clone(), more.clone()] && a.has_unsaved(a.space)
+
+            a.remove_folders([dir.clone()])
+            assert a.roots() == [more.clone()] && a.root == more && a.files.len() == 1
+            a.remove_folders([more.clone()])
+            assert a.roots().is_empty() && !a.bare()
+            a.paint()
+        }?
+    }
+}
+
+test "leaving a workspace without a name asks first" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            let more = "${parent_of(dir)}/more"
+            assert (try std.sys.Fs.make_dir_all(more)).is_ok()
+            a.add_folders([more.clone()])
+            let space = a.space.clone()
+            a.keys("cmd+k f")
+            assert a.question is .Some(q) && q.title.contains("save your workspace")
+            a.answer(2)
+            assert a.space == space && a.leaving is .None
+            a.open_folder(more)
+            a.answer(0)
+            assert a.wants.any({ (w: Want) -> bool => w is .SaveSpace })
+            a.save_space("$dir/kept")
+            assert a.root == more && a.space.is_empty() && (try std.sys.Fs.stat("$dir/kept.code-workspace")).is_ok()
+            a.add_folders([dir.clone()])
+            let other = a.space.clone()
+            a.keys("cmd+k f")
+            a.answer(1)
+            assert a.bare() && a.rows.is_empty() && (try std.sys.Fs.stat(other)).is_err()
+        }?
+    }
+}
+
+test "every folder of a workspace has to be trusted" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        two_folders { mut a, dir =>
+            a.trust.all = false
+            a.trust.ask = true
+            a.trust.said = [("$dir/one", true), ("$dir/two", true)]
+            // The file itself can name programs in its tasks.
+            assert !a.trusted()
+            a.ask_trust(false)
+            assert a.question is .Some(q) && q.title.contains("this workspace")
+            a.answer(0)
+            assert a.trusted()
+            a.trust.said = [("$dir/one", true), ("$dir/team.code-workspace", true)]
+            assert !a.trusted()
+        }?
+    }
+}
+
+test "the workspace's own folders can't be renamed, cut or deleted in the explorer" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        two_folders { mut a, dir =>
+            a.focus = .Tree
+            a.row = .Some(0)
+            a.start_rename()
+            a.ask_delete()
+            a.tree_edit(.Cut)
+            assert a.naming is .None && a.question is .None && a.parcel.is_empty()
+            a.start_new(false)
+            a.put("new.txt")
+            a.finish_name()
+            assert (try std.sys.Fs.stat("$dir/one/new.txt")).is_ok()
+            a.focus = .Tree
+            for i in 0..a.rows.len() { if a.rows[i].name == "Second" { a.row = .Some(i) } }
+            a.run(.DropChosen)
+            assert [p.name.clone() for p in a.folders] == ["one"] && (try std.sys.Fs.stat("$dir/two/src/c.txt")).is_ok()
+            assert ((try got("$dir/team.code-workspace")).ok() ?? "").contains("// Ours.")
+        }?
+    }
+}
+
+test "tasks and launch configurations come from every folder and the workspace file" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        two_folders { mut a, dir =>
+            let tasks = "{ \"tasks\": [ { \"label\": \"first\", \"type\": \"shell\", \"command\": \"true\" }, { \"label\": \"build\", \"type\": \"shell\", \"command\": \"echo $${workspaceFolder} $${workspaceFolder:one}\", \"dependsOn\": \"first\" } ] }"
+            for d in ["one", "two"] {
+                assert (try std.sys.Fs.make_dir_all("$dir/$d/.vscode")).is_ok() && (try write("$dir/$d/.vscode/tasks.json", tasks)).is_ok()
+                assert (try write("$dir/$d/.vscode/launch.json", "{ \"configurations\": [ { \"name\": \"Run\", \"type\": \"lldb\", \"request\": \"launch\" } ] }")).is_ok()
+            }
+            assert (try write("$dir/team.code-workspace", "{ \"folders\": [ { \"path\": \"one\" }, { \"path\": \"two\", \"name\": \"Second\" } ], \"tasks\": { \"tasks\": [ { \"label\": \"shared\", \"type\": \"shell\", \"command\": \"true\" } ] }, \"launch\": { \"configurations\": [ { \"name\": \"All\", \"type\": \"lldb\", \"request\": \"launch\" } ] } }")).is_ok()
+            assert [t.label.clone() for t in a.all_tasks()] == ["first", "build", "first (Second)", "build (Second)", "shared"]
+            assert [x.0.clone() for x in a.launches()] == ["All", "Run", "Run (Second)"]
+            a.shell = "/bin/sh"
+            a.run_task("build (Second)")
+            // It waits for its own folder's task of that name.
+            assert [s.task.label.clone() for s in a.steps] == ["first (Second)", "build (Second)"]
+            assert a.terms.len() == 1 && a.terms[0].dir == "$dir/two"
+            a.steps[0].state = .Good
+            a.run_steps()
+            assert a.terms[a.terms.len() - 1].argv[a.terms[a.terms.len() - 1].argv.len() - 1] == "echo $dir/two $dir/one"
+        }?
+    }
+}
+
+test "Git follows the file, and each repository keeps its message" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        two_folders { mut a, dir =>
+            assert a.open("$dir/one/b.txt") && a.git.from == "$dir/one"
+            a.git.message = field("for one")
+            assert a.open("$dir/two/src/c.txt")
+            a.git_tick()
+            assert a.git.from == "$dir/two" && a.git.message.buf.len() == 0 && a.errands[a.errands.len() - 1].dir == "$dir/two"
+            assert a.open("$dir/one/b.txt")
+            a.git_tick()
+            assert a.git.from == "$dir/one" && a.git.message.buf.all() == "for one"
+            // Not while a command runs.
+            a.git.busy = "pushing"
+            assert a.open("$dir/two/src/c.txt")
+            a.git_tick()
+            assert a.git.from == "$dir/one"
+        }?
+    }
+}
+
+test "servers hear of folders, or start anew" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        two_folders { mut a, dir =>
+            a.talks.push(Talk { language: "c", command: ["x"], dir: "$dir/one", session: codered.lsp.Session.new("$dir/one", 0, a.named_folders()) })
+            assert std.text.from_utf8_lossy(a.talks[0].session.out).contains("\"name\":\"Second\"")
+            a.talks[0].session.phase = .Ready
+            a.talks[0].session.roams = true
+            a.talks[0].session.out.clear()
+            a.remove_folders(["$dir/two"])
+            let said = std.text.from_utf8_lossy(a.talks[0].session.out)
+            assert said.contains("didChangeWorkspaceFolders") && said.contains("\"added\":[],\"removed\":[{\"uri\":\"file://") && !a.talks[0].renew
+            a.talks[0].session.roams = false
+            a.add_folders(["$dir/two"])
+            assert a.talks[0].renew && a.talks[0].session.phase is .Starting
+        }?
+    }
+}
+
+test "the command line opens, adds and removes folders" {
+    let all: Vec<Other> = [Other { owner: "a", root: "/w/t.code-workspace", used: 1, folders: ["/w/one", "/w/two"] }, Other { owner: "b", root: "/z", used: 9 }]
+    let s = Settings.parse("")
+    assert window_for(files_call("/w/two/x.c"), all, s, true) == .Some(0) && window_for(files_call("/w/x.c"), all, s, true) == .Some(1)
+    assert window_for(Call { folder: "/w/t.code-workspace" }, all, s, true) == .Some(0)
+    let c = Call { more: ["/a"], gone: ["/b", "/c"], files: [Target { path: "/f", line: 2, col: 1 }] }
+    assert window_for(c, all, s, true) == .Some(1) && call_of(c.text()) == .Some(c)
+    assert call_of("codered 2\0\0\09\09\0x") is .None
+    assert read_args(["--add", "x"]).add && read_args(["--remove", "x"]).remove
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        two_folders { mut a, dir =>
+            a.take_call(Call { more: ["$dir/work"], gone: ["$dir/one"] })
+            assert a.roots() == ["$dir/two", "$dir/work"]
+        }?
+    }
+}

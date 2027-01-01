@@ -19,6 +19,9 @@ pub struct Target { pub path: str, pub line: u64 = 0, pub col: u64 = 0 }
 pub struct Call {
     pub folder: str = ""
     pub files: Vec<Target> = []
+    /// Folders for `--add` and `--remove`.
+    pub more: Vec<str> = []
+    pub gone: Vec<str> = []
     /// `--new-window`, `--reuse-window`, `--wait`.
     pub fresh: bool = false
     pub reuse: bool = false
@@ -29,7 +32,13 @@ pub struct Call {
 
 /// Another window.
 @derive(Eq, Show)
-pub struct Other { pub owner: str, pub root: str = "", pub used: u64 = 0 }
+pub struct Other {
+    pub owner: str
+    pub root: str = ""
+    pub used: u64 = 0
+    /// The folders, when `root` is a workspace's file.
+    pub folders: Vec<str> = []
+}
 
 /// Somebody waits until these files are closed. Without a marker it's whoever started this window.
 pub struct Waiting { pub marker: str, pub files: Vec<u64>, pub folder: bool = false }
@@ -56,6 +65,7 @@ pub fn window_for(c: Call, all: Vec<Other>, s: Settings, mac: bool) -> Option<u6
     if c.fresh || all.is_empty() { return .None }
     let last: u64 = 0
     for i in 0..all.len() { if all[i].used > all[last].used { last = i } }
+    if !c.more.is_empty() || !c.gone.is_empty() { return .Some(last) }
     if !c.folder.is_empty() {
         for i in 0..all.len() { if all[i].root == c.folder { return .Some(i) } }
         return if c.reuse || s.folders_apart == "off" { .Some(last) } else { .None }
@@ -67,11 +77,14 @@ pub fn window_for(c: Call, all: Vec<Other>, s: Settings, mac: bool) -> Option<u6
     if s.files_apart && !c.reuse { return .None }
     // The window whose folder holds the file, the innermost if there are several.
     let best: Option<u64> = .None
+    let deep: u64 = 0
     for i in 0..all.len() {
-        let r = if all[i].root.ends_with("/") { all[i].root.clone() } else { "${all[i].root}/" }
-        if all[i].root.is_empty() || !c.files[0].path.starts_with(r) { continue }
-        if best is .Some(b) && all[b].root.len() >= all[i].root.len() { continue }
-        best = .Some(i)
+        let roots: Vec<str> = if is_space(all[i].root) { all[i].folders.clone() } else { [all[i].root.clone()] }
+        for r in roots {
+            if r.is_empty() || !within(c.files[0].path, r) || r.len() <= deep { continue }
+            best = .Some(i)
+            deep = r.len()
+        }
     }
     .Some(best ?? last)
 }
@@ -79,15 +92,29 @@ pub fn window_for(c: Call, all: Vec<Other>, s: Settings, mac: bool) -> Option<u6
 /// A call as it's written down. No path can have a zero byte in it.
 pub fn Call.text(c: Call) -> str {
     let parts: Vec<str> = ["codered 1", c.marker.clone(), c.folder.clone()]
+    if !c.more.is_empty() || !c.gone.is_empty() {
+        parts = ["codered 2", c.marker.clone(), c.folder.clone(), "${c.more.len()}", "${c.gone.len()}"]
+        for p in c.more { parts.push(p.clone()) }
+        for p in c.gone { parts.push(p.clone()) }
+    }
     for f in c.files { parts.push(f.path.clone()); parts.push("${f.line}"); parts.push("${f.col}") }
     std.text.join(parts, "\0")
 }
 
 pub fn call_of(text: str) -> Option<Call> {
     let p = text.split("\0")
-    if p.len() < 3 || p[0] != "codered 1" || p.len() % 3 != 0 { return .None }
+    if p.len() < 3 || !(p[0] is "codered 1" | "codered 2") { return .None }
     let c = Call { marker: p[1].clone(), folder: p[2].clone() }
     let i: u64 = 3
+    if p[0] == "codered 2" {
+        if p.len() < 5 { return .None }
+        let (m, g) = (std.num.min(whole_number(p[3]) ?? 0, p.len()), std.num.min(whole_number(p[4]) ?? 0, p.len()))
+        if 5 + m + g > p.len() { return .None }
+        for k in 5..5 + m { c.more.push(p[k].clone()) }
+        for k in 5 + m..5 + m + g { c.gone.push(p[k].clone()) }
+        i = 5 + m + g
+    }
+    if (p.len() - i) % 3 != 0 { return .None }
     while i < p.len() { c.files.push(Target { path: p[i].clone(), line: whole_number(p[i + 1]) ?? 0, col: whole_number(p[i + 2]) ?? 0 }); i += 3 }
     .Some(c)
 }
@@ -108,7 +135,7 @@ pub fn other_windows(home: str) -> Vec<Other> needs { std.sys.Fs } {
         if !lives(home, d.name) { let _ = try std.sys.Fs.remove_tree(dir); let _ = try std.sys.Fs.remove("$home/sessions/${d.name}"); continue }
         let about = (try std.sys.Fs.read_text(join(dir, "about"))).ok() ?? ""
         let p = about.split("\0")
-        if p.len() == 2 { out.push(Other { owner: d.name.clone(), root: p[1].clone(), used: whole_number(p[0]) ?? 0 }) }
+        if p.len() >= 2 { out.push(Other { owner: d.name.clone(), root: p[1].clone(), used: whole_number(p[0]) ?? 0, folders: [x.clone() for x in p[2..]] }) }
     }
     out
 }
@@ -137,7 +164,9 @@ pub fn wait_for(home: str, owner: str, marker: str) needs { std.sys.Fs, std.sys.
 pub fn App.show_self(a: App) needs { std.sys.Fs } {
     if a.kept.owner.is_empty() { return }
     let dir = join(windows_dir(a.home), a.kept.owner)
-    if (try std.sys.Fs.make_dir_all(dir)).is_ok() { let _ = try std.sys.Fs.write_atomic(join(dir, "about"), std.bytes.of_str("${a.now}\0${a.root}")) }
+    let about: Vec<str> = ["${a.now}", a.place_key()]
+    for p in a.folders { about.push(p.path.clone()) }
+    if (try std.sys.Fs.make_dir_all(dir)).is_ok() { let _ = try std.sys.Fs.write_atomic(join(dir, "about"), std.bytes.of_str(std.text.join(about, "\0"))) }
 }
 
 pub fn App.leave_windows(a: App) needs { std.sys.Fs } { if !a.kept.owner.is_empty() { let _ = try std.sys.Fs.remove_tree(join(windows_dir(a.home), a.kept.owner)) } }
@@ -162,7 +191,9 @@ pub fn App.hear_calls(mut a: App) needs { std.sys.Fs, std.os.Libc } {
 
 /// Opens what a call names.
 pub fn App.take_call(mut a: App, c: Call) needs { std.sys.Fs, std.os.Libc } {
-    if !c.folder.is_empty() && c.folder != a.root { a.open_folder(c.folder) }
+    if !c.folder.is_empty() && c.folder != a.place_key() { a.open_folder(c.folder) }
+    if !c.more.is_empty() { a.add_folders(c.more) }
+    if !c.gone.is_empty() { a.remove_folders(c.gone) }
     let ids: Vec<u64> = []
     for f in c.files {
         if !a.open_or_new(f.path) { continue }
@@ -209,10 +240,13 @@ pub const USAGE: str = "Usage: codered [options] [paths...]
   -n, --new-window     Open a new window
   -r, --reuse-window   Open files or a folder in the window last used
   -g, --goto           Take FILE:LINE:COLUMN as a place in a file
+  -a, --add            Add folders to the window last used
+      --remove         Take folders out of it
   -w, --wait           Return once the files are closed
       --profile NAME   Use a profile of its own
   -v, --version        Print the version
   -h, --help           Print this
 
+Several folders, or a .code-workspace file, open together in one window.
 Without a new window or --wait, files go to a window that's already open.
 "

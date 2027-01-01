@@ -8,6 +8,9 @@ pub struct TaskWord { pub text: str, pub quoting: str = "" }
 
 pub struct Task {
     pub label: str
+    /// The folder it belongs to and its name there. Two folders can have tasks of one name.
+    pub root: str = ""
+    pub own: str = ""
     pub detail: str = ""
     pub command: TaskWord = TaskWord { text: "" }
     pub args: Vec<TaskWord> = []
@@ -373,23 +376,43 @@ priv fn small_text(path: str) -> str needs { std.sys.Fs } {
     match try std.sys.Fs.stat(path) { .Ok(s) => if s.kind is .File && s.len < 1_000_000 { (try std.sys.Fs.read_text(path)).ok() ?? "" } else { "" }, .Err(_) => "" }
 }
 
-/// Every task there is: the folder's, the user's, and package.json's scripts that aren't among them.
+/// Every task there is: the folders', the workspace file's, the user's, and package.json's scripts that aren't among them.
 pub fn App.all_tasks(mut a: App) -> Vec<Task> needs { std.sys.Fs } {
     let out: Vec<Task> = []
-    for path in [join(a.root, ".vscode/tasks.json"), a.config_at("tasks.json")] {
-        if a.root.is_empty() && path != a.config_at("tasks.json") { continue }
-        let (some, wrong) = read_tasks(small_text(path))
+    for root in a.roots() {
+        let (some, wrong) = read_tasks(small_text(join(root, ".vscode/tasks.json")))
         if !wrong.is_empty() { a.say(wrong) }
-        for t in some { if !has_task(out, t.label) { out.push(t.clone()) } }
+        for t in some { a.join_task(mut out, t, root) }
     }
-    if a.root.is_empty() { return out }
-    let v = try std.json.Value.parse(small_text(join(a.root, "package.json")))
-    if move v is .Ok(p) && p.get_view("scripts") is .Some(s) {
-        let tool = "npm"
-        for (file, name) in [("pnpm-lock.yaml", "pnpm"), ("yarn.lock", "yarn"), ("bun.lock", "bun")] { if (try std.sys.Fs.stat(join(a.root, file))).is_ok() { tool = name.clone() } }
-        for n in names(s) { if !has_task(out, "npm: $n") { out.push(Task { label: "npm: $n", detail: json_s(s, n), command: TaskWord { text: tool.clone() }, args: [TaskWord { text: "run" }, TaskWord { text: n.clone() }] }) } }
+    for text in [a.space_part("tasks"), small_text(a.config_at("tasks.json"))] {
+        let (some, wrong) = read_tasks(text)
+        if !wrong.is_empty() { a.say(wrong) }
+        for t in some { a.join_task(mut out, t, "") }
+    }
+    for root in a.roots() {
+        let v = try std.json.Value.parse(small_text(join(root, "package.json")))
+        if move v is .Ok(p) && p.get_view("scripts") is .Some(s) {
+            let tool = "npm"
+            for (file, name) in [("pnpm-lock.yaml", "pnpm"), ("yarn.lock", "yarn"), ("bun.lock", "bun")] { if (try std.sys.Fs.stat(join(root, file))).is_ok() { tool = name.clone() } }
+            for n in names(s) { a.join_task(mut out, Task { label: "npm: $n", detail: json_s(s, n), command: TaskWord { text: tool.clone() }, args: [TaskWord { text: "run" }, TaskWord { text: n.clone() }] }, root) }
+        }
     }
     out
+}
+
+/// Adds a task, under another name when a folder before this has one like it.
+priv fn App.join_task(a: App, mut all: Vec<Task>, t: Task, root: str) {
+    for x in all { if x.own == t.label && x.root == root { return } }
+    let one = t.clone()
+    one.own = t.label.clone()
+    one.root = root.clone()
+    if has_task(all, t.label) {
+        // The user's and the workspace file's give way to a folder's.
+        if root.is_empty() { return }
+        one.label = "${t.label} (${match a.root_at(root) { .Some(k) => a.folders[k].name.clone(), .None => base_name(root) }})"
+        if has_task(all, one.label) { return }
+    }
+    all.push(move one)
 }
 
 priv fn has_task(all: Vec<Task>, label: str) -> bool { for t in all { if t.label == label { return true } }; false }
@@ -412,12 +435,19 @@ pub fn App.fill_in(a: App, text: str, mut why: str) -> str {
     out
 }
 
-priv fn App.below(a: App, p: str) -> str { if a.root.is_empty() { p.clone() } else if p == a.root { "." } else if p.starts_with("${a.root}/") { a.inside(p) } else { p.clone() } }
+priv fn App.below(a: App, p: str) -> str { if a.is_root(p) { "." } else { a.inside(p) } }
 
 priv fn App.variable(a: App, name: str, mut why: str) -> str {
+    // `$${workspaceFolder:name}` is a certain one of several folders.
+    if name.starts_with("workspaceFolder:") || name.starts_with("workspaceFolderBasename:") {
+        let want = name.split(":")[1..].to_vec()
+        for p in a.folders { if p.name == std.text.join(want, ":") { return if name.starts_with("workspaceFolder:") { p.path.clone() } else { base_name(p.path) } } }
+        why = "there's no folder called \"${std.text.join(want, ":")}\" in this workspace"
+        return ""
+    }
     match name {
-        "workspaceFolder" | "workspaceRoot" | "cwd" | "fileWorkspaceFolder" => { if a.root.is_empty() { why = "$${$name} needs an open folder" }; return a.root.clone() }
-        "workspaceFolderBasename" | "workspaceRootFolderName" => { if a.root.is_empty() { why = "$${$name} needs an open folder" }; return base_name(a.root) }
+        "workspaceFolder" | "workspaceRoot" | "cwd" | "fileWorkspaceFolder" => { if a.root.is_empty() { why = "$${$name} needs an open folder" }; return a.base_root() }
+        "workspaceFolderBasename" | "workspaceRootFolderName" => { if a.root.is_empty() { why = "$${$name} needs an open folder" }; return base_name(a.base_root()) }
         "userHome" => return a.user_home.clone()
         "pathSeparator" | "/" => return if std.os.target() is .Windows { "\\" } else { "/" }
         _ => ()
@@ -546,7 +576,10 @@ priv fn App.plan(mut a: App, all: Vec<Task>, label: str, path: Vec<str>, behind:
         let after = behind.clone()
         let first: Vec<u64> = behind.clone()
         for d in t.needs_first {
-            let id = a.plan(all, d, along, first, mut made, mut why)
+            // One of the same folder comes before one that only has the name.
+            let mine = d.clone()
+            for x in all { if x.root == t.root && x.own == d { mine = x.label.clone() } }
+            let id = a.plan(all, mine, along, first, mut made, mut why)
             if !why.is_empty() { return 0 }
             after.push(id)
             if t.in_turn { first = [id] }
@@ -577,12 +610,18 @@ pub fn App.run_steps(mut a: App) {
 }
 
 priv fn App.start_step(mut a: App, k: u64) {
+    a.meant = a.steps[k].task.root.clone()
+    a.launch_step(k)
+    a.meant = ""
+}
+
+priv fn App.launch_step(mut a: App, k: u64) {
     let t = a.steps[k].task.clone()
     // A task may only gather others.
     if t.command.text.is_empty() { a.steps[k].state = .Good; return }
     let why = ""
-    let cwd = if t.cwd.is_empty() { a.root.clone() } else { a.fill_in(t.cwd, mut why) }
-    if !task_absolute(cwd) && !a.root.is_empty() { cwd = join(a.root, cwd) }
+    let cwd = if t.cwd.is_empty() { a.base_root() } else { a.fill_in(t.cwd, mut why) }
+    if !task_absolute(cwd) && !a.root.is_empty() { cwd = join(a.base_root(), cwd) }
     let shell = std.text.ascii_lower_str(base_name(clean(if t.shell.is_empty() { a.shell.clone() } else { t.shell[0].clone() })))
     let line = a.task_line(t, mut why, shell)
     let env = [(n.clone(), a.fill_in(v, mut why)) for (n, v) in t.env]
@@ -768,9 +807,10 @@ priv const TASKS_START: str = "{\n    // See https://go.microsoft.com/fwlink/?Li
 
 priv fn App.edit_tasks(mut a: App) needs { std.sys.Fs } {
     if a.root.is_empty() { a.say("Open a folder first."); return }
-    let path = join(a.root, ".vscode/tasks.json")
+    let root = a.base_root()
+    let path = join(root, ".vscode/tasks.json")
     if (try std.sys.Fs.stat(path)).is_err() {
-        let _ = try std.sys.Fs.make_dir_all(join(a.root, ".vscode"))
+        let _ = try std.sys.Fs.make_dir_all(join(root, ".vscode"))
         if (try std.sys.Fs.write_atomic(path, std.bytes.of_str(TASKS_START))) is .Err(e) { a.say("Couldn't create tasks.json. ${explain(e)}"); return }
         a.load_tree()
     }

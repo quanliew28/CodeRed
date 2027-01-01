@@ -65,7 +65,7 @@ priv fn replay_layer(mut v: ui.View<Msg>, c: Canvas, l: Layer) {
     }
 }
 
-priv struct Args { paths: Vec<str>, call: Call = Call {}, goto: bool = false, stay: bool = false, tell: str = "", cant: str = "", profile: Option<str> = .None, shot: str = "", w: f32 = 1280.0, h: f32 = 820.0, wait: u64 = 0, script: str = "" }
+priv struct Args { paths: Vec<str>, call: Call = Call {}, goto: bool = false, add: bool = false, remove: bool = false, stay: bool = false, tell: str = "", cant: str = "", profile: Option<str> = .None, shot: str = "", w: f32 = 1280.0, h: f32 = 820.0, wait: u64 = 0, script: str = "" }
 
 priv fn read_args(given: Vec<str>) -> Args {
     let out = Args { paths: [] }
@@ -80,7 +80,9 @@ priv fn read_args(given: Vec<str>) -> Args {
             "-g" | "--goto" => out.goto = true
             "-v" | "--version" => out.tell = "CodeRed 0.4.0\n"
             "-h" | "--help" => out.tell = USAGE
-            "-d" | "--diff" | "-m" | "--merge" | "-a" | "--add" | "--remove" => out.cant = given[i].clone()
+            "-a" | "--add" => out.add = true
+            "--remove" => out.remove = true
+            "-d" | "--diff" | "-m" | "--merge" => out.cant = given[i].clone()
             // Started by a terminal's CodeRed that has returned already.
             "--stay" => out.stay = true
             "--profile" => { out.profile = .Some(next); i += 1 }
@@ -153,12 +155,17 @@ pub fn main() -> u8 {
         a.shell = clean(std.sys.Env.var("SHELL") ?? match std.os.target() { .MacOs => "/bin/zsh", .Windows => "powershell.exe", _ => "/bin/sh" })
         a.environ = [(k.clone(), v.clone()) for (k, v) in std.sys.Env.vars()]
         a.load_config()
+        if args.profile is .Some(p) { a.profile = p.clone() }
+        let dirs: Vec<str> = []
         for p in args.paths {
             let t = if args.goto { goto_of(p) } else { Target { path: p.clone() } }
             t.path = full_path(t.path)
             let dir = match try std.sys.Fs.stat(t.path) { .Ok(s) => s.kind is .Dir, .Err(_) => false }
-            if dir { args.call.folder = t.path } else { args.call.files.push(move t) }
+            if dir { dirs.push(t.path) } else if is_space(t.path) && (try std.sys.Fs.stat(t.path)).is_ok() { args.call.folder = t.path } else { args.call.files.push(move t) }
         }
+        if args.add || args.remove { if args.remove { args.call.gone = move dirs } else { args.call.more = move dirs } }
+        else if dirs.len() == 1 { args.call.folder = dirs[0].clone() }
+        else if dirs.len() > 1 { args.call.folder = a.make_space(dirs) }
         if args.shot.is_empty() && !a.home.is_empty() {
             let all = other_windows(a.home)
             if window_for(args.call, all, a.settings, std.os.target() is .MacOs) is .Some(k) {
@@ -338,6 +345,10 @@ pub fn App.pump(mut a: App, mut live: Vec<Live>) needs { std.sys.Process } {
         if a.talks[t].session.phase is .Down { continue }
         let at: Option<u64> = .None
         for i in 0..live.len() { if live[i].language == a.talks[t].language { at = .Some(i) } }
+        if a.talks[t].renew {
+            a.talks[t].renew = false
+            if at is .Some(i) { if (try live.remove(i)) is .Ok(l) { let Live { server, .. } = move l; codered.lsp.Server.end(move server) }; at = .None }
+        }
         if at is .None {
             match try codered.lsp.Server.start(a.talks[t].command, a.talks[t].dir) {
                 .Ok(s) => { live.push(Live { language: a.talks[t].language.clone(), server: move s }); at = .Some(live.len() - 1) }
@@ -349,7 +360,7 @@ pub fn App.pump(mut a: App, mut live: Vec<Live>) needs { std.sys.Process } {
 }
 
 pub fn App.title(a: App) -> str {
-    let folder = if a.root.is_empty() { "CodeRed" } else { base_name(a.root) }
+    let folder = if a.bare() { "CodeRed" } else { a.place_label() }
     match a.here() { .Some(i) => "${if a.files[i].doc.dirty() { "● " } else { "" }}${a.files[i].name} — $folder", .None => folder }
 }
 
@@ -386,9 +397,34 @@ priv fn App.serve(mut a: App, mut r: ui.app.Runner<ui.app.Main, Msg>) needs { st
                 .Ok(.None) => ()
                 .Err(_) => a.browse(.Folder)
             }
+            .OpenSpace => match try ui.desktop.open_files(ui.desktop.OpenFileOptions {}) {
+                .Ok(.Some(paths)) => if paths.len() > 0 { if is_space(paths[0]) { a.open_folder(paths[0]) } else { a.say("${base_name(paths[0])} isn't a workspace. Their names end in $SPACE_END.") } }
+                .Ok(.None) => ()
+                .Err(_) => a.browse(.Space)
+            }
+            .AddFolder => match try ui.desktop.open_files(ui.desktop.OpenFileOptions { can_choose_files: false, can_choose_directories: true, allows_multiple: true }) {
+                .Ok(.Some(paths)) => a.add_folders(paths)
+                .Ok(.None) => ()
+                .Err(_) => a.browse(.Add)
+            }
+            .SaveSpace => {
+                let name = a.space_name()
+                let dir: Option<str> = if a.root.is_empty() { .None } else { .Some(parent_of(a.root)) }
+                match try ui.desktop.save_file(ui.desktop.SaveFileOptions { directory: dir, default_name: .Some("${if name.is_empty() { "workspace" } else { name }}$SPACE_END") }) {
+                    .Ok(.Some(p)) => a.save_space(p)
+                    .Ok(.None) => a.leaving = .None
+                    .Err(_) => a.browse(.SaveSpace)
+                }
+            }
+            .Window { path } => {
+                let argv: Vec<str> = ["--new-window"]
+                if !a.profile.is_empty() { argv.push("--profile"); argv.push(a.profile.clone()) }
+                if !path.is_empty() { argv.push("--"); argv.push(path.clone()) }
+                if !start_apart(argv) { a.say("Couldn't open another window.") }
+            }
             .SaveAs { file } => {
                 let name = match a.index(file) { .Some(i) => a.files[i].name.clone(), .None => continue }
-                let dir: Option<str> = if a.root.is_empty() { .None } else { .Some(a.root.clone()) }
+                let dir: Option<str> = if a.root.is_empty() { .None } else { .Some(a.base_root()) }
                 match try ui.desktop.save_file(ui.desktop.SaveFileOptions { directory: dir, default_name: .Some(name) }) {
                     .Ok(p) => a.save_to(file, p)
                     .Err(_) => a.browse(.Save { file })

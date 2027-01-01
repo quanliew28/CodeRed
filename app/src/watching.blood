@@ -22,7 +22,7 @@ pub struct Told {
 /// The watcher and what it was asked to watch.
 pub struct Eyes { w: watch.Watch, root: str, skip: Vec<str>, id: Option<u32> }
 
-/// There's one at most.
+/// There's one for each folder that's open.
 pub fn shut_eyes(mut e: Vec<Eyes>) needs { std.sys.Fs } {
     while !e.is_empty() {
         let got = try e.pop()
@@ -45,17 +45,20 @@ pub fn end_eyes(move e: Vec<Eyes>) needs { std.sys.Fs } {
 
 /// Keeps the watcher on the folder that's open, and takes what it has seen.
 pub fn App.look_around(mut a: App, mut e: Vec<Eyes>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
-    let right = if e.is_empty() { a.root.is_empty() || a.root == a.unseen || !a.may_watch() } else { e[0].root == a.root && e[0].skip == a.settings.unwatched_text }
+    let all = [r.clone() for r in a.roots() if may_watch(r)]
+    let key = std.text.join(all, "\n")
+    let right = (key == a.unseen || [x.root.clone() for x in e] == all) && e.all({ (x: Eyes) -> bool => x.skip == a.settings.unwatched_text })
     if !right {
         shut_eyes(mut e)
-        if !a.root.is_empty() && a.may_watch() {
+        a.unseen = ""
+        for r in all {
             let c = watch.Config.new()
             c.gitignore = false
             c.coalesce_ms = TOGETHER
             c.ignore = [anchored(p) for p in a.settings.unwatched_text]
             match move (try watch.Watch.open(move c)) {
-                .Ok(w) => { let q = move w; let id = q.attach(a.root); e.push(Eyes { w: move q, root: a.root.clone(), skip: a.settings.unwatched_text.clone(), id }) }
-                .Err(_) => a.unseen = a.root.clone()
+                .Ok(w) => { let q = move w; let id = q.attach(r); e.push(Eyes { w: move q, root: r.clone(), skip: a.settings.unwatched_text.clone(), id }) }
+                .Err(_) => a.unseen = key.clone()
             }
         }
     }
@@ -70,24 +73,24 @@ pub fn App.look_around(mut a: App, mut e: Vec<Eyes>) needs { std.sys.Fs, std.sys
 }
 
 /// On Linux every folder below is asked for by itself, which for a whole disk would take minutes.
-priv fn App.may_watch(a: App) -> bool needs { std.sys.Env } { !(std.os.target() is .Linux) || (a.root != "/" && a.root != (std.sys.Env.var("HOME") ?? "")) }
+priv fn may_watch(root: str) -> bool needs { std.sys.Env } { !(std.os.target() is .Linux) || (root != "/" && root != (std.sys.Env.var("HOME") ?? "")) }
 
 /// Our patterns start at the folder. In the watcher's, one without "/" would fit anywhere.
 pub fn anchored(p: str) -> str { if p.contains("/") { p.clone() } else { "/$p" } }
 
 /// Something at `path` was made, changed or removed.
 pub fn App.heard(mut a: App, path: str, changed: bool) needs { std.sys.Fs } {
-    if path == a.root { a.heard_too_much(); return }
-    if !within(path, a.root) { return }
+    if a.is_root(path) { a.heard_too_much(); return }
+    if !a.holds(path) { return }
     let rel = a.inside(path)
     if hidden(a.settings.unwatched, rel, []) { return }
     for f in a.files { if f.path == path || within(f.path, path) { a.told.files = true } }
     // What's made inside a new folder right away may go unsaid.
-    if a.is_config(path) || within(a.folder_config(), path) { a.told.settings = true }
+    if a.is_config(path) || a.folder_configs().any({ (c: str) -> bool => within(c, path) }) { a.told.settings = true }
     if of_git(rel) { a.told.git = a.told.git || git_matters(rel); return }
     a.told.git = true
     // The explorer shows names, so only what comes and goes counts, and only where it's open.
-    if !changed { let dir = parent_of(path); if dir == a.root || a.opened.contains(dir) { a.told.tree = true } }
+    if !changed { let dir = parent_of(path); if (a.space.is_empty() && dir == a.root) || a.opened.contains(dir) { a.told.tree = true } }
     if base_name(path) == ".gitignore" { a.told.tree = true }
 }
 
@@ -119,11 +122,15 @@ pub fn App.heed(mut a: App) needs { std.sys.Fs } {
 /// How the settings files are now.
 pub fn App.config_stamps(a: App) -> Vec<Option<Stamp>> needs { std.sys.Fs } {
     if a.home.is_empty() { return [] }
-    [(try stamp_of(p)).ok() for p in [a.config("settings.json"), a.config("keybindings.json"), a.folder_config()]]
+    let all: Vec<str> = [a.config("settings.json"), a.config("keybindings.json")]
+    for p in a.folder_configs() { all.push(p.clone()) }
+    if !a.space.is_empty() { all.push(a.space.clone()) }
+    [(try stamp_of(p)).ok() for p in all]
 }
 
 /// Reads the settings again when something else wrote them.
 pub fn App.check_config(mut a: App) needs { std.sys.Fs } {
     if a.told.config.is_empty() || a.config_stamps() == a.told.config { return }
+    a.refresh_space()
     a.load_config()
 }

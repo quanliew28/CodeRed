@@ -1,0 +1,484 @@
+/// Several folders in one window. A `.code-workspace` file lists them and may bring settings, tasks
+/// and launch configurations along; `App.space` is its path and `App.folders` what it lists. With a
+/// single folder both are empty and `App.root` is all there is. Follows upstream's workspaces.ts.
+namespace codered
+
+/// A folder of the workspace. `own` are the settings for what's in it: the user's, the workspace
+/// file's and the folder's, one over the other.
+pub struct Place { pub path: str, pub name: str, pub own: Settings = Settings {} }
+
+/// A folder as the file has it: `given` is what stands there, `path` where that leads.
+@derive(Eq, Show)
+pub struct Stored { pub path: str, pub name: str = "", pub given: str = "", pub uri: bool = false }
+
+pub const SPACE_END: str = ".code-workspace"
+/// As many folders are unfolded when a workspace is opened, as upstream does.
+priv const UNFOLDED: u64 = 5
+
+pub fn is_space(path: str) -> bool { std.text.ascii_lower_str(path).ends_with(SPACE_END) }
+
+// --- which folder ----------------------------------------------------------------------------------------
+
+/// The folders that are open: none, one, or those of the workspace.
+pub fn App.roots(a: App) -> Vec<str> {
+    if !a.space.is_empty() { return [p.path.clone() for p in a.folders] }
+    if a.root.is_empty() { [] } else { [a.root.clone()] }
+}
+
+/// Nothing is open but perhaps files.
+pub fn App.bare(a: App) -> bool { a.root.is_empty() && a.space.is_empty() }
+
+pub fn App.is_root(a: App, path: str) -> bool {
+    if a.space.is_empty() { return !a.root.is_empty() && path == a.root }
+    for p in a.folders { if p.path == path { return true } }
+    false
+}
+
+/// The place of the folder something is in, the innermost one; none outside of all, and with a single folder.
+pub fn App.root_at(a: App, path: str) -> Option<u64> {
+    let best: Option<u64> = .None
+    for k in 0..a.folders.len() {
+        if path != a.folders[k].path && !within(path, a.folders[k].path) { continue }
+        if best is .Some(b) && a.folders[b].path.len() >= a.folders[k].path.len() { continue }
+        best = .Some(k)
+    }
+    best
+}
+
+/// The same as a path, empty outside of all.
+pub fn App.root_of(a: App, path: str) -> str {
+    if a.space.is_empty() { return if !a.root.is_empty() && (path == a.root || within(path, a.root)) { a.root.clone() } else { "" } }
+    match a.root_at(path) { .Some(k) => a.folders[k].path.clone(), .None => "" }
+}
+
+/// Whether something is in one of the folders, and not one itself.
+pub fn App.holds(a: App, path: str) -> bool { let r = a.root_of(path); !r.is_empty() && r != path }
+
+/// The part of a path below a folder.
+pub fn below_dir(path: str, dir: str) -> str {
+    let from = if dir.ends_with("/") { dir.len() } else { dir.len() + 1 }
+    if path.len() > from { path[from..].clone() } else { "" }
+}
+
+/// A path below its folder; one from elsewhere stays whole.
+pub fn App.inside(a: App, path: str) -> str {
+    let r = a.root_of(path)
+    if r.is_empty() { path.clone() } else { below_dir(path, r) }
+}
+
+/// A folder as lists show it: below its root, whose name goes before it when there are several.
+pub fn App.dir_label(a: App, dir: str) -> str {
+    let r = a.root_of(dir)
+    if r.is_empty() { return dir.clone() }
+    let rest = below_dir(dir, r)
+    if a.folders.len() < 2 { return rest }
+    let name = match a.root_at(dir) { .Some(k) => a.folders[k].name.clone(), .None => base_name(r) }
+    if rest.is_empty() { name } else { "$name \u{2022} $rest" }
+}
+
+/// The folder that's meant when nobody names one: that of the task or program being started, of the
+/// row chosen in the explorer, of the file being edited, or else the first.
+pub fn App.base_root(a: App) -> str {
+    if a.space.is_empty() { return a.root.clone() }
+    if !a.meant.is_empty() { return a.meant.clone() }
+    if a.focus is .Tree && a.chosen() is .Some(r) { let d = a.root_of(r.path); if !d.is_empty() { return d } }
+    if a.here() is .Some(i) { let d = a.root_of(a.files[i].path); if !d.is_empty() { return d } }
+    a.root.clone()
+}
+
+/// What the window's things are kept under: the workspace file, or the folder.
+pub fn App.place_key(a: App) -> str { if a.space.is_empty() { a.root.clone() } else { a.space.clone() } }
+
+/// A workspace nobody has given a place yet. They're in a folder of ours.
+pub fn App.unnamed_space(a: App) -> bool { !a.space.is_empty() && parent_of(a.space) == a.spaces_dir() }
+priv fn App.spaces_dir(a: App) -> str { join(a.home, "workspaces") }
+
+/// The workspace's name without its ending.
+pub fn App.space_name(a: App) -> str {
+    if a.space.is_empty() { return if a.root.is_empty() { "" } else { base_name(a.root) } }
+    if a.unnamed_space() { return "Untitled" }
+    let n = base_name(a.space)
+    n[..n.len() - SPACE_END.len()].clone()
+}
+
+/// As the title says it; upstream's `getWorkspaceLabel`.
+pub fn App.place_label(a: App) -> str { let n = a.space_name(); if a.space.is_empty() { n } else { "$n (Workspace)" } }
+
+// --- settings for a file -----------------------------------------------------------------------------------
+
+/// How text in a language is treated at a path. Its folder has a say in that.
+pub fn App.format_at(a: App, path: str, language: str) -> Format { match a.root_at(path) { .Some(k) => a.folders[k].own.of(language), .None => a.settings.of(language) } }
+pub fn App.format_of(a: App, i: u64) -> Format { a.format_at(a.files[i].path, language_id(a.files[i].paint.language)) }
+
+/// Whether `files.exclude` hides something, and whether searches and Quick Open pass it by.
+pub fn App.left_out(a: App, path: str, below: str, names: Vec<str>) -> bool { match a.root_at(path) { .Some(k) => hidden(a.folders[k].own.exclude, below, names), .None => hidden(a.settings.exclude, below, names) } }
+pub fn App.passed_by(a: App, path: str, below: str, names: Vec<str>) -> bool {
+    if a.left_out(path, below, names) { return true }
+    match a.root_at(path) { .Some(k) => hidden(a.folders[k].own.search_exclude, below, names), .None => hidden(a.settings.search_exclude, below, names) }
+}
+pub fn App.heeds_ignores(a: App, path: str) -> bool { match a.root_at(path) { .Some(k) => a.folders[k].own.use_ignore, .None => a.settings.use_ignore } }
+
+/// The settings files that count now.
+pub fn App.folder_configs(a: App) -> Vec<str> { [join(r, ".vscode/settings.json") for r in a.roots()] }
+
+/// A small file's text, or nothing. A megabyte is more than anybody writes.
+pub fn modest_text(path: str) -> str needs { std.sys.Fs } {
+    match try std.sys.Fs.stat(path) { .Ok(s) => if !(s.kind is .File) || s.len > 1_000_000 { return "" }, .Err(_) => { return "" } }
+    (try std.sys.Fs.read_text(path)).ok() ?? ""
+}
+
+/// A part of the workspace file, such as its settings, as JSON.
+pub fn App.space_part(a: App, name: str) -> str needs { std.sys.Fs } {
+    if a.space.is_empty() { return "" }
+    let parsed = try std.json.Value.parse(plain_json(modest_text(a.space)))
+    let .Ok(v) = move parsed else { return "" }
+    match v.get_view(name) { .Some(x) => x.to_owned().encode(), .None => "" }
+}
+
+// --- the file ---------------------------------------------------------------------------------------------
+
+/// A path without "." and ".." in it.
+pub fn tidy_path(path: str) -> str {
+    let out: Vec<str> = []
+    for p in path.split("/") {
+        if p == "." || (p.is_empty() && !out.is_empty()) { continue }
+        if p == ".." { if out.len() > 1 { let _ = try out.pop() }; continue }
+        out.push(p.clone())
+    }
+    let whole = std.text.join(out, "/")
+    if whole.is_empty() { "/" } else if whole.len() == 2 && whole.ends_with(":") { "$whole/" } else { whole }
+}
+
+priv fn whole_path(p: str) -> bool { p.starts_with("/") || (p.len() > 1 && p.byte(1) == ':') }
+
+/// The folders a workspace file lists, those with an address on another machine apart. None when
+/// the file can't be understood.
+pub fn stored_folders(text: str, dir: str) -> Option<(Vec<Stored>, u64)> {
+    let out: Vec<Stored> = []
+    let far: u64 = 0
+    if text.trim().is_empty() { return .Some((out, 0)) }
+    let parsed = try std.json.Value.parse(plain_json(text))
+    let .Ok(v) = move parsed else { return .None }
+    if !v.is_object() { return .None }
+    let .Some(list) = v.get_view("folders") else { return .Some((out, 0)) }
+    for i in 0..list.len() {
+        let .Some(f) = list.at_view(i) else { continue }
+        let name = match f.get_view("name") { .Some(x) => x.as_str() ?? "", .None => "" }
+        let given = match f.get_view("path") { .Some(x) => x.as_str() ?? "", .None => "" }
+        if !given.is_empty() {
+            let p = clean(given)
+            out.push(Stored { path: tidy_path(if whole_path(p) { p } else { join(dir, p) }), name, given })
+            continue
+        }
+        let uri = match f.get_view("uri") { .Some(x) => x.as_str() ?? "", .None => "" }
+        if uri.is_empty() { continue }
+        match codered.lsp.from_uri(uri) { .Some(p) => out.push(Stored { path: tidy_path(clean(p)), name, given: uri, uri: true }), .None => far += 1 }
+    }
+    .Some((out, far))
+}
+
+/// The way from a folder to a path, with "." for itself. Nothing when they're on different drives.
+pub fn way_to(dir: str, path: str) -> Option<str> {
+    let from = [p.clone() for p in dir.split("/") if !p.is_empty()]
+    let to = [p.clone() for p in path.split("/") if !p.is_empty()]
+    let drive = dir.len() > 1 && dir.byte(1) == ':'
+    if drive && (from.is_empty() || to.is_empty() || from[0] != to[0]) { return .None }
+    let n: u64 = 0
+    while n < from.len() && n < to.len() && from[n] == to[n] { n += 1 }
+    let out: Vec<str> = []
+    for _ in n..from.len() { out.push("..") }
+    for k in n..to.len() { out.push(to[k].clone()) }
+    .Some(if out.is_empty() { "." } else { std.text.join(out, "/") })
+}
+
+/// A folder as it's to stand in a file in `dir`.
+pub fn stored_for(path: str, name: str, dir: str, whole: bool) -> Stored {
+    let way: Option<str> = if whole { .None } else { way_to(dir, path) }
+    Stored { path: path.clone(), name: name.clone(), given: way ?? path.clone() }
+}
+
+priv fn past_blank(d: [u8], from: u64) -> u64 {
+    let i = from
+    while i < d.len() {
+        if d[i] is ' ' | '\t' | '\n' | '\r' { i += 1; continue }
+        if d[i] != '/' || i + 1 >= d.len() { return i }
+        if d[i + 1] == '/' { while i < d.len() && d[i] != '\n' { i += 1 }; continue }
+        if d[i + 1] != '*' { return i }
+        i += 2
+        while i + 1 < d.len() && !(d[i] == '*' && d[i + 1] == '/') { i += 1 }
+        i = std.num.min(i + 2, d.len())
+    }
+    i
+}
+
+priv fn past_word(d: [u8], from: u64) -> u64 {
+    let i = from + 1
+    while i < d.len() && d[i] != '"' { i += if d[i] == '\\' { 2 } else { 1 } }
+    std.num.min(i + 1, d.len())
+}
+
+priv fn past_value(d: [u8], from: u64) -> u64 {
+    if from >= d.len() { return d.len() }
+    if d[from] == '"' { return past_word(d, from) }
+    let i = from
+    let deep: u64 = 0
+    while i < d.len() {
+        i = past_blank(d, i)
+        if i >= d.len() { return i }
+        match d[i] {
+            '"' => i = past_word(d, i)
+            '{' | '[' => { deep += 1; i += 1 }
+            '}' | ']' => { if deep == 0 { return i }; deep -= 1; i += 1; if deep == 0 { return i } }
+            ',' if deep == 0 => return i
+            _ => { i += 1; if deep == 0 && i < d.len() && d[i] is ' ' | '\t' | '\n' | '\r' { return i } }
+        }
+    }
+    i
+}
+
+/// Where the value of a name in the outermost object is, and the end of what stands before it.
+/// The rest of the file, comments and all, can so be left as it is.
+pub fn value_place(text: str, name: str) -> Option<(u64, u64)> {
+    let d = std.bytes.of_str(text)
+    let i = past_blank(d, 0)
+    if i >= d.len() || d[i] != '{' { return .None }
+    i += 1
+    while true {
+        i = past_blank(d, i)
+        if i >= d.len() || d[i] != '"' { return .None }
+        let end = past_word(d, i)
+        let here = end - i >= 2 && text[i + 1..end - 1] == name
+        i = past_blank(d, end)
+        if i >= d.len() || d[i] != ':' { return .None }
+        i = past_blank(d, i + 1)
+        let to = past_value(d, i)
+        if here { return .Some((i, to)) }
+        i = past_blank(d, to)
+        if i >= d.len() || d[i] != ',' { return .None }
+        i += 1
+    }
+    .None
+}
+
+/// The file's text with other folders in it.
+pub fn with_folders(text: str, all: Vec<Stored>) -> Option<str> {
+    let w = "["
+    for k in 0..all.len() {
+        w.push(if k == 0 { "\n\t\t{\n" } else { ",\n\t\t{\n" })
+        if !all[k].name.is_empty() { w.push("\t\t\t\"name\": ${quoted(all[k].name)},\n") }
+        w.push("\t\t\t\"${if all[k].uri { "uri" } else { "path" }}\": ${quoted(all[k].given)}\n\t\t}")
+    }
+    w.push(if all.is_empty() { "]" } else { "\n\t]" })
+    if text.trim().is_empty() { return .Some("{\n\t\"folders\": $w,\n\t\"settings\": {}\n}\n") }
+    if value_place(text, "folders") is .Some((from, to)) { return .Some("${text[..from]}$w${text[to..]}") }
+    let d = std.bytes.of_str(text)
+    let at = past_blank(d, 0)
+    if at >= d.len() || d[at] != '{' { return .None }
+    let next = past_blank(d, at + 1)
+    let more = next < d.len() && d[next] != '}'
+    .Some("${text[..at + 1]}\n\t\"folders\": $w${if more { "," } else { "\n" }}${text[at + 1..]}")
+}
+
+// --- opening and changing ---------------------------------------------------------------------------------
+
+/// Takes in the folders the workspace file lists. False when they're the same as before.
+pub fn App.read_space(mut a: App) -> bool needs { std.sys.Fs } {
+    let was = [(p.path.clone(), p.name.clone()) for p in a.folders]
+    let got = stored_folders(modest_text(a.space), parent_of(a.space))
+    let .Some((all, far)) = got else {
+        a.say("${base_name(a.space)} has syntax errors. Its folders are shown once they're put right.")
+        return false
+    }
+    if far > 0 { a.say("${plural(far, "folder")} of this workspace ${if far == 1 { "isn't" } else { "aren't" }} on this computer, so CodeRed can't show ${if far == 1 { "it" } else { "them" }}.") }
+    let now: Vec<Place> = []
+    for f in all {
+        let path = real_path(f.path)
+        if now.any({ (p: Place) -> bool => p.path == path }) { continue }
+        now.push(Place { path: path.clone(), name: if f.name.is_empty() { base_name(path) } else { f.name.clone() } })
+    }
+    a.folders = move now
+    a.root = if a.folders.is_empty() { "" } else { a.folders[0].path.clone() }
+    was != [(p.path.clone(), p.name.clone()) for p in a.folders]
+}
+
+/// Unfolds the folders of a workspace that was just opened.
+pub fn App.unfold_roots(mut a: App) { for k in 0..std.num.min(a.folders.len(), UNFOLDED) { let _ = a.opened.insert(a.folders[k].path.clone()) } }
+
+/// What follows when the folders aren't the same any more; everything that's open stays.
+pub fn App.folders_changed(mut a: App, was: Vec<str>) needs { std.sys.Fs } {
+    for p in a.roots() { if !was.contains(p) { let _ = a.opened.insert(p.clone()) } }
+    a.drop_files()
+    a.drop_look()
+    a.load_config()
+    a.tell_folders(was)
+    a.start_git()
+    a.note_root()
+    a.ask_trust(false)
+    a.stale = true
+}
+
+/// The workspace file was changed, here or elsewhere.
+pub fn App.refresh_space(mut a: App) needs { std.sys.Fs } {
+    if a.space.is_empty() { return }
+    let was = a.roots()
+    if a.read_space() { a.folders_changed(was) }
+}
+
+/// Writes a workspace file. False when it couldn't be, and then that has been said.
+priv fn App.write_space(mut a: App, path: str, text: str) -> bool needs { std.sys.Fs } {
+    for f in a.files { if f.path == path && f.doc.dirty() { a.say("Save ${base_name(path)} first, so that nothing in it is lost."); return false } }
+    let _ = try std.sys.Fs.make_dir_all(parent_of(path))
+    if (try std.sys.Fs.write_atomic(path, std.bytes.of_str(text))) is .Err(e) { a.say("Couldn't write ${base_name(path)}. ${explain(e)}"); return false }
+    a.check_disk()
+    true
+}
+
+/// Makes a workspace file in our own folder, and says where. Empty when that didn't work.
+pub fn App.make_space(mut a: App, paths: Vec<str>) -> str needs { std.sys.Fs } {
+    let n: u64 = 0
+    let path = ""
+    while true {
+        path = join(a.spaces_dir(), "${a.now}${if n == 0 { "" } else { "-$n" }}$SPACE_END")
+        if (try std.sys.Fs.stat(path)).is_err() { break }
+        n += 1
+    }
+    let all = [stored_for(p, "", parent_of(path), true) for p in paths]
+    let .Some(text) = with_folders("", all) else { return "" }
+    if a.write_space(path, text) { path } else { "" }
+}
+
+/// Goes on in a workspace file with all that's open.
+pub fn App.enter_space(mut a: App, path: str) needs { std.sys.Fs } {
+    let was = a.roots()
+    let key = a.place_key()
+    a.space = path.clone()
+    let _ = a.read_space()
+    if was.is_empty() { a.unfold_roots() }
+    for r in was { if a.is_root(r) { let _ = a.opened.insert(r.clone()) } }
+    a.folders_changed(was)
+    a.keep_under(key)
+}
+
+/// Adds folders to the window. One folder alone becomes a workspace by that, as upstream has it.
+pub fn App.add_folders(mut a: App, given: Vec<str>) needs { std.sys.Fs } {
+    let new: Vec<str> = []
+    for g in given {
+        let p = real_path(g)
+        if (try std.sys.Fs.stat(p)) is .Ok(s) && s.kind is .Dir && !a.is_root(p) && !new.contains(p) { new.push(p) }
+    }
+    if new.is_empty() { return }
+    if a.space.is_empty() {
+        let all = a.roots()
+        for p in new { all.push(p.clone()) }
+        let path = a.make_space(all)
+        if !path.is_empty() { a.enter_space(path) }
+        return
+    }
+    let text = modest_text(a.space)
+    let dir = parent_of(a.space)
+    let .Some((all, _)) = stored_folders(text, dir) else { a.say("${base_name(a.space)} has syntax errors. Correct them first."); return }
+    for p in new { all.push(stored_for(p, "", dir, a.unnamed_space())) }
+    a.put_folders(text, all)
+}
+
+/// Takes folders out of the window. Nothing happens to what's in them.
+pub fn App.remove_folders(mut a: App, paths: Vec<str>) needs { std.sys.Fs } {
+    if a.space.is_empty() {
+        if a.root.is_empty() || !paths.contains(a.root) { return }
+        let path = a.make_space([])
+        if !path.is_empty() { a.enter_space(path) }
+        return
+    }
+    let text = modest_text(a.space)
+    let .Some((all, _)) = stored_folders(text, parent_of(a.space)) else { a.say("${base_name(a.space)} has syntax errors. Correct them first."); return }
+    let left: Vec<Stored> = []
+    for f in all { if !paths.contains(real_path(f.path)) { left.push(f.clone()) } }
+    if left.len() < all.len() { a.put_folders(text, left) }
+}
+
+priv fn App.put_folders(mut a: App, text: str, all: Vec<Stored>) needs { std.sys.Fs } {
+    // Folders on other machines can't be shown, but they aren't ours to throw away.
+    if stored_folders(text, "/") is .Some((_, far)) && far > 0 { a.say("This workspace has folders on other computers. Change its file by hand, so that they stay."); return }
+    let .Some(new) = with_folders(text, all) else { a.say("${base_name(a.space)} has syntax errors. Correct them first."); return }
+    let path = a.space.clone()
+    if a.write_space(path, new) { a.refresh_space() }
+}
+
+/// Saves the workspace under a name of its own and goes on there.
+pub fn App.save_space(mut a: App, given: str) needs { std.sys.Fs, std.os.Libc } {
+    let path = clean(if is_space(given) { given.clone() } else { "$given$SPACE_END" })
+    let dir = real_path(parent_of(path))
+    path = join(dir, base_name(path))
+    if path == a.space { a.after_space(); return }
+    for o in other_windows(a.home) { if o.root == path && o.owner != a.kept.owner { a.leaving = .None; a.say("${base_name(path)} is open in another window. Close that one first."); return } }
+    let text = modest_text(a.space)
+    let all: Vec<Stored> = []
+    if a.space.is_empty() { for r in a.roots() { all.push(stored_for(r, "", dir, false)) } } else {
+        let .Some((some, far)) = stored_folders(text, parent_of(a.space)) else { a.leaving = .None; a.say("${base_name(a.space)} has syntax errors. Correct them first."); return }
+        if far > 0 { a.leaving = .None; a.say("This workspace has folders on other computers. Copy its file by hand, so that they stay."); return }
+        // A path that was whole stays so, unless it was us who wrote it.
+        for f in some { all.push(stored_for(f.path, f.name, dir, !a.unnamed_space() && (f.uri || whole_path(clean(f.given))))) }
+    }
+    let .Some(new) = with_folders(text, all) else { a.leaving = .None; return }
+    if !a.write_space(path, new) { a.leaving = .None; return }
+    let old = if a.unnamed_space() { a.space.clone() } else { "" }
+    // Whoever trusted the one trusts the other: it's the same but for its place.
+    let fine = a.trusted()
+    a.enter_space(path)
+    if fine && !a.trusted() { a.set_trust(true) }
+    if !old.is_empty() { let _ = try std.sys.Fs.remove(old) }
+    a.after_space()
+}
+
+/// Goes on with whatever waited for the workspace to be saved.
+priv fn App.after_space(mut a: App) needs { std.sys.Fs, std.os.Libc } {
+    let held = std.mem.take(mut a.leaving)
+    if move held is .Some(l) { let k = move l; k.space_settled = true; a.leaving = .Some(move k); a.go_on() }
+}
+
+/// A workspace without a name would be gone for good once another folder is opened.
+pub fn App.ask_space(mut a: App) {
+    a.question = .Some(Question { file: 0, title: "Do you want to save your workspace configuration as a file?", detail: "Save your workspace if you plan to open it again.", answers: [("Save", .SpaceSave), ("Don't Save", .SpaceDrop), ("Cancel", .SpaceStay)] })
+    a.stale = true
+}
+
+pub fn App.space_answer(mut a: App, n: Answer) needs { std.sys.Fs, std.os.Libc } {
+    match n {
+        .SpaceSave => a.wants.push(.SaveSpace)
+        .SpaceDrop => a.after_space()
+        _ => a.leaving = .None
+    }
+}
+
+// --- commands -----------------------------------------------------------------------------------------------
+
+pub fn App.space_do(mut a: App, cmd: Cmd) needs { std.sys.Fs, std.os.Libc } {
+    match cmd {
+        .OpenSpace => a.wants.push(.OpenSpace)
+        .CloseFolder => if !a.bare() { a.open_folder("") }
+        .SpaceFile => if a.space.is_empty() { a.say("No workspace file is open.") } else { let path = a.space.clone(); let _ = a.open(path) }
+        .AddFolder => a.wants.push(.AddFolder)
+        .SaveSpaceAs => a.wants.push(.SaveSpace)
+        .DropFolder => {
+            if a.roots().is_empty() { a.say("There's no folder to remove."); return }
+            let given: Vec<Pick> = if a.space.is_empty() { [Pick { label: base_name(a.root), detail: parent_of(a.root), choice: .Leave { path: a.root.clone() } }] } else { [Pick { label: p.name.clone(), detail: parent_of(p.path), choice: .Leave { path: p.path.clone() } } for p in a.folders] }
+            a.picker = .Some(Picker { field: field(""), given: move given, fixed: true, hint: "Select workspace folder" })
+            a.focus = .In { field: .Palette }
+            a.refill()
+        }
+        .DropChosen => { let all = [p.clone() for p in a.chosen_all() if a.is_root(p)]; if all.is_empty() { a.space_do(.DropFolder) } else { a.remove_folders(all) } }
+        .CopySpace => {
+            let path = a.make_space(a.roots())
+            if path.is_empty() { return }
+            // The settings go along; tasks and launch configurations don't, upstream leaves them too.
+            let own = a.space_part("settings")
+            if !own.is_empty() {
+                let text = modest_text(path)
+                if value_place(text, "settings") is .Some((from, to)) { let _ = a.write_space(path, "${text[..from]}$own${text[to..]}") }
+            }
+            a.wants.push(.Window { path })
+        }
+        .NewWindow => a.wants.push(.Window { path: "" })
+        _ => ()
+    }
+}
