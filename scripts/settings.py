@@ -186,7 +186,7 @@ PARTLY = {
     'workbench.editor.decorations.badges': 'Only Git status and problem marks decorate tabs; there are no extension decorations.',
     'workbench.editor.decorations.colors': 'Only Git status and problem marks decorate tabs; there are no extension decorations.',
     'debug.console.fontFamily': 'Rows with characters outside ASCII in a font of your own are wrapped by an estimate.',
-    'editor.rename.enablePreview': 'The preview is a list to tick off, not the Refactor Preview view, and file operations cannot be left out of it.',
+    'editor.rename.enablePreview': 'The Refactor Preview opens the file at a change instead of showing the difference, and has no folding or grouping of its list.',
     'editor.inlayHints.enabled': 'Hints cannot be clicked or hovered.',
     'editor.suggest.preview': 'Only a suggestion that carries straight on from what is typed is shown ahead, and only its first line.',
     'editor.codeLens': 'A lens takes a whole line of its own; only server commands and showing references can be run from one.',
