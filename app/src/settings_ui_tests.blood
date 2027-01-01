@@ -1,0 +1,206 @@
+/// The settings editor and the files of defaults.
+namespace codered
+
+priv fn App.pref_says(mut a: App, part: str) -> bool {
+    a.paint()
+    for l in a.canvas.layers { for t in l.texts { if t.text.contains(part) { return true } } }
+    false
+}
+
+priv fn App.pref_search(mut a: App, text: str) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    a.keys("cmd+a")
+    a.keys("=$text")
+}
+
+priv fn pref_count(a: App) -> u64 { match a.prefs { .Some(p) => p.shown.len(), .None => 0 } }
+
+priv fn pref_user(a: App) -> str needs { std.sys.Fs } { (try std.sys.Fs.read_text(a.config("settings.json"))).ok() ?? "" }
+
+test "the settings editor's settings are read, and bad values leave the defaults" {
+    let d = Settings.parse("{}").shell
+    assert !d.json_editor && !d.hide_toc && !d.show_advanced && !d.default_settings && !d.split_json && !d.default_keys
+    let bad = Settings.parse("{\"workbench.settings.editor\": \"vim\", \"workbench.settings.settingsSearchTocBehavior\": true, \"workbench.settings.alwaysShowAdvancedSettings\": \"yes\", \"workbench.settings.openDefaultSettings\": 1, \"workbench.settings.useSplitJSON\": \"x\", \"workbench.settings.openDefaultKeybindings\": null}").shell
+    assert !bad.json_editor && !bad.hide_toc && !bad.show_advanced && !bad.default_settings && !bad.split_json && !bad.default_keys
+    assert unused_settings("{\"workbench.settings.editor\": \"json\", \"workbench.settings.settingsSearchTocBehavior\": \"hide\", \"workbench.settings.alwaysShowAdvancedSettings\": true, \"workbench.settings.openDefaultSettings\": true, \"workbench.settings.useSplitJSON\": true, \"workbench.settings.openDefaultKeybindings\": true, \"workbench.settings.applyToAllProfiles\": []}", true).is_empty()
+}
+
+test "the catalog has a row for each setting, and its text is JSON" {
+    let rows = catalog_rows()
+    assert rows.len() > 600
+    let names = [r.name.clone() for r in rows]
+    assert names.any({ (n: str) -> bool => n == "editor.fontSize" }) && names.any({ (n: str) -> bool => n == "workbench.settings.editor" })
+    assert (try std.json.Value.parse(plain_json(default_settings_text()))).is_ok()
+    let (place, label) = pref_title("workbench.panel.showLabels")
+    assert place == "Workbench › Panel" && label == "Show Labels"
+    assert pref_group("editor.tabSize") == "Text Editor" && pref_group("zenMode.fullScreen") == "Zen Mode"
+}
+
+test "cmd+, opens the settings editor, where a switch is flipped and a value typed" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        shell_work("") { mut a, dir =>
+            a.keys("cmd+,")
+            assert a.prefs is .Some(_) && a.files.is_empty() && a.pref_says("Settings")
+            a.pref_search("workbench.tips.enabled")
+            assert pref_count(a) == 1 && a.pref_says("Workbench › Tips: Enabled") && a.pref_says("☑ on")
+            a.keys("enter")
+            assert pref_user(a).contains("\"workbench.tips.enabled\": false") && !a.settings.shell.tips && a.pref_says("☐ off") && a.pref_says("(modified)")
+            // A choice is picked from a list, and a number typed.
+            a.pref_search("workbench.startupEditor")
+            a.keys("enter")
+            assert a.picker is .Some(p) && p.picks.len() == 6
+            a.keys("=none")
+            a.keys("enter")
+            assert a.prefs is .Some(_) && a.settings.shell.startup == "none" && pref_user(a).contains("\"workbench.startupEditor\": \"none\"")
+            a.pref_search("@id:editor.fontSize")
+            assert pref_count(a) == 1
+            a.keys("enter")
+            a.keys("cmd+a")
+            a.keys("=huge")
+            a.keys("enter")
+            assert !pref_user(a).contains("editor.fontSize")
+            a.keys("enter")
+            a.keys("cmd+a")
+            a.keys("=19")
+            a.keys("enter")
+            assert a.settings.font_size == 19.0
+            // Only what was changed.
+            a.pref_search("@modified")
+            assert pref_count(a) == 3
+            // Escape clears the search, then shuts the editor.
+            a.keys("escape")
+            assert a.prefs is .Some(_) && pref_count(a) > 500
+            a.keys("escape")
+            assert a.prefs is .None && a.focus is .Editor
+        }?
+    }
+}
+
+test "the settings editor writes to the folder when that is picked" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        shell_work("") { mut a, dir =>
+            a.run(.SettingsUi)
+            assert a.press_on(.Pref { hit: .Folder })
+            a.pref_search("editor.wordWrap")
+            a.pref_search("workbench.tips.enabled")
+            a.keys("enter")
+            assert (try std.sys.Fs.read_text(join(dir, ".vscode/settings.json"))).ok().unwrap_or("").contains("\"workbench.tips.enabled\": false")
+            assert !pref_user(a).contains("tips") && !a.settings.shell.tips
+            // A folder can't choose what only the user may.
+            a.pref_search("workbench.startupEditor")
+            a.keys("enter")
+            assert a.picker is .None
+        }?
+    }
+}
+
+test "settings.editor json has cmd+, open the file instead" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        shell_work("{\"workbench.settings.editor\": \"json\"}") { mut a, dir =>
+            a.keys("cmd+,")
+            assert a.prefs is .None && a.files.len() == 1 && a.files[0].name == "settings.json"
+        }?
+    }
+}
+
+test "advanced settings wait for the tag unless alwaysShowAdvancedSettings is on" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        let advanced = [r.name.clone() for r in catalog_rows() if r.advanced]
+        assert advanced.len() > 0
+        for (set, shown) in [("", false), ("{\"workbench.settings.alwaysShowAdvancedSettings\": true}", true)] {
+            shell_work(set) { mut a, dir =>
+                a.run(.SettingsUi)
+                let all = pref_count(a)
+                assert (all + advanced.len() == catalog_rows().len()) == !shown
+                a.pref_search("@tag:advanced")
+                assert pref_count(a) == advanced.len()
+                // Its whole name finds it anyway.
+                a.pref_search(advanced[0])
+                assert pref_count(a) >= 1
+            }?
+        }
+    }
+}
+
+test "settingsSearchTocBehavior filters the table of contents or hides it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        for (set, hidden) in [("", false), ("{\"workbench.settings.settingsSearchTocBehavior\": \"hide\"}", true)] {
+            shell_work(set) { mut a, dir =>
+                a.w = 1200.0
+                a.h = 800.0
+                a.run(.SettingsUi)
+                assert a.pref_says("All Settings")
+                a.pref_search("tips")
+                assert a.pref_says("All Settings") == !hidden
+                if !hidden {
+                    assert a.pref_says("Workbench (") && !a.pref_says("Text Editor")
+                    // Picking a group keeps only its own.
+                    assert a.press_on(.Pref { hit: .Group { at: 1 } })
+                    assert a.prefs is .Some(p) && !p.group.is_empty()
+                }
+            }?
+        }
+    }
+}
+
+test "useSplitJSON and openDefaultSettings put the defaults beside the user's settings" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        for (set, split) in [("{}", false), ("{\"workbench.settings.useSplitJSON\": true}", true), ("{\"workbench.settings.openDefaultSettings\": true}", true)] {
+            shell_work(set) { mut a, dir =>
+                a.run(.Settings)
+                assert (a.groups.len() == 2) == split
+                assert a.here() is .Some(i) && a.files[i].name == "settings.json" && !a.files[i].doc.read_only
+                if split {
+                    assert a.groups[0].tabs.len() == 1 && a.groups[1].tabs.len() == 1
+                    let left = a.groups[0].tabs[0].file
+                    assert a.index(left) is .Some(k) && a.files[k].name == "defaultSettings.json" && a.files[k].doc.read_only && a.files[k].doc.buf.all().contains("\"editor.tabSize\": 4")
+                    // Again opens nothing more.
+                    a.run(.Settings)
+                    assert a.groups.len() == 2
+                }
+            }?
+        }
+    }
+}
+
+test "openDefaultKeybindings puts the default shortcuts beside the user's" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        for (set, split) in [("{}", false), ("{\"workbench.settings.openDefaultKeybindings\": true}", true)] {
+            shell_work(set) { mut a, dir =>
+                a.run(.Keys)
+                assert (a.groups.len() == 2) == split
+                assert a.here() is .Some(i) && a.files[i].name == "keybindings.json"
+                if split {
+                    let left = a.groups[0].tabs[0].file
+                    assert a.index(left) is .Some(k) && a.files[k].name == "defaultKeybindings.json" && a.files[k].doc.buf.all().contains("workbench.action.openSettings") && (try std.json.Value.parse(plain_json(a.files[k].doc.buf.all()))).is_ok()
+                }
+            }?
+        }
+    }
+}
+
+test "applyToAllProfiles gives the listed settings the default profile's value everywhere" {
+    let plain = "{ // mine\n \"workbench.settings.applyToAllProfiles\": [\"editor.tabSize\", \"workbench.tips.enabled\", 3], \"editor.tabSize\": 2 }"
+    let s = Settings.parse(apply_to_all("{\"editor.tabSize\": 8, \"workbench.tips.enabled\": false, \"editor.fontSize\": 20}", plain))
+    // The default profile's value, its own default where it says nothing, and the rest untouched.
+    assert s.base.tab_size == 2 && s.shell.tips && s.font_size == 20.0
+    assert apply_to_all("{}", "{}") == "{}"
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        let cases: Vec<(str, u64)> = [("[]", 8), ("[\"editor.tabSize\"]", 2)]
+        for (listed, size) in cases {
+            shell_work("{\"editor.tabSize\": 2, \"workbench.settings.applyToAllProfiles\": $listed}") { mut a, dir =>
+                let plain_home = a.home.clone()
+                let other = join(plain_home, "other")
+                assert (try std.sys.Fs.make_dir_all(other)).is_ok()
+                assert (try shell_write(join(other, "settings.json"), "{\"editor.tabSize\": 8}")).is_ok()
+                a.base = plain_home.clone()
+                a.home = other
+                a.load_config()
+                assert a.settings.base.tab_size == size
+                // A change to a shared one goes to the default profile's file.
+                assert a.set_setting("editor.tabSize", "6")
+                assert a.settings.base.tab_size == 6
+                assert (try std.sys.Fs.read_text(join(plain_home, "settings.json"))).ok().unwrap_or("").contains("\"editor.tabSize\": 6") == (size == 2)
+            }?
+        }
+    }
+}

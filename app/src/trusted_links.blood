@@ -1,0 +1,275 @@
+/// Leaving for the web: which addresses open without a question (upstream's trusted domains,
+/// platform/url/common/trustedDomains.ts and urlGlob.ts) and which browser gets them.
+namespace codered
+
+priv const DOMAINS_FILE: str = "trustedDomains.json"
+
+priv struct Address { scheme: str, authority: str, path: str }
+
+/// The parts of an address that count when it's matched: no query, no fragment, no slashes at the
+/// end, and the host in small letters. As a browser does, `\` is `/` on the web.
+priv fn address(url: str) -> Option<Address> {
+    let parts = url.split("://")
+    if parts.len() < 2 { return .None }
+    let scheme = std.text.ascii_lower_str(parts[0])
+    let rest = url[parts[0].len() + 3..].clone()
+    let web = scheme == "http" || scheme == "https"
+    if web { rest = rest.replace("\\", "/").replace("\t", "").replace("\n", "").replace("\r", "") }
+    let end: u64 = 0
+    while end < rest.len() && rest.byte(end) != '/' && rest.byte(end) != '?' && rest.byte(end) != '#' { end += 1 }
+    let stop = end
+    while stop < rest.len() && rest.byte(stop) != '?' && rest.byte(stop) != '#' { stop += 1 }
+    let authority = std.text.ascii_lower_str(rest[..end].clone())
+    let path = plain_letters(rest[end..stop].clone())
+    if authority == "github.com" { path = std.text.ascii_lower_str(path) }
+    .Some(Address { scheme, authority, path: slashless(path) })
+}
+
+priv fn slashless(path: str) -> str {
+    let end = path.len()
+    while end > 0 && path.byte(end - 1) == '/' { end -= 1 }
+    path[..end].clone()
+}
+
+priv fn hex_value(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { .Some(b - '0') } else if b >= 'a' && b <= 'f' { .Some(b - 'a' + 10) } else if b >= 'A' && b <= 'F' { .Some(b - 'A' + 10) } else { .None }
+}
+
+/// `%61` is an `a` wherever it stands; an escaped `/` or `?` stays escaped.
+priv fn plain_letters(path: str) -> str {
+    if !path.contains("%") { return path.clone() }
+    let out: Vec<u8> = []
+    let bytes = std.bytes.of_str(path)
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] == '%' && i + 2 < bytes.len() && hex_value(bytes[i + 1]) is .Some(h) && hex_value(bytes[i + 2]) is .Some(l) {
+            let c = h * 16 + l
+            if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '~' || c == '-' { out.push(c); i += 3; continue }
+        }
+        out.push(bytes[i])
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// `.` and `..` taken as a browser takes them.
+priv fn resolved(path: str) -> str {
+    let out: Vec<str> = []
+    let parts = path.split("/")
+    for i in 1..parts.len() {
+        let part = parts[i].clone()
+        if part == "." { continue }
+        if part == ".." { let _ = try out.pop(); continue }
+        out.push(part)
+    }
+    if out.is_empty() { "" } else { slashless("/${std.text.join(out, "/")}") }
+}
+
+/// `*` stands for anything; before a `.` for whole labels; `:*` for any port or none.
+priv fn part_fits(url: str, glob: str, ports: bool) -> bool {
+    if url == glob { return true }
+    if !glob.contains("*") { return url.starts_with("$glob/") }
+    let (n, m) = (url.len(), glob.len())
+    // Too big to be an address anyone meant; asking is the safe answer.
+    if (n + 1) * (m + 1) > 4_000_000 { return false }
+    let seen: Vec<bool> = Vec.filled((n + 1) * (m + 1), false)
+    seen[0] = true
+    for u in 0..n + 1 {
+        for g in 0..m + 1 {
+            if !seen[u * (m + 1) + g] { continue }
+            let any_port = ports && g + 1 < m && glob.byte(g) == ':' && glob.byte(g + 1) == '*'
+            if u == n {
+                if g == m || (any_port && g + 2 == m) { return true }
+                continue
+            }
+            if g == m {
+                if url.byte(u) == '/' { return true }
+                continue
+            }
+            if url.byte(u) == glob.byte(g) { seen[(u + 1) * (m + 1) + g + 1] = true }
+            if glob.byte(g) == '*' {
+                if g + 1 == m { return true }
+                if glob.byte(g + 1) == '.' {
+                    if url.byte(u) != '/' && url.byte(u) != ':' { seen[(u + 1) * (m + 1) + g] = true }
+                    if (u == 0 || url.byte(u - 1) == '.') && g + 2 <= m { seen[u * (m + 1) + g + 2] = true }
+                }
+                seen[(u + 1) * (m + 1) + g + if u + 1 == n { 1 } else { 0 }] = true
+                seen[u * (m + 1) + g + 1] = true
+            }
+            if any_port {
+                let e = u
+                if url.byte(u) == ':' {
+                    e += 2
+                    while e < n && url.byte(e) >= '0' && url.byte(e) <= '9' { e += 1 }
+                }
+                if e <= n { seen[e * (m + 1) + g + 2] = true }
+            }
+        }
+    }
+    false
+}
+
+priv fn port_ok(rest: str) -> bool {
+    if rest.is_empty() { return true }
+    if rest.byte(0) != ':' || rest.len() < 2 { return false }
+    for i in 1..rest.len() { if rest.byte(i) < '0' || rest.byte(i) > '9' { return false } }
+    true
+}
+
+/// This machine, by any of its names.
+priv fn local_host(authority: str) -> bool {
+    for name in ["localhost", "127.0.0.1", "[::1]", "[0:0:0:0:0:0:0:1]"] {
+        if authority.starts_with(name) && port_ok(authority[name.len()..]) { return true }
+    }
+    let parts = authority.split(".localhost")
+    parts.len() >= 2 && !parts[0].is_empty() && port_ok(parts[parts.len() - 1])
+}
+
+/// Whether `url` opens without a question. `domains` are the patterns the person has trusted.
+pub fn url_trusted(url: str, domains: Vec<str>) -> bool {
+    if domains.contains("*") { return true }
+    let .Some(u) = address(url) else { return false }
+    // A name before an `@` can make one site look like another.
+    if u.authority.is_empty() || u.authority.contains("@") || u.authority.contains("%") { return false }
+    if local_host(u.authority) { return true }
+    for d in domains {
+        let pattern = d.replace("\\", "/")
+        let whole = if pattern.contains("://") { pattern.clone() } else { "${u.scheme}://$pattern" }
+        if !pattern.contains("://") && u.scheme != "http" && u.scheme != "https" { continue }
+        let .Some(g) = address(whole) else { continue }
+        if !part_fits(u.scheme, g.scheme, false) || !part_fits(u.authority, g.authority, true) { continue }
+        if g.path.is_empty() { return true }
+        if !part_fits(u.path, g.path, false) { continue }
+        let real = resolved(u.path)
+        if real == u.path || part_fits(real, g.path, false) { return true }
+    }
+    false
+}
+
+/// The list in the file, or `.None` when it isn't a list of patterns.
+pub fn domains_of(text: str) -> Option<Vec<str>> {
+    let v = try { std.json.Value.parse(plain_json(text))? } catch { _ => return .None }
+    if !v.is_array() { return .None }
+    let out: Vec<str> = []
+    for i in 0..v.len() { if v.at_view(i) is .Some(x) && x.as_str() is .Some(s) { out.push(s.clone()) } }
+    .Some(out)
+}
+
+/// The list with `pattern` added at its end, everything else as it was.
+pub fn with_domain(text: str, pattern: str) -> Option<str> {
+    let had = domains_of(text)
+    let .Some(had) = move had else { return .None }
+    if had.contains(pattern) { return .Some(text.clone()) }
+    let w = std.json.Writer.new()
+    w.str(pattern)
+    let word = w.finish()
+    // The end of the last thing said before the list closes, past any comments.
+    let (i, last, close, end) = (0u64, 0u64, 0u64, 0u64)
+    let bytes = std.bytes.of_str(text)
+    while i < bytes.len() {
+        if bytes[i] == '/' && i + 1 < bytes.len() && bytes[i + 1] == '/' { while i < bytes.len() && bytes[i] != '\n' { i += 1 }; continue }
+        if bytes[i] == '/' && i + 1 < bytes.len() && bytes[i + 1] == '*' { i += 2; while i + 1 < bytes.len() && !(bytes[i] == '*' && bytes[i + 1] == '/') { i += 1 }; i += 2; continue }
+        if bytes[i] == '"' { i += 1; while i < bytes.len() && bytes[i] != '"' { if bytes[i] == '\\' { i += 1 }; i += 1 }; i += 1; last = i; continue }
+        if bytes[i] == ']' { close = last; end = i }
+        if bytes[i] != ' ' && bytes[i] != '\n' && bytes[i] != '\t' && bytes[i] != '\r' { last = i + 1 }
+        i += 1
+    }
+    if close == 0 || end < close { return .None }
+    // The comma goes after the last thing in the list, the new one before the bracket, and any
+    // comment in between stays where it was.
+    let comma = if bytes[close - 1] == '[' || bytes[close - 1] == ',' { "" } else { "," }
+    let middle = text[close..end].clone()
+    let lead = if middle.ends_with("\n") { "" } else { "\n" }
+    .Some("${text[..close]}$comma$middle$lead  $word\n${text[end..]}")
+}
+
+priv const DOMAINS_START: str = "// You can use the \"Manage Trusted Domains\" command to open this file.\n// Save this file to apply the trusted domains rules.\n[]\n"
+
+priv fn App.domains_path(a: App) -> str { join(a.shared(), DOMAINS_FILE) }
+
+pub fn App.trusted_domains(a: App) -> Vec<str> needs { std.sys.Fs } {
+    let got: Option<str> = try std.sys.Fs.read_text(a.domains_path())
+    let .Some(text) = got else { return [] }
+    domains_of(text) ?? []
+}
+
+pub fn web_address(url: str) -> bool { let u = std.text.ascii_lower_str(url); u.starts_with("http://") || u.starts_with("https://") }
+
+/// Goes to an address outside, asking first unless upstream wouldn't: one that a file of a trusted
+/// folder names, unless the settings want the question anyway, or one whose site is trusted.
+pub fn App.open_address(mut a: App, url: str, from_workspace: bool) needs { std.sys.Fs } {
+    let web = web_address(url)
+    if web && ((from_workspace && a.trusted() && !a.settings.shell.ask_in_trusted) || url_trusted(url, a.trusted_domains())) { a.wants.push(.Link { url: url.clone() }); return }
+    a.link = url.clone()
+    let answers: Vec<(str, Answer)> = [("Open", .LinkOpen), ("Copy", .LinkCopy)]
+    if web { answers.push(("Configure Trusted Domains", .LinkTrust)) }
+    answers.push(("Cancel", .Cancel))
+    a.question = .Some(Question { file: 0, title: "Do you want CodeRed to open the external website?", detail: url.clone(), answers })
+    a.stale = true
+}
+
+priv fn is_ipv4(host: str) -> bool {
+    let parts = host.split(".")
+    parts.len() == 4 && parts.all({ (p: str) -> bool => !p.is_empty() && p.len() <= 3 && std.bytes.of_str(p).all({ (b: u8) -> bool => b >= '0' && b <= '9' }) })
+}
+
+/// The choices behind Configure Trusted Domains.
+pub fn App.pick_domain(mut a: App) {
+    let .Some(u) = address(a.link) else { return }
+    let site = "${u.scheme}://${u.authority}"
+    let given: Vec<Pick> = [Pick { label: "Trust $site", detail: "", choice: .Typed { what: "trust-domain", text: site.clone() } }]
+    let host = u.authority.split(":")[0].clone()
+    if is_ipv4(host) { given.push(Pick { label: "Trust $host on all ports", detail: "", choice: .Typed { what: "trust-domain", text: "$host:*" } }) }
+    given.push(Pick { label: "Trust all domains (disables link protection)", detail: "", choice: .Typed { what: "trust-domain", text: "*" } })
+    given.push(Pick { label: "Manage Trusted Domains", detail: "", choice: .Do { cmd: .TrustedDomains } })
+    a.picker = .Some(Picker { field: field(""), given, fixed: true })
+    a.focus = .In { field: .Palette }
+    a.refill()
+}
+
+pub fn App.trust_domain(mut a: App, pattern: str) needs { std.sys.Fs } {
+    let url = std.mem.take(mut a.link)
+    let path = a.domains_path()
+    let got: Option<str> = try std.sys.Fs.read_text(path)
+    let had = got ?? DOMAINS_START.clone()
+    let .Some(new) = with_domain(had, pattern) else { a.say("$DOMAINS_FILE isn't a list, so nothing was added to it."); return }
+    let _ = try std.sys.Fs.make_dir_all(a.shared())
+    if (try std.sys.Fs.write_atomic(path, std.bytes.of_str(new))).is_err() { a.say("$DOMAINS_FILE couldn't be written.") }
+    if !url.is_empty() && url_trusted(url, a.trusted_domains()) { a.wants.push(.Link { url }) }
+}
+
+/// `workbench.action.manageTrustedDomain`.
+pub fn App.manage_domains(mut a: App) needs { std.sys.Fs, std.sys.Process } {
+    let path = a.domains_path()
+    if (try std.sys.Fs.stat(path)).is_err() {
+        let _ = try std.sys.Fs.make_dir_all(a.shared())
+        if (try std.sys.Fs.write_atomic(path, std.bytes.of_str(DOMAINS_START))).is_err() { a.say("$DOMAINS_FILE couldn't be created."); return }
+    }
+    let _ = a.open(path)
+}
+
+/// The ways to start the browser `workbench.externalBrowser` names, to be tried in turn. `os` is
+/// "mac", "windows" or "linux"; `program_dirs` is where Windows keeps programs.
+pub fn browser_argvs(browser: str, url: str, os: str, program_dirs: Vec<str>) -> Vec<Vec<str>> {
+    if browser.is_empty() || !web_address(url) { return [] }
+    if browser.contains("/") || browser.contains("\\") {
+        return [if os == "mac" { ["open", "-a", browser.clone(), url.clone()] } else { [browser.clone(), url.clone()] }]
+    }
+    // The names `open`, the package upstream starts browsers with, knows.
+    if os == "mac" {
+        let name = match browser { "chrome" => "google chrome", "edge" => "microsoft edge", "brave" => "brave browser", x => x }
+        return [["open", "-a", name.clone(), url.clone()]]
+    }
+    if os == "windows" {
+        let exe = match browser { "chrome" => "Google\\Chrome\\Application\\chrome.exe", "edge" => "Microsoft\\Edge\\Application\\msedge.exe", "firefox" => "Mozilla Firefox\\firefox.exe", "brave" => "BraveSoftware\\Brave-Browser\\Application\\brave.exe", _ => "" }
+        if exe.is_empty() { return [[browser.clone(), url.clone()]] }
+        return [["$d\\$exe", url.clone()] for d in program_dirs]
+    }
+    let names: Vec<str> = match browser {
+        "chrome" => ["google-chrome", "google-chrome-stable", "chromium-browser", "chromium"]
+        "edge" => ["microsoft-edge", "microsoft-edge-stable"]
+        "brave" => ["brave-browser", "brave"]
+        x => [x.clone()]
+    }
+    [[n.clone(), url.clone()] for n in names]
+}

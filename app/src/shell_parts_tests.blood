@@ -1,0 +1,158 @@
+/// The parts around the editor that the shell's settings shape.
+namespace codered
+
+/// The spot for `act` in the frame as it is now.
+priv fn App.shell_spot(mut a: App, act: Act) -> Option<ui.Rect> {
+    a.paint()
+    for s in a.canvas.spots { if s.act == act { return .Some(s.at) } }
+    .None
+}
+
+priv fn App.shell_move(mut a: App, x: f32, y: f32) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    a.input(ui.InputEvent { kind: .Move, x, y, rect: rect(0.0, 0.0, 0.0, 0.0), mods: ui.Mods {}, time_ns: 0 })
+}
+
+/// A picture's size, of those painted at `name`.
+priv fn App.shell_icons(mut a: App, name: str) -> Vec<(ui.Rect, f32)> {
+    a.paint()
+    let out: Vec<(ui.Rect, f32)> = []
+    for l in a.canvas.layers { for i in l.icons { if i.name == name { out.push((i.at, i.pt)) } } }
+    out
+}
+
+priv fn App.shell_says(mut a: App, text: str) -> u64 {
+    a.paint()
+    let n: u64 = 0
+    for l in a.canvas.layers { for t in l.texts { if t.text == text { n += 1 } } }
+    n
+}
+
+test "the shell's settings are read, and bad values leave the defaults" {
+    let d = Settings.parse("{}").shell
+    assert !d.compact_activity && !d.click_focuses && d.panel_labels && d.chat_label && !d.head_actions
+    assert d.layout_control && d.layout_type == "both" && d.notes_at == "bottom-right" && d.notes_button && !d.ask_in_trusted
+    let bad = Settings.parse("{\"workbench.activityBar.compact\": 1, \"workbench.activityBar.iconClickBehavior\": \"open\", \"workbench.panel.showLabels\": \"no\", \"workbench.secondarySideBar.showLabels\": 0, \"workbench.view.alwaysShowHeaderActions\": \"on\", \"workbench.layoutControl.enabled\": \"off\", \"workbench.layoutControl.type\": \"all\", \"workbench.notifications.position\": \"top-left\", \"workbench.notifications.showInTitleBar\": 2}").shell
+    assert !bad.compact_activity && !bad.click_focuses && bad.panel_labels && bad.chat_label && !bad.head_actions && bad.layout_control && bad.layout_type == "both" && bad.notes_at == "bottom-right" && bad.notes_button
+    // Every name is one the settings file is told it knows.
+    assert unused_settings("{\"workbench.activityBar.compact\": true, \"workbench.activityBar.iconClickBehavior\": \"focus\", \"workbench.panel.showLabels\": false, \"workbench.secondarySideBar.showLabels\": false, \"workbench.view.alwaysShowHeaderActions\": true, \"workbench.layoutControl.enabled\": false, \"workbench.layoutControl.type\": \"menu\", \"workbench.notifications.position\": \"top-right\", \"workbench.notifications.showInTitleBar\": false, \"workbench.externalBrowser\": \"x\", \"workbench.trustedDomains.promptInTrustedWorkspace\": true}", false).is_empty()
+}
+
+test "a compact activity bar is narrower, with shorter rows and smaller pictures" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        for (set, wide, high, pt) in [("{}", 46.0f32, 42.0f32, 17.0f32), ("{\"workbench.activityBar.compact\": true}", 36.0, 28.0, 11.0)] {
+            shell_work(set) { mut a, dir =>
+                assert a.activity_w() == wide
+                a.side_open = false
+                let r = a.shell_spot(.Run { cmd: .SearchView })
+                assert r is .Some(at) && at.h == high && at.w == wide - 1.0
+                assert a.shell_icons("magnifyingglass").any({ (i: (ui.Rect, f32)) -> bool => i.0.h == high && i.1 == pt })
+            }?
+        }
+    }
+}
+
+test "pressing the view that shows puts the side bar away, or with focus goes into it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        for (set, focus) in [("{}", false), ("{\"workbench.activityBar.iconClickBehavior\": \"focus\"}", true)] {
+            shell_work(set) { mut a, dir =>
+                a.focus = .Editor
+                if focus { assert a.press_on(.Run { cmd: .Explorer }) && a.side_open && a.focus is .Tree } else { assert a.press_on(.Run { cmd: .Sidebar }) && !a.side_open }
+                // One that doesn't show opens either way.
+                assert a.press_on(.Run { cmd: .SearchView }) && a.side_open && a.panel is .Search
+            }?
+        }
+    }
+}
+
+test "the explorer's header buttons come with the pointer or the keys, unless they're always there" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        shell_work("") { mut a, dir =>
+            a.focus = .Editor
+            assert a.shell_spot(.Run { cmd: .TreeFile }) is .None
+            let side = a.frame().side
+            a.stale = false
+            a.shell_move(side.x + side.w / 2.0, side.y + side.h - 5.0)
+            assert a.stale && a.shell_spot(.Run { cmd: .TreeFile }) is .Some(_)
+            a.stale = false
+            a.shell_move(side.x + side.w + 200.0, 300.0)
+            assert a.stale && a.shell_spot(.Run { cmd: .TreeFile }) is .None
+            a.focus = .Tree
+            assert a.shell_spot(.Run { cmd: .TreeFolder }) is .Some(_)
+        }?
+        shell_work("{\"workbench.view.alwaysShowHeaderActions\": true}") { mut a, dir =>
+            a.focus = .Editor
+            assert a.shell_spot(.Run { cmd: .TreeFile }) is .Some(_)
+        }?
+    }
+}
+
+test "the panel's tabs are names, or pictures with showLabels off" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        for (set, labels) in [("{}", true), ("{\"workbench.panel.showLabels\": false}", false)] {
+            shell_work(set) { mut a, dir =>
+                a.open_dock(.Output)
+                assert (a.shell_says("OUTPUT") == 1) == labels && a.shell_icons("text.alignleft").is_empty() == labels
+                let r = a.shell_spot(.DockTab { tab: .Problems })
+                assert r is .Some(at) && (at.w == 36.0) == !labels
+            }?
+        }
+    }
+}
+
+test "the chat's title is a word, or a picture with its labels off" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        for (set, labels) in [("{}", true), ("{\"workbench.secondarySideBar.showLabels\": false}", false)] {
+            shell_work(set) { mut a, dir =>
+                a.show_chat()
+                assert (a.shell_says("CHAT") == 1) == labels && a.shell_icons("bubble.left").is_empty() == labels
+            }?
+        }
+    }
+}
+
+test "the title bar's layout buttons follow layoutControl" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        for (set, toggles, menu) in [("{}", true, true), ("{\"workbench.layoutControl.type\": \"toggles\"}", true, false), ("{\"workbench.layoutControl.type\": \"menu\"}", false, true), ("{\"workbench.layoutControl.enabled\": false}", false, false)] {
+            shell_work(set) { mut a, dir =>
+                // The activity bar's rows are commands too: what's in the title bar counts here.
+                a.paint()
+                let head = a.title_h()
+                let in_title = [s.act for s in a.canvas.spots if s.at.y < head]
+                assert in_title.any({ (x: Act) -> bool => x == (Act.Run { cmd: .Panel }) }) == toggles
+                assert in_title.any({ (x: Act) -> bool => x == (Act.Run { cmd: .AuxBar }) }) == toggles
+                assert in_title.any({ (x: Act) -> bool => x == (Act.Run { cmd: .LayoutMenu }) }) == menu
+                if toggles {
+                    assert a.press_on(.Run { cmd: .Panel }) && a.dock.open
+                    assert a.press_on(.Run { cmd: .AuxBar }) && a.chat.open
+                    assert a.press_on(.Run { cmd: .AuxBar }) && !a.chat.open
+                }
+                if menu {
+                    assert a.press_on(.Run { cmd: .LayoutMenu })
+                    assert a.picker is .Some(p) && p.picks.len() == 13
+                }
+            }?
+        }
+    }
+}
+
+test "messages come up in the corner the setting names, with the bell beside them" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        for (set, left, top, button) in [("{}", false, false, false), ("{\"workbench.notifications.position\": \"bottom-left\"}", true, false, false), ("{\"workbench.notifications.position\": \"top-right\"}", false, true, true), ("{\"workbench.notifications.position\": \"top-right\", \"workbench.notifications.showInTitleBar\": false}", false, true, false)] {
+            shell_work(set) { mut a, dir =>
+                a.say("hello there")
+                a.paint()
+                let found: Option<(f32, f32)> = .None
+                for l in a.canvas.layers { for t in l.texts { if t.text == "hello there" { found = .Some((t.x, t.y)) } } }
+                assert found is .Some(p) && (p.0 < a.w / 2.0) == left && (p.1 < a.h / 2.0) == top
+                let bell = a.shell_spot(.Run { cmd: .Notes })
+                if button { assert bell is .Some(r) && r.y < a.title_h() } else if top { assert bell is .None } else { assert bell is .Some(r) && r.y > a.h / 2.0 && (r.x < a.w / 2.0) == left }
+                // The list behind the bell comes up there too.
+                a.run(.Notes)
+                a.paint()
+                let head: Option<(f32, f32)> = .None
+                for l in a.canvas.layers { for t in l.texts { if t.text == "NOTIFICATIONS" { head = .Some((t.x, t.y)) } } }
+                assert head is .Some(p) && (p.0 < a.w / 2.0) == left && (p.1 < a.h / 2.0) == top
+            }?
+        }
+    }
+}
