@@ -1,0 +1,149 @@
+/// `files.autoGuessEncoding`: which encoding bytes without a mark are most likely in. Upstream asks
+/// jschardet; this is our own: UTF-8 if it reads as that, and else each encoding that reads the
+/// bytes and writes the same ones back is judged by how much like its language the result looks.
+namespace codered.core
+
+/// As upstream's `AUTO_ENCODING_GUESS_MAX_BYTES`.
+priv const GUESS_MOST: u64 = 64 * 1024
+
+/// What can be guessed, in the order ties are settled, and the script each is judged as.
+priv const GUESSABLE: [(str, str); 17] = [
+    ("windows1252", "latin"), ("windows1250", "central"), ("iso88592", "central")
+    ("windows1251", "cyrillic"), ("koi8r", "cyrillic"), ("cp866", "cyrillic"), ("cp1125", "cyrillic"), ("iso88595", "cyrillic")
+    ("windows1253", "greek"), ("iso88597", "greek"), ("windows1255", "hebrew"), ("iso88598", "hebrew")
+    ("shiftjis", "japanese"), ("eucjp", "japanese"), ("euckr", "korean"), ("gb2312", "simplified"), ("cp950", "traditional")
+]
+
+priv const SIMPLIFIED: str = "的一是在不了有和人这中大为上个国我以要他时来用们生到作地于出就分对成会可主发年动同工也能下过子说产种面而方后多定行学法所民得经文件测试"
+priv const TRADITIONAL: str = "的一是在不了有和人這中大為上個國我以要他時來用們生到作地於出就分對成會可主發年動同工也能下過子說產種面而方後多定行學法所民得經文件測試"
+priv const HANGUL: str = "이다는하고한의에가을를은지서기로니도사아자리수있대인해그나시정일상부여어스적보전게원주화"
+priv const CENTRAL: str = "ąćęłńśźżčďěňřšťžůőűăâîșțţşľĺŕôďóéáíúýäöü"
+priv const WESTERN: str = "àâäáãåæçèéêëìíîïñòóôöõøœùúûüýÿß"
+priv const PUNCTUATION: str = "’‘“”–—…«»„°€£§·©®"
+
+/// upstream's `normalizeEncoding`.
+priv fn plain_name(name: str) -> str {
+    let out = ""
+    for c in std.text.ascii_lower_str(name.clone()).chars() {
+        let u: u32 = c
+        if (u >= 97 && u <= 122) || (u >= 48 && u <= 57) { out.push(std.text.from_scalar(c)) }
+    }
+    out
+}
+
+/// The encodings that share a guesser's name count as one: `gbk`, `gb18030` and `gb2312`.
+priv fn same_guess(a: str, b: str) -> bool { a == b || ((a == "gbk" || a == "gb18030" || a == "gb2312") && (b == "gbk" || b == "gb18030" || b == "gb2312")) }
+
+/// Whether `id` reads the bytes and gives the same ones back.
+priv fn reads_as(id: str, raw: [u8]) -> Option<Vec<u8>> {
+    let (text, good) = decode(id, raw)
+    if !good { return .None }
+    match encode(id, text) {
+        .Ok(back) => if back == raw.to_vec() { .Some(text) } else { .None }
+        .Err(_) => .None
+    }
+}
+
+priv fn ascii_letter(u: u32) -> bool { (u >= 65 && u <= 90) || (u >= 97 && u <= 122) }
+
+/// How much like the language a text looks, from 0 to 1, by its characters outside ASCII.
+priv fn likeness(script: str, text: str) -> f32 {
+    let all: Vec<u32> = []
+    for c in text.chars() { let u: u32 = c; all.push(u) }
+    let (total, seen, kana) = (0.0f32, 0u64, 0u64)
+    for i in 0..all.len() {
+        let u = all[i]
+        if u < 128 { continue }
+        seen += 1
+        let beside = (i > 0 && ascii_letter(all[i - 1])) || (i + 1 < all.len() && ascii_letter(all[i + 1]))
+        let punct = (u >= 0x3000 && u < 0x3040) || (u >= 0xFF00 && u <= 0xFF60)
+        let ch = std.text.from_scalar(u)
+        total += match script {
+            "japanese" => if u >= 0x3040 && u <= 0x30FF { kana += 1; 1.0f32 } else if punct { 0.8 } else if u >= 0x4E00 && u <= 0x9FFF { 0.4 } else { 0.0 }
+            "korean" => if u >= 0xAC00 && u <= 0xD7A3 { if HANGUL.contains(ch) { 1.0f32 } else { 0.25 } } else if punct { 0.8 } else { 0.0 }
+            "simplified" => if SIMPLIFIED.contains(ch) { 1.0f32 } else if punct { 0.8 } else if u >= 0x4E00 && u <= 0x9FFF { 0.3 } else { 0.0 }
+            "traditional" => if TRADITIONAL.contains(ch) { 1.0f32 } else if punct { 0.8 } else if u >= 0x4E00 && u <= 0x9FFF { 0.3 } else { 0.0 }
+            "cyrillic" => {
+                // Whole words are in the script: a letter among ASCII ones is a misreading.
+                let w: f32 = if "оеаинтсрвлі".contains(ch) { 1.0 } else if u >= 0x430 && u <= 0x45F { 0.7 } else if u >= 0x400 && u <= 0x42F { 0.3 } else if PUNCTUATION.contains(ch) { 0.6 } else { 0.0 }
+                if beside && u >= 0x400 && u <= 0x45F { w * 0.1 } else { w }
+            }
+            "greek" => {
+                let w: f32 = if "αοιετνςρσ".contains(ch) { 1.0 } else if u >= 0x3AC && u <= 0x3CE { 0.7 } else if u >= 0x386 && u <= 0x3AB { 0.3 } else if PUNCTUATION.contains(ch) { 0.6 } else { 0.0 }
+                if beside && u >= 0x386 && u <= 0x3CE { w * 0.1 } else { w }
+            }
+            "hebrew" => {
+                let w: f32 = if u >= 0x5D0 && u <= 0x5EA { 0.9 } else if PUNCTUATION.contains(ch) { 0.6 } else { 0.0 }
+                if beside && u >= 0x5D0 && u <= 0x5EA { w * 0.1 } else { w }
+            }
+            _ => {
+                let set = if script == "central" { CENTRAL } else { WESTERN }
+                if set.contains(ch) { if beside { 1.0f32 } else { 0.4 } }
+                // Capitals with accents are rare but real.
+                else if (u >= 0xC0 && u <= 0xDE && u != 0xD7 && script == "latin") { 0.5 }
+                else if PUNCTUATION.contains(ch) { 0.8 } else { 0.0 }
+            }
+        }
+    }
+    if seen == 0 { return 0.0 }
+    let score = total / seen.to_f32()
+    // Japanese without any kana is hardly Japanese.
+    if script == "japanese" && kana * 10 < seen { score * 0.5 } else { score }
+}
+
+
+priv fn four_bytes(d: [u8]) -> bool {
+    if d.len() < 4 { return false }
+    for i in 0..d.len() - 3 { if d[i] >= 0x81u8 && d[i] <= 0xFEu8 && d[i + 1] >= '0' && d[i + 1] <= '9' && d[i + 2] >= 0x81u8 && d[i + 2] <= 0xFEu8 && d[i + 3] >= '0' && d[i + 3] <= '9' { return true } }
+    false
+}
+
+/// The first lines of a long file, whole characters only.
+priv fn sample_of(raw: [u8]) -> Vec<u8> {
+    if raw.len() <= GUESS_MOST { return raw.to_vec() }
+    let end = GUESS_MOST
+    while end > 0 && raw[end - 1] != '\n' { end -= 1 }
+    if end == 0 { end = GUESS_MOST }
+    raw[..end].to_vec()
+}
+
+/// The encoding `raw` seems to be in, of `candidates` if any are named. `.None` when there's no
+/// telling: then `files.encoding` is used.
+pub fn guess_encoding(raw: [u8], candidates: Vec<str>) -> Option<str> {
+    let wanted = [plain_name(c) for c in candidates]
+    let wanted = [c.clone() for c in wanted if c == "utf8" || c == "gbk" || c == "gb18030" || GUESSABLE.any({ (g: (str, str)) -> bool => g.0 == c })]
+    let sample = sample_of(raw)
+    // Plain ASCII says nothing, and upstream doesn't take it for an answer.
+    if !sample.any({ (b: u8) -> bool => b >= 128u8 }) { return .None }
+    if (try std.bytes.validate_utf8(sample)).is_ok() { return if wanted.is_empty() || wanted.contains("utf8") { .Some("utf8") } else { .None } }
+    let best: Option<str> = .None
+    let score: f32 = 0.0
+    for (id, script) in GUESSABLE {
+        if !wanted.is_empty() && !wanted.any({ (w: str) -> bool => same_guess(w, id) }) { continue }
+        let .Some(text) = reads_as(id, sample) else { continue }
+        let s = likeness(script, std.text.from_utf8_lossy(text))
+        let least: f32 = match script { "latin" | "central" => 0.6, "japanese" | "korean" | "simplified" | "traditional" => 0.4, _ => 0.55 }
+        if s >= least && s > score { score = s; best = .Some(id.clone()) }
+    }
+    if best is .Some(id) {
+        // Of those that share its name, the first asked for that reads the bytes.
+        for w in wanted { if same_guess(w, id) && reads_as(w, sample) is .Some(_) { return .Some(w.clone()) } }
+        return .Some(id.clone())
+    }
+    if !wanted.is_empty() {
+        // upstream's `guessEncodingByCandidates`: taken only when all that read it agree.
+        let found: Option<(str, Vec<u8>)> = .None
+        for w in wanted {
+            if w == "utf8" { continue }
+            let .Some(text) = reads_as(w, sample) else { continue }
+            if found is .Some((_, first)) {
+                if first != text { return .None }
+            } else { found = .Some((w.clone(), move text)) }
+        }
+        return match found { .Some((id, _)) => .Some(id.clone()), .None => .None }
+    }
+    // Rare characters: GB18030's four bytes are unlike anything else.
+    let four = four_bytes(sample)
+    if four && reads_as("gb18030", sample) is .Some(_) { return .Some("gb18030") }
+    .None
+}

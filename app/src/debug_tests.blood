@@ -702,11 +702,22 @@ test "debug settings: saveBeforeStart saves what it says before a session" {
                 a.wants = []
                 // The language of the untitled editor in front has no say of its own.
                 a.start_debug("A", false)
-                assert a.debugging()
+                // While the untitled editor is being named, the session waits.
+                assert a.debugging() != untitled
                 assert (try got("$dir/b.txt")).ok() == .Some(if saved { "xone\n" } else { "one\n" })
                 let asked = false
                 for w in a.wants { if w is .SaveAs { .. } { asked = true } }
                 assert asked == untitled
+                if untitled {
+                    a.step_debug()
+                    assert !a.debugging()
+                    // Called off, the session starts all the same, as upstream's does.
+                    let id = a.files[a.here() ?? 9].id
+                    a.wants = []
+                    a.save_to(id, .None)
+                    a.step_debug()
+                    assert a.debugging()
+                }
                 a.feed_end()
                 a.files[a.here() ?? 9].doc.mark_saved()
                 
@@ -870,7 +881,7 @@ test "debug settings: status bar entry and colour, toolbar place and the launch 
             a.with("{}")
             a.start_debug("A", false)
             a.paint()
-            assert a.has_spot(.DebugPick) && a.canvas.words().contains("\nA\n")
+            assert a.has_spot(.DebugPick) && a.canvas.words().contains("\nA (${base_name(dir)})\n")
             // The floating toolbar stands over the editors, right of the side bar.
             let stops = [s.at for s in a.canvas.spots if s.act == (Act.Run { cmd: .DebugStop })]
             assert stops.len() == 1 && stops[0].x > a.frame().side.x + a.frame().side.w
@@ -1003,6 +1014,12 @@ test "debug settings: the console counts repeats, keeps so many lines and wraps"
             a.with("{\"debug.console.fontSize\": 20, \"debug.console.lineHeight\": 40, \"debug.console.fontFamily\": \"Courier\"}")
             let now = a.long_type()
             assert now.pt == 20.0 && now.face == FACE_CONSOLE && a.console_row() == 40.0
+            // A font of one's own is wrapped by the widths of its characters, not by a count.
+            let narrow: Vec<f32> = []
+            for _ in 0..95 { narrow.push(1.0) }
+            a.canvas.learn(now, move narrow)
+            assert a.wrap_wide(long, now, 500.0).len() == 1 && a.wrap_wide(long, now, 100.0).len() == 4
+            assert a.long_rows() == 1
         }?
     }
 }
@@ -1047,4 +1064,452 @@ priv fn App.long_type(mut a: App) -> Type {
     a.paint()
     for l in a.canvas.layers { for t in l.texts { if t.text.starts_with("abcdefg") { return t.ty } } }
     T_UI
+}
+
+// --- more debug.* settings -----------------------------------------------------------------------------
+
+/// The number of the last request for `command` that session `k` has waiting to be sent.
+priv fn App.debug_asked(a: App, k: u64, command: str) -> u64 {
+    let all = std.text.from_utf8_lossy(a.debug.sessions[k].talk.out.view_of())
+    let found: u64 = 0
+    for part in all.split("Content-Length: ") {
+        let .Ok(at) = try part.find("{\"seq\":") else { continue }
+        if !part.contains("\"command\":\"$command\"") { continue }
+        let rest = part[at + 7..].clone()
+        let .Ok(end) = try rest.find(",") else { continue }
+        let n: Option<u64> = (try std.num.parse_u64(rest[..end])).ok()
+        if n is .Some(x) { found = x }
+    }
+    found
+}
+
+priv fn App.debug_reply(mut a: App, command: str, body: str) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let id = a.debug_asked(0, command)
+    a.feed(0, "{\"type\":\"response\",\"request_seq\":$id,\"success\":true,\"body\":$body}")
+}
+
+/// A started session with a stopped thread, without a program behind it.
+priv fn App.debug_scoped(mut a: App) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    a.start_debug("A", false)
+    a.debug_reply("initialize", "{}")
+    a.debug.sessions[0].nodes = [Node { depth: 0, name: "Locals", inside: 7, scope: true, open: true, path: "Locals" }]
+    a.debug.sessions[0].talk.variables(7)
+}
+
+test "debug settings: hideSlowPreLaunchWarning and the word about a slow task" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.fake_ready(dir)
+            let _ = try write("$dir/.vscode/tasks.json", "{\"version\":\"2.0.0\",\"tasks\":[{\"label\":\"make\",\"type\":\"shell\",\"command\":\"true\"}]}")
+            let _ = try write("$dir/.vscode/launch.json", "{\"configurations\":[{\"name\":\"T\",\"type\":\"fake\",\"request\":\"launch\",\"preLaunchTask\":\"make\"}]}")
+            a.w = 1000.0
+            a.h = 700.0
+            // The task never ends here, since no terminal is pumped.
+            for (json, said, button) in [("{}", true, 0u64), ("{\"debug.hideSlowPreLaunchWarning\": true}", false, 0), ("{\"debug.hideSlowPreLaunchWarning\": \"yes\"}", true, 2)] {
+                a.with(json)
+                a.notes = []
+                a.start_debug("T", false)
+                assert a.debugging() && !a.debug.sessions[0].first.is_empty()
+                a.now += 9000 * MS
+                a.step_debug()
+                assert !a.notes.any({ (n: Note) -> bool => n.session != 0 })
+                a.now += 2000 * MS
+                a.step_debug()
+                a.step_debug()
+                assert [n.text.clone() for n in a.notes if n.session != 0] == (if said { ["Waiting for preLaunchTask 'make'..."] } else { Vec.new<str>() })
+                if said {
+                    a.paint()
+                    let words = a.canvas.words()
+                    assert words.contains("Debug Anyway") && words.contains("Configure Task") && words.contains("Abort")
+                    let at = 0u64
+                    for k in 0..a.notes.len() { if a.notes[k].session != 0 { at = k } }
+                    a.slow_task_button(at, button)
+                    assert !a.notes.any({ (n: Note) -> bool => n.session != 0 })
+                    if button == 0 { assert a.debugging() && a.debug.sessions[0].first.is_empty() } else { assert !a.debugging() }
+                }
+                a.feed_end()
+                a.stop_debug_all()
+                a.steps = []
+                a.question = .None
+            }
+        }?
+    }
+}
+
+test "debug settings: allowBreakpointsEverywhere" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            let _ = try write("$dir/a.c", "one\ntwo\n")
+            let _ = try write("$dir/n.txt", "one\ntwo\n")
+            assert a.open("$dir/a.c")
+            a.keys("f9")
+            assert a.debug.halts.len() == 1
+            assert a.open("$dir/n.txt")
+            for json in ["{}", "{\"debug.allowBreakpointsEverywhere\": 1}"] {
+                a.with(json)
+                a.keys("f9")
+                a.ask_halt("log")
+                assert a.debug.halts.len() == 1 && a.picker is .None
+            }
+            a.with("{\"debug.allowBreakpointsEverywhere\": true}")
+            a.keys("f9")
+            assert a.debug.halts.len() == 2
+            // One that's there can be taken away either way.
+            a.with("{}")
+            a.keys("f9")
+            assert a.debug.halts.len() == 1
+        }?
+    }
+}
+
+test "debug settings: breakpointsView.presentation lists them flat or by file" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            let _ = try write("$dir/a.c", "one\n  two();\nthree\n")
+            let _ = try write("$dir/b.c", "first\n")
+            assert a.open("$dir/a.c")
+            a.keys("down f9 down f9")
+            a.debug.halts.push(Halt { path: "$dir/b.c", line: 0 })
+            a.show_debug(true)
+            let names = a.halt_names()
+            assert names == ["a.c:2", "a.c:3", "b.c:1"]
+            a.with("{\"debug.breakpointsView.presentation\": \"flat\"}")
+            assert a.halt_names() == names
+            a.with("{\"debug.breakpointsView.presentation\": \"tree\"}")
+            a.step_debug()
+            let rows = a.bug_rows()
+            assert a.halt_names() == ["a.c", "two();", "three", "b.c", "first"]
+            assert a.halt_notes()[1] == "2" && a.halt_notes()[4] == "1"
+            let file = 0u64
+            for k in 0..rows.len() { if rows[k] is .HaltFile { .. } { file = k; break } }
+            // Closing a file hides its breakpoints, space turns them off and on, delete takes them.
+            a.take_bug(file)
+            assert a.bug_rows().len() == rows.len() - 2
+            a.take_bug(file)
+            assert a.bug_rows().len() == rows.len()
+            assert a.debug_key("space") && a.debug.halts[0].on == false && a.debug.halts[1].on == false && a.debug.halts[2].on
+            assert a.debug_key("space") && a.debug.halts[0].on && a.debug.halts[1].on
+            assert a.debug_key("delete") && a.debug.halts.len() == 1
+        }?
+    }
+}
+
+test "debug settings: autoExpandLazyVariables" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.fake_ready(dir)
+            for (json, expands) in [("{}", false), ("{\"debug.autoExpandLazyVariables\": \"off\"}", false), ("{\"debug.autoExpandLazyVariables\": \"on\"}", true), ("{\"debug.autoExpandLazyVariables\": true}", true), ("{\"debug.autoExpandLazyVariables\": \"always\"}", false)] {
+                a.with(json)
+                a.debug_scoped()
+                a.debug_reply("variables", "{\"variables\":[{\"name\":\"g\",\"value\":\"(...)\",\"variablesReference\":9,\"presentationHint\":{\"lazy\":true}}]}")
+                assert a.debug.sessions[0].nodes[1].lazy && a.debug.sessions[0].nodes[1].open == expands
+                if !expands {
+                    assert a.debug_asked(0, "variables") != 0
+                    let rows = a.bug_rows()
+                    let at = 0u64
+                    for k in 0..rows.len() { if rows[k] == (BugRow.Node { at: 1 }) { at = k } }
+                    a.take_bug(at)
+                }
+                a.debug_reply("variables", "{\"variables\":[{\"name\":\"g\",\"value\":\"42\",\"type\":\"int\",\"variablesReference\":0}]}")
+                let n = a.debug.sessions[0].nodes[1]
+                assert n.value == "42" && !n.lazy && n.inside == 0 && a.debug.sessions[0].nodes.len() == 2
+                a.feed_end()
+            }
+        }?
+    }
+}
+
+test "debug settings: onTaskErrors remembers the choice when asked to" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.fake_ready(dir)
+            let _ = try write("$dir/.vscode/tasks.json", "{\"version\":\"2.0.0\",\"tasks\":[{\"label\":\"make\",\"type\":\"shell\",\"command\":\"false\"}]}")
+            let _ = try write("$dir/.vscode/launch.json", "{\"configurations\":[{\"name\":\"T\",\"type\":\"fake\",\"request\":\"launch\",\"preLaunchTask\":\"make\"}]}")
+            for (answer, ticked, kept) in [(0u64, false, ""), (0, true, "debugAnyway"), (1, true, "showErrors"), (2, true, "abort")] {
+                let _ = try std.sys.Fs.remove(a.config("settings.json"))
+                a.with("{}")
+                a.fail_task()
+                assert a.question is .Some(q) && q.check == "Remember my choice in user settings" && !q.ticked
+                a.w = 1000.0
+                a.h = 700.0
+                a.paint()
+                assert a.canvas.words().contains("Remember my choice in user settings")
+                if ticked { a.tick_question() }
+                a.answer(answer)
+                let text = debug_file(a.config("settings.json"))
+                assert if kept.is_empty() { !text.contains("onTaskErrors") } else { text.contains("\"debug.onTaskErrors\": \"$kept\"") }
+                a.use_fake(dir)
+                a.feed_end()
+                a.steps = []
+            }
+        }?
+    }
+}
+
+priv fn App.halt_names(a: App) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in a.bug_rows() { if r is .Halt { .. } | .HaltFile { .. } { let (name, _) = a.bug_text(r); out.push(name) } }
+    out
+}
+
+priv fn App.halt_notes(a: App) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in a.bug_rows() { if r is .Halt { .. } | .HaltFile { .. } { let (_, more) = a.bug_text(r); out.push(more) } }
+    out
+}
+
+priv fn App.debug_out(a: App) -> str { std.text.from_utf8_lossy(a.debug.sessions[0].talk.out.view_of()) }
+
+test "debug settings: a triggered breakpoint by the middle button waits for its trigger" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.fake_ready(dir)
+            let _ = try write("$dir/a.c", "one\ntwo\nthree\n")
+            assert a.open("$dir/a.c")
+            let i = a.here() ?? 9
+            a.keys("f9")
+            a.with("{\"debug.gutterMiddleClickAction\": \"triggeredBreakpoint\"}")
+            a.middle_dot(i, 2)
+            assert a.picker is .Some(p) && p.hint == "Wait for Breakpoint" && p.picks.len() == 1 && p.picks[0].label == "a.c:1"
+            a.take_trigger(a.debug.halts[0].id)
+            a.picker = .None
+            assert a.debug.halts.len() == 2 && a.debug.halts[1].after == a.debug.halts[0].id
+            // A session is told of the second only once the first has been hit.
+            a.start_debug("A", false)
+            a.debug_reply("initialize", "{}")
+            assert a.halt_points(0, "$dir/a.c").len() == 1
+            a.feed_stop(0, "breakpoint")
+            a.debug_reply("stackTrace", "{\"stackFrames\":[{\"id\":1,\"name\":\"f\",\"line\":1,\"column\":1,\"source\":{\"path\":\"$dir/a.c\"}}]}")
+            assert a.halt_points(0, "$dir/a.c").len() == 2 && a.debug_out().contains("\"line\":3")
+            a.feed_end()
+            // Off and on go together, and a trigger that's gone holds nothing back.
+            a.debug.halts[0].on = false
+            a.match_triggers(0)
+            assert !a.debug.halts[1].on
+            a.debug.halts[1].on = true
+            a.match_triggers(1)
+            assert a.debug.halts[0].on
+            a.drop_line_halts("$dir/a.c", 0)
+            assert a.debug.halts.len() == 1 && a.debug.halts[0].after == 0
+        }?
+    }
+}
+
+test "debug settings: gutterMiddleClickAction on a breakpoint removes it, asking when words would be lost" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            let _ = try write("$dir/a.c", "one\ntwo\n")
+            assert a.open("$dir/a.c")
+            let i = a.here() ?? 9
+            for json in ["{}", "{\"debug.gutterMiddleClickAction\": \"none\"}"] {
+                a.with(json)
+                a.flip_halt(i, 0)
+                a.middle_dot(i, 0)
+                assert a.debug.halts.is_empty() && a.question is .None
+            }
+            // One that's off comes on.
+            a.flip_halt(i, 0)
+            a.debug.halts[0].on = false
+            a.click_dot(i, 0)
+            assert a.debug.halts.len() == 1 && a.debug.halts[0].on
+            a.debug.halts[0].when = "x > 1"
+            a.click_dot(i, 0)
+            if std.os.target() is .Linux {
+                assert a.debug.halts.is_empty()
+            } else {
+                assert a.debug.halts.len() == 1 && a.question is .Some(q) && q.title == "This breakpoint has a condition that will get lost on remove."
+                a.answer(2)
+                assert a.debug.halts.len() == 1 && a.debug.halts[0].on
+                a.click_dot(i, 0)
+                a.answer(1)
+                assert a.debug.halts.len() == 1 && !a.debug.halts[0].on
+                a.click_dot(i, 0)
+                a.answer(0)
+                assert a.debug.halts.is_empty()
+            }
+        }?
+    }
+}
+
+test "debug settings: showInlineBreakpointCandidates draws where a line can be stopped" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.fake_ready(dir)
+            let _ = try write("$dir/a.c", "  a(); b();\ntwo\n")
+            assert a.open("$dir/a.c")
+            let i = a.here() ?? 9
+            a.w = 1000.0
+            a.h = 700.0
+            for (json, shown) in [("{}", true), ("{\"debug.showInlineBreakpointCandidates\": false}", false), ("{\"debug.showInlineBreakpointCandidates\": 0}", true)] {
+                a.with(json)
+                a.debug.halts = []
+                a.flip_halt(i, 0)
+                a.start_debug("A", false)
+                a.debug_reply("initialize", "{\"supportsBreakpointLocationsRequest\":true}")
+                a.step_debug()
+                if shown {
+                    a.debug_reply("breakpointLocations", "{\"breakpoints\":[{\"line\":1,\"column\":3},{\"line\":1,\"column\":8},{\"line\":1,\"column\":40}]}")
+                } else { assert a.debug_asked(0, "breakpointLocations") == 0 }
+                a.paint()
+                let dots = [s for s in a.canvas.spots if s.act is .InlineDot { .. }]
+                // Not at the start of the line, and not past its end.
+                assert dots.len() == (if shown { 1 } else { 0 })
+                if shown {
+                    assert dots[0].act == (Act.InlineDot { file: a.files[i].id, line: 0, col: 8 })
+                    a.click_inline_dot(i, 0, 8)
+                    assert a.debug.halts.len() == 2 && a.debug.halts[1].col == 8
+                    assert a.debug_out().contains("\"line\":1,\"column\":8")
+                    a.paint()
+                    // With a second one on the line, the start is offered too, and the new one is shown.
+                    assert [s for s in a.canvas.spots if s.act is .InlineDot { .. }].len() == 2
+                    a.click_inline_dot(i, 0, 8)
+                    assert a.debug.halts.len() == 1
+                }
+                a.feed_end()
+                a.step_debug()
+                assert a.debug.candidates.is_empty()
+            }
+        }?
+    }
+}
+
+/// Starts session "A" on `dir`/a.c and stops it on line `line`, with one scope holding `vars`.
+priv fn App.debug_stand(mut a: App, dir: str, line: u64, vars: str) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    a.start_debug("A", false)
+    a.debug_reply("initialize", "{}")
+    a.feed_stop(0, "step")
+    a.debug_reply("stackTrace", "{\"stackFrames\":[{\"id\":5,\"name\":\"f\",\"line\":$line,\"column\":30,\"source\":{\"path\":\"$dir/a.c\"}}]}")
+    a.debug_reply("scopes", "{\"scopes\":[{\"name\":\"Locals\",\"variablesReference\":7,\"expensive\":false}]}")
+    a.debug_reply("variables", "{\"variables\":[$vars]}")
+}
+
+test "debug settings: inlineValues writes what variables hold after their lines" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.fake_ready(dir)
+            let _ = try write("$dir/a.c", "int x = 1; // y\nchar *s = \"x\";\nf(x, y);\ny = 3;\n")
+            assert a.open("$dir/a.c")
+            a.w = 1000.0
+            a.h = 700.0
+            let vars = "{\"name\":\"x\",\"value\":\"41\",\"variablesReference\":0},{\"name\":\"y\",\"value\":\"7\",\"variablesReference\":0}"
+            // Without a server that says where values go, "auto" shows none.
+            for (json, on) in [("{}", false), ("{\"debug.inlineValues\": \"auto\"}", false), ("{\"debug.inlineValues\": \"on\"}", true), ("{\"debug.inlineValues\": true}", true), ("{\"debug.inlineValues\": \"off\"}", false), ("{\"debug.inlineValues\": \"yes\"}", false)] {
+                a.with(json)
+                a.debug_stand(dir, 3, vars)
+                a.paint()
+                let words = a.canvas.words()
+                assert words.contains("x = 41, y = 7") == on && words.contains("\nx = 41\n") == on
+                // Names in comments and strings don't count, nor lines past where it stands.
+                assert !words.contains("y = 7, x = 41") && words.count("x = 41") == if on { 2 } else { 0 }
+                a.feed_end()
+                a.step_debug()
+                a.paint()
+                assert !a.canvas.words().contains("x = 41")
+            }
+        }?
+    }
+}
+
+test "debug settings: inlineValues asks the language server where values go" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        for (settings, shown) in [("{}", true), ("{\"debug.inlineValues\": \"on\"}", true), ("{\"debug.inlineValues\": \"off\"}", false)] {
+            lang_at(settings, "total = price;\nnext();\n", ["inlineValueProvider"]) { mut a, dir =>
+                let _ = try std.sys.Fs.make_dir_all("$dir/.vscode")
+                let _ = try write("$dir/.vscode/launch.json", fake_launch(dir))
+                a.settings.debuggers = [("fake", ["no-such-program"])]
+                a.w = 1000.0
+                a.h = 700.0
+                a.debug_stand(dir, 2, "{\"name\":\"Price\",\"value\":\"9\",\"variablesReference\":0}")
+                let asked = a.inline_said().contains("textDocument/inlineValue")
+                assert asked == shown
+                if shown {
+                    assert a.inline_said().contains("\"frameId\":5")
+                    a.answers("[{\"range\":{\"start\":{\"line\":0,\"character\":8},\"end\":{\"line\":0,\"character\":13}},\"caseSensitiveLookup\":false},{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":5}},\"text\":\"first\"},{\"range\":{\"start\":{\"line\":1,\"character\":0},\"end\":{\"line\":1,\"character\":4}},\"expression\":\"n+1\"}]")
+                    a.debug_reply("evaluate", "{\"result\":\"2\",\"variablesReference\":0}")
+                    a.paint()
+                    let words = a.canvas.words()
+                    assert words.contains("first, price = 9") && words.contains("n+1 = 2")
+                }
+                a.feed_end()
+            }?
+        }
+    }
+}
+
+priv fn App.inline_said(a: App) -> str { std.text.from_utf8_lossy(a.talks[0].session.out) }
+
+/// Starts session "A" with an adapter that gives completions, and types `text` in the console.
+priv fn App.debug_typing(mut a: App, text: str) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    a.start_debug("A", false)
+    a.debug_reply("initialize", "{\"supportsCompletionsRequest\":true,\"completionTriggerCharacters\":[\".\"]}")
+    a.open_dock(.Console)
+    a.focus = .In { field: .Console }
+    a.types(text)
+}
+
+priv const DEBUG_OFFER: str = "{\"targets\":[{\"label\":\"value\",\"length\":2},{\"label\":\"vast\",\"length\":2,\"detail\":\"int\"},{\"label\":\"other\",\"length\":2}]}"
+
+test "debug settings: console.acceptSuggestionOnEnter and historySuggestions" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.fake_ready(dir)
+            a.w = 1000.0
+            a.h = 700.0
+            for (json, takes, history) in [("{}", false, true), ("{\"debug.console.acceptSuggestionOnEnter\": \"on\", \"debug.console.historySuggestions\": false}", true, false), ("{\"debug.console.acceptSuggestionOnEnter\": \"off\"}", false, true), ("{\"debug.console.acceptSuggestionOnEnter\": \"maybe\"}", false, true)] {
+                a.with(json)
+                a.debug.past = ["vacant + 1", "zzz"]
+                a.debug_typing("va")
+                assert a.debug_asked(0, "completions") > 0
+                a.debug_reply("completions", DEBUG_OFFER)
+                let .Some(s) = a.debug.suggest else { assert false; return }
+                let labels = [x.label.clone() for x in s.items]
+                assert labels == if history { ["value", "vast", "vacant + 1"] } else { ["value", "vast"] }
+                a.paint()
+                assert a.canvas.words().contains("vast")
+                a.keys("down up down")
+                a.keys("enter")
+                if takes {
+                    // The suggestion goes into the box and nothing is run.
+                    assert a.debug.typed.buf.all() == "vast" && a.debug_asked(0, "evaluate") == 0 && a.debug.suggest is .None
+                } else {
+                    assert a.debug.typed.buf.all() == "" && a.debug_asked(0, "evaluate") > 0
+                }
+                // Tab takes one whatever Enter does.
+                a.debug.typed = codered.core.Doc.from_str("")
+                a.types("va")
+                a.debug_reply("completions", DEBUG_OFFER)
+                a.keys("tab")
+                assert a.debug.typed.buf.all() == "value"
+                a.debug.typed = codered.core.Doc.from_str("")
+                a.feed_end()
+            }
+        }?
+    }
+}
+
+test "debug settings: console.filters names what the filter box can be set to" {
+    assert console_shows("", "hello") && console_shows("ell", "hello") && console_shows("h*o", "HELLO") && !console_shows("world", "hello")
+    assert !console_shows("!ell", "hello") && console_shows("!ell", "world") && console_shows("zzz, hel", "hello") && !console_shows("hel,!lo", "hello")
+    assert console_shows("\\!x", "a!x") && !console_shows("\\!x", "ax")
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.fake_ready(dir)
+            a.w = 1000.0
+            a.h = 700.0
+            a.open_dock(.Console)
+            a.paint()
+            assert !a.canvas.spots.any({ (s: Spot) -> bool => s.act is .ConsoleMore })
+            a.with("{\"debug.console.filters\": {\"Errors only\": \"error,!ignored\", \"bad\": 4}}")
+            a.debug.lines = [("out", "error: one"), ("out", "all well"), ("asked", "x+1"), ("out", "error ignored")]
+            a.open_dock(.Console)
+            a.paint()
+            assert a.canvas.words().contains("all well") && a.settings.debugging.console_filters == [("Errors only", "error,!ignored")]
+            assert a.press_on(.ConsoleMore)
+            a.keys("enter")
+            assert a.debug.filter.buf.all() == "error,!ignored"
+            a.paint()
+            let words = a.canvas.words()
+            assert words.contains("error: one") && words.contains("x+1") && !words.contains("all well") && !words.contains("error ignored")
+        }?
+    }
 }

@@ -84,7 +84,8 @@ if ($cmd.Contains('# codered-read')) {
   if (-not [IO.File]::Exists($f)) { Write-Err 'Not a file.'; exit 4 }
   $fi = New-Object IO.FileInfo($f)
   if ($fi.Length -gt 5000000) { Write-Err 'It is too large to open from a remote host.'; exit 6 }
-  Out-Text ("CODERED1 " + (File-Stamp $f) + "`n")
+  $lock = if ($fi.IsReadOnly) { ' locked' } else { '' }
+  Out-Text ("CODERED1 " + (File-Stamp $f) + $lock + "`n")
   Out-Bytes ([IO.File]::ReadAllBytes($f))
   exit 0
 }
@@ -361,6 +362,40 @@ test "remote: quoting and validation keep shell input safe, and odd paths work" 
             a.types("ok ")
             a.keys("cmd+s")
             assert (try std.sys.Fs.read_text(file)).ok() == .Some("ok quoted\n")
+        }?
+    }
+}
+
+priv fn remote_lock(path: str) -> bool needs { std.sys.Process } {
+    let c = std.sys.command("chmod")
+    std.sys.arg(mut c, "444")
+    std.sys.arg(mut c, path)
+    (try std.sys.Process.run_status(c)).is_ok()
+}
+
+test "remote: files.readonlyInclude, readonlyExclude and readonlyFromPermissions cover remote files" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            let root = "$dir/remote/proj"
+            assert (try std.sys.Fs.make_dir_all("$root/gen")).is_ok()
+            assert (try write("$root/gen/made.txt", "made\n")).is_ok()
+            assert (try write("$root/gen/keep.txt", "keep\n")).is_ok()
+            assert (try write("$root/shut.txt", "shut\n")).is_ok()
+            let shut = remote_lock("$root/shut.txt")
+            a.with_fake_ssh(dir)
+            a.connect_remote("box", root)
+            assert a.remote.connected()
+            a.settings = Settings.parse("{\"files.readonlyInclude\": {\"gen/*\": true}, \"files.readonlyExclude\": {\"**/keep.txt\": true}}")
+            for (name, ro) in [("gen/made.txt", true), ("gen/keep.txt", false), ("shut.txt", false)] {
+                assert a.open("$root/$name")
+                assert a.files[a.files.len() - 1].doc.read_only == ro
+            }
+            // The permissions count only when the setting says so, on open and for files already open.
+            a.settings = Settings.parse("{\"files.readonlyFromPermissions\": true}")
+            a.reseal()
+            assert !a.files[0].doc.read_only && a.files[2].doc.read_only == shut
+            a.reload(2)
+            assert a.files[2].doc.read_only == shut && a.files[2].locked == shut
         }?
     }
 }

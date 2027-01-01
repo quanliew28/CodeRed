@@ -1,0 +1,258 @@
+/// `debug.inlineValues`: what the variables hold, written after the lines that name them while a
+/// program stands still. As upstream's debugEditorContribution.ts. A language server that says
+/// where the values are (textDocument/inlineValue) is asked; without one, "on" finds the names of
+/// the variables in the lines up to where the program stands.
+namespace codered
+
+priv const MOST_NAMES: u64 = 100
+priv const LONGEST_LINE: u64 = 500
+
+/// A scope of the frame and what is in it.
+pub struct InlineScope { pub inside: u64, pub from_line: u64, pub name: str, pub got: bool = false, pub vars: Vec<(str, str)> = [] }
+
+/// One value a server pointed at: the line, the column, and what is to be shown.
+pub struct InlineFound { pub line: u64, pub col: u64, pub text: str }
+
+pub struct InlineValues {
+    pub session: u64
+    pub frame: u64
+    pub path: str
+    /// Where the program stands, from 0, and the column from 1.
+    pub line: u64
+    pub col: u64
+    pub scopes: Vec<InlineScope> = []
+    /// Asked of the language server, and the language it was asked for.
+    pub by_server: bool = false
+    pub asked: u64 = 0
+    pub language: str = ""
+    pub found: Vec<InlineFound> = []
+    /// Variables waiting to be looked up, and expressions waiting for the debugger.
+    pub lookups: Vec<(u64, u64, str, bool)> = []
+    pub evals: Vec<(u64, u64, u64, str)> = []
+}
+
+/// A frame's scopes have come: starts over with what's worth showing for it.
+pub fn App.inline_scopes(mut a: App, k: u64, frame: u64, scopes: Vec<codered.dap.Scope>) needs { std.sys.Fs, std.sys.Process } {
+    let mode = a.settings.debugging.inline_values.clone()
+    if mode == "off" || a.debug.sessions[k].id != a.debug.active { a.debug.inline = .None; return }
+    let at = a.debug.sessions[k].frame
+    if at >= a.debug.sessions[k].frames.len() || a.debug.sessions[k].frames[at].id != frame { return }
+    let f = a.debug.sessions[k].frames[at].clone()
+    if f.path.is_empty() || f.line == 0 { a.debug.inline = .None; return }
+    let v = InlineValues { session: a.debug.sessions[k].id, frame, path: f.path.clone(), line: f.line - 1, col: f.col }
+    let i: Option<u64> = .None
+    for n in 0..a.files.len() { if a.files[n].path == f.path { i = .Some(n) } }
+    if i is .Some(n) && a.talk_of(n) is .Some(t) && a.talks[t].session.phase is .Ready && a.talks[t].session.can.contains("inlineValueProvider") {
+        v.by_server = true
+        a.send_now()
+        let lines = a.files[n].doc.buf.line_count()
+        v.asked = a.talks[t].session.inline_values(f.path, lines, frame, codered.lsp.Pos { line: v.line, ch: if f.col > 0 { f.col - 1 } else { 0 } })
+        v.language = a.talks[t].language.clone()
+    } else if mode != "on" {
+        a.debug.inline = .None
+        return
+    }
+    // upstream's getMostSpecificScopes: the cheap scopes that hold the place, narrowest first,
+    // or all the cheap ones when none says where it is.
+    let cheap = [s.clone() for s in scopes if !s.costly]
+    let holding = [s.clone() for s in cheap if s.line > 0 && (s.line < f.line || (s.line == f.line && s.column <= f.col)) && (s.end_line > f.line || (s.end_line == f.line && s.end_column >= f.col))]
+    holding.sort_by({ (x: codered.dap.Scope, y: codered.dap.Scope) -> Ordering => (x.end_line - std.num.min(x.line, x.end_line)).cmp(y.end_line - std.num.min(y.line, y.end_line)) })
+    let chosen = if holding.is_empty() { cheap } else { holding }
+    for s in chosen {
+        if s.inside == 0 { continue }
+        v.scopes.push(InlineScope { inside: s.inside, from_line: if s.line > 0 { s.line - 1 } else { 0 }, name: s.name.clone() })
+        a.debug.sessions[k].talk.variables(s.inside)
+    }
+    a.debug.inline = .Some(move v)
+    a.stale = true
+}
+
+/// Drops what belongs to a frame that is no longer the one shown.
+pub fn App.inline_check(mut a: App) {
+    let gone = match a.debug.inline {
+        .Some(v) => match a.bug_active() {
+            .Some(k) => {
+                let s = a.debug.sessions[k]
+                s.id != v.session || !s.stopped || s.frame >= s.frames.len() || s.frames[s.frame].id != v.frame
+            }
+            .None => true
+        }
+        .None => false
+    }
+    if gone { a.debug.inline = .None; a.stale = true }
+}
+
+priv fn App.take_inline(mut a: App) -> Option<InlineValues> {
+    let held = std.mem.take(mut a.debug.inline)
+    let .Some(v) = move held else { return .None }
+    .Some(move v)
+}
+
+pub fn App.inline_variables(mut a: App, k: u64, of: u64, all: Vec<codered.dap.Variable>) {
+    let .Some(v) = a.take_inline() else { return }
+    let w = move v
+    if a.debug.sessions[k].id == w.session {
+        for n in 0..w.scopes.len() {
+            if w.scopes[n].inside != of || w.scopes[n].got { continue }
+            w.scopes[n].got = true
+            for x in all { if w.scopes[n].vars.len() < MOST_NAMES { w.scopes[n].vars.push((x.name.clone(), x.value.clone())) } }
+        }
+        a.look_up(mut w)
+        a.stale = true
+    }
+    a.debug.inline = .Some(move w)
+}
+
+/// Gives the names a server asked after the values of the scopes that have come.
+priv fn App.look_up(a: App, mut w: InlineValues) {
+    let waiting: Vec<(u64, u64, str, bool)> = []
+    for (line, col, name, case) in w.lookups {
+        let value: Option<str> = .None
+        for s in w.scopes {
+            if value is .Some(_) { break }
+            for (n, x) in s.vars {
+                if if case { n == name } else { std.text.ascii_lower_str(n.clone()) == std.text.ascii_lower_str(name.clone()) } { value = .Some(x.clone()); break }
+            }
+        }
+        if value is .Some(x) && !x.is_empty() { w.found.push(InlineFound { line, col, text: "$name = $x" }) } else if w.scopes.any({ (s: InlineScope) -> bool => !s.got }) { waiting.push((line, col, name.clone(), case)) }
+    }
+    w.lookups = move waiting
+}
+
+/// The server's answer: values given, names to look up and expressions to work out.
+pub fn App.take_inline_values(mut a: App, language: str, id: u64, items: Vec<codered.lsp.InlineValue>) {
+    let .Some(v) = a.take_inline() else { return }
+    let w = move v
+    if w.asked != id || w.language != language { a.debug.inline = .Some(move w); return }
+    w.asked = 0
+    let i: Option<u64> = .None
+    for n in 0..a.files.len() { if a.files[n].path == w.path { i = .Some(n) } }
+    let .Some(i) = i else { a.debug.inline = .Some(move w); return }
+    for x in items {
+        let line = x.at.start.line
+        if line >= a.files[i].doc.buf.line_count() { continue }
+        let text = x.text.clone()
+        if text.is_empty() && x.kind != 0 {
+            let from = a.files[i].offset(x.at.start)
+            let to = a.files[i].offset(x.at.end)
+            if to > from { text = a.files[i].doc.buf.text(from, to) }
+        }
+        if text.is_empty() { continue }
+        match x.kind {
+            0 => w.found.push(InlineFound { line, col: x.at.start.ch, text })
+            1 => w.lookups.push((line, x.at.start.ch, text, x.case_sensitive))
+            _ => {
+                if a.bug_active() is .Some(k) {
+                    let ask = a.debug.sessions[k].talk.evaluate(text, .Some(w.frame), "watch")
+                    w.evals.push((ask, line, x.at.start.ch, text))
+                }
+            }
+        }
+    }
+    a.look_up(mut w)
+    a.debug.inline = .Some(move w)
+    a.stale = true
+}
+
+/// An expression has been worked out, or refused with an empty value.
+pub fn App.inline_result(mut a: App, k: u64, id: u64, value: str) -> bool {
+    let .Some(v) = a.take_inline() else { return false }
+    let w = move v
+    let mine = false
+    if a.debug.sessions[k].id == w.session {
+        for (ask, line, col, expr) in w.evals {
+            if ask != id { continue }
+            mine = true
+            if !value.is_empty() { w.found.push(InlineFound { line, col, text: "$expr = $value" }) }
+        }
+    }
+    if mine { w.evals = [e.clone() for e in w.evals if e.0 != id]; a.stale = true }
+    a.debug.inline = .Some(move w)
+    mine
+}
+
+priv fn inline_word_byte(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '$' || b >= 128u8 }
+
+/// The words of a line outside comments, strings and regular expressions, with their places.
+priv fn inline_words(text: str, quiet: Vec<(u64, u64, u8)>) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = []
+    let at: u64 = 0
+    while at < text.len() {
+        if !inline_word_byte(text.byte(at)) { at += 1; continue }
+        let from = at
+        while at < text.len() && inline_word_byte(text.byte(at)) { at += 1 }
+        if !quiet.any({ (q: (u64, u64, u8)) -> bool => q.0 <= from && from < q.1 }) { out.push((from, text[from..at].clone())) }
+    }
+    out
+}
+
+/// What is written after line `line` of file `i`, or nothing.
+priv fn App.inline_line(mut a: App, i: u64, line: u64) -> str {
+    let .Some(w) = a.debug.inline else { return "" }
+    if w.by_server {
+        let here: Vec<(u64, str)> = []
+        for x in w.found { if x.line == line && !here.any({ (h: (u64, str)) -> bool => h.1 == x.text }) { here.push((x.col, x.text.clone())) } }
+        here.sort_by({ (x: (u64, str), y: (u64, str)) -> Ordering => x.0.cmp(y.0) })
+        return std.text.join([h.1.clone() for h in here], ", ")
+    }
+    if line > w.line { return "" }
+    let start = a.files[i].doc.buf.line_start(line)
+    let end = a.files[i].doc.buf.line_end(line)
+    if end - start > LONGEST_LINE { return "" }
+    let text = a.files[i].doc.buf.text(start, end)
+    // Only what is left of where it stands, on the line it stands on.
+    if line == w.line {
+        let stop = codered.core.utf16_to_byte(text, if w.col > 0 { w.col - 1 } else { 0 })
+        if stop < text.len() { text = text[..stop].clone() }
+    }
+    let quiet = a.files[i].quiet_parts(line, line + 1)
+    let words = inline_words(text, if quiet.is_empty() { Vec.new<(u64, u64, u8)>() } else { quiet[0].clone() })
+    if words.is_empty() { return "" }
+    let shown: Vec<str> = []
+    let out: Vec<str> = []
+    for s in w.scopes {
+        if line < s.from_line { continue }
+        for (_, word) in words {
+            if shown.contains(word) { continue }
+            for (name, value) in s.vars {
+                if name != word { continue }
+                shown.push(word.clone())
+                out.push("$name = $value")
+                break
+            }
+        }
+    }
+    std.text.join(out, ", ")
+}
+
+/// A colour of the theme by name, or `other` where the theme has none.
+priv fn App.inline_shade(a: App, name: str, other: ui.Color) -> ui.Color {
+    for s in a.shades { if s.name == name { return ui.Color.from_rgb(s.rgb, s.solid) } }
+    other
+}
+
+/// Adds the values of the lines from byte `lo` to `hi` after them.
+pub fn App.inline_ghosts(mut a: App, g: u64, i: u64, lo: u64, hi: u64, mut out: Vec<Ghost>) {
+    if a.settings.debugging.inline_values == "off" { return }
+    let .Some(w) = a.debug.inline else { return }
+    if w.path != a.files[i].path || (!w.by_server && w.scopes.is_empty()) { return }
+    // As much as the editor is wide, as upstream measures it.
+    let wide = a.frame().groups[g].text.w
+    let most = if a.cell > 0.0 && wide > 50.0 { ((wide - 50.0) / a.cell).to_u64() } else { 150 }
+    let first = a.files[i].doc.buf.line_of(lo)
+    let last = a.files[i].doc.buf.line_of(std.num.min(hi, a.files[i].doc.buf.len()))
+    let ink = a.inline_shade("editor.inlineValuesForeground", a.theme.text.with_alpha(0.5))
+    let back = a.inline_shade("editor.inlineValuesBackground", ui.Color.from_rgb(0xffc800, 0.2))
+    let ty = a.code_type()
+    for line in first..last + 1 {
+        let text = a.inline_line(i, line).replace("\r", " ").replace("\n", " ").replace("\t", " ")
+        if text.is_empty() { continue }
+        if text.len() > most {
+            let cut: u64 = 0
+            while cut < text.len() && std.text.next_grapheme(text, cut) <= most { cut = std.text.next_grapheme(text, cut) }
+            text = "${text[..cut]}..."
+        }
+        let at = a.files[i].doc.buf.line_end(line)
+        out.push(Ghost { at, lead: a.cell, wide: a.canvas.width(text, ty), text, ty, ink, back: .Some(back) })
+    }
+}

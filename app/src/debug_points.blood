@@ -1,0 +1,238 @@
+/// Breakpoints beyond a line: one that waits for another to be hit first, one at a column of a
+/// line, and what a click beside a line does to the breakpoints there. As upstream's
+/// breakpointEditorContribution.ts and debugSession.ts.
+namespace codered
+
+/// A place in a line a debugger says it can stop at: a file, a line and the columns, from 1.
+pub struct Candidates { pub session: u64, pub path: str, pub line: u64, pub cols: Vec<u64> = [], pub asked: u64 = 0 }
+
+/// Every breakpoint gets a number of its own, by which another can wait for it. A trigger that is
+/// gone no longer holds anything back.
+pub fn App.number_halts(mut a: App) {
+    let most: u64 = 0
+    for h in a.debug.halts { if h.id > most { most = h.id } }
+    for k in 0..a.debug.halts.len() { if a.debug.halts[k].id == 0 { most += 1; a.debug.halts[k].id = most } }
+    let freed: Vec<str> = []
+    for k in 0..a.debug.halts.len() {
+        let after = a.debug.halts[k].after
+        if after != 0 && !a.debug.halts.any({ (x: Halt) -> bool => x.id == after }) {
+            a.debug.halts[k].after = 0
+            if !freed.contains(a.debug.halts[k].path) { freed.push(a.debug.halts[k].path.clone()) }
+        }
+    }
+    for p in freed { a.send_halts(p) }
+}
+
+/// Whether session `k` is told of breakpoint `h` now.
+pub fn App.sends_halt(a: App, k: u64, h: Halt) -> bool { h.on && (h.after == 0 || a.debug.sessions[k].triggered.contains(h.after)) }
+
+pub fn App.halt_points(a: App, k: u64, path: str) -> Vec<codered.dap.Point> {
+    let points: Vec<codered.dap.Point> = []
+    for h in a.debug.halts { if h.path == path && a.sends_halt(k, h) { points.push(codered.dap.Point { line: h.line + 1, column: h.col, condition: h.when.clone(), hits: h.hits.clone(), log: h.log.clone() }) } }
+    if a.debug.once is .Some(x) && x.0 == path { points.push(codered.dap.Point { line: x.1 + 1 }) }
+    points
+}
+
+/// Stopped at a breakpoint: those that waited for it are told to the debugger now.
+pub fn App.trigger_halts(mut a: App, k: u64) {
+    if a.debug.sessions[k].talk.reason != "breakpoint" || a.debug.sessions[k].frames.is_empty() { return }
+    let top = a.debug.sessions[k].frames[0]
+    let paths: Vec<str> = []
+    for h in a.debug.halts {
+        if h.path != top.path || (h.real ?? h.line) + 1 != top.line { continue }
+        for x in a.debug.halts {
+            if x.after != h.id || !x.on || a.debug.sessions[k].triggered.contains(h.id) { continue }
+            a.debug.sessions[k].triggered.push(h.id)
+            if !paths.contains(x.path) { paths.push(x.path.clone()) }
+        }
+    }
+    for p in paths { let points = a.halt_points(k, p); a.debug.sessions[k].talk.points(p, points) }
+}
+
+/// Turning a breakpoint on turns on the one it waits for; those waiting for it follow it.
+pub fn App.match_triggers(mut a: App, k: u64) {
+    let h = a.debug.halts[k].clone()
+    let paths: Vec<str> = []
+    for n in 0..a.debug.halts.len() {
+        let x = a.debug.halts[n]
+        let takes = (h.on && h.after != 0 && x.id == h.after) || x.after == h.id
+        if !takes || x.on == h.on { continue }
+        a.debug.halts[n].on = h.on
+        if !paths.contains(a.debug.halts[n].path) { paths.push(a.debug.halts[n].path.clone()) }
+    }
+    for p in paths { a.send_halts(p) }
+}
+
+/// Where breakpoint `id` is, in words.
+pub fn App.halt_named(a: App, id: u64) -> str {
+    for h in a.debug.halts { if h.id == id { return "${base_name(h.path)}:${(h.real ?? h.line) + 1}" } }
+    ""
+}
+
+/// The choice of what a new triggered breakpoint waits for.
+pub fn App.ask_trigger(mut a: App, path: str, line: u64) {
+    a.number_halts()
+    let picks = [Pick { label: a.halt_named(h.id), detail: h.path.clone(), choice: .Trigger { id: h.id } } for h in a.debug.halts]
+    // With nothing to wait for, upstream's box adds a plain breakpoint when accepted.
+    if picks.is_empty() { picks.push(Pick { label: "No other breakpoint", detail: "Add a breakpoint", choice: .Trigger { id: 0 } }) }
+    a.debug.asked_at = .Some((path.clone(), line))
+    a.picker = .Some(Picker { field: field(""), given: move picks, fixed: true, hint: "Wait for Breakpoint" })
+    a.focus = .In { field: .Palette }
+    a.refill()
+}
+
+pub fn App.take_trigger(mut a: App, id: u64) {
+    a.focus = .Editor
+    let .Some((path, line)) = std.mem.take(mut a.debug.asked_at) else { return }
+    if a.halt_at(path, line) is .Some(_) { return }
+    a.debug.halts.push(Halt { path: path.clone(), line, after: id })
+    a.sort_halts()
+    a.send_halts(path)
+}
+
+/// The breakpoints on a line, by their places in the list.
+priv fn App.halts_on(a: App, path: str, line: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for k in 0..a.debug.halts.len() { let h = a.debug.halts[k]; if h.path == path && (h.real ?? h.line) == line { out.push(k) } }
+    out
+}
+
+pub fn App.drop_line_halts(mut a: App, path: str, line: u64) {
+    a.debug.halts = [h.clone() for h in a.debug.halts if h.path != path || (h.real ?? h.line) != line]
+    a.send_halts(path)
+}
+
+priv fn App.set_line_halts(mut a: App, path: str, line: u64, on: bool) {
+    for k in a.halts_on(path, line) { a.debug.halts[k].on = on; a.match_triggers(k) }
+    a.send_halts(path)
+}
+
+/// A click beside a line. Where a breakpoint is off it comes on; where removing would lose a
+/// condition or a message it asks first (upstream doesn't on Linux); otherwise it goes.
+pub fn App.click_dot(mut a: App, i: u64, line: u64) {
+    let path = a.files[i].path.clone()
+    let there = a.halts_on(path, line)
+    if there.is_empty() { a.flip_halt(i, line); return }
+    let on = there.any({ (k: u64) -> bool => a.debug.halts[k].on })
+    let loses = there.any({ (k: u64) -> bool => { let h = a.debug.halts[k]; !h.when.is_empty() || !h.log.is_empty() || !h.hits.is_empty() || h.after != 0 } })
+    if loses && !(std.os.target() is .Linux) {
+        let logs = there.all({ (k: u64) -> bool => !a.debug.halts[k].log.is_empty() })
+        let kind = if logs { "Logpoint" } else { "Breakpoint" }
+        let low = if logs { "logpoint" } else { "breakpoint" }
+        let what = if logs { "message" } else { "condition" }
+        let verb = if on { "Disable" } else { "Enable" }
+        let advice = if on { "disabling" } else { "enabling" }
+        let id = a.debug.halts[there[0]].id
+        a.question = .Some(Question { file: id, title: "This $low has a $what that will get lost on remove.", detail: "Consider $advice the $low instead.", answers: [("Remove $kind", .HaltRemove), ("$verb $kind", .HaltToggle), ("Cancel", .Cancel)] })
+        a.stale = true
+    } else if !on { a.set_line_halts(path, line, true) } else { a.drop_line_halts(path, line) }
+}
+
+/// The answer to that question, about the line of breakpoint `id`.
+pub fn App.answer_halt(mut a: App, id: u64, remove: bool) {
+    for h in a.debug.halts {
+        if h.id != id { continue }
+        let path = h.path.clone()
+        let line = h.real ?? h.line
+        let on = a.halts_on(path, line).any({ (k: u64) -> bool => a.debug.halts[k].on })
+        if remove { a.drop_line_halts(path, line) } else { a.set_line_halts(path, line, !on) }
+        return
+    }
+}
+
+// --- places within a line --------------------------------------------------------------------------------
+
+/// Asks the debugger in front where it can stop in the lines that have breakpoints.
+pub fn App.ask_candidates(mut a: App) {
+    if !a.debugging() { if !a.debug.candidates.is_empty() { a.debug.candidates = []; a.stale = true }; return }
+    if !a.settings.debugging.inline_candidates { return }
+    let .Some(k) = a.bug_active() else { return }
+    if !(a.debug.sessions[k].talk.phase is .Running) || !a.debug.sessions[k].talk.able("supportsBreakpointLocationsRequest") { return }
+    let id = a.debug.sessions[k].id
+    for h in a.debug.halts {
+        let line = h.real ?? h.line
+        if a.debug.candidates.any({ (c: Candidates) -> bool => c.session == id && c.line == line && c.path == h.path }) { continue }
+        let path = h.path.clone()
+        let asked = a.debug.sessions[k].talk.locations(path, line + 1)
+        a.debug.candidates.push(Candidates { session: id, path, line, asked })
+    }
+}
+
+pub fn App.take_candidates(mut a: App, k: u64, asked: u64, cols: Vec<u64>) {
+    let id = a.debug.sessions[k].id
+    for n in 0..a.debug.candidates.len() {
+        if a.debug.candidates[n].session != id || a.debug.candidates[n].asked != asked { continue }
+        a.debug.candidates[n].cols = cols.clone()
+        a.stale = true
+        return
+    }
+}
+
+/// A dot before a column: a breakpoint there, or a place where one could be.
+pub struct InlineDot { pub col: u64, pub set: bool, pub on: bool = true }
+
+/// The dots within line `line` of `path`. `first` and `last` are the columns, from 1, of the
+/// line's first and last characters that aren't blank.
+pub fn App.inline_dots(a: App, path: str, line: u64, first: u64, last: u64) -> Vec<InlineDot> {
+    let out: Vec<InlineDot> = []
+    let here = a.halts_on(path, line)
+    // A breakpoint at a column shows there when the line has others, or it isn't at the start.
+    for k in here {
+        let h = a.debug.halts[k]
+        if h.col > 0 && (here.len() > 1 || h.col > first) { out.push(InlineDot { col: h.col, set: true, on: h.on }) }
+    }
+    if !a.settings.debugging.inline_candidates { return out }
+    let .Some(k) = a.bug_active() else { return out }
+    if here.is_empty() { return out }
+    let id = a.debug.sessions[k].id
+    let later = here.any({ (n: u64) -> bool => a.debug.halts[n].col > first })
+    for c in a.debug.candidates {
+        if c.session != id || c.path != path || c.line != line { continue }
+        for col in c.cols {
+            if (col <= first && !later) || col > last || here.any({ (n: u64) -> bool => a.debug.halts[n].col == col }) { continue }
+            out.push(InlineDot { col, set: false })
+        }
+    }
+    out
+}
+
+/// A click on one of them.
+pub fn App.click_inline_dot(mut a: App, i: u64, line: u64, col: u64) {
+    let path = a.files[i].path.clone()
+    for k in a.halts_on(path, line) {
+        if a.debug.halts[k].col != col { continue }
+        let _ = try a.debug.halts.remove(k)
+        a.send_halts(path)
+        return
+    }
+    if !a.takes_halts(i) { return }
+    a.debug.halts.push(Halt { path: path.clone(), line, col })
+    a.sort_halts()
+    a.send_halts(path)
+}
+
+/// Adds the dots of the lines from byte `lo` to `hi` to what stands between the characters.
+pub fn App.halt_ghosts(a: App, i: u64, lo: u64, hi: u64, mut out: Vec<Ghost>) {
+    let path = a.files[i].path.clone()
+    if path.is_empty() || a.debug.halts.is_empty() { return }
+    let buf = a.files[i].doc.buf
+    let seen: Vec<u64> = []
+    for h in a.debug.halts {
+        if h.path != path { continue }
+        let line = h.real ?? h.line
+        if seen.contains(line) || line >= buf.line_count() { continue }
+        seen.push(line)
+        let start = buf.line_start(line)
+        let end = buf.line_end(line)
+        if end < lo || start > hi { continue }
+        let text = buf.text(start, end)
+        let lead = text.len() - text.trim_start().len()
+        let first = codered.core.utf16_len(text[..lead]) + 1
+        let last = codered.core.utf16_len(text[..std.num.max(text.trim_end().len(), lead)]) + 1
+        for d in a.inline_dots(path, line, first, last) {
+            let at = a.files[i].offset(codered.lsp.Pos { line, ch: d.col - 1 })
+            let ink = if !d.set { a.theme.accent.with_alpha(0.35) } else if d.on { a.theme.accent } else { a.theme.dim }
+            out.push(Ghost { at, lead: 1.0, trail: 1.0, wide: a.settings.font_size * 0.6, ty: a.code_type(), ink, dot: .Some((a.files[i].id, line, d.col)) })
+        }
+    }
+}

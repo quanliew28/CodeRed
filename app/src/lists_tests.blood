@@ -253,3 +253,103 @@ test "sticky scroll keeps the folders over what's in view, as many as allowed" {
         }?
     }
 }
+
+/// Opens the command palette, turns the wheel over it by `dy` and says how far it went.
+priv fn App.ls_picked(mut a: App, json: str, dy: f32) -> f32 needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    a.settings = Settings.parse(json)
+    a.w = 1000.0
+    a.h = 700.0
+    a.run(.Palette)
+    a.paint()
+    let area = a.lists.pick_area
+    a.ls_wheel(area, 0.0, dy, ui.Mods {})
+    a.list_top(.Pick)
+}
+
+test "the palette and other pickers follow the list scrolling settings" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert a.ls_picked("{}", 10.0) == 10.0
+            // The rows move by the part of a row too, and are cut at the list's edge.
+            let area = a.lists.pick_area
+            let first = a.ls_spot(.Pick { at: 0 })
+            assert first.y == area.y && first.h == PICK_H - 10.0
+            assert a.ls_picked("{\"workbench.list.mouseWheelScrollSensitivity\": 3}", 10.0) == 30.0
+            assert a.ls_picked("{}", 1.0e9) == a.list_high(.Pick) - area.h
+            // Keys bring the chosen row back whole.
+            a.keys("down")
+            assert a.picker is .Some(p) && p.at == 1
+            assert a.picker is .Some(q) && q.top == 1 && q.off == 0.0
+            // Smoothly, it takes a moment.
+            assert a.ls_picked("{\"workbench.list.smoothScrolling\": true}", 100.0) == 0.0
+            a.tick(a.now + 200_000_000)
+            assert a.list_top(.Pick) == 100.0
+            // A press beside the bar goes a page with scrollByPage, and to the place without.
+            for (json, page) in [("{\"workbench.list.scrollByPage\": true}", true), ("{}", false)] {
+                let _ = a.ls_picked(json, 0.0)
+                a.canvas.mouse_x = area.x + 20.0
+                a.canvas.mouse_y = area.y + 20.0
+                a.paint()
+                let track = a.ls_spot(.ListTrack { which: .Pick })
+                assert track.h > 0.0
+                let (x, y) = (track.x + 5.0, track.y + track.h - 3.0)
+                a.input(ui.InputEvent { kind: .Down { button: .Left, clicks: 1 }, x, y, rect: rect(0.0, 0.0, 0.0, 0.0), mods: ui.Mods {}, time_ns: 0 })
+                a.input(ui.InputEvent { kind: .Up { button: .Left }, x, y, rect: rect(0.0, 0.0, 0.0, 0.0), mods: ui.Mods {}, time_ns: 0 })
+                assert a.picker is .Some(_) && (a.list_top(.Pick) == track.h) == page && a.list_top(.Pick) > 0.0
+            }
+        }?
+    }
+}
+
+test "openMode and expandMode in the Run and Debug and Testing trees" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.c", "one\ntwo\nthree\n")).is_ok()
+            assert a.open("$dir/a.c")
+            a.flip_halt(0, 1)
+            a.settings = Settings.parse("{\"debug.breakpointsView.presentation\": \"tree\"}")
+            a.run(.Debug)
+            for (json, opens, folds) in [("{\"debug.breakpointsView.presentation\": \"tree\"}", true, true), ("{\"debug.breakpointsView.presentation\": \"tree\", \"workbench.list.openMode\": \"doubleClick\", \"workbench.tree.expandMode\": \"doubleClick\"}", false, false)] {
+                a.settings = Settings.parse(json)
+                a.debug.shut_files = []
+                let rows = a.bug_rows()
+                let file: u64 = 999
+                let halt: u64 = 999
+                for i in 0..rows.len() { if rows[i] is .HaltFile { .. } { file = i }; if rows[i] is .Halt { .. } { halt = i } }
+                a.focus = .Editor
+                a.files[0].doc.set_cursor(0)
+                a.ls_click(.Bug { at: halt }, 60.0, 1, ui.Mods {})
+                assert (a.files[0].doc.cursor().head == 4) == opens && a.debug.at == .Some(halt)
+                a.ls_click(.Bug { at: halt }, 60.0, 2, ui.Mods {})
+                assert a.files[0].doc.cursor().head == 4
+                a.ls_click(.Bug { at: file }, 60.0, 1, ui.Mods {})
+                assert a.debug.shut_files.is_empty() != folds
+                // The arrow always folds.
+                a.debug.shut_files = []
+                a.ls_click(.Bug { at: file }, 14.0, 1, ui.Mods {})
+                assert !a.debug.shut_files.is_empty()
+            }
+            // The tests, as a tree of one file with one test.
+            let files: Vec<TestFile> = [TestFile { project: 0, rel: "a.c", path: "$dir/a.c", found: [FoundTest { names: ["Suite", "test_one"], key: "k", line: .Some(1) }] }]
+            let none: Map<str, TestResult> = Map.new()
+            for (json, opens, folds) in [("{}", true, true), ("{\"workbench.list.openMode\": \"doubleClick\", \"workbench.tree.expandMode\": \"doubleClick\"}", false, false)] {
+                a.settings = Settings.parse(json)
+                a.tests.files = files.clone()
+                a.tests.nodes = test_tree(["work"], files, none, .Location, false)
+                a.tests.shut = Set.new()
+                a.refilter_tests()
+                a.panel = .Tests
+                a.side_open = true
+                a.focus = .Editor
+                a.files[0].doc.set_cursor(0)
+                let all = a.visible_test_nodes().len()
+                assert all >= 2
+                let leaf = all - 1
+                a.ls_click(.Test { act: .Row { at: leaf } }, 150.0, 1, ui.Mods {})
+                assert (a.files[0].doc.cursor().head == 4) == opens && a.tests.at == .Some(leaf)
+                a.ls_click(.Test { act: .Row { at: 0 } }, 150.0, 1, ui.Mods {})
+                assert a.visible_test_nodes().len() == if folds { 1 } else { all }
+            }
+        }?
+    }
+}
