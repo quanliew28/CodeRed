@@ -1,0 +1,94 @@
+/// What Quick Open and the command palette remember: `workbench.quickOpen.*` and
+/// `workbench.commandPalette.*`.
+namespace codered
+
+pub struct PickingSettings {
+    /// `workbench.quickOpen.closeOnFocusLost`.
+    pub close_on_blur: bool = true
+    /// `workbench.quickOpen.preserveInput` and `workbench.commandPalette.preserveInput`.
+    pub keep_files: bool = false
+    pub keep_commands: bool = false
+    /// `workbench.commandPalette.history`: how many commands are remembered.
+    pub history: u64 = 50
+}
+
+pub fn PickingSettings.take(mut p: PickingSettings, v: std.json.Value) {
+    if v.get_view("workbench.quickOpen.closeOnFocusLost") is .Some(x) && x.as_bool() is .Some(b) { p.close_on_blur = b }
+    if v.get_view("workbench.quickOpen.preserveInput") is .Some(x) && x.as_bool() is .Some(b) { p.keep_files = b }
+    if v.get_view("workbench.commandPalette.preserveInput") is .Some(x) && x.as_bool() is .Some(b) { p.keep_commands = b }
+    if v.get_view("workbench.commandPalette.history") is .Some(x) && x.as_u64() is .Some(n) { p.history = std.num.min(n, 10_000) }
+}
+
+@derive(std.Default)
+pub struct Typed {
+    /// What was last typed when something was chosen.
+    priv files: str = ""
+    priv commands: str = ""
+    /// Command ids, the latest first, and whether they've been read.
+    priv used: Vec<str> = []
+    priv read: bool = false
+}
+
+/// Puts the last input back in a picker that's being opened, all of it selected but the ">".
+pub fn App.restore_input(a: App, start: str) -> Option<codered.core.Doc> {
+    let last = if start == "" && a.settings.picking.keep_files { a.picked_input.files.clone() } else if start == ">" && a.settings.picking.keep_commands { a.picked_input.commands.clone() } else { "" }
+    if last.is_empty() { return .None }
+    let d = codered.core.Doc.from_str(last)
+    d.set_sel(start.len(), last.len())
+    .Some(move d)
+}
+
+/// Something was chosen with `typed` in the box.
+pub fn App.remember_input(mut a: App, typed: str) {
+    if typed.starts_with(">") { a.picked_input.commands = typed.clone() } else if !(typed.starts_with(":") || typed.starts_with("@") || typed.starts_with("#") || typed.starts_with("%")) { a.picked_input.files = typed.clone() }
+}
+
+pub fn App.read_used(mut a: App) needs { std.sys.Fs } {
+    if a.picked_input.read { return }
+    a.picked_input.read = true
+    let text: Option<str> = try std.sys.Fs.read_text(a.config("commandHistory"))
+    if text is .Some(t) { for line in t.split("\n") { let id = line.trim().clone(); if !id.is_empty() { a.picked_input.used.push(id) } } }
+}
+
+/// A command was run from the palette.
+pub fn App.used_command(mut a: App, cmd: Cmd) needs { std.sys.Fs } {
+    a.read_used()
+    let id = ""
+    for c in a.commands { if c.cmd == cmd { id = c.id.clone(); break } }
+    if id.is_empty() { return }
+    a.picked_input.used.retain({ (x: str) -> bool => x != id })
+    let kept: Vec<str> = [id.clone()]
+    for x in a.picked_input.used { kept.push(x.clone()) }
+    kept.truncate(a.settings.picking.history)
+    a.picked_input.used = move kept
+    if a.home.is_empty() { return }
+    let _ = try std.sys.Fs.make_dir_all(a.home)
+    let _ = try std.sys.Fs.write_atomic(a.config("commandHistory"), std.bytes.of_str(std.text.join(a.picked_input.used, "\n")))
+}
+
+/// Puts the commands used lately first, the latest at the top.
+pub fn App.used_first(a: App, move picks: Vec<Pick>) -> Vec<Pick> {
+    let most = a.settings.picking.history
+    if most == 0 || a.picked_input.used.is_empty() { return move picks }
+    let ranked: Vec<(u64, u64)> = []
+    for k in 0..picks.len() {
+        let rank = most
+        if picks[k].choice is .Do { cmd } {
+            for c in a.commands {
+                if c.cmd != cmd { continue }
+                for r in 0..std.num.min(a.picked_input.used.len(), most) { if a.picked_input.used[r] == c.id { rank = r } }
+                break
+            }
+        }
+        ranked.push((rank, k))
+    }
+    ranked.sort_by({ (x: (u64, u64), y: (u64, u64)) -> Ordering => match x.0.cmp(y.0) { .Equal => x.1.cmp(y.1), o => o } })
+    let out: Vec<Pick> = []
+    for (rank, k) in ranked {
+        let p = picks[k].clone()
+        if rank < most && out.is_empty() { p.detail = "recently used" }
+        if rank == most && !out.is_empty() && ranked[out.len() - 1].0 < most { p.detail = "other commands" }
+        out.push(move p)
+    }
+    move out
+}

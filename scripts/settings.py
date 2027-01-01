@@ -159,6 +159,8 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # Read, but not all of it does what upstream does.
 PARTLY = {
+    'workbench.quickOpen.closeOnFocusLost': 'With it off, the box stays open, but the rest of the window cannot be used until it is closed.',
+    'workbench.localHistory.enabled': 'Remote files are not kept, and there is no Timeline view: entries are reached from the Local History commands.',
     'git.inputValidation': 'Warns in one line under the commit message, about the line with the cursor; no underlines in the box and no quick fix to wrap lines.',
     'git.inputValidationLength': 'As git.inputValidation: only the line with the cursor is reported.',
     'git.inputValidationSubjectLength': 'As git.inputValidation: only the line with the cursor is reported.',
