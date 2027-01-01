@@ -1,0 +1,762 @@
+/// Remote-SSH workspaces: hosts from `~/.ssh/config`, a remote folder in the explorer, remote
+/// files in the editor and a terminal on the host. Every remote operation runs the user's own
+/// `ssh` program as a child process; this package still has no network permission of its own.
+/// Nothing here connects until the person chooses a host in `Remote-SSH: Connect to Host...`.
+namespace codered
+
+/// How long one SSH operation may take, in nanoseconds.
+priv const REMOTE_TIMEOUT: u64 = 20_000_000_000
+/// The largest remote file opened in the editor, in bytes.
+pub const REMOTE_FILE_MAX: u64 = 5_000_000
+/// What one remote listing may hold.
+pub const REMOTE_LIST_MAX: u64 = 5000
+priv const REMOTE_LIST_BYTES: u64 = 2_000_000
+/// Bounds for reading `~/.ssh/config` and the files it includes.
+priv const CONFIG_MAX_BYTES: u64 = 1_000_000
+priv const CONFIG_MAX_FILES: u64 = 32
+priv const CONFIG_MAX_DEPTH: u64 = 4
+pub const SSH_CONFIG_MAX_HOSTS: u64 = 2000
+
+/// One `Host` alias from `~/.ssh/config`, with the details of its block.
+@derive(Eq)
+pub struct SshHost { pub alias: str, pub hostname: str = "", pub user: str = "", pub port: u64 = 0 }
+
+/// The remote connection of this window. Empty `host` means a local window.
+pub struct Remote {
+    /// The name shown in `SSH: <host>` and `${remoteName}`, usually the alias.
+    pub host: str = ""
+    /// What is passed to `ssh` as the destination. Config aliases go as themselves.
+    pub target: str = ""
+    /// The remote folder shown as the explorer's root.
+    pub root: str = ""
+    pub hostname: str = ""
+    pub user: str = ""
+    pub port: u64 = 0
+    /// Why the last listing failed, if it did.
+    pub problem: str = ""
+}
+
+pub fn Remote.connected(r: Remote) -> bool { !r.host.is_empty() && !r.target.is_empty() && !r.root.is_empty() }
+
+/// The text of the status bar's remote badge and of `${remoteName}`.
+pub fn App.remote_name(a: App) -> str { if a.remote.connected() { "SSH: ${a.remote.host}" } else { "" } }
+
+/// Whether `path` is inside the connected remote folder.
+pub fn App.remote_file(a: App, path: str) -> bool {
+    if !a.remote.connected() { return false }
+    path == a.remote.root || within(path, a.remote.root)
+}
+
+/// The width of the accent badge at the bottom left, with the host's name in it.
+pub fn App.remote_badge_w(a: App) -> f32 {
+    if !a.remote.connected() { return ACTIVITY_W }
+    24.0 + a.canvas.width(a.remote_name(), T_SMALL) + 12.0
+}
+
+// --- the host picker --------------------------------------------------------------------------------
+
+/// A host as the list shows it, with its hostname, user and port when the config names them.
+pub fn SshHost.detail(h: SshHost) -> str {
+    let host = if h.hostname.is_empty() { h.alias.clone() } else { h.hostname.clone() }
+    let who = if h.user.is_empty() { host } else { "${h.user}@$host" }
+    if h.port > 0 { "$who:${h.port}" } else { who }
+}
+
+/// Leading and trailing whitespace gone.
+priv fn trimmed(s: str) -> str { s.trim().clone() }
+
+/// The keyword and value of one config line, comments removed.
+priv fn directive(line: str) -> (str, str) {
+    let t = line.clone()
+    let cut = t.len()
+    let i: u64 = 0
+    while i < t.len() { if t.byte(i) == '#' { cut = i; break }; i += 1 }
+    let s = t[..cut].trim()
+    if s.is_empty() { return ("", "") }
+    let k: u64 = 0
+    while k < s.len() && s.byte(k) != ' ' && s.byte(k) != '\t' && s.byte(k) != '=' { k += 1 }
+    let key = std.text.ascii_lower_str(s[..k].clone())
+    let j = k
+    while j < s.len() && (s.byte(j) == ' ' || s.byte(j) == '\t' || s.byte(j) == '=') { j += 1 }
+    (key, s[j..].trim().clone())
+}
+
+priv fn split_words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < s.len() {
+        while i < s.len() && (s.byte(i) == ' ' || s.byte(i) == '\t') { i += 1 }
+        if i >= s.len() { break }
+        let from = i
+        while i < s.len() && s.byte(i) != ' ' && s.byte(i) != '\t' { i += 1 }
+        out.push(s[from..i].clone())
+    }
+    out
+}
+
+priv fn unquote(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2 && ((t.byte(0) == '"' && t.byte(t.len() - 1) == '"') || (t.byte(0) == '\'' && t.byte(t.len() - 1) == '\'')) { t[1..t.len() - 1].clone() } else { t.clone() }
+}
+
+/// A host name or alias safe to give to `ssh` after `--`.
+pub fn valid_target(t: str) -> bool {
+    if t.is_empty() || t.len() > 255 || t.starts_with("-") { return false }
+    if t.contains("/") || t.contains("\\") || t.contains(" ") || t.contains("\t") || t.contains("\n") || t.contains("\r") { return false }
+    let at: i64 = -1
+    let users: u64 = 0
+    let i: u64 = 0
+    while i < t.len() {
+        let b = t.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-' || b == '@' || b == ':' || b == '[' || b == ']' || b == '%'
+        if !ok { return false }
+        if b == '@' { users += 1; at = i.to_i64() }
+        i += 1
+    }
+    if users > 1 { return false }
+    if at >= 0 {
+        let u = at.to_u64()
+        if u == 0 || u + 1 >= t.len() { return false }
+        let name = t[..u].clone()
+        let host = t[u + 1..].clone()
+        if name.starts_with("-") || host.starts_with("-") { return false }
+    }
+    if t.contains("@@") { return false }
+    true
+}
+
+/// A configured alias, or a pattern that isn't one to list.
+fn listable_alias(a: str) -> bool {
+    if a.is_empty() || a.starts_with("-") || a.starts_with("!") || a.contains("*") || a.contains("?") || a.contains("!") { return false }
+    valid_target(a)
+}
+
+/// The `Host` blocks of SSH config text. Includes are followed by `ssh_hosts`, not here.
+pub fn parse_ssh_config(text: str) -> Vec<SshHost> {
+    let hosts: Vec<SshHost> = []
+    let active: Vec<u64> = []
+    for line in text.lines() {
+        let (key, value) = directive(line)
+        if key.is_empty() { continue }
+        if key == "host" {
+            active.clear()
+            for pat in split_words(value) {
+                if listable_alias(pat) {
+                    hosts.push(SshHost { alias: pat.clone() })
+                    active.push(hosts.len() - 1)
+                }
+            }
+        } else if key == "match" {
+            active.clear()
+        } else if key == "hostname" || key == "user" || key == "port" {
+            if value.is_empty() { continue }
+            for k in active {
+                if key == "hostname" && hosts[k].hostname.is_empty() { hosts[k].hostname = unquote(value) }
+                if key == "user" && hosts[k].user.is_empty() { hosts[k].user = unquote(value) }
+                if key == "port" && hosts[k].port == 0 {
+                    let n = (try std.num.parse_u64(unquote(value))).ok() ?? 0
+                    if n > 0 && n <= 65535 { hosts[k].port = n }
+                }
+            }
+        }
+    }
+    hosts
+}
+
+fn glob_match(pat: str, name: str) -> bool { glob_at(pat, 0, name, 0) }
+
+priv fn glob_at(p: str, pi: u64, s: str, si: u64) -> bool {
+    if pi >= p.len() { return si >= s.len() }
+    let c = p.byte(pi)
+    if c == '*' {
+        if glob_at(p, pi + 1, s, si) { return true }
+        return si < s.len() && glob_at(p, pi, s, si + 1)
+    }
+    if si >= s.len() { return false }
+    if (c == '?' || c == s.byte(si)) { return glob_at(p, pi + 1, s, si + 1) }
+    false
+}
+
+priv struct SshScan { pub hosts: Vec<SshHost>, pub seen: Set<str>, pub bytes: u64 }
+
+fn include_tokens(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.lines() {
+        let (key, value) = directive(line)
+        if key == "include" {
+            for w in split_words(value) { out.push(unquote(w)) }
+        }
+    }
+    out
+}
+
+fn include_paths(token: str, home: str, ssh_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let p = if token.starts_with("~/") { join(home, token[2..].clone()) } else if token == "~" { home.clone() } else if token.starts_with("/") || (token.len() > 1 && token.byte(1) == ':') { token.clone() } else { join(ssh_dir, token.clone()) }
+    if !p.contains("*") && !p.contains("?") { return [p] }
+    let cut: i64 = -1
+    let i: u64 = 0
+    while i < p.len() { if p.byte(i) == '/' { cut = i.to_i64() }; i += 1 }
+    if cut < 0 { return [] }
+    let dir = if cut == 0 { "/" } else { p[..cut.to_u64()].clone() }
+    let pat = p[cut.to_u64() + 1..].clone()
+    let items = match try std.sys.Fs.list(dir) { .Ok(x) => x, .Err(_) => return [] }
+    let out: Vec<str> = []
+    for e in items { if glob_match(pat, e.name) && out.len() < 256 { out.push(join(dir, e.name)) } }
+    out
+}
+
+priv fn scan_config(path: str, depth: u64, home: str, ssh_dir: str, mut st: SshScan) needs { std.sys.Fs } {
+    if depth > CONFIG_MAX_DEPTH || st.hosts.len() >= SSH_CONFIG_MAX_HOSTS || st.seen.items_view().len() >= CONFIG_MAX_FILES || st.bytes >= CONFIG_MAX_BYTES { return }
+    let real = real_path(path)
+    if st.seen.contains(real) { return }
+    let _ = st.seen.insert(real)
+    let s = match try std.sys.Fs.stat(path) { .Ok(x) => x, .Err(_) => return }
+    if s.len > CONFIG_MAX_BYTES - st.bytes { return }
+    st.bytes += s.len
+    let text = (try std.sys.Fs.read_text(path)).ok() ?? ""
+    for h in parse_ssh_config(text) { if st.hosts.len() < SSH_CONFIG_MAX_HOSTS { st.hosts.push(h.clone()) } }
+    for token in include_tokens(text) {
+        for p in include_paths(token, home, ssh_dir) { scan_config(p, depth + 1, home, ssh_dir, mut st) }
+    }
+}
+
+fn dedupe_hosts(hosts: Vec<SshHost>) -> Vec<SshHost> {
+    let out: Vec<SshHost> = []
+    for h in hosts {
+        let seen = false
+        for o in out { if std.text.ascii_lower_str(o.alias) == std.text.ascii_lower_str(h.alias) { seen = true } }
+        if !seen && out.len() < SSH_CONFIG_MAX_HOSTS { out.push(h.clone()) }
+    }
+    out
+}
+
+/// The hosts in `~/.ssh/config`, including its `Include` files, bounded in number and bytes.
+pub fn App.ssh_hosts(a: App) -> Vec<SshHost> needs { std.sys.Fs } {
+    let home = a.user_home.clone()
+    if home.is_empty() { return [] }
+    let ssh_dir = join(home, ".ssh")
+    let st = SshScan { hosts: [], seen: Set.new(), bytes: 0 }
+    scan_config(join(ssh_dir, "config"), 0, home, ssh_dir, mut st)
+    dedupe_hosts(st.hosts)
+}
+
+pub fn App.find_ssh_host(a: App, target: str) -> Option<SshHost> needs { std.sys.Fs } {
+    let lower = std.text.ascii_lower_str(target)
+    for h in a.ssh_hosts() { if std.text.ascii_lower_str(h.alias) == lower { return .Some(h.clone()) } }
+    .None
+}
+
+/// Opens the Quick Pick of hosts, allowing any `user@host` or `user@host:/path` to be typed.
+pub fn App.remote_connect_prompt(mut a: App) needs { std.sys.Fs } {
+    let picks: Vec<Pick> = []
+    for h in a.ssh_hosts() {
+        picks.push(Pick { label: h.alias.clone(), detail: h.detail(), choice: .Remote { host: h.alias.clone(), path: "" } })
+    }
+    a.picker = .Some(Picker { field: field(""), given: move picks, fixed: true, remote: "host", hint: "Select a host, or type user@host or user@host:/path" })
+    a.focus = .In { field: .Palette }
+    a.refill()
+    a.stale = true
+}
+
+/// Asks where on the host to open, empty meaning the login folder.
+pub fn App.ask_remote_path(mut a: App, host: str) {
+    a.picker = .Some(Picker { field: field(""), fixed: true, remote: "path", remote_host: host.clone(), hint: "Remote folder path (empty for home)" })
+    a.focus = .In { field: .Palette }
+    a.refill()
+    a.stale = true
+}
+
+/// A target typed as `user@host:/path`, or an IPv6 address in brackets with a path.
+pub fn split_target(host: str) -> (str, str) {
+    let t = host.trim()
+    let at: u64 = 0
+    for i in 0..t.len() { if t.byte(i) == '@' { at = i + 1 } }
+    let bracket = at < t.len() && t.byte(at) == '['
+    let i = at
+    while i < t.len() {
+        let b = t.byte(i)
+        if bracket {
+            if b == ']' {
+                if i + 1 < t.len() && t.byte(i + 1) == ':' {
+                    let left = t[..i + 1].clone()
+                    let right = t[i + 2..].clone()
+                    return (left, right)
+                }
+                return (t.clone(), "")
+            }
+        } else if b == ':' {
+            let left = t[..i].clone()
+            let right = t[i + 1..].clone()
+            return (left, right)
+        }
+        i += 1
+    }
+    (t.clone(), "")
+}
+
+/// Whether a remote folder path is something that can be quoted to the remote shell safely.
+pub fn valid_remote_path(p: str) -> bool {
+    if p.len() > 4096 { return false }
+    let i: u64 = 0
+    while i < p.len() {
+        let b = p.byte(i)
+        if b < 32 || b == 127 { return false }
+        i += 1
+    }
+    true
+}
+
+/// POSIX single quoting, so a path or message can never become a command.
+pub fn quote_posix(s: str) -> str { "'${s.replace("'", "'\\''")}'" }
+
+/// The destination and folder chosen in the picker: asks for a folder when only a host was given.
+pub fn App.take_remote(mut a: App, host: str, path: str) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let (target, extra) = split_target(host)
+    if path.is_empty() && extra.is_empty() {
+        if !valid_target(target) { a.say("That isn't a host name. Choose a host from the list or type user@host."); return }
+        a.ask_remote_path(target)
+        return
+    }
+    let folder = if !path.is_empty() { path } else { extra }
+    a.connect_remote(target, folder)
+}
+
+// --- running ssh ------------------------------------------------------------------------------------
+
+pub struct SshOut { pub code: u8 = 255, pub out: Vec<u8> = [], pub err: str = "", pub timed_out: bool = false, pub cut: bool = false }
+
+fn exit_code(e: std.sys.Exit) -> u8 { match e { .Code { code } => code, _ => 255 } }
+
+fn ssh_argv(a: App, target: str, script: str, tty: bool) -> Vec<str> {
+    let out: Vec<str> = if a.ssh_command.is_empty() { ["ssh"] } else { a.ssh_command.clone() }
+    if tty {
+        out.push("-t")
+        out.push("--")
+        out.push(target.clone())
+        out.push(script.clone())
+        return out
+    }
+    out.push("-T")
+    out.push("-o")
+    out.push("BatchMode=yes")
+    out.push("-o")
+    out.push("ConnectTimeout=10")
+    out.push("-o")
+    out.push("LogLevel=ERROR")
+    out.push("--")
+    out.push(target.clone())
+    out.push(script.clone())
+    out
+}
+
+fn ssh_capture(a: App, target: str, script: str, limit: u64) -> SshOut needs { std.sys.Process } {
+    let c = std.sys.argv_command(ssh_argv(a, target, script, false))
+    c.stdout = .Capture
+    c.stderr = .Capture
+    std.sys.timeout(mut c, REMOTE_TIMEOUT)
+    let got = try std.sys.run_bytes(c, limit)
+    match got {
+        .Ok(b) => SshOut { code: exit_code(b.status), out: b.stdout, err: std.text.from_utf8_lossy(b.stderr).trim().clone(), timed_out: b.timed_out, cut: b.truncated }
+        .Err(e) => SshOut { code: 255, err: "Couldn't start ssh. ${explain(e)}" }
+    }
+}
+
+fn ssh_feed(a: App, target: str, script: str, input: Vec<u8>, limit: u64) -> SshOut needs { std.sys.Process } {
+    let c = std.sys.argv_command(ssh_argv(a, target, script, false))
+    c.stdout = .Capture
+    c.stderr = .Capture
+    std.sys.timeout(mut c, REMOTE_TIMEOUT)
+    let made = try std.sys.spawn_stdin(c)
+    let child = match made { .Ok(x) => x, .Err(e) => return SshOut { code: 255, err: "Couldn't start ssh. ${explain(e)}" } }
+    let p = move child
+    let sent = input.len() == 0 || (try p.write_all(input)).is_ok()
+    let closed = try p.close()
+    match closed {
+        .Ok(o) => {
+            let bytes = o.stdout
+            let keep = std.num.min(bytes.len(), limit)
+            SshOut { code: exit_code(o.status), out: std.bytes.of_str(if keep == bytes.len() { bytes.clone() } else { bytes[..std.text.floor_char_boundary(bytes, keep)].clone() }), err: o.stderr.trim().clone(), timed_out: o.timed_out, cut: !sent || keep < bytes.len() }
+        }
+        .Err(e) => SshOut { code: 255, err: "ssh didn't finish. ${explain(e)}" }
+    }
+}
+
+fn ssh_problem(r: SshOut) -> str {
+    if r.timed_out { return "The host didn't answer in time." }
+    if r.cut { return "The answer from the host was too large." }
+    if !r.err.is_empty() {
+        let first = r.err.lines()[0].trim()
+        return first.clone()
+    }
+    "SSH ended with code ${r.code}."
+}
+
+// --- the remote shell commands ----------------------------------------------------------------------
+
+pub fn home_script() -> str { r#"# codered-home
+printf '%s\n' "$HOME"
+"# }
+
+pub fn isdir_script(dir: str) -> str {
+    let s = "# codered-isdir\nd="
+    s.push(quote_posix(dir))
+    s.push("\n")
+    s.push(r#"[ -d "$d" ] && exit 0
+exit 4
+"#)
+    s
+}
+
+pub fn list_script(dir: str) -> str {
+    let s = "# codered-list\nd="
+    s.push(quote_posix(dir))
+    s.push("\n")
+    s.push(r#"[ -d "$d" ] || { echo 'Not a folder.' >&2; exit 4; }
+cd -- "$d" || { echo 'Cannot open the folder.' >&2; exit 4; }
+n=0
+for f in * .[!.]* ..?*; do
+  [ -e "$f" ] || [ -L "$f" ] || continue
+  [ "$f" = ".git" ] && continue
+  n=$((n + 1))
+  if [ "$n" -gt 5000 ]; then break; fi
+  if [ -d "$f" ]; then printf 'd\000%s\000' "$f"; else printf 'f\000%s\000' "$f"; fi
+done
+exit 0
+"#)
+    s
+}
+
+pub fn read_script(path: str) -> str {
+    let s = "# codered-read\nf="
+    s.push(quote_posix(path))
+    s.push("\n")
+    s.push(r#"[ -f "$f" ] || { echo 'Not a file.' >&2; exit 4; }
+sz=$(wc -c < "$f") || exit 4
+sz=$(printf '%s' "$sz" | tr -d ' ')
+if [ "$sz" -gt 5000000 ]; then echo 'It is too large to open from a remote host.' >&2; exit 6; fi
+st=$(stat -c '%Y %s' -- "$f" 2>/dev/null || stat -f '%m %z' -- "$f" 2>/dev/null) || exit 4
+printf 'CODERED1 %s\n' "$st"
+cat -- "$f" || exit 4
+"#)
+    s
+}
+
+pub fn write_script(path: str, expect: str) -> str {
+    let s = "# codered-write\nf="
+    s.push(quote_posix(path))
+    s.push("\nexpect=")
+    s.push(quote_posix(expect))
+    s.push("\n")
+    s.push(r#"mode=''
+if [ -e "$f" ]; then
+  mode=$(stat -c '%a' -- "$f" 2>/dev/null || stat -f '%Lp' -- "$f" 2>/dev/null) || mode=''
+fi
+tmp="${f}.codered-tmp-$$"
+umask 077
+cat > "$tmp" || { rm -f -- "$tmp"; exit 2; }
+if [ "$expect" != "*" ]; then
+  if [ ! -e "$f" ]; then rm -f -- "$tmp"; echo 'It is no longer on the remote host.' >&2; exit 3; fi
+  st=$(stat -c '%Y %s' -- "$f" 2>/dev/null || stat -f '%m %z' -- "$f" 2>/dev/null) || { rm -f -- "$tmp"; exit 4; }
+  if [ "$st" != "$expect" ]; then rm -f -- "$tmp"; echo 'It changed on the remote host.' >&2; exit 3; fi
+fi
+if [ -n "$mode" ]; then chmod "$mode" "$tmp" 2>/dev/null || true; fi
+mv -f -- "$tmp" "$f" || { rm -f -- "$tmp"; exit 2; }
+st=$(stat -c '%Y %s' -- "$f" 2>/dev/null || stat -f '%m %z' -- "$f" 2>/dev/null) || exit 4
+printf 'CODERED1 %s\n' "$st"
+"#)
+    s
+}
+
+/// What an interactive terminal on the host runs: the login shell in the remote folder.
+pub fn login_script(root: str) -> str {
+    let s = "cd -- "
+    s.push(quote_posix(root))
+    s.push(r#" && exec "${SHELL:-/bin/sh}" -l"#)
+    s
+}
+
+/// Starts a terminal on the remote host as `ssh -t`, unless a test hook says otherwise.
+pub fn App.remote_term_launch(a: App) -> Launch {
+    let argv = ssh_argv(a, a.remote.target.clone(), login_script(a.remote.root.clone()), true)
+    let program = argv[0].clone()
+    let args: Vec<str> = argv[1..].to_vec()
+    Launch { name: "SSH: ${a.remote.host}", program, args, cwd: if !a.user_home.is_empty() { a.user_home.clone() } else { a.home.clone() } }
+}
+
+/// Runs the remote home command and returns the host's login folder.
+pub fn App.remote_home(a: App, target: str) -> Result<str, str> needs { std.sys.Process } {
+    let r = ssh_capture(a, target, home_script(), 16_384)
+    if r.timed_out || r.cut || r.code != 0 { return .Err(ssh_problem(r)) }
+    let text = std.text.from_utf8_lossy(r.out)
+    let line = ""
+    for l in text.lines() { if !l.trim().is_empty() { line = l.trim(); break } }
+    if line.is_empty() || !valid_remote_path(line) { return .Err("The host didn't say where your home folder is.") }
+    .Ok(tidy_path(clean(line)))
+}
+
+pub struct RemoteEntry { pub name: str, pub dir: bool }
+
+pub fn App.remote_list(a: App, target: str, dir: str) -> Result<Vec<RemoteEntry>, str> needs { std.sys.Process } {
+    let r = ssh_capture(a, target, list_script(dir), REMOTE_LIST_BYTES)
+    if r.timed_out || r.cut || r.code != 0 { return .Err(ssh_problem(r)) }
+    let data = r.out
+    let entries: Vec<RemoteEntry> = []
+    let i: u64 = 0
+    while i < data.len() {
+        let kind = data[i]
+        if kind != 'd' && kind != 'f' { return .Err("The host sent a folder listing that couldn't be read.") }
+        i += 1
+        if i >= data.len() || data[i] != 0 { return .Err("The host sent a folder listing that couldn't be read.") }
+        i += 1
+        let from = i
+        while i < data.len() && data[i] != 0 { i += 1 }
+        if i >= data.len() { return .Err("The host sent a folder listing that couldn't be read.") }
+        let name = std.text.from_utf8_lossy(data[from..i].to_vec())
+        i += 1
+        if name.is_empty() || name == "." || name == ".." || name == ".git" { continue }
+        if entries.len() >= REMOTE_LIST_MAX { break }
+        entries.push(RemoteEntry { name, dir: kind == 'd' })
+    }
+    .Ok(entries)
+}
+
+// --- connecting, the explorer and closing -----------------------------------------------------------
+
+/// Connects to `host` and opens `path` there, after any unsaved files have had their say.
+pub fn App.connect_remote(mut a: App, host: str, path: str) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let (target, extra) = split_target(host)
+    let folder = if !path.is_empty() { path.clone() } else { extra.clone() }
+    if !valid_target(target) { a.say("That isn't a host name. Choose a host from the list or type user@host."); return }
+    if !valid_remote_path(folder) { a.say("That remote folder path can't be used."); return }
+    a.leaving = .Some(Leaving { files: [f.id for f in a.files], then: .Remote { host: target.clone(), path: folder } })
+    a.go_on()
+}
+
+/// Does the work after unsaved files are dealt with.
+pub fn App.begin_remote(mut a: App, host: str, path: str) needs { std.sys.Fs, std.sys.Process } {
+    let (target, extra) = split_target(host)
+    let given = if !path.is_empty() { path.clone() } else { extra.clone() }
+    if !valid_target(target) || !valid_remote_path(given) { a.say("That host or folder can't be used."); return }
+    let absolute = given.starts_with("/") || (given.len() > 1 && given.byte(1) == ':')
+    let needs_home = given.is_empty() || given == "~" || given.starts_with("~/") || !absolute
+    let home = if needs_home {
+        match a.remote_home(target) { .Ok(h) => h, .Err(why) => { a.say("Couldn't connect to $target. $why"); return } }
+    } else { "" }
+    let root = if given.is_empty() || given == "~" { home.clone() } else if given.starts_with("~/") { tidy_path(join(home.clone(), given[2..].clone())) } else if absolute { tidy_path(clean(given)) } else { tidy_path(join(home.clone(), given)) }
+    if root.is_empty() || !root.starts_with("/") && !(root.len() > 1 && root.byte(1) == ':') { a.say("Couldn't connect to $target. The folder path isn't whole."); return }
+    // It has to be a folder there before the window moves onto it.
+    match a.remote_list(target, root) { .Ok(_) => (), .Err(why) => { a.say("Can't open the remote folder $root. $why"); return } }
+    let known = a.find_ssh_host(target)
+    let label = if known is .Some(_) { target.clone() } else { target.clone() }
+    a.set_root("")
+    let h = Remote { host: label, target: target.clone(), root: root.clone(), hostname: match known { .Some(x) => x.hostname.clone(), .None => "" }, user: match known { .Some(x) => x.user.clone(), .None => "" }, port: match known { .Some(x) => x.port, .None => 0 } }
+    a.remote = move h
+    a.root = root.clone()
+    let _ = a.opened.insert(root.clone())
+    a.load_config()
+    a.stale = true
+    a.log("Remote", "Connected to $target at $root\n")
+    a.say("Connected to ${a.remote_name()}. Opened $root on the host.")
+}
+
+/// Closes the remote folder. Unsaved files are asked about first, as when a folder closes.
+pub fn App.close_remote(mut a: App) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    if !a.remote.connected() { a.say("Not connected to a remote host."); return }
+    a.open_folder("")
+}
+
+fn App.list_remote_into(mut a: App, dir: str, depth: u64, mut out: Vec<Row>) needs { std.sys.Process } {
+    if depth >= 20 || out.len() >= REMOTE_LIST_MAX { return }
+    let target = a.remote.target.clone()
+    let got = a.remote_list(target, dir)
+    match got {
+        .Err(why) => {
+            if a.remote.problem != why { a.remote.problem = why.clone(); a.say("The remote folder couldn't be read. $why") }
+            return
+        }
+        .Ok(list) => {
+            a.remote.problem = ""
+            let how = a.settings.lexical()
+            let ordered = list
+            ordered.sort_by({ (x: RemoteEntry, y: RemoteEntry) -> Ordering => if x.dir != y.dir { if x.dir { .Less } else { .Greater } } else if a.settings.sort_reverse { codered.core.name_order(y.name, x.name, how) } else { codered.core.name_order(x.name, y.name, how) } })
+            for e in ordered {
+                let path = join(dir, e.name)
+                let open = e.dir && a.opened.contains(path)
+                out.push(Row { path: path.clone(), name: e.name.clone(), depth, dir: e.dir, open })
+                if open && out.len() < REMOTE_LIST_MAX { a.list_remote_into(path, depth + 1, mut out) }
+            }
+        }
+    }
+}
+
+pub fn App.load_remote_tree(mut a: App) needs { std.sys.Process } {
+    let keep: Option<str> = match a.row { .Some(i) => if i < a.rows.len() { .Some(a.rows[i].path.clone()) } else { .None }, .None => .None }
+    let rows: Vec<Row> = []
+    if !a.root.is_empty() { a.list_remote_into(a.root.clone(), 0, mut rows) }
+    a.rows = move rows
+    a.row = .None
+    if keep is .Some(p) { for i in 0..a.rows.len() { if a.rows[i].path == p { a.row = .Some(i) } } }
+    a.stale = true
+}
+
+// --- files over ssh ---------------------------------------------------------------------------------
+
+pub struct RemoteLoaded { pub text: Vec<u8>, pub stamp: Stamp }
+
+priv fn numbers_of(header: str) -> Option<(u64, u64)> {
+    let ws = split_words(header)
+    if ws.len() != 2 { return .None }
+    let a = (try std.num.parse_u64(ws[0])).ok()
+    let b = (try std.num.parse_u64(ws[1])).ok()
+    match (a, b) { (.Some(x), .Some(y)) => .Some((x, y)), _ => .None }
+}
+
+fn parse_stamp(header: str) -> Option<(u64, u64)> { numbers_of(header.trim()) }
+
+/// The header line a remote read or write ends with, and what followed it.
+priv fn split_header(out: Vec<u8>, with_body: bool) -> Result<(Stamp, Vec<u8>), str> {
+    let nl: i64 = -1
+    let i: u64 = 0
+    while i < out.len() { if out[i] == '\n' { nl = i.to_i64(); break }; i += 1 }
+    if nl < 0 { return .Err("The host sent an answer that couldn't be read.") }
+    let n = nl.to_u64()
+    let line = std.text.from_utf8_lossy(out[..n].to_vec())
+    if !line.starts_with("CODERED1 ") { return .Err("The host sent an answer that couldn't be read.") }
+    let .Some((modified, len)) = parse_stamp(line[9..].clone()) else { return .Err("The host sent an answer that couldn't be read.") }
+    let body = if with_body { out[n + 1..].to_vec() } else { [] }
+    .Ok((Stamp { modified: modified.to_i64(), len }, move body))
+}
+
+pub fn App.remote_read(a: App, target: str, path: str) -> Result<(Vec<u8>, Stamp), str> needs { std.sys.Process } {
+    let r = ssh_capture(a, target, read_script(path), REMOTE_FILE_MAX + 4096)
+    if r.timed_out || r.cut { return .Err(ssh_problem(r)) }
+    if r.code == 6 { return .Err("It is too large to open from a remote host.") }
+    if r.code == 4 { return .Err("It isn't there or can't be read.") }
+    if r.code != 0 { return .Err(ssh_problem(r)) }
+    match split_header(r.out, true) {
+        .Ok((stamp, body)) => if body.len() != stamp.len { .Err("The file came back shorter than the host said.") } else { .Ok((body, stamp)) }
+        .Err(why) => .Err(why)
+    }
+}
+
+pub fn App.remote_write(a: App, target: str, path: str, bytes: Vec<u8>, overwrite: bool, was: Stamp) -> Result<Stamp, SaveError> needs { std.sys.Process } {
+    let expect = if overwrite { "*" } else { "${was.modified} ${was.len}" }
+    let r = ssh_feed(a, target, write_script(path, expect), bytes, 4096)
+    if r.timed_out || r.cut { return .Err(.Failed { why: ssh_problem(r) }) }
+    if r.code == 3 { return .Err(.Changed) }
+    if r.code != 0 { return .Err(.Failed { why: ssh_problem(r) }) }
+    match split_header(r.out, false) {
+        .Ok((stamp, _)) => .Ok(stamp)
+        .Err(why) => .Err(.Failed { why })
+    }
+}
+
+pub fn App.save_remote(mut a: App, path: str, raw: Vec<u8>, overwrite: bool, was: Stamp) -> Result<Stamp, SaveError> needs { std.sys.Process } {
+    let target = a.remote.target.clone()
+    a.remote_write(target, path, raw, overwrite, was)
+}
+
+pub fn App.reload_remote(mut a: App, i: u64) needs { std.sys.Process } {
+    let path = a.files[i].path.clone()
+    let target = a.remote.target.clone()
+    let got = a.remote_read(target, path)
+    let (bytes, stamp) = match got { .Ok(x) => x, .Err(why) => { let n = a.files[i].name.clone(); a.say("Can't read $n from the remote host. $why"); return } }
+    let usual = a.format_of(i).encoding
+    let want = if a.files[i].chosen { a.files[i].encoding.clone() } else { "" }
+    let encoding = encoding_of(bytes, want, usual)
+    let good = true
+    let raw = bytes
+    if encoding != "utf8" || (try std.bytes.validate_utf8(raw)).is_err() {
+        let (text, fine) = codered.core.decode(encoding, raw)
+        raw = move text
+        good = fine
+    }
+    let doc = codered.core.Doc.new(move raw)
+    doc.read_only = !good
+    doc.indent = a.files[i].doc.indent
+    doc.version = a.files[i].doc.version + 1
+    let head = a.files[i].doc.cursor().head
+    doc.set_cursor(head)
+    doc.keep_asides(a.files[i].doc)
+    a.files[i].doc = move doc
+    let id = a.files[i].id
+    a.unbook(id)
+    a.sync_books()
+    a.files[i].paint = a.highlighter(base_name(path), path, first_line(a.files[i].doc.buf))
+    a.files[i].encoding = encoding.clone()
+    a.files[i].stamp = stamp
+    a.files[i].damaged = !good
+    a.files[i].conflict = false
+    a.stale = true
+}
+
+pub fn App.load_remote_file(mut a: App, path: str) -> Option<u64> needs { std.sys.Process, std.sys.Fs } {
+    let target = a.remote.target.clone()
+    let got = a.remote_read(target, path)
+    let (bytes, stamp) = match got { .Ok(x) => x, .Err(why) => { a.say("Can't open ${base_name(path)}. $why"); return .None } }
+    let usual = a.format_at(path, language_id(a.highlighter(base_name(path), path, "").language)).encoding
+    let encoding = encoding_of(bytes, "", usual)
+    let good = true
+    let raw = bytes
+    if encoding != "utf8" || (try std.bytes.validate_utf8(raw)).is_err() {
+        let (text, fine) = codered.core.decode(encoding, raw)
+        raw = move text
+        good = fine
+    }
+    let doc = codered.core.Doc.new(move raw)
+    doc.read_only = !good
+    let f = a.format_at(path, language_id(a.highlighter(base_name(path), path, first_line(doc.buf)).language))
+    if doc.buf.len() == 0 { f.start(mut doc) } else if !f.detect_indentation { doc.indent = f.indent() } else if f.indent() != (codered.core.Indent {}) { doc.guess_indent(f.indent()) }
+    let i = a.add(path, base_name(path), move doc)
+    a.read_grammars()
+    a.sync_books()
+    a.files[i].encoding = encoding.clone()
+    a.files[i].stamp = stamp
+    a.files[i].damaged = !good
+    if !good { a.say("${base_name(path)} isn't ${encoding_name(encoding)}. It's open read-only, with the unreadable parts shown as \u{FFFD}.") }
+    .Some(i)
+}
+
+pub fn App.open_remote(mut a: App, given: str) -> bool needs { std.sys.Process, std.sys.Fs } {
+    let path = given.clone()
+    for f in a.files { if f.path == path { let id = f.id; a.show(id); return true } }
+    let .Some(i) = a.load_remote_file(path) else { return false }
+    let id = a.files[i].id
+    a.show(id)
+    true
+}
+
+pub fn App.peek_remote(mut a: App, given: str) -> bool needs { std.sys.Process, std.sys.Fs } {
+    if !a.settings.preview { return a.open_remote(given) }
+    let path = given.clone()
+    let id: u64 = 0
+    for f in a.files { if f.path == path { id = f.id } }
+    if id == 0 {
+        let .Some(i) = a.load_remote_file(path) else { return false }
+        id = a.files[i].id
+    }
+    a.peek_at(id)
+    true
+}
+
+// --- commands ---------------------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum RemoteDo { Connect, Close }
+
+pub fn RemoteDo.when(act: RemoteDo) -> str { "" }
+
+/// The commands of Remote-SSH, with upstream's extension command ids.
+pub fn remote_commands() -> Vec<Command> {
+    [
+        Command { cmd: .Remote { act: .Connect }, id: "opensshremotes.openEmptyWindow", title: "Remote-SSH: Connect to Host...", key: "" }
+        Command { cmd: .Remote { act: .Close }, id: "workbench.action.remote.close", title: "Remote-SSH: Close Remote Connection", key: "" }
+    ]
+}
+
+pub fn App.remote_do(mut a: App, act: RemoteDo) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    match act {
+        .Connect => a.remote_connect_prompt()
+        .Close => a.close_remote()
+    }
+}
