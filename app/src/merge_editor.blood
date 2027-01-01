@@ -18,6 +18,175 @@ pub struct MergeEdit {
     pub completing: bool = false
     /// The conflicts left, and the version of the result they were counted in.
     pub counted: Option<(u64, u64)> = .None
+    /// The common ancestor, asked of Git and shown on demand.
+    pub base: u64 = 0
+    pub ask_base: u64 = 0
+    pub got_base: Option<str> = .None
+    /// The stretches of the base that either side changed.
+    pub ranges: Vec<MergeRange> = []
+}
+
+/// A stretch of the base that a side changed: lines `from..to` of it, and what stands there in
+/// each of the three, with where it starts in the two sides.
+pub struct MergeRange { pub from: u64, pub to: u64, pub clash: bool, pub base: str, pub incoming: str, pub current: str, pub incoming_at: u64, pub current_at: u64 }
+
+/// How the merge editor is laid out: the result under the sides or between them, and where the
+/// base is, if it's shown (0 not, 1 between the sides, 2 over them).
+@derive(Copy, Eq)
+pub struct MergeLayout { pub columns: bool = false, pub base: u8 = 0 }
+
+/// What a range of the result holds.
+@derive(Copy, Eq)
+pub enum MergeHolds { Nothing, Incoming, Current, Both, Other }
+
+priv fn kept_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let rest = text.clone()
+    while (try rest.find("\n")) is .Ok(k) {
+        let line = rest[..k + 1].clone()
+        out.push(line)
+        let after = rest[k + 1..].clone()
+        rest = after
+    }
+    if !rest.is_empty() { out.push(rest) }
+    out
+}
+
+priv fn some_lines(all: Vec<str>, from: u64, to: u64) -> str {
+    let out = ""
+    for k in from..std.num.min(to, all.len()) { out = "$out${all[k]}" }
+    out
+}
+
+/// A side's lines for the base's `from..to`: what it has there, and where that starts.
+priv fn side_of(marks: Vec<Edited>, from: u64, to: u64) -> (u64, u64, bool) {
+    let (start, end, changed) = (from, to, false)
+    for m in marks {
+        let (gone, come) = (m.gone, m.to - m.from)
+        if m.old + gone < from { start = start + come - std.num.min(gone, start + come); end = end + come - std.num.min(gone, end + come) }
+        else if m.old <= to && m.old + gone >= from { end = end + come - std.num.min(gone, end + come); changed = true }
+    }
+    (start, end, changed)
+}
+
+/// Upstream's modified base ranges: changes of either side that meet are one.
+pub fn merge_ranges(base: str, incoming: str, current: str) -> Vec<MergeRange> {
+    let bytes = std.bytes.of_str(base)
+    let one = marks_of(bytes, std.bytes.of_str(incoming))
+    let two = marks_of(bytes, std.bytes.of_str(current))
+    let spans: Vec<(u64, u64)> = []
+    for m in one { spans.push((m.old, m.old + m.gone)) }
+    for m in two { spans.push((m.old, m.old + m.gone)) }
+    spans.sort_by({ (x: (u64, u64), y: (u64, u64)) -> Ordering => x.0.cmp(y.0) })
+    let met: Vec<(u64, u64)> = []
+    for s in spans {
+        if !met.is_empty() && s.0 <= met[met.len() - 1].1 {
+            let last = met.len() - 1
+            if s.1 > met[last].1 { met[last] = (met[last].0, s.1) }
+        } else { met.push(s) }
+    }
+    let (b, i, c) = (kept_lines(base), kept_lines(incoming), kept_lines(current))
+    let out: Vec<MergeRange> = []
+    for (from, to) in met {
+        let x = side_of(one, from, to)
+        let y = side_of(two, from, to)
+        let theirs = some_lines(i, x.0, x.1)
+        let ours = some_lines(c, y.0, y.1)
+        out.push(MergeRange { from, to, clash: x.2 && y.2 && theirs != ours, base: some_lines(b, from, to), incoming: theirs, current: ours, incoming_at: x.0, current_at: y.0 })
+    }
+    out
+}
+
+/// The base with the changes that don't conflict applied; where they do, the base stays.
+pub fn auto_merged(base: str, ranges: Vec<MergeRange>) -> str {
+    let b = kept_lines(base)
+    let out = ""
+    let at: u64 = 0
+    for r in ranges {
+        out = "$out${some_lines(b, at, r.from)}"
+        let part = if r.clash || (r.incoming == r.base && r.current == r.base) { r.base.clone() } else if r.incoming == r.base { r.current.clone() } else { r.incoming.clone() }
+        out = "$out$part"
+        at = r.to
+    }
+    "$out${some_lines(b, at, b.len())}"
+}
+
+/// The lines `from..to` of the result that stand for each range, as it is now.
+pub fn places_in(base: str, result: str, ranges: Vec<MergeRange>) -> Vec<(u64, u64)> {
+    let marks = marks_of(std.bytes.of_str(base), std.bytes.of_str(result))
+    let out: Vec<(u64, u64)> = []
+    for r in ranges {
+        let (from, to) = (r.from, r.to)
+        for m in marks { if m.old <= r.to && m.old + m.gone >= r.from { from = std.num.min(from, m.old); to = std.num.max(to, m.old + m.gone) } }
+        let (start, end) = (from, to)
+        for m in marks {
+            let (gone, come) = (m.gone, m.to - m.from)
+            let meets = m.old <= r.to && m.old + gone >= r.from
+            if !meets && m.old + gone <= from { start = start + come - std.num.min(gone, start + come) }
+            if m.old + gone <= to { end = end + come - std.num.min(gone, end + come) }
+        }
+        out.push((start, std.num.max(start, end)))
+    }
+    out
+}
+
+pub fn taken(r: MergeRange, there: str) -> MergeHolds {
+    if there == r.base { .Nothing }
+    else if there == r.incoming { .Incoming }
+    else if there == r.current { .Current }
+    else if there == "${r.current}${r.incoming}" || there == "${r.incoming}${r.current}" { .Both }
+    else { .Other }
+}
+
+/// The result's text and, for each range, what it holds.
+priv fn App.merge_state(a: App) -> Vec<(MergeHolds, u64, u64)> {
+    let .Some(i) = a.index(a.merge.result) else { return [] }
+    let .Some(base) = a.merge.got_base else { return [] }
+    let now = a.files[i].doc.buf.all().replace("\r", "")
+    let lines = kept_lines(now)
+    let places = places_in(base, now, a.merge.ranges)
+    let out: Vec<(MergeHolds, u64, u64)> = []
+    for k in 0..places.len() { out.push((taken(a.merge.ranges[k], some_lines(lines, places[k].0, places[k].1)), places[k].0, places[k].1)) }
+    out
+}
+
+/// Conflicts not dealt with: ranges still as the base has them, and any marks of Git's left.
+pub fn App.merge_left(a: App) -> u64 {
+    let n = a.merge_conflicts().len()
+    let all = a.merge_state()
+    for k in 0..all.len() { if a.merge.ranges[k].clash && all[k].0 is .Nothing { n += 1 } }
+    n
+}
+
+/// Puts `text` where range `k` stands in the result.
+priv fn App.merge_put(mut a: App, k: u64, text: str) {
+    let .Some(i) = a.index(a.merge.result) else { return }
+    let all = a.merge_state()
+    if k >= all.len() || a.files[i].doc.read_only { return }
+    let count = a.files[i].doc.buf.line_count()
+    let (from, to) = (all[k].1, all[k].2)
+    let start = if from < count { a.files[i].doc.buf.line_start(from) } else { a.files[i].doc.buf.len() }
+    let end = if to < count { a.files[i].doc.buf.line_start(to) } else { a.files[i].doc.buf.len() }
+    let put = if a.files[i].doc.eol is .CrLf { text.replace("\n", "\r\n") } else { text.clone() }
+    a.files[i].doc.seal()
+    if a.files[i].doc.apply_keeping([codered.core.Change { from: start, to: end, text: std.bytes.of_str(put) }], .Other) { a.edited(i) }
+    a.files[i].doc.seal()
+    a.stale = true
+}
+
+/// A side's checkbox: takes its change of a range, or leaves it out again. The one ticked first
+/// comes first when both are.
+pub fn App.merge_check(mut a: App, k: u64, current: bool) {
+    let all = a.merge_state()
+    if k >= all.len() { return }
+    let r = a.merge.ranges[k].clone()
+    let now = all[k].0
+    let had_current = now is .Current | .Both
+    let had_incoming = now is .Incoming | .Both
+    let want_current = if current { !had_current } else { had_current }
+    let want_incoming = if current { had_incoming } else { !had_incoming }
+    let text = if want_current && want_incoming { if current { "${r.incoming}${r.current}" } else { "${r.current}${r.incoming}" } } else if want_current { r.current.clone() } else if want_incoming { r.incoming.clone() } else { r.base.clone() }
+    a.merge_put(k, text)
 }
 
 /// A conflict as Git marks it: the lines of its `<<<<<<<`, its `|||||||` if it has one, `=======`
@@ -51,31 +220,73 @@ pub fn App.open_merge(mut a: App, path: str) needs { std.sys.Fs, std.sys.Process
     let result = a.files[i].id
     a.close_merge_sides()
     a.merge = MergeEdit { path: path.clone(), result }
+    a.merge.ask_base = a.git(.MergeSide, ["cat-file", "blob", ":1:$path"], [], "show")
     a.merge.ask_current = a.git(.MergeSide, ["cat-file", "blob", ":2:$path"], [], "show")
     a.merge.ask_incoming = a.git(.MergeSide, ["cat-file", "blob", ":3:$path"], [], "show")
 }
 
 /// One side is here. A file that only one side has is no conflict of texts: the file alone is shown.
-pub fn App.take_merge_side(mut a: App, id: u64, ok: bool, text: Vec<u8>) {
+pub fn App.take_merge_side(mut a: App, id: u64, ok: bool, text: Vec<u8>) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
     let shown = std.text.from_utf8_lossy(without_cr(a.readable(join(a.git.root, a.merge.path), text.clone())))
     if id == a.merge.ask_current { a.merge.ask_current = 0; if ok { a.merge.got_current = .Some(shown) } }
     else if id == a.merge.ask_incoming { a.merge.ask_incoming = 0; if ok { a.merge.got_incoming = .Some(shown) } }
+    else if id == a.merge.ask_base { a.merge.ask_base = 0; a.merge.got_base = .Some(if ok { shown } else { "" }) }
     else { return }
-    if a.merge.ask_current != 0 || a.merge.ask_incoming != 0 { return }
+    if a.merge.ask_current != 0 || a.merge.ask_incoming != 0 || a.merge.ask_base != 0 { return }
     let .Some(ours) = a.merge.got_current else { a.merge = MergeEdit {}; return }
     let .Some(theirs) = a.merge.got_incoming else { a.merge = MergeEdit {}; return }
-    let .Some(_) = a.index(a.merge.result) else { a.merge = MergeEdit {}; return }
+    let .Some(at) = a.index(a.merge.result) else { a.merge = MergeEdit {}; return }
+    let base = a.merge.got_base ?? ""
+    a.merge.ranges = merge_ranges(base, theirs, ours)
+    // As upstream: a file that still has Git's marks begins again from the base, with the changes
+    // that don't conflict applied. It's an edit like any other, and isn't saved. A file with work
+    // that isn't saved is left as it is.
+    if !conflicts_in(a.files[at].doc.buf.all()).is_empty() && !a.files[at].doc.dirty() && !a.files[at].doc.read_only {
+        let merged = auto_merged(base, a.merge.ranges)
+        let put = if a.files[at].doc.eol is .CrLf { merged.replace("\n", "\r\n") } else { merged }
+        let len = a.files[at].doc.buf.len()
+        a.files[at].doc.seal()
+        if a.files[at].doc.apply_keeping([codered.core.Change { from: 0, to: len, text: std.bytes.of_str(put) }], .Other) { a.edited(at) }
+        a.files[at].doc.seal()
+    }
     let name = base_name(a.merge.path)
-    a.merge.current = a.merge_side("merge current ${a.merge.path}", "$name (Current)", ours)
-    a.merge.incoming = a.merge_side("merge incoming ${a.merge.path}", "$name (Incoming)", theirs)
+    a.merge_arrange()
+    a.stale = true
+}
+
+/// Puts the sides, the result and the base where the layout has them.
+pub fn App.merge_arrange(mut a: App) {
+    let result = a.merge.result
+    if result == 0 || a.merge.got_incoming is .None { return }
+    // The sides are only views, so they're made again where they belong.
+    a.close_merge_sides()
+    let name = base_name(a.merge.path)
+    a.merge.current = a.merge_side("merge current ${a.merge.path}", "$name (Current)", a.merge.got_current ?? "")
+    a.merge.incoming = a.merge_side("merge incoming ${a.merge.path}", "$name (Incoming)", a.merge.got_incoming ?? "")
     // The incoming side is on the left, except in a rebase, where "ours" is what's come in.
     let (left, right) = if a.git.rebasing { (a.merge.current, a.merge.incoming) } else { (a.merge.incoming, a.merge.current) }
-    if a.merge_place(a.merge.result) is .Some(g) { a.to_group(g) }
-    let result = a.merge.result
-    if a.merge_group(.Up, left) && a.merge_group(.Right, right) {
+    let shape = a.merge_layout
+    a.merge.base = if shape.base == 0 { 0u64 } else { a.merge_side("merge base ${a.merge.path}", "$name (Base)", a.merge.got_base ?? "") }
+    let base = a.merge.base
+    if a.merge_place(result) is .Some(g) { a.to_group(g) } else { a.show(result) }
+    let fit = if shape.columns {
+        let ok = a.merge_group(.Left, left)
         if a.merge_place(result) is .Some(g) { a.to_group(g) }
-    } else { a.show(left); a.show(right); a.show(result) }
+        ok && a.merge_group(.Right, right) && (base == 0 || (a.merge_group(.Up, base)))
+    } else if shape.base == 2 {
+        a.merge_group(.Up, base) && a.merge_group(.Down, left) && a.merge_group(.Right, right)
+    } else {
+        a.merge_group(.Up, left) && (base == 0 || a.merge_group(.Right, base)) && a.merge_group(.Right, right)
+    }
+    if !fit { a.show(left); a.show(right); a.show(result) }
+    else if a.merge_place(result) is .Some(g) { a.to_group(g) }
     a.stale = true
+}
+
+/// "Column Layout", "Mixed Layout" and "Show Base", as upstream's title menu has them.
+pub fn App.merge_layout_do(mut a: App, what: u64) {
+    if what == 0 { a.merge_layout.columns = !a.merge_layout.columns } else { a.merge_layout.base = if a.merge_layout.base == 0 { 1 } else if a.merge_layout.base == 1 && !a.merge_layout.columns { 2 } else { 0 } }
+    a.merge_arrange()
 }
 
 priv fn App.merge_side(mut a: App, view: str, name: str, text: str) -> u64 {
@@ -119,28 +330,74 @@ pub fn App.merge_conflicts(a: App) -> Vec<Conflict> {
 pub fn App.merge_accept(mut a: App, current: bool, incoming: bool) {
     let .Some(i) = a.index(a.merge.result) else { return }
     if a.files[i].doc.read_only { return }
-    let all = a.merge_conflicts()
-    if all.is_empty() { a.say("There are no conflicts left."); return }
-    let at = if a.here() == Option<u64>.Some(i) { a.files[i].doc.buf.line_of(a.files[i].doc.cursor().head) } else { 0 }
-    let k: u64 = 0
-    for n in 0..all.len() { if all[n].to >= at { k = n; break } }
-    let c = all[k]
-    let start = a.files[i].doc.buf.line_start(c.from)
-    let count = a.files[i].doc.buf.line_count()
-    let end = if c.to + 1 < count { a.files[i].doc.buf.line_start(c.to + 1) } else { a.files[i].doc.buf.len() }
-    let text: Vec<u8> = []
-    if current { let to = c.base ?? c.mid; text.push_bytes(a.files[i].doc.buf.read(a.files[i].doc.buf.line_start(c.from + 1), a.files[i].doc.buf.line_start(to))) }
-    if incoming { text.push_bytes(a.files[i].doc.buf.read(a.files[i].doc.buf.line_start(c.mid + 1), a.files[i].doc.buf.line_start(c.to))) }
-    a.files[i].doc.seal()
-    if a.files[i].doc.apply_keeping([codered.core.Change { from: start, to: end, text: move text }], .Other) { a.edited(i) }
-    a.files[i].doc.seal()
-    a.stale = true
+    let all = a.merge_state()
+    let line = if a.here() == Option<u64>.Some(i) { a.files[i].doc.buf.line_of(a.files[i].doc.cursor().head) } else { 0 }
+    let found: Option<u64> = .None
+    for k in 0..all.len() { if found is .None && a.merge.ranges[k].clash && line >= all[k].1 && line < all[k].2 { found = .Some(k) } }
+    for k in 0..all.len() { if found is .None && a.merge.ranges[k].clash && all[k].0 is .Nothing && all[k].2 >= line { found = .Some(k) } }
+    for k in 0..all.len() { if found is .None && a.merge.ranges[k].clash && all[k].0 is .Nothing { found = .Some(k) } }
+    let .Some(k) = found else { a.say("There are no conflicts left."); return }
+    let r = a.merge.ranges[k].clone()
+    a.merge_put(k, if current && incoming { "${r.current}${r.incoming}" } else if current { r.current.clone() } else { r.incoming.clone() })
+}
+
+/// The boxes by the sides' changes, ticked when the result has them.
+priv fn App.paint_merge_boxes(mut a: App) {
+    let all = a.merge_state()
+    for (file, current) in [(a.merge.incoming, false), (a.merge.current, true)] {
+        let .Some(g) = a.merge_place(file) else { continue }
+        if a.groups[g].tabs.is_empty() || a.groups[g].tabs[a.groups[g].at].file != file { continue }
+        let f = a.frame().groups[g]
+        let past = a.past_rows(g)
+        let lh = a.line_h()
+        for k in 0..all.len() {
+            let r = a.merge.ranges[k].clone()
+            if !r.clash { continue }
+            let line = if current { r.current_at } else { r.incoming_at }
+            let y = f.text.y + (line.to_f64() * lh.to_f64() - past).to_f32()
+            if y < f.text.y || y + lh > f.text.y + f.text.h { continue }
+            let on = all[k].0 is .Both || (all[k].0 is .Current && current) || (all[k].0 is .Incoming && !current)
+            let t = a.theme
+            let b = rect(f.gutter.x + 2.0, y + (lh - 12.0) / 2.0, 12.0, 12.0)
+            a.canvas.outline(b, if on { t.accent } else { t.panel }, t.dim, 2.0)
+            let _ = a.canvas.spot(b, .MergeBox { at: k, current }, .Hand)
+            if on { a.canvas.icon(b, "checkmark", 8.0, t.on_accent) }
+        }
+    }
+}
+
+/// "Resolve in Merge Editor", over a file with conflicts that isn't in one.
+pub fn App.paint_merge_offer(mut a: App) {
+    if a.git.root.is_empty() { return }
+    let .Some(i) = a.here() else { return }
+    if a.files[i].id == a.merge.result || !a.files[i].view.is_empty() || a.group_hidden(a.group) { return }
+    let full = a.files[i].path.clone()
+    if !a.git.now.changes.any({ (c: Change) -> bool => c.part is .Merge && join(a.git.root, c.path) == full }) { return }
+    let key = (a.files[i].id, a.files[i].doc.version)
+    if !(a.merge_marked is .Some(m) && m.0 == key.0 && m.1 == key.1) { a.merge_marked = .Some((key.0, key.1, !conflicts_in(a.files[i].doc.buf.all()).is_empty())) }
+    if !(a.merge_marked is .Some(m) && m.2) { return }
+    let t = a.theme
+    let over = a.frame().groups[a.group].text
+    let words = "Resolve in Merge Editor"
+    let w = a.canvas.width(words, T_UI) + 24.0
+    let box = rect(over.x + std.f32.max(over.w - w - 24.0, 0.0), over.y + over.h - 40.0, w, 28.0)
+    a.canvas.sheet(box, .None)
+    a.canvas.fill(box, t.accent, 4.0)
+    let _ = a.canvas.spot(box, .MergeResolve, .Hand)
+    let _ = a.canvas.label(rect(box.x + 12.0, box.y, w - 14.0, box.h), words, T_UI, t.on_accent)
+}
+
+/// The button above.
+pub fn App.merge_resolve(mut a: App) needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
+    let .Some(i) = a.here() else { return }
+    let full = a.files[i].path.clone()
+    for c in a.git.now.changes.clone() { if c.part is .Merge && join(a.git.root, c.path) == full { a.open_merge(c.path); return } }
 }
 
 /// "Complete Merge": with conflicts left it asks first.
 pub fn App.merge_complete(mut a: App) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
     if a.index(a.merge.result) is .None { a.say("No merge editor is open."); return }
-    if !a.merge_conflicts().is_empty() {
+    if a.merge_left() > 0 {
         a.question = .Some(Question { file: a.merge.result, title: "Do you want to complete the merge of ${base_name(a.merge.path)}?", detail: "The file contains unhandled conflicts.", answers: [("Complete with Conflicts", .CompleteMerge), ("Cancel", .Cancel)] })
         a.stale = true
         return
@@ -179,25 +436,36 @@ pub fn App.merge_tick(mut a: App) needs { std.sys.Fs } {
 
 /// How many are left, and what can be done about them, over the result.
 pub fn App.paint_merge_bar(mut a: App) {
+    a.paint_merge_offer()
     if a.merge.result == 0 || a.merge.incoming == 0 { return }
+    a.paint_merge_boxes()
     let .Some(g) = a.merge_place(a.merge.result) else { return }
     if a.groups[g].tabs.is_empty() || a.groups[g].tabs[a.groups[g].at].file != a.merge.result { return }
     let over = a.frame().groups[g].text
     let t = a.theme
     let .Some(i) = a.index(a.merge.result) else { return }
     let version = a.files[i].doc.version
-    let left: u64 = match a.merge.counted { .Some(c) => if c.0 == version { c.1 } else { a.merge_conflicts().len() }, .None => a.merge_conflicts().len() }
+    let left: u64 = match a.merge.counted { .Some(c) => if c.0 == version { c.1 } else { a.merge_left() }, .None => a.merge_left() }
     a.merge.counted = .Some((version, left))
     let words = conflicts_left(left)
     let all = [("Accept Incoming", Cmd.MergeIncoming), ("Accept Current", Cmd.MergeCurrent), ("Accept Both", Cmd.MergeBoth), ("Complete Merge", Cmd.MergeComplete)]
+    let shape = [(if a.merge_layout.columns { "Mixed Layout" } else { "Column Layout" }, 0u64), ("Show Base", 1)]
     let w = a.canvas.width(words, T_SMALL) + 24.0
     for (label, _) in all { w += a.canvas.width(label, T_SMALL) + 22.0 }
+    for (label, _) in shape { w += a.canvas.width(label, T_SMALL) + 22.0 }
     let box = rect(over.x + std.f32.max(over.w - w - 16.0, 0.0), over.y + over.h - 36.0, std.f32.min(w, over.w), 28.0)
     a.canvas.sheet(box, .None)
     a.canvas.outline(box, t.panel, t.line, 6.0)
     let x = box.x + 10.0
     let _ = a.canvas.label(rect(x, box.y, a.canvas.width(words, T_SMALL) + 2.0, box.h), words, T_SMALL, t.dim)
     x += a.canvas.width(words, T_SMALL) + 12.0
+    for (label, what) in shape {
+        let lw = a.canvas.width(label, T_SMALL) + 16.0
+        let r = rect(x, box.y + 3.0, lw, 22.0)
+        if a.canvas.spot(r, .MergeShape { what }, .Hand) { a.canvas.fill(r, t.active, 4.0) }
+        let _ = a.canvas.label(rect(r.x + 8.0, r.y, lw - 10.0, r.h), label, T_SMALL, t.dim)
+        x += lw + 6.0
+    }
     for (label, cmd) in all {
         let lw = a.canvas.width(label, T_SMALL) + 16.0
         let r = rect(x, box.y + 3.0, lw, 22.0)

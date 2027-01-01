@@ -228,7 +228,7 @@ PARTLY = {
     'workbench.editor.preferHistoryBasedLanguageDetection': "The guesser is not upstream's model, and history is one list for all folders.",
     'workbench.editorAssociations': 'Only the text editor (`default`) and the notebook editor can be named.',
     'workbench.editor.defaultBinaryEditor': 'Only `default` and `jupyter-notebook` can open a binary file without asking.',
-    'git.mergeEditor': "The result is the file with Git's conflict marks, not the base with the other changes applied; there is no base view, layout choice, per-side checkbox or Resolve in Merge Editor button.",
+    'git.mergeEditor': "Only conflicts have checkboxes (no Show Non-Conflicting Changes), the sides are not highlighted or scrolled together, the layout is not remembered, closing a saved file with conflicts left does not ask, and a file with unsaved changes is not reset to the base.",
     'debug.disassemblyView.showSourceCode': 'Source lines come only from files on disk, not from sources only the adapter has.',
     'files.participants.timeout': "Servers are asked first about what the explorer does, not about files made by saving an untitled one or by a server's own edit; no progress notification cancels the wait.",
 }
