@@ -2,7 +2,7 @@
 
 For 0.5, close the remaining settings gaps. TextMate grammars need injections, and text needs more than its eight kinds of colour.
 
-The agents panel comes before 1.0. Start with upstream's `src/vs/workbench/contrib/chat` and which protocol the agents speak over standard input and output. They need `App.trusted()`, and their edits go through `Doc.apply`.
+The agents panel has a first version, tried only with fake agents. Next: run real ones, on all three systems; end what an agent started along with it (wrappers such as `npx`); keep conversations; attachments, slash commands and modes; copy from the conversation.
 
 1. **By hand, in the window:** Cmd+O, Cmd+K Cmd+O and Cmd+Shift+S panels, a Japanese or Chinese input method, selecting by dragging, trackpad scrolling, full screen, rust-analyzer, copying files between the explorer and Finder.
 2. **Accessibility.** Use it with VoiceOver on. What it's told is in `app/src/speech.blood`; look there first if something is silent or said twice.

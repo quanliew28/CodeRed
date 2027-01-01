@@ -93,6 +93,16 @@ Add `--keybindings` only for a keymap you trust. Manually installed manifests ca
 
 Set `workbench.iconTheme` to a contributed icon theme ID for Explorer and tab icons. Icons can be SVG files or letters of a WOFF, TrueType or OpenType font that comes with the theme. WOFF2 fonts and bitmap pictures aren't read.
 
+## Coding agents
+
+The Chat view (Ctrl+Cmd+I, or Ctrl+Alt+I off the Mac) talks to an agent you have installed, if it speaks the [Agent Client Protocol](https://agentclientprotocol.com). Name it in your own `settings.json`; a folder's settings can't:
+
+```json
+"codered.agents": { "My Agent": { "command": "/path/to/agent", "args": [], "env": {} } }
+```
+
+An agent starts only in a folder you trust. What it asks to run is shown in full and waits for your answer, and files it writes through CodeRed are listed with what changed, to keep or undo. It is a program of its own, so it can also do things without asking CodeRed: its own settings decide that. This is new and has only been tried with test agents. Conversations aren't saved.
+
 ## From a terminal
 
 `codered file` opens it in the window whose folder holds it, or the one you used last. `codered folder` gets a window of its own. `codered one two` opens both folders in one window, and `codered --add folder` adds one to the window you used last. `-n`, `-r`, `-g file:line:column` and `--wait` mean what they do for `code`, so this makes it Git's editor:

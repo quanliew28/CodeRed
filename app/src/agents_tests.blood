@@ -1,0 +1,384 @@
+namespace codered
+
+priv const USER: str = """
+    {"codered.agents": {"Fake": {"command": "fake-agent", "args": ["--acp"], "env": {"WHO": "me"}}, "Other": {"command": "other"}}}
+    """
+
+/// Puts two agents in the user's settings and reads them.
+priv fn App.with_agents(mut a: App) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.make_dir_all(a.home)
+    assert (try write(a.config("settings.json"), USER)).is_ok()
+    a.load_config()
+}
+
+/// A line from the agent, and what follows from it.
+priv fn App.agent_says(mut a: App, line: str) needs { std.sys.Fs, std.os.Libc } {
+    a.chat.talk[0].session.receive(std.bytes.of_str("$line\n"))
+    a.chat_events()
+}
+
+priv fn App.agent_asks(mut a: App, id: u64, method: str, params: str) needs { std.sys.Fs, std.os.Libc } {
+    a.agent_says("{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":{\"sessionId\":\"s1\",$params}}")
+}
+
+/// What was sent to the agent since the last look.
+priv fn App.to_agent(mut a: App) -> str {
+    let out = std.mem.take(mut a.chat.talk[0].session.out)
+    std.text.from_utf8_lossy(out)
+}
+
+/// A session without a program behind it.
+priv fn App.ready(mut a: App) needs { std.sys.Fs, std.os.Libc } {
+    a.with_agents()
+    assert a.start_agent()
+    a.agent_says("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}")
+    a.agent_says("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s1\"}}")
+    let _ = a.to_agent()
+}
+
+/// A turn that's going on.
+priv fn App.asked_something(mut a: App) needs { std.sys.Fs, std.os.Libc } {
+    a.ready()
+    a.show_chat()
+    a.types("go")
+    a.keys("enter")
+    assert a.chat_busy() && a.to_agent().contains("\"method\":\"session/prompt\"")
+}
+
+priv fn write_params(path: str, text: str) -> str {
+    let w = std.json.Writer.new()
+    w.str(text)
+    "\"path\":\"$path\",\"content\":${std.json.Writer.finish(move w)}"
+}
+
+priv fn read_file(path: str) -> str needs { std.sys.Fs } { (try std.sys.Fs.read_text(path)).ok() ?? "(none)" }
+
+test "chat: only the user's own settings name an agent" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            let _ = try std.sys.Fs.make_dir_all("$dir/.vscode")
+            assert (try write("$dir/.vscode/settings.json", USER)).is_ok()
+            a.load_config()
+            assert a.settings.agents.is_empty()
+            assert unused_settings(USER, true).len() == 1 && unused_settings(USER, false).is_empty()
+            a.show_chat()
+            a.types("hello")
+            a.keys("enter")
+            assert a.chat.talk.is_empty() && a.chat.typed.buf.all() == "hello"
+            a.with_agents()
+            assert a.settings.agents.len() == 2 && a.settings.agents[0].command == ["fake-agent", "--acp"] && a.settings.agents[0].env == [("WHO", "me")]
+        }?
+    }
+}
+
+test "chat: nothing starts in a folder that isn't trusted, and taking trust back stops it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.with_agents()
+            a.trust.all = false
+            a.run(.ChatStart)
+            assert a.chat.talk.is_empty() && a.question is .Some(q) && q.title.contains("trust")
+            a.question = .None
+            a.show_chat()
+            a.types("hello")
+            a.keys("enter")
+            assert a.chat.talk.is_empty() && a.chat.typed.buf.all() == "hello"
+            a.question = .None
+            a.set_trust(true)
+            a.keys("enter")
+            assert a.chat_running() && a.chat.typed.buf.all().is_empty()
+            a.set_trust(false)
+            assert !a.chat_running()
+            let live: Vec<LiveAgent> = []
+            a.pump_chat(mut live)
+            assert live.is_empty()
+            end_agents(move live)
+        }?
+    }
+}
+
+test "chat: a window without a folder starts no agent" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.with_agents()
+            a.set_root("")
+            assert !a.start_agent() && a.chat.talk.is_empty()
+        }?
+    }
+}
+
+test "chat: a permission request is shown in full and waits for a choice" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.asked_something()
+            a.agent_asks(7, "session/request_permission", "\"toolCall\":{\"toolCallId\":\"t1\",\"title\":\"Run it\",\"kind\":\"execute\",\"rawInput\":{\"command\":\"rm -rf build\\u202e\"}},\"options\":[{\"optionId\":\"y\",\"name\":\"Allow Once\",\"kind\":\"allow_once\"},{\"optionId\":\"n\",\"name\":\"Reject\",\"kind\":\"reject_once\"}]")
+            a.paint()
+            let words = a.canvas.words()
+            assert words.contains("rm -rf build") && words.contains("<U+202E>") && words.contains("Allow Once") && words.contains("Reject")
+            a.types("yes")
+            a.keys("enter")
+            a.keys("cmd+enter")
+            a.keys("escape")
+            assert a.to_agent().is_empty() && !a.chat.talk[0].session.asking.is_empty()
+            assert a.press_on(.Chat { act: .Choose { at: 1 } })
+            assert a.to_agent().contains("\"id\":7,\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"n\"}}")
+        }?
+    }
+}
+
+test "chat: cancelling answers what waits and writes nothing" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.txt", "one\n")).is_ok()
+            assert a.open("$dir/a.txt")
+            a.types("mine ")
+            a.asked_something()
+            a.agent_asks(8, "fs/write_text_file", write_params("$dir/a.txt", "theirs\n"))
+            assert a.question is .Some(_)
+            a.run(.ChatCancel)
+            assert a.question is .None && a.chat.writes.is_empty()
+            let out = a.to_agent()
+            assert out.contains("session/cancel") && out.contains("\"id\":8,\"error\"")
+            assert read_file("$dir/a.txt") == "one\n" && a.files[a.here() ?? 0].doc.buf.all() == "mine one\n"
+        }?
+    }
+}
+
+test "chat: reading gives unsaved text, and only from inside the folder" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.txt", "one\ntwo\nthree\n")).is_ok()
+            assert (try write("$dir/../secret", "no\n")).is_ok()
+            assert a.open("$dir/a.txt")
+            a.types("mine ")
+            a.asked_something()
+            a.agent_asks(1, "fs/read_text_file", "\"path\":\"$dir/a.txt\"")
+            assert a.to_agent().contains("\"content\":\"mine one\\ntwo\\nthree\\n\"")
+            a.agent_asks(2, "fs/read_text_file", "\"path\":\"$dir/a.txt\",\"line\":2,\"limit\":1")
+            assert a.to_agent().contains("\"content\":\"two\\n\"")
+            let links = (try std.sys.Fs.symlink("$dir/../secret", "$dir/out")).is_ok()
+            links = links && (try std.sys.Fs.symlink("$dir/../made", "$dir/nowhere")).is_ok()
+            links = links && (try std.sys.Fs.symlink("$dir/..", "$dir/up")).is_ok()
+            let bad: Vec<str> = ["$dir/../secret", "a.txt", "$dir/sub/../../secret", "/etc/hosts"]
+            if links { bad.push("$dir/out"); bad.push("$dir/nowhere"); bad.push("$dir/up/secret"); bad.push("$dir/up/new.txt") }
+            for k in 0..bad.len() {
+                let path = bad[k].clone()
+                assert a.chat_path(path) is .None
+                a.agent_asks(10 + k, "fs/read_text_file", "\"path\":\"$path\"")
+                let out = a.to_agent()
+                assert out.contains("\"error\"") && !out.contains("\"content\"")
+                a.agent_asks(30 + k, "fs/write_text_file", write_params(path, "x"))
+                assert a.to_agent().contains("\"error\"")
+            }
+            assert read_file("$dir/../secret") == "no\n" && read_file("$dir/../made") == "(none)" && read_file("$dir/../new.txt") == "(none)"
+            a.agent_asks(50, "fs/read_text_file", "\"path\":\"$dir/gone.txt\"")
+            assert a.to_agent().contains("-32002")
+            assert a.chat_path("$dir/new/deeper.txt") == Option<str>.Some("$dir/new/deeper.txt")
+        }?
+    }
+}
+
+test "chat: writes go into the document, can be undone and looked at" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.txt", "one\ntwo\n")).is_ok()
+            assert a.open("$dir/a.txt")
+            a.asked_something()
+            a.agent_asks(1, "fs/write_text_file", write_params("$dir/a.txt", "one\n2\n"))
+            assert a.question is .None && a.to_agent().contains("\"id\":1,\"result\":{}")
+            let i = a.here() ?? 0
+            assert read_file("$dir/a.txt") == "one\n2\n" && a.files[i].doc.buf.all() == "one\n2\n" && !a.files[i].doc.dirty()
+            a.focus = .Editor
+            a.keys("cmd+z")
+            assert a.files[i].doc.buf.all() == "one\ntwo\n"
+            a.keys("cmd+shift+z")
+            // A new file gets a tab, and the keyboard stays where it was.
+            a.agent_asks(2, "fs/write_text_file", write_params("$dir/new/b.txt", "made\n"))
+            assert a.to_agent().contains("\"id\":2,\"result\":{}") && read_file("$dir/new/b.txt") == "made\n"
+            assert a.files[a.here() ?? 0].path == "$dir/a.txt" && a.chat.edits.len() == 2 && a.chat.edits[1].made
+            a.paint()
+            assert a.canvas.words().contains("2 files changed")
+            assert a.press_on(.Chat { act: .Show { at: 0 } })
+            let shown = a.here() ?? 0
+            assert a.files[shown].view == "chat $dir/a.txt" && std.text.from_utf8_lossy(a.files[shown].base.text) == "one\ntwo\n"
+            a.paint()
+        }?
+    }
+}
+
+test "chat: writing over unsaved changes or to a settings file asks first" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.txt", "one\n")).is_ok()
+            assert a.open("$dir/a.txt")
+            a.types("mine ")
+            a.asked_something()
+            let i = a.here() ?? 0
+            a.agent_asks(1, "fs/write_text_file", write_params("$dir/a.txt", "theirs\n"))
+            assert a.question is .Some(q) && q.detail.contains("unsaved")
+            assert a.to_agent().is_empty() && a.files[i].doc.buf.all() == "mine one\n"
+            // Enter refuses.
+            a.keys("enter")
+            assert a.to_agent().contains("\"id\":1,\"error\"") && a.files[i].doc.buf.all() == "mine one\n" && read_file("$dir/a.txt") == "one\n"
+            a.agent_asks(2, "fs/write_text_file", write_params("$dir/a.txt", "theirs\n"))
+            a.answer(1)
+            assert a.to_agent().contains("\"id\":2,\"result\":{}") && read_file("$dir/a.txt") == "theirs\n"
+            a.focus = .Editor
+            a.keys("cmd+z")
+            assert a.files[i].doc.buf.all() == "mine one\n"
+            a.agent_asks(3, "fs/write_text_file", write_params("$dir/.git/hooks/pre-commit", "x\n"))
+            assert a.question is .Some(_) && read_file("$dir/.git/hooks/pre-commit") == "(none)"
+            a.keys("escape")
+            assert read_file("$dir/.git/hooks/pre-commit") == "(none)" && !a.chat_busy() || a.chat.talk[0].session.cancelling
+        }?
+    }
+}
+
+test "chat: undoing the agent's changes asks when more would be lost" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.txt", "one\n")).is_ok()
+            assert (try write("$dir/c.txt", "one\n")).is_ok()
+            assert a.open("$dir/a.txt")
+            a.asked_something()
+            a.agent_asks(1, "fs/write_text_file", write_params("$dir/a.txt", "two\n"))
+            a.agent_asks(2, "fs/write_text_file", write_params("$dir/c.txt", "two\n"))
+            // Nothing else has happened to c.txt.
+            a.undo_edit(1, false)
+            assert a.question is .None && read_file("$dir/c.txt") == "one\n" && a.chat.edits.len() == 1
+            // Changed on disk by somebody else.
+            assert (try write("$dir/a.txt", "changed elsewhere\n")).is_ok()
+            a.undo_edit(0, false)
+            assert a.question is .Some(_) && read_file("$dir/a.txt") == "changed elsewhere\n"
+            a.keys("escape")
+            assert (try write("$dir/a.txt", "two\n")).is_ok()
+            a.focus = .Editor
+            a.keys("cmd+down")
+            a.types("mine")
+            let i = a.here() ?? 0
+            a.undo_edit(0, false)
+            assert a.question is .Some(_) && a.files[i].doc.buf.all() == "two\nmine"
+            a.keys("escape")
+            assert a.files[i].doc.buf.all() == "two\nmine" && a.chat.edits.len() == 1
+            a.undo_edit(0, false)
+            a.keys("enter")
+            assert a.files[i].doc.buf.all() == "one\n" && read_file("$dir/a.txt") == "one\n" && a.chat.edits.is_empty()
+            // What the agent made goes to the Trash, after asking.
+            a.agent_asks(3, "fs/write_text_file", write_params("$dir/b.txt", "made\n"))
+            a.undo_edit(0, false)
+            assert a.question is .Some(q) && q.title.contains("Trash") && a.chat.edits.len() == 1
+            a.wants.clear()
+            a.keys("enter")
+            assert a.wants.any({ (w: Want) -> bool => w is .Trash { .. } }) && a.chat.edits.is_empty()
+        }?
+    }
+}
+
+test "chat: a new chat asks before dropping the conversation, and stopping keeps it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.asked_something()
+            a.agent_says("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"**Hello** there\"}}}}")
+            a.agent_says("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"plan\",\"entries\":[{\"content\":\"Look\",\"priority\":\"high\",\"status\":\"completed\"},{\"content\":\"Fix\",\"priority\":\"low\",\"status\":\"pending\"}]}}}")
+            a.paint()
+            let words = a.canvas.words()
+            assert words.contains("Hello") && words.contains("Todos (1/2)") && words.contains("Working...")
+            a.run(.ChatStop)
+            assert !a.chat_running() && a.chat.talk[0].session.items.len() >= 3
+            a.chat.typed = field("half a thought")
+            a.run(.ChatNew)
+            assert a.question is .Some(_) && !a.chat.talk.is_empty()
+            a.keys("escape")
+            assert !a.chat.talk.is_empty()
+            a.run(.ChatNew)
+            a.keys("enter")
+            assert a.chat.talk.is_empty() && a.chat.typed.buf.all() == "half a thought"
+        }?
+    }
+}
+
+test "chat: the view has its command, its key and its place" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            let wide = a.frame().main.w
+            a.keys("ctrl+cmd+i")
+            assert a.chat.open && a.focus == (Focus.In { field: .Chat })
+            let f = a.frame()
+            assert f.chat.w > 0.0 && f.main.w == wide - f.chat.w && f.chat.x == a.w - f.chat.w
+            a.types("a")
+            a.keys("shift+enter")
+            a.types("b")
+            assert a.chat.typed.buf.all() == "a\nb"
+            a.paint()
+            assert a.canvas.words().contains("Build with Agent")
+            a.run(.SideMove)
+            let g = a.frame()
+            assert g.chat.x == 0.0 && g.main.x == g.chat.w && g.side.x == g.main.x + g.main.w
+            a.keys("ctrl+cmd+i")
+            assert !a.chat.open && a.focus is .Editor && a.frame().main.w == wide
+        }?
+    }
+}
+
+/// An agent in a few lines of shell. It notes what it's sent and takes one turn.
+priv const SCRIPT: str = r#"#!/bin/sh
+say() { printf '%s\n' "$1"; }
+ask() { say "{\"jsonrpc\":\"2.0\",\"id\":$1,\"method\":\"$2\",\"params\":{\"sessionId\":\"s1\",$3}}"; }
+news() { say "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":$1}}"; }
+echo "starting $WHO in $(pwd)" >&2
+while IFS= read -r line; do
+    printf '%s\n' "$line" >> "$LOG"
+    case "$line" in
+        *'"method":"initialize"'*) say '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}' ;;
+        *'"method":"session/new"'*) say '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}' ;;
+        *'"method":"session/prompt"'*)
+            news '{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Looking."}}'
+            ask 100 session/request_permission '"toolCall":{"toolCallId":"t1","title":"Edit a.txt","kind":"edit"},"options":[{"optionId":"go","name":"Allow Once","kind":"allow_once"}]' ;;
+        *'"id":100,'*) ask 101 fs/read_text_file "\"path\":\"$PWD/a.txt\"" ;;
+        *'"id":101,'*) ask 102 fs/write_text_file "\"path\":\"$PWD/a.txt\",\"content\":\"written\\n\"" ;;
+        *'"id":102,'*) say '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}' ;;
+    esac
+done
+"#
+
+priv fn App.wait_chat(mut a: App, mut live: Vec<LiveAgent>, done: (App) -> bool) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let end = std.sys.Clock.now() + 20_000 * MS
+    while std.sys.Clock.now() < end {
+        a.now = std.sys.Clock.now()
+        a.pump_chat(mut live)
+        if done(a) { return true }
+        std.sys.Clock.sleep(std.time.millis(3))
+    }
+    false
+}
+
+test "chat: a whole turn with a program, from start to stop" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        if std.os.target() is .Windows { return }
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.txt", "one\n")).is_ok()
+            assert (try write("$dir/../agent.sh", SCRIPT)).is_ok()
+            assert a.open("$dir/a.txt")
+            a.settings.agents = [AgentSpec { name: "Fake", command: ["/bin/sh", "$dir/../agent.sh"], env: [("WHO", "fake"), ("LOG", "$dir/../log")] }]
+            a.show_chat()
+            a.types("go")
+            a.keys("enter")
+            let live: Vec<LiveAgent> = []
+            assert a.wait_chat(mut live) { x => !x.chat.talk[0].session.asking.is_empty() }
+            // It waits for as long as nobody answers.
+            for _ in 0..30 { a.pump_chat(mut live); std.sys.Clock.sleep(std.time.millis(3)) }
+            assert !read_file("$dir/../log").contains("\"id\":100")
+            assert a.press_on(.Chat { act: .Choose { at: 0 } })
+            assert a.wait_chat(mut live) { x => x.chat.talk[0].session.phase is .Ready }
+            let log = read_file("$dir/../log")
+            assert log.contains("\"optionId\":\"go\"") && log.contains("\"content\":\"one\\n\"") && log.contains("\"id\":102,\"result\":{}")
+            assert read_file("$dir/a.txt") == "written\n"
+            a.paint()
+            assert a.canvas.words().contains("Looking.")
+            a.run(.ChatStop)
+            a.pump_chat(mut live)
+            assert live.is_empty() && !a.chat_running()
+            end_agents(move live)
+        }?
+    }
+}

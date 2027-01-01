@@ -1,0 +1,469 @@
+/// One conversation with a coding agent over the Agent Client Protocol, version 1: lines of JSON-RPC
+/// in, lines out, and what has been said so far. https://agentclientprotocol.com/protocol/v1/
+namespace codered.acp
+
+pub const PROTOCOL: u64 = 1
+
+/// A longer line than this ends the conversation, since nothing says how long it will get.
+priv const LINE_MAX: u64 = 32_000_000
+/// A longer message goes on in a new item, so that laying one out stays quick.
+priv const SPEECH_MAX: u64 = 40_000
+priv const ITEMS_MAX: u64 = 4000
+
+@derive(Copy, Eq, Show)
+pub enum Phase {
+    /// Waiting to hear what the agent can do, and then for a session.
+    Starting, Opening
+    /// The agent wants somebody to sign in first; `methods` are the ways it offers.
+    SignIn
+    Ready, Working, Down
+}
+
+/// Part of what a tool call shows.
+@derive(Eq, Show)
+pub enum Part {
+    Words { text: str }
+    /// `made` when there was no file before.
+    Diff { path: str, old: str, new: str, made: bool }
+    Other { what: str }
+}
+
+/// A tool the agent runs. `status` is the protocol's, or "cancelled".
+@derive(Eq, Show)
+pub struct Call {
+    pub id: str = ""
+    pub title: str = ""
+    pub kind: str = "other"
+    pub status: str = "pending"
+    pub content: Vec<Part> = []
+    /// Files it's about, with ":line" when that was said.
+    pub places: Vec<str> = []
+    /// What the tool was given, as text.
+    pub input: str = ""
+}
+
+@derive(Eq, Show)
+pub struct Choice { pub id: str, pub name: str, pub kind: str }
+
+/// A step of the agent's plan.
+@derive(Eq, Show)
+pub struct Step { pub text: str, pub status: str }
+
+@derive(Copy, Eq, Show)
+pub enum Who { You, Agent, Thought, Tool, Note, Wrong }
+
+@derive(Eq, Show)
+pub struct Item {
+    pub who: Who
+    pub text: str = ""
+    pub call: Call = Call {}
+    /// The agent's name for a message that comes in pieces.
+    priv message: str = ""
+}
+
+/// A question about a tool call, waiting for somebody to choose. The call is as it was when asked.
+@derive(Eq, Show)
+pub struct Asking { pub reply: str, pub call: Call, pub choices: Vec<Choice> }
+
+@derive(Eq, Show)
+pub struct Method { pub id: str, pub name: str, pub about: str }
+
+/// What only the editor can do. `reply` goes back with the answer.
+@derive(Eq, Show)
+pub enum Event {
+    /// `line` counts from 1; 0 for either when it wasn't said.
+    Read { reply: str, path: str, line: u64, limit: u64 }
+    Write { reply: str, path: str, text: str }
+    /// For the log.
+    Said { text: str }
+    Down { why: str }
+}
+
+@derive(Eq)
+priv enum Ask { Start, Open, SignIn, Prompt }
+
+pub struct Session {
+    pub phase: Phase = .Starting
+    /// Bytes for the agent, to be taken by whoever runs it.
+    pub out: Vec<u8> = []
+    pub events: Vec<Event> = []
+    /// What the agent calls itself.
+    pub name: str = ""
+    pub items: Vec<Item> = []
+    pub plan: Vec<Step> = []
+    pub asking: Vec<Asking> = []
+    pub methods: Vec<Method> = []
+    /// Somebody asked to stop the turn, and the agent hasn't said it has.
+    pub cancelling: bool = false
+    /// Goes up with every change to what's shown.
+    pub version: u64 = 0
+    /// Items let go of from the front.
+    pub dropped: u64 = 0
+    priv id: str = ""
+    priv root: str = ""
+    priv more: Vec<str> = []
+    priv roams: bool = false
+    /// Typed before the session was there.
+    priv held: str = ""
+    priv inbox: Vec<u8> = []
+    priv scanned: u64 = 0
+    priv ids: u64 = 0
+    priv asked: Vec<(u64, Ask)> = []
+}
+
+priv fn quote(s: str) -> str { let w = std.json.Writer.new(); w.str(s); std.json.Writer.finish(move w) }
+
+/// Begins by introducing the editor. `root` is where the session works and `more` the other folders
+/// of a workspace; both are absolute.
+pub fn Session.new(root: str, version: str, more: Vec<str> = []) -> Session {
+    let s = Session { root: root.clone(), more: more.clone() }
+    s.ask(.Start, "initialize", "{\"protocolVersion\":$PROTOCOL,\"clientCapabilities\":{\"fs\":{\"readTextFile\":true,\"writeTextFile\":true},\"terminal\":false},\"clientInfo\":{\"name\":\"codered\",\"title\":\"CodeRed\",\"version\":${quote(version)}}}")
+    s
+}
+
+priv fn Session.send(mut s: Session, body: str) { s.out.push_bytes(std.bytes.of_str("$body\n")) }
+
+priv fn Session.ask(mut s: Session, move what: Ask, method: str, params: str) {
+    s.ids += 1
+    s.asked.push((s.ids, move what))
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":${s.ids},\"method\":\"$method\",\"params\":$params}")
+}
+
+priv fn Session.result(mut s: Session, reply: str, result: str) { s.send("{\"jsonrpc\":\"2.0\",\"id\":$reply,\"result\":$result}") }
+
+/// Says no to a request. `code` is one of JSON-RPC's or the protocol's.
+pub fn Session.refuse(mut s: Session, reply: str, code: i64, why: str) { s.send("{\"jsonrpc\":\"2.0\",\"id\":$reply,\"error\":{\"code\":$code,\"message\":${quote(why)}}}") }
+
+pub fn Session.gave(mut s: Session, reply: str, text: str) { s.result(reply, "{\"content\":${quote(text)}}") }
+pub fn Session.wrote(mut s: Session, reply: str) { s.result(reply, "{}") }
+
+// --- what's said -------------------------------------------------------------------------------------
+
+priv fn Session.add(mut s: Session, move item: Item) {
+    if s.items.len() >= ITEMS_MAX { let _ = try s.items.remove(0); s.dropped += 1 }
+    s.items.push(move item)
+    s.version += 1
+}
+
+pub fn Session.note(mut s: Session, text: str) { s.add(Item { who: .Note, text: text.clone() }) }
+pub fn Session.wrong(mut s: Session, text: str) { s.add(Item { who: .Wrong, text: text.clone() }) }
+
+/// Adds to the message being said, or starts another.
+priv fn Session.hear(mut s: Session, who: Who, text: str, message: str) {
+    if text.is_empty() { return }
+    let n = s.items.len()
+    // A very long one is cut between lines, or anywhere once it's twice as long.
+    let full = n > 0 && (s.items[n - 1].text.len() >= SPEECH_MAX * 2 || (s.items[n - 1].text.len() >= SPEECH_MAX && (text.starts_with("\n") || s.items[n - 1].text.ends_with("\n"))))
+    if n > 0 && !full && s.items[n - 1].who == who && s.items[n - 1].message == message {
+        s.items[n - 1].text.push(text)
+        s.version += 1
+        return
+    }
+    s.add(Item { who, text: text.clone(), message: message.clone() })
+}
+
+/// Sends what was typed. Before the session is there it waits.
+pub fn Session.prompt(mut s: Session, text: str) -> bool {
+    if text.trim().is_empty() { return false }
+    match s.phase {
+        .Working | .Down => return false
+        .Ready => { s.add(Item { who: .You, text: text.clone() }); s.send_prompt(text) }
+        _ => {
+            if !s.held.is_empty() { return false }
+            s.add(Item { who: .You, text: text.clone() })
+            s.held = text.clone()
+        }
+    }
+    true
+}
+
+priv fn Session.send_prompt(mut s: Session, text: str) {
+    s.phase = .Working
+    s.cancelling = false
+    s.ask(.Prompt, "session/prompt", "{\"sessionId\":${quote(s.id)},\"prompt\":[{\"type\":\"text\",\"text\":${quote(text)}}]}")
+    s.version += 1
+}
+
+/// Stops the turn. Every question that waits is answered as cancelled, as the protocol demands.
+pub fn Session.cancel(mut s: Session) {
+    if !s.held.is_empty() { s.held = ""; s.note("Cancelled") }
+    if !(s.phase is .Working) || s.cancelling { return }
+    s.cancelling = true
+    s.send("{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":${quote(s.id)}}}")
+    s.drop_asking()
+    for i in 0..s.items.len() { if s.items[i].who is .Tool && (s.items[i].call.status == "pending" || s.items[i].call.status == "in_progress") { s.items[i].call.status = "cancelled" } }
+    s.version += 1
+}
+
+priv fn Session.drop_asking(mut s: Session) {
+    for q in std.mem.take(mut s.asking) { s.result(q.reply, "{\"outcome\":{\"outcome\":\"cancelled\"}}") }
+}
+
+/// Answers the oldest question with one of the choices it offered. Nothing else is ever sent.
+pub fn Session.choose(mut s: Session, choice: str) -> bool {
+    if s.asking.is_empty() || !s.asking[0].choices.any({ (c: Choice) -> bool => c.id == choice }) { return false }
+    let reply = s.asking[0].reply.clone()
+    let _ = try s.asking.remove(0)
+    s.result(reply, "{\"outcome\":{\"outcome\":\"selected\",\"optionId\":${quote(choice)}}}")
+    s.version += 1
+    true
+}
+
+/// Asks the agent to sign in the way somebody chose, and to open a session after that.
+pub fn Session.sign_in(mut s: Session, method: str) {
+    if !(s.phase is .SignIn) || !s.methods.any({ (m: Method) -> bool => m.id == method }) { return }
+    s.phase = .Opening
+    s.ask(.SignIn, "authenticate", "{\"methodId\":${quote(method)}}")
+    s.version += 1
+}
+
+priv fn Session.open(mut s: Session) {
+    s.phase = .Opening
+    let more = if s.roams && !s.more.is_empty() { ",\"additionalDirectories\":[${std.text.join([quote(p) for p in s.more], ",")}]" } else { "" }
+    s.ask(.Open, "session/new", "{\"cwd\":${quote(s.root)},\"mcpServers\":[]$more}")
+}
+
+/// The conversation is over. What was said stays.
+pub fn Session.fail(mut s: Session, why: str) {
+    if s.phase is .Down { return }
+    s.phase = .Down
+    s.out.clear()
+    s.inbox.clear()
+    s.scanned = 0
+    s.asking.clear()
+    s.held = ""
+    s.cancelling = false
+    for i in 0..s.items.len() { if s.items[i].who is .Tool && (s.items[i].call.status == "pending" || s.items[i].call.status == "in_progress") { s.items[i].call.status = "cancelled" } }
+    if !why.is_empty() { s.wrong(why) }
+    s.version += 1
+    s.events.push(.Down { why: why.clone() })
+}
+
+// --- what's heard ------------------------------------------------------------------------------------
+
+/// Takes bytes as they come, in pieces of any size. Messages end at a line break.
+pub fn Session.receive(mut s: Session, bytes: [u8]) {
+    s.inbox.push_bytes(bytes)
+    while !(s.phase is .Down) {
+        let d = s.inbox.view_of()
+        let end: Option<u64> = .None
+        let i = s.scanned
+        while i < d.len() { if d[i] == '\n' { end = .Some(i); break }; i += 1 }
+        let .Some(n) = end else {
+            s.scanned = d.len()
+            if d.len() > LINE_MAX { s.fail("The agent sent a message that's too large.") }
+            return
+        }
+        let line = d[..n].to_vec()
+        let rest = d[n + 1..].to_vec()
+        s.inbox = move rest
+        s.scanned = 0
+        match try std.text.from_utf8(line) {
+            .Ok(text) => s.take(text)
+            .Err(_) => s.events.push(.Said { text: "A message that isn't UTF-8 was left out.\n" })
+        }
+    }
+}
+
+priv fn word(v: std.json.Value, key: str) -> str { match v.get_view(key) { .Some(x) => x.as_str() ?? "", .None => "" } }
+priv fn number(v: std.json.Value, key: str) -> u64 { match v.get_view(key) { .Some(x) => x.as_u64() ?? 0, .None => 0 } }
+priv fn there(v: std.json.Value, key: str) -> bool { match v.get_view(key) { .Some(x) => !x.is_null(), .None => false } }
+
+priv fn Session.take(mut s: Session, line: str) {
+    if line.trim().is_empty() { return }
+    // Nothing else belongs there, but what an agent prints by mistake shouldn't end the conversation.
+    let v = try { std.json.Value.parse(line)? } catch { std.json.Bad { .. } => { s.events.push(.Said { text: "Not a message: $line\n" }); return } }
+    let method: Option<str> = match v.get_view("method") { .Some(m) => m.as_str(), .None => .None }
+    if method is .Some(m) {
+        let empty = std.json.Value.Null
+        let p = match v.get_view("params") { .Some(p) => p.to_owned(), .None => empty }
+        match v.get_view("id") {
+            .Some(id) => s.asked_of_us(m, id.encode(), p)
+            .None => if m == "session/update" && word(p, "sessionId") == s.id && p.get_view("update") is .Some(u) { s.update(u.to_owned()) }
+        }
+        return
+    }
+    let id: Option<u64> = match v.get_view("id") { .Some(i) => i.as_u64(), .None => .None }
+    let .Some(n) = id else { return }
+    let what: Option<Ask> = .None
+    for i in 0..s.asked.len() { if s.asked[i].0 == n { what = .Some(if s.asked[i].1 is .Start { .Start } else if s.asked[i].1 is .Open { .Open } else if s.asked[i].1 is .SignIn { .SignIn } else { .Prompt }); let _ = try s.asked.remove(i); break } }
+    let .Some(w) = what else { return }
+    if v.get_view("error") is .Some(e) {
+        let why = word(e, "message")
+        let auth = (match e.get_view("code") { .Some(c) => c.as_i64() ?? 0, .None => 0 }) == -32000
+        match w {
+            .Start => s.fail("The agent wouldn't start. $why")
+            .Open => if auth && !s.methods.is_empty() { s.phase = .SignIn; s.note("The agent asks you to sign in.") } else { s.fail(if auth { "The agent asks you to sign in. Do that with its own program first. $why" } else { "The agent couldn't open a session. $why" }) }
+            .SignIn => { s.phase = .SignIn; s.wrong("Signing in didn't work. $why") }
+            .Prompt => { s.phase = .Ready; s.cancelling = false; s.drop_asking(); s.wrong(if why.is_empty() { "The request failed." } else { why }) }
+        }
+        s.version += 1
+        return
+    }
+    let empty = std.json.Value.Null
+    let r = match v.get_view("result") { .Some(r) => r.to_owned(), .None => empty }
+    match w {
+        .Start => {
+            if number(r, "protocolVersion") != PROTOCOL { s.fail("The agent speaks version ${number(r, "protocolVersion")} of the protocol, and CodeRed only version $PROTOCOL."); return }
+            if r.get_view("agentInfo") is .Some(i) { let t = word(i, "title"); s.name = if t.is_empty() { word(i, "name") } else { t } }
+            if r.get_view("agentCapabilities") is .Some(c) && c.get_view("sessionCapabilities") is .Some(k) { s.roams = there(k, "additionalDirectories") }
+            if r.get_view("authMethods") is .Some(all) && all.is_array() {
+                for i in 0..all.len() {
+                    let .Some(m) = all.at_view(i) else { continue }
+                    let kind = word(m, "type")
+                    if (kind.is_empty() || kind == "agent") && !word(m, "id").is_empty() { s.methods.push(Method { id: word(m, "id"), name: word(m, "name"), about: word(m, "description") }) }
+                }
+            }
+            s.open()
+        }
+        .SignIn => s.open()
+        .Open => {
+            s.id = word(r, "sessionId")
+            if s.id.is_empty() { s.fail("The agent opened a session without a name."); return }
+            s.phase = .Ready
+            s.version += 1
+            if !s.held.is_empty() { let text = std.mem.take(mut s.held); s.send_prompt(text) }
+        }
+        .Prompt => {
+            s.phase = .Ready
+            s.drop_asking()
+            let cancelled = s.cancelling
+            s.cancelling = false
+            match word(r, "stopReason") {
+                "end_turn" => if cancelled { s.note("Cancelled") }
+                "cancelled" => s.note("Cancelled")
+                "max_tokens" => s.note("The agent reached its limit of tokens.")
+                "max_turn_requests" => s.note("The agent reached its limit of requests for one turn.")
+                "refusal" => s.note("The agent refused to go on with this.")
+                x => s.note("The agent stopped: $x")
+            }
+            s.version += 1
+        }
+    }
+}
+
+priv fn Session.update(mut s: Session, u: std.json.Value) {
+    let what = word(u, "sessionUpdate")
+    match what {
+        "agent_message_chunk" | "agent_thought_chunk" => if u.get_view("content") is .Some(c) {
+            let text = block(c.to_owned())
+            s.hear(if what == "agent_message_chunk" { .Agent } else { .Thought }, text, word(u, "messageId"))
+        }
+        "tool_call" | "tool_call_update" => { let _ = s.called(u) }
+        "plan" => if u.get_view("entries") is .Some(all) && all.is_array() {
+            let plan: Vec<Step> = []
+            for i in 0..std.num.min(all.len(), 200) { if all.at_view(i) is .Some(e) { plan.push(Step { text: word(e, "content"), status: word(e, "status") }) } }
+            s.plan = move plan
+            s.version += 1
+        }
+        _ => ()
+    }
+}
+
+/// A piece of content in words.
+priv fn block(c: std.json.Value) -> str {
+    match word(c, "type") {
+        "text" => word(c, "text")
+        "resource_link" => "${word(c, "name")} ${word(c, "uri")}"
+        "resource" => match c.get_view("resource") { .Some(r) => word(r, "text"), .None => "" }
+        x => if x.is_empty() { "" } else { "[$x]" }
+    }
+}
+
+/// What a tool was given, field by field, with its text as it is.
+priv fn given(v: std.json.Value) -> str {
+    if v is .Object { keys, .. } {
+        let out: Vec<str> = []
+        for i in 0..keys.len() {
+            let .Some(x) = v.get_view(keys[i]) else { continue }
+            out.push("${keys[i]}: ${x.as_str() ?? x.encode()}")
+        }
+        return std.text.join(out, "\n")
+    }
+    v.as_str() ?? v.encode()
+}
+
+/// Merges what's said of a tool call into it: only what's there changes. Gives its place in `items`.
+priv fn Session.called(mut s: Session, u: std.json.Value) -> Option<u64> {
+    let id = word(u, "toolCallId")
+    if id.is_empty() { return .None }
+    let at: Option<u64> = .None
+    for i in 0..s.items.len() { if s.items[i].who is .Tool && s.items[i].call.id == id { at = .Some(i) } }
+    if at is .None { s.add(Item { who: .Tool, call: Call { id: id.clone() } }); at = .Some(s.items.len() - 1) }
+    let .Some(k) = at else { return .None }
+    let title = word(u, "title")
+    if !title.is_empty() { s.items[k].call.title = title }
+    let kind = word(u, "kind")
+    if !kind.is_empty() { s.items[k].call.kind = kind }
+    let status = word(u, "status")
+    if !status.is_empty() { s.items[k].call.status = status }
+    if u.get_view("rawInput") is .Some(x) && !x.is_null() { s.items[k].call.input = given(x.to_owned()) }
+    if u.get_view("locations") is .Some(all) && all.is_array() {
+        let places: Vec<str> = []
+        for i in 0..all.len() {
+            let .Some(l) = all.at_view(i) else { continue }
+            let path = word(l, "path")
+            places.push(if there(l, "line") { "$path:${number(l, "line")}" } else { path })
+        }
+        s.items[k].call.places = move places
+    }
+    if u.get_view("content") is .Some(all) && all.is_array() {
+        let content: Vec<Part> = []
+        for i in 0..all.len() {
+            let .Some(c) = all.at_view(i) else { continue }
+            content.push(match word(c, "type") {
+                "content" => .Words { text: match c.get_view("content") { .Some(b) => block(b.to_owned()), .None => "" } }
+                "diff" => .Diff { path: word(c, "path"), old: word(c, "oldText"), new: word(c, "newText"), made: !there(c, "oldText") }
+                x => .Other { what: x }
+            })
+        }
+        s.items[k].call.content = move content
+    }
+    s.version += 1
+    .Some(k)
+}
+
+priv fn Session.asked_of_us(mut s: Session, method: str, reply: str, p: std.json.Value) {
+    if method != "session/request_permission" && method != "fs/read_text_file" && method != "fs/write_text_file" { s.refuse(reply, -32601, "Method not found"); return }
+    if s.id.is_empty() || word(p, "sessionId") != s.id { s.refuse(reply, -32602, "No such session"); return }
+    if method == "session/request_permission" {
+        // After a cancel, and outside a turn, there's nothing left to allow.
+        if !(s.phase is .Working) || s.cancelling { s.result(reply, "{\"outcome\":{\"outcome\":\"cancelled\"}}"); return }
+        let choices: Vec<Choice> = []
+        if p.get_view("options") is .Some(all) && all.is_array() {
+            for i in 0..std.num.min(all.len(), 12) {
+                let .Some(o) = all.at_view(i) else { continue }
+                if !word(o, "optionId").is_empty() { choices.push(Choice { id: word(o, "optionId"), name: word(o, "name"), kind: word(o, "kind") }) }
+            }
+        }
+        let at: Option<u64> = match p.get_view("toolCall") { .Some(c) => s.called(c.to_owned()), .None => .None }
+        let .Some(k) = at else { s.refuse(reply, -32602, "No tool call"); return }
+        if choices.is_empty() { s.refuse(reply, -32602, "No options"); return }
+        s.asking.push(Asking { reply: reply.clone(), call: s.items[k].call.clone(), choices: move choices })
+        s.version += 1
+        return
+    }
+    let path = word(p, "path")
+    if path.is_empty() { s.refuse(reply, -32602, "No path"); return }
+    if method == "fs/read_text_file" { s.events.push(.Read { reply: reply.clone(), path, line: number(p, "line"), limit: number(p, "limit") }); return }
+    if s.cancelling { s.refuse(reply, -32800, "Request cancelled"); return }
+    let .Some(text) = p.get_view("content") else { s.refuse(reply, -32602, "No content"); return }
+    let .Some(t) = text.as_str() else { s.refuse(reply, -32602, "No content"); return }
+    s.events.push(.Write { reply: reply.clone(), path, text: t.clone() })
+}
+
+// --- text from outside -------------------------------------------------------------------------------
+
+/// Characters that hide, or turn the order of what's around them, are shown by their number, so that
+/// a command or a path reads as what it is. Line breaks and tabs stay.
+pub fn shown(s: str) -> str {
+    let out = ""
+    for ch in s.chars() {
+        let u: u32 = ch
+        let odd = (u < 32 && u != 10 && u != 9) || (u >= 127 && u < 160) || u == 0xAD || u == 0x61C || u == 0x180E || (u >= 0x200B && u <= 0x200F) || (u >= 0x2028 && u <= 0x202E) || (u >= 0x2060 && u <= 0x206F) || u == 0xFEFF || (u >= 0xFFF9 && u <= 0xFFFB) || (u >= 0xE0000 && u <= 0xE007F)
+        if odd { out.push("<U+"); for k in [12u32, 8, 4, 0] { if u >= 0x10000 && k == 12 { out.push(HEX[(u >> 16).to_u64() % 16].clone()) }; out.push(HEX[(u >> k).to_u64() % 16].clone()) }; out.push(">") } else { out.push(std.text.from_scalar(ch)) }
+    }
+    out
+}
+
+priv const HEX: [str; 16] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "A", "B", "C", "D", "E", "F"]
