@@ -1,0 +1,175 @@
+/// What a window starts with: `workbench.startupEditor`, the watermark where no editor is open
+/// (`workbench.tips.enabled`), and the secondary side bar, which holds the Chat view.
+namespace codered
+
+/// Where each folder's answer to "is the secondary side bar out" is kept.
+priv const AUX_FILE: str = "secondarySideBar"
+
+/// The secondary side bar filling the window, and what it put away to do so.
+pub struct Aux { pub max: bool = false, pub side: bool = false, pub dock: bool = false, pub had_editors: bool = false }
+
+pub fn App.has_editors(a: App) -> bool { a.groups.any({ (g: Group) -> bool => !g.tabs.is_empty() }) }
+
+/// `workbench.action.toggleMaximizedAuxiliaryBar`.
+pub fn App.maximize_aux(mut a: App, on: bool) {
+    a.stale = true
+    if on == a.aux.max { return }
+    if on {
+        a.aux.side = a.side_open
+        a.aux.dock = a.dock.open
+        a.aux.max = true
+        a.side_open = false
+        a.dock.open = false
+        a.show_chat()
+    } else {
+        a.aux.max = false
+        a.side_open = a.aux.side
+        a.dock.open = a.aux.dock
+    }
+}
+
+/// Before a frame: a maximized side bar gives way to an editor, the side bar or the panel, and
+/// with `forceMaximized` it takes over again when the last editor closes.
+pub fn App.follow_aux(mut a: App) {
+    let now = a.has_editors()
+    let was = a.aux.had_editors
+    a.aux.had_editors = now
+    if a.aux.max {
+        if !a.chat.open { a.maximize_aux(false); return }
+        // Something else was asked for: it comes back beside what was there before.
+        if a.side_open || a.dock.open || (now && !was) {
+            let (side, dock) = (a.side_open, a.dock.open)
+            a.maximize_aux(false)
+            a.side_open = a.side_open || side
+            a.dock.open = a.dock.open || dock
+        }
+        return
+    }
+    if a.settings.shell.aux_max && was && !now { a.maximize_aux(true) }
+}
+
+/// What was last said about the secondary side bar for this folder.
+priv fn App.aux_remembered(a: App) -> Option<bool> needs { std.sys.Fs } {
+    let got: Option<str> = try std.sys.Fs.read_text(join(a.shared(), AUX_FILE))
+    let .Some(text) = got else { return .None }
+    let key = a.place_key()
+    for line in text.lines() { if line.len() > 0 && line[1..] == key { return .Some(line.starts_with("+")) } }
+    .None
+}
+
+/// Notes whether it's out, for the next time this folder opens.
+pub fn App.keep_aux(a: App) needs { std.sys.Fs } {
+    if a.home.is_empty() { return }
+    let path = join(a.shared(), AUX_FILE)
+    let had: Option<str> = try std.sys.Fs.read_text(path)
+    let key = a.place_key()
+    let out = ""
+    for line in (had ?? "").lines() { if line.len() > 0 && line[1..] != key { out.push("$line\n") } }
+    out.push("${if a.chat.open { "+" } else { "-" }}$key\n")
+    let _ = try std.sys.Fs.make_dir_all(a.shared())
+    let _ = try std.sys.Fs.write_atomic(path, std.bytes.of_str(out))
+}
+
+/// When a window or a folder opens: as it was left, and the first time as
+/// `secondarySideBar.defaultVisibility` says. Nothing comes out by itself while no agent is set up
+/// and the setting isn't set, as upstream doesn't force out one it knows to be empty.
+pub fn App.open_aux(mut a: App) needs { std.sys.Fs } {
+    let o = a.settings.shell
+    a.aux.max = false
+    let said = a.aux_remembered()
+    let want = o.aux.clone()
+    let shown = match said {
+        .Some(b) => b
+        .None => (o.aux_said || !a.settings.agents.is_empty()) && (want == "visible" || want == "maximized" || (!a.bare() && (want == "visibleInWorkspace" || want == "maximizedInWorkspace")))
+    }
+    a.chat.open = shown
+    a.aux.had_editors = a.has_editors()
+    let full = said is .None && shown && (want == "maximized" || (want == "maximizedInWorkspace" && !a.bare()))
+    if full || (o.aux_max && !a.has_editors()) { a.maximize_aux(true) }
+}
+
+/// `workbench.startupEditor`, as it counts here.
+pub fn App.startup_editor(a: App) -> str {
+    if a.trusted() && !a.settings.shell.startup_here.is_empty() { a.settings.shell.startup_here.clone() } else { a.settings.shell.startup.clone() }
+}
+
+priv fn App.readme_of(a: App, dir: str) -> Option<str> needs { std.sys.Fs } {
+    let got = try std.sys.Fs.list(dir)
+    let .Ok(all) = move got else { return .None }
+    let names = [e.name.clone() for e in all if e.kind is .File]
+    names.sort()
+    for n in names { if std.text.ascii_lower_str(n) == "readme.md" { return .Some(join(dir, n)) } }
+    for n in names { if std.text.ascii_lower_str(n).starts_with("readme") { return .Some(join(dir, n)) } }
+    .None
+}
+
+/// What a window opens when nothing came back from last time and no file was named.
+pub fn App.open_startup(mut a: App) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    a.welcome = false
+    // A maximized secondary side bar has no room for any of it.
+    if a.has_editors() || a.aux.max { return }
+    let how = a.startup_editor()
+    if how == "welcomePage" || (how == "welcomePageInEmptyWorkbench" && a.bare()) { a.welcome = true }
+    if how == "newUntitledFile" && a.bare() { a.new_file() }
+    if how == "terminal" && a.trusted() { a.run(.TermNew) }
+    if how == "readme" {
+        let found = false
+        for root in a.roots() { if a.readme_of(root) is .Some(p) { found = a.open(p) || found } }
+        a.welcome = !found
+    }
+}
+
+/// The commands the watermark offers, as upstream's editorGroupWatermark.ts picks them: a few for
+/// an empty window, two for a folder with some of the others to make three.
+priv fn App.watermark_entries(a: App) -> Vec<(str, Cmd, str)> {
+    let mac = std.os.target() is .MacOs
+    let open: Vec<(str, str)> = if mac { [("workbench.action.files.openFileFolder", "Open File or Folder")] } else { [("workbench.action.files.openFile", "Open File"), ("workbench.action.files.openFolder", "Open Folder")] }
+    let base: Vec<(str, str)> = [("workbench.action.chat.open", "Open Chat"), ("workbench.action.showCommands", "Show All Commands")]
+    if a.bare() {
+        base.push(("workbench.action.openRecent", "Open Recent"))
+        for o in open { base.push(o.clone()) }
+        if mac { base.push(("workbench.action.files.newUntitledFile", "New Untitled Text File")) }
+    }
+    let out = a.with_keys(base, 99)
+    if out.len() < 3 {
+        let more = a.with_keys([("workbench.action.quickOpen", "Go to File"), ("workbench.action.findInFiles", "Find in Files"), ("workbench.action.debug.start", "Start Debugging"), ("workbench.action.terminal.toggleTerminal", "Toggle Terminal"), ("workbench.action.openSettings", "Open Settings")], 3 - out.len())
+        out.append_move(move more)
+    }
+    out
+}
+
+/// Only what has a key, as upstream.
+priv fn App.with_keys(a: App, all: Vec<(str, str)>, most: u64) -> Vec<(str, Cmd, str)> {
+    let out: Vec<(str, Cmd, str)> = []
+    for (id, label) in all {
+        if out.len() >= most { break }
+        for c in a.commands {
+            if c.id != id { continue }
+            let key = pretty(a.key_of(c))
+            if !key.is_empty() { out.push((label.clone(), c.cmd, key)) }
+            break
+        }
+    }
+    out
+}
+
+/// What an editor group shows with nothing in it.
+pub fn App.paint_watermark(mut a: App, at: ui.Rect) {
+    if !a.settings.shell.tips { return }
+    let t = a.theme
+    let all = a.watermark_entries()
+    let wide = std.f32.min(380.0, std.f32.max(at.w - 32.0, 0.0))
+    let x = at.x + (at.w - wide) / 2.0
+    let y = at.y + std.f32.max((at.h - all.len().to_f32() * 28.0) / 2.0, 12.0)
+    for k in 0..all.len() {
+        let (label, cmd, key) = (all[k].0.clone(), all[k].1, all[k].2.clone())
+        let r = rect(x, y + k.to_f32() * 28.0, wide, 26.0)
+        if r.y + r.h > at.y + at.h { break }
+        let hot = a.canvas.spot(r, .Run { cmd }, .Hand)
+        if hot { a.canvas.fill(r, t.hover, 4.0) }
+        let half = wide / 2.0
+        let w = a.canvas.width(label, T_UI)
+        let _ = a.canvas.label(rect(x + std.f32.max(half - w - 12.0, 8.0), r.y, std.f32.max(half - 12.0, 0.0), 26.0), label, T_UI, t.dim)
+        let _ = a.canvas.label(rect(x + half + 12.0, r.y, std.f32.max(half - 12.0, 0.0), 26.0), key, T_UI, t.dim)
+    }
+}
