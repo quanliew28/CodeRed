@@ -194,7 +194,7 @@ PARTLY = {
     'git.blame.editorDecoration.template': "Dates are written as the system's locale does for about a dozen languages, and year-month-day for others.",
     'git.blame.statusBarItem.template': "Dates are written as the system's locale does for about a dozen languages, and year-month-day for others.",
     'scm.repositories.selectionMode': 'There is one message box and commit button, for the chosen repository; a line of another one switches to it.',
-    'scm.repositories.explorer': 'Lists branches, tags and the latest stash of the chosen repository; no worktrees or remote branches, and only checkout and pop act on them.',
+    'scm.repositories.explorer': 'Rows have no description or folding of groups, and branch and tag names with "/" are not grouped into folders.',
     'git.openRepositoryInParentFolders': 'A parent repository whose folder is not trusted is not offered; open and trust that folder instead.',
     'git.detectWorktrees': "A worktree outside the window's folders is listed only if its folder is trusted.",
     'git.branchRandomName.enable': "The word lists are CodeRed's own, and shorter; a new name is asked for with a row of the list.",

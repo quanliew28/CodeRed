@@ -1,0 +1,180 @@
+/// What `scm.repositories.explorer` lists under a repository (upstream's `artifactProvider.ts`):
+/// branches, stashes, tags and worktrees, and what can be done with each. Whatever deletes one
+/// asks first.
+namespace codered
+
+priv const ARTIFACT_GROUPS: [str; 4] = ["Branches", "Stashes", "Tags", "Worktrees"]
+
+pub fn App.load_artifacts(mut a: App) {
+    a.git.artifacts = []
+    let _ = a.git(.Artifacts, ["for-each-ref", "--sort=-creatordate", "--format=%(refname)%00%(objectname)", "refs/heads", "refs/tags"])
+    let _ = a.git(.ArtifactStashes, ["stash", "list", "--format=%gd%x00%H%x00%gs"])
+    let _ = a.git(.ArtifactTrees, ["worktree", "list", "--porcelain", "-z"])
+}
+
+/// Puts what an errand found among the rest, group by group in upstream's order.
+priv fn App.keep_artifacts(mut a: App, found: Vec<Artifact>) {
+    let all: Vec<Artifact> = []
+    for group in ARTIFACT_GROUPS {
+        for x in a.git.artifacts { if x.group == group { all.push(x.clone()) } }
+        for x in found { if x.group == group { all.push(x.clone()) } }
+    }
+    a.git.artifacts = move all
+    a.stale = true
+}
+
+pub fn App.take_artifacts(mut a: App, text: str) {
+    let all: Vec<Artifact> = []
+    for l in text.lines() {
+        let parts = [p.clone() for p in l.split("\x00")]
+        if parts.len() < 2 { continue }
+        let (full, hash) = (parts[0].clone(), parts[1].clone())
+        if full.starts_with("refs/heads/") { all.push(Artifact { group: "Branches", name: full[11..].clone(), full, hash }) }
+        else if full.starts_with("refs/tags/") { all.push(Artifact { group: "Tags", name: full[10..].clone(), full, hash }) }
+    }
+    a.keep_artifacts(all)
+}
+
+pub fn App.take_artifact_stashes(mut a: App, text: str) {
+    let all: Vec<Artifact> = []
+    for l in text.lines() {
+        let parts = [p.clone() for p in l.split("\x00")]
+        if parts.len() < 3 { continue }
+        // "WIP on main: ..." or "On main: ...".
+        let words = parts[2].clone()
+        let after = if words.starts_with("WIP on ") { words[7..].clone() } else if words.starts_with("On ") { words[3..].clone() } else { "" }
+        let branch = if (try after.find(":")) is .Ok(k) { after[..k].clone() } else { "" }
+        all.push(Artifact { group: "Stashes", name: words, full: parts[0].clone(), hash: parts[1].clone(), branch })
+    }
+    a.keep_artifacts(all)
+}
+
+pub fn App.take_artifact_trees(mut a: App, text: str) {
+    let all: Vec<Artifact> = []
+    let (path, hash, branch) = ("", "", "")
+    for part in text.split("\x00") {
+        let p = part.clone()
+        if p.starts_with("worktree ") { path = clean(p[9..].clone()) }
+        else if p.starts_with("HEAD ") { hash = p[5..].clone() }
+        else if p.starts_with("branch refs/heads/") { branch = p[18..].clone() }
+        else if p.is_empty() && !path.is_empty() {
+            all.push(Artifact { group: "Worktrees", name: base_name(path), full: path.clone(), hash: hash.clone(), branch: branch.clone(), main: all.is_empty() })
+            path = ""
+            hash = ""
+            branch = ""
+        }
+    }
+    a.keep_artifacts(all)
+}
+
+/// A click on one: a branch or tag is checked out, the stash on top popped (another applied), and
+/// a worktree opened in a window of its own.
+pub fn App.take_artifact(mut a: App, at: u64) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    if at >= a.git.artifacts.len() { return }
+    let x = a.git.artifacts[at].clone()
+    if x.group == "Stashes" { if x.full == "stash@{0}" { a.stash_pop() } else { a.git_do("applying the stash", ["stash", "apply", x.full]) } }
+    else if x.group == "Worktrees" { a.artifact_do("openNew", move x) }
+    else { a.checkout(if x.group == "Tags" { x.full } else { x.name }, false) }
+}
+
+/// The names of the actions of one, and what each is called in `artifact_do`.
+pub fn artifact_actions(x: Artifact) -> Vec<(str, str)> {
+    match x.group {
+        "Branches" => [("Checkout", "checkout"), ("Checkout (Detached)", "detach"), ("Merge", "merge"), ("Rebase", "rebase"), ("Create from...", "from"), ("Delete", "delete"), ("Compare with...", "compare"), ("Copy Branch Name", "name"), ("Copy Commit Hash", "hash")]
+        "Tags" => [("Checkout", "checkout"), ("Checkout (Detached)", "detach"), ("Delete", "delete"), ("Compare with...", "compare"), ("Copy Tag Name", "name"), ("Copy Commit Hash", "hash")]
+        "Stashes" => [("View Stash", "view"), ("Apply Stash", "apply"), ("Pop Stash", "pop"), ("Drop Stash", "delete"), ("Copy Branch Name", "branch"), ("Copy Stash Name", "name")]
+        _ => [("Open Worktree in Current Window", "open"), ("Open Worktree in New Window", "openNew"), ("Delete Worktree", "delete"), ("Copy Branch Name", "branch"), ("Copy Commit Hash", "hash"), ("Copy Worktree Path", "path")]
+    }
+}
+
+/// The list of actions, by the button on a row or a right click.
+pub fn App.artifact_menu(mut a: App, at: u64) {
+    if at >= a.git.artifacts.len() { return }
+    let x = a.git.artifacts[at].clone()
+    let picks = [Pick { label: label.clone(), detail: "", choice: .Refs { what: "art:$what", name: "" } } for (label, what) in artifact_actions(x)]
+    let hint = x.name.clone()
+    a.git.artifact_chosen = .Some(move x)
+    a.picker = .Some(Picker { field: field(""), given: move picks, fixed: true, hint })
+    a.focus = .In { field: .Palette }
+    a.refill()
+}
+
+/// "New..." on the head of a group.
+pub fn App.artifact_new(mut a: App, group: u64) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    if group == 0 { a.ask_branch("git:branch") }
+    else if group == 1 { a.git_do("stashing", ["stash", "push"]) }
+    else if group == 2 { if a.git_ready() { a.picker = .Some(Picker { field: field(""), fixed: true, asking: "git:tag", hint: "Tag name" }); a.focus = .In { field: .Palette }; a.refill() } }
+    else { a.new_worktree() }
+}
+
+pub fn App.artifact_do(mut a: App, what: str, move x: Artifact) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let detached = x.group == "Tags" || x.group == "Branches"
+    match what {
+        "checkout" => a.checkout(if x.group == "Tags" { x.full } else { x.name }, false)
+        "detach" => if detached { a.git_do("checking out", ["checkout", "-q", "--detach", x.full]) }
+        "merge" => a.git_do("merging", ["merge", "--no-edit", x.full])
+        "rebase" => a.git_do("rebasing", ["rebase", x.full])
+        "from" => { a.git.from_ref = x.full.clone(); a.ask_branch("git:branch-from") }
+        "compare" => {
+            a.git.compare_to = x.full.clone()
+            if a.git_ready() { let _ = a.git(.Branches { what: .Compare }, a.ref_args()) }
+        }
+        "view" => { let title = x.name.clone(); a.open_range("${x.hash}^", x.hash.clone(), title) }
+        "apply" => a.git_do("applying the stash", ["stash", "apply", x.full])
+        "pop" => a.git_do("popping the stash", ["stash", "pop", x.full])
+        "name" => a.wants.push(.ClipSet { text: if x.group == "Stashes" { x.full.clone() } else { x.name.clone() } })
+        "branch" => a.wants.push(.ClipSet { text: x.branch.clone() })
+        "hash" => a.wants.push(.ClipSet { text: x.hash.clone() })
+        "path" => a.wants.push(.ClipSet { text: x.full.clone() })
+        "open" => a.open_folder(x.full.clone())
+        "openNew" => a.wants.push(.Window { path: x.full.clone() })
+        "delete" => a.ask_delete_artifact(move x)
+        _ => ()
+    }
+}
+
+priv fn App.ask_delete_artifact(mut a: App, move x: Artifact) needs { std.sys.Fs } {
+    if x.group == "Worktrees" && x.main { a.say("The main worktree cannot be deleted."); return }
+    if x.group == "Worktrees" && real_path(x.full) == real_path(a.git.root) { a.say("You cannot delete the worktree you are currently in. Please switch to the main repository first."); return }
+    let (title, yes) = match x.group {
+        "Branches" => ("Are you sure you want to delete branch \"${x.name}\"? This action will permanently remove the branch reference from the repository.", "Delete Branch")
+        "Tags" => ("Are you sure you want to delete tag \"${x.name}\"? This action will permanently remove the tag reference from the repository.", "Delete Tag")
+        "Stashes" => ("Are you sure you want to drop the stash: ${x.name}?", "Yes")
+        _ => ("Are you sure you want to delete the worktree \"${x.name}\"?", "Delete Worktree")
+    }
+    a.git.doomed = .Some(move x)
+    a.git.doom_force = false
+    a.ask_git(title, "", [(yes, .Git { pick: .Doom }), ("Cancel", .Cancel)])
+}
+
+/// The answer was yes.
+pub fn App.delete_artifact(mut a: App) {
+    let .Some(x) = a.git.doomed.clone() else { return }
+    if !a.git_ready() { return }
+    let force = a.git.doom_force
+    let args: Vec<str> = match x.group {
+        "Branches" => ["branch", if force { "-D" } else { "-d" }, "--", x.name.clone()]
+        "Tags" => ["tag", "-d", "--", x.name.clone()]
+        "Stashes" => ["stash", "drop", x.full.clone()]
+        _ => if force { ["worktree", "remove", "--force", "--", x.full.clone()] } else { ["worktree", "remove", "--", x.full.clone()] }
+    }
+    a.git.busy = "deleting"
+    a.stale = true
+    let _ = a.git(.Delete, args)
+}
+
+/// A branch that isn't merged, or a worktree with work in it, is asked about once more.
+pub fn App.deleted(mut a: App, ok: bool, said: str) {
+    a.git.busy = ""
+    let .Some(x) = a.git.doomed.clone() else { return }
+    if !ok && !a.git.doom_force && (said.contains("not fully merged") || said.contains("use --force")) {
+        a.git.doom_force = true
+        let title = if x.group == "Branches" { "The branch \"${x.name}\" is not fully merged. Delete anyway?" } else { "The worktree \"${x.name}\" contains modified or untracked files. Force delete?" }
+        a.ask_git(title, "", [(if x.group == "Branches" { "Delete Branch" } else { "Force Delete" }, .Git { pick: .Doom }), ("Cancel", .Cancel)])
+        return
+    }
+    a.git.doomed = .None
+    if !ok { a.say_error(said.trim().clone()) }
+    a.git.due = a.now
+    a.load_artifacts()
+}
