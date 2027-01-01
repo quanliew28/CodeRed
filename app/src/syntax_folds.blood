@@ -1,0 +1,104 @@
+/// Folds as a language server says them, for `editor.foldingStrategy` "auto", and
+/// `editor.foldingImportsByDefault`. Follows upstream's folding.ts and syntaxRangeProvider.ts.
+namespace codered
+
+/// What's known of a file's folds from its server.
+pub struct ServedFolds {
+    /// Whether the folds are the server's, or its answer that it has none to give.
+    pub served: bool = false
+    pub ask: OutlineAsk = OutlineAsk {}
+    /// Its imports have been closed once.
+    pub imports_shut: bool = false
+}
+
+/// The server that says what folds in file `i`, if one is to be asked.
+priv fn App.fold_server(a: App, i: u64) -> Option<u64> {
+    if a.format_of(i).fold_strategy != "auto" { return .None }
+    let .Some(t) = a.talk_of(i) else { return .None }
+    if !(a.talks[t].session.phase is .Ready) || !a.talks[t].session.can.contains("foldingRangeProvider") { return .None }
+    .Some(t)
+}
+
+priv fn App.folds_stale(a: App, i: u64) -> bool { a.files[i].folds.version != a.files[i].doc.version || a.files[i].folds.most != a.format_of(i).fold_most }
+
+/// Whether the folds of file `i` are to be worked out or asked for.
+pub fn App.folds_wanting(a: App, i: u64) -> bool {
+    if !(a.folds(i) || a.sticks(i)) { return false }
+    if a.fold_server(i) is .Some(_) {
+        return a.files[i].served.ask.id == 0 && (!a.files[i].served.served || a.folds_stale(i))
+    }
+    a.files[i].served.served || a.folds_stale(i)
+}
+
+/// Works out the folds of file `i`, or asks its server for them.
+pub fn App.renew_folds(mut a: App, i: u64) {
+    let most = a.format_of(i).fold_most
+    let typing = a.now < a.typed_at + FOLD_WAIT * MS
+    if a.fold_server(i) is .Some(t) {
+        if a.files[i].served.ask.id > 0 || (a.files[i].served.served && (!a.folds_stale(i) || typing)) { return }
+        a.send_now()
+        let path = a.files[i].path.clone()
+        a.files[i].served.ask = OutlineAsk { language: a.talks[t].language.clone(), id: a.talks[t].session.folding(path), version: a.files[i].doc.version }
+        a.asked_at = a.now
+        return
+    }
+    if a.files[i].served.served {
+        a.files[i].served.served = false
+        a.files[i].folds.version = 0
+    } else if !a.folds_stale(i) || (a.files[i].folds.version > 0 && typing) { return }
+    a.files[i].find_folds(most)
+    a.stale = true
+}
+
+/// Before a fold command: the indentation's folds as they are now, unless a server's are in place.
+pub fn App.folds_now(mut a: App, i: u64) {
+    if !a.files[i].served.served { a.files[i].find_folds(a.format_of(i).fold_most) }
+}
+
+/// Takes an answer; `.None` when there's none to be had, and indentation does instead. False when
+/// it's to another question.
+pub fn App.take_folds(mut a: App, language: str, id: u64, items: Option<Vec<codered.lsp.FoldSpan>>) -> bool {
+    for i in 0..a.files.len() {
+        if id == 0 || a.files[i].served.ask.id != id || a.files[i].served.ask.language != language { continue }
+        let version = a.files[i].served.ask.version
+        a.files[i].served.ask = OutlineAsk {}
+        // One said of a text that has changed since is asked for again.
+        if version != a.files[i].doc.version { return true }
+        let most = a.format_of(i).fold_most
+        a.files[i].served.served = true
+        match items {
+            .Some(all) => {
+                let ranges = [codered.core.Fold { from: x.start, to: x.end } for x in all]
+                a.files[i].take_ranges(ranges, most)
+                if a.format_of(i).fold_imports && a.folds(i) && !a.files[i].served.imports_shut {
+                    a.shut_imports(i, [x.start for x in all if x.kind == "imports"])
+                }
+            }
+            .None => { a.files[i].folds.version = 0; a.files[i].find_folds(most) }
+        }
+        a.stale = true
+        return true
+    }
+    false
+}
+
+priv fn File.take_ranges(mut f: File, ranges: Vec<codered.core.Fold>, most: u64) {
+    let folds = std.mem.take(mut f.folds)
+    folds.take(f.doc, ranges, most)
+    f.folds = move folds
+}
+
+/// Closes the imports, but for those with a cursor in them.
+priv fn App.shut_imports(mut a: App, i: u64, starts: Vec<u64>) {
+    let lines = [a.files[i].doc.buf.line_of(s.head) for s in a.files[i].doc.sels]
+    let which: Vec<codered.core.Fold> = []
+    for x in a.files[i].folds.all {
+        if starts.contains(x.from) && !lines.any({ l: u64 => l > x.from && l <= x.to }) { which.push(x) }
+    }
+    if which.is_empty() { return }
+    a.files[i].folds.set(which, true)
+    a.files[i].served.imports_shut = true
+}
+
+/// A server is gone, and its answers with it.
+pub fn App.drop_fold_asks(mut a: App, language: str) { for i in 0..a.files.len() { if a.files[i].served.ask.language == language { a.files[i].served.ask = OutlineAsk {} } } }
