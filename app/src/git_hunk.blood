@@ -1,0 +1,113 @@
+/// The buttons of the box that shows a change, as upstream's: stage it, revert it, and go to the
+/// one before or after.
+namespace codered
+
+/// A change on its way into Git's list: what the index has is asked first, then the new text is
+/// stored, then listed.
+pub struct StagingHunk { pub file: u64, pub version: u64, pub mark: u64, pub path: str = "", pub mode: str = "" }
+
+/// A text cut after each line break, which each piece keeps.
+priv fn hunk_lines(text: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let from: u64 = 0
+    for i in 0..text.len() { if text[i] == '\n' { out.push(text[from..i + 1].to_vec()); from = i + 1 } }
+    if from < text.len() { out.push(text[from..].to_vec()) }
+    out
+}
+
+/// Puts the lines the change had back, which Undo takes away again, and saves as upstream does.
+pub fn App.revert_change(mut a: App) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let .Some(i) = a.here() else { return }
+    if !a.peek_open(i) || !a.files[i].view.is_empty() || a.files[i].doc.read_only { return }
+    let m = a.files[i].base.marks[a.change.mark]
+    let old = hunk_lines(a.files[i].base.text)
+    let text: Vec<u8> = []
+    for k in m.old..std.num.min(m.old + m.gone, old.len()) { text.push_bytes(old[k].view_of()) }
+    let lines = a.files[i].doc.buf.line_count()
+    let end = a.files[i].doc.buf.len()
+    let from = if m.from < lines { a.files[i].doc.buf.line_start(m.from) } else { end }
+    let to = if m.to < lines { a.files[i].doc.buf.line_start(m.to) } else { end }
+    let put = a.files[i].doc.with_eol(std.text.from_utf8_lossy(text))
+    let _ = a.files[i].doc.apply_keeping([codered.core.Change { from, to, text: move put }], .Other)
+    a.change = ChangePeek {}
+    a.go_to(m.from, 1)
+    if a.save(i, false) { a.after_save(i) }
+    a.stale = true
+}
+
+/// Adds just this change to what's staged, from the text in the editor.
+pub fn App.stage_change(mut a: App) {
+    let .Some(i) = a.here() else { return }
+    if !a.peek_open(i) || !a.files[i].view.is_empty() || !a.git_ready() { return }
+    let path = a.files[i].path.clone()
+    if !within(path, a.git.root) || path.len() <= a.git.root.len() { return }
+    let rel = path[a.git.root.len() + 1..].clone().replace("\\", "/")
+    a.git.staging = .Some(StagingHunk { file: a.files[i].id, version: a.files[i].doc.version, mark: a.change.mark, path: rel.clone() })
+    let _ = a.git(.HunkEntry, ["ls-files", "--stage", "-z", "--", rel])
+    a.change = ChangePeek {}
+    a.stale = true
+}
+
+/// "<mode> <object> <stage>\t<path>": one entry at stage 0, or there's nothing to add a part to.
+pub fn App.take_hunk_entry(mut a: App, ok: bool, text: str) {
+    let held = a.git.staging.clone()
+    let .Some(s) = move held else { return }
+    let entries = [e.clone() for e in text.split("\x00") if !e.is_empty()]
+    let words = if entries.len() == 1 { [w.clone() for w in entries[0].split(" ")] } else { [] }
+    if !ok || words.len() < 3 || !words[2].starts_with("0\t") { a.git.staging = .None; a.say("Git has no single version of ${s.path} to stage a part of."); return }
+    let next = s.clone()
+    next.mode = words[0].clone()
+    a.git.staging = .Some(move next)
+    let _ = a.git(.HunkBlob, ["cat-file", "blob", words[1].clone()])
+}
+
+/// What the index has, as it is: the change goes into it, each line with the ending the index uses.
+pub fn App.take_hunk_blob(mut a: App, ok: bool, raw: Vec<u8>) {
+    let held = a.git.staging.clone()
+    let .Some(s) = move held else { return }
+    let .Some(i) = a.index(s.file) else { a.git.staging = .None; return }
+    let path = a.files[i].path.clone()
+    let plain = without_cr(a.readable(path, raw.clone()).view_of())
+    // The file or the index has moved on since the change was shown.
+    if !ok || a.files[i].doc.version != s.version || plain != a.files[i].base.text || s.mark >= a.files[i].base.marks.len() {
+        a.git.staging = .None
+        a.say("The change wasn't staged, as the file has changed since. Show it again.")
+        return
+    }
+    let m = a.files[i].base.marks[s.mark]
+    let had = hunk_lines(raw.view_of())
+    let crlf = had.len() > 0 && std.text.from_utf8_lossy(had[0].clone()).ends_with("\r\n")
+    let now = hunk_lines(std.bytes.of_str(a.files[i].doc.buf.all().replace("\r\n", "\n")).view_of())
+    let out: Vec<u8> = []
+    for k in 0..std.num.min(m.old, had.len()) { out.push_bytes(had[k].view_of()) }
+    if !out.is_empty() && out[out.len() - 1] != '\n' && m.to > m.from { if crlf { out.push('\r') }; out.push('\n') }
+    let put: Vec<u8> = []
+    for k in m.from..std.num.min(m.to, now.len()) { put.push_bytes(now[k].view_of()) }
+    let words = std.text.from_utf8_lossy(put)
+    if crlf { words = words.replace("\n", "\r\n") }
+    match codered.core.encode(a.files[i].encoding, std.bytes.of_str(words).view_of()) {
+        .Ok(bytes) => out.push_bytes(bytes.view_of())
+        .Err(_) => { a.git.staging = .None; a.say("The change has characters the file's encoding lacks."); return }
+    }
+    for k in std.num.min(m.old + m.gone, had.len())..had.len() { out.push_bytes(had[k].view_of()) }
+    let _ = a.git(.HunkStore, ["hash-object", "-w", "--stdin", "--path", s.path.clone()], move out)
+}
+
+pub fn App.take_hunk_store(mut a: App, ok: bool, text: str) {
+    let held = std.mem.take(mut a.git.staging)
+    let .Some(s) = move held else { return }
+    if !ok || text.trim().is_empty() { a.say("Git couldn't store the change."); return }
+    a.git_do("staging", ["update-index", "--add", "--cacheinfo", "${s.mode},${text.trim()},${s.path}"])
+}
+
+/// The change before or after the one shown, around the ends.
+pub fn App.step_change(mut a: App, back: bool) {
+    let .Some(i) = a.here() else { return }
+    if !a.peek_open(i) { return }
+    let n = a.files[i].base.marks.len()
+    let k = (a.change.mark + if back { n - 1 } else { 1 }) % n
+    let line = a.files[i].base.marks[k].from
+    a.change = ChangePeek {}
+    a.go_to(line, 1)
+    a.take_mark(k)
+}
