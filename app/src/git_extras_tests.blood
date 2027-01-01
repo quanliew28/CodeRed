@@ -1,0 +1,136 @@
+/// Working sets, the terminal's Git editor, the message's wraps and font, and the gutter's marks.
+namespace codered
+
+priv fn App.gx_open(a: App) -> str {
+    let names: Vec<str> = [base_name(f.path) for f in a.files if !f.path.is_empty() && f.view.is_empty()]
+    names.sort_by({ (x: str, y: str) -> Ordering => x.cmp(y) })
+    std.text.join(names, " ")
+}
+
+test "scm.workingSets: the editors of a branch come back, and unsaved ones are never closed" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        for (json, side) in [("{ \"scm.workingSets.enabled\": true }", "b.txt"), ("{ \"scm.workingSets.enabled\": true, \"scm.workingSets.default\": \"empty\" }", ""), ("{}", "b.txt c.txt")] {
+            at_work { mut a, dir =>
+                a.gt_repo(dir)
+                for f in ["b.txt", "c.txt", "d.txt"] { assert (try write("$dir/$f", "1\n")).is_ok() }
+                let _ = sh(dir, ["add", "-A"])
+                let _ = sh(dir, ["commit", "-q", "-m", "files"])
+                let main = sh(dir, ["rev-parse", "--abbrev-ref", "HEAD"])
+                let _ = sh(dir, ["branch", "side"])
+                a.gt_with(json)
+                a.gt_refresh()
+                assert a.open("$dir/b.txt")
+                let _ = sh(dir, ["checkout", "-q", "side"])
+                a.gt_refresh()
+                if json != "{}" {
+                    // A branch without a set keeps what's open, or starts empty.
+                    assert a.gx_open() == (if side.is_empty() { "" } else { "b.txt" })
+                    if !side.is_empty() { a.close_tab(a.group, a.groups[a.group].at) }
+                    assert a.open("$dir/c.txt")
+                }
+                let _ = sh(dir, ["checkout", "-q", main])
+                a.gt_refresh()
+                assert a.gx_open() == "b.txt"
+                if json != "{}" {
+                // What isn't saved stays.
+                assert a.open("$dir/d.txt")
+                a.with_doc { mut d => { let _ = d.insert("x") } }
+                let _ = sh(dir, ["checkout", "-q", "side"])
+                a.gt_refresh()
+                assert a.gx_open() == "c.txt d.txt" && a.files.any({ (f: File) -> bool => base_name(f.path) == "d.txt" && f.doc.dirty() })
+                }
+            }?
+        }
+    }
+}
+
+test "git.terminalGitEditor names this program as Git's editor in the terminal" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.gt_repo(dir)
+            assert a.git_editor_env("/opt/codered").is_empty()
+            a.gt_with("{ \"git.terminalGitEditor\": true }")
+            let env = a.git_editor_env("/opt/code red")
+            assert env.len() == 1 && env[0].0 == "GIT_EDITOR" && env[0].1 == "\"/opt/code red\" --reuse-window --wait"
+            assert a.git_editor_env("").is_empty()
+        }?
+    }
+}
+
+test "git.inputValidation: every long line is underlined and can be wrapped" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.gt_repo(dir)
+            a.gt_with("{ \"git.inputValidation\": true, \"git.inputValidationLength\": 10, \"git.inputValidationSubjectLength\": 8 }")
+            a.gt_refresh()
+            a.open_scm()
+            a.git.message = codered.core.Doc.from_str("one two three\nfour five six seven\nshort")
+            assert a.long_lines().len() == 2
+            a.paint()
+            assert a.canvas.spots.any({ (s: Spot) -> bool => s.act is .MessageFix { .. } })
+            a.fix_message(true)
+            assert a.git.message.buf.all() == "one two\nthree\nfour five\nsix seven\nshort"
+            assert a.long_lines().is_empty()
+            // Upstream takes the next space where none comes before the limit.
+            assert wrapped("abcdefghijkl mn", 5) == "abcdefghijkl\nmn"
+            a.git.message = codered.core.Doc.from_str("  \n ")
+            a.fix_message(true)
+            assert a.git.message.buf.len() == 0
+            a.gt_with("{ \"git.inputValidation\": false }")
+            a.git.message = codered.core.Doc.from_str("one two three four five six seven eight nine ten eleven")
+            assert a.long_lines().is_empty()
+        }?
+    }
+}
+
+test "scm.inputFontFamily picks the message box's face" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.gt_repo(dir)
+            assert a.message_type().face == 0
+            a.gt_with("{ \"scm.inputFontFamily\": \"editor\" }")
+            assert a.message_type().face == a.code_face()
+            a.gt_with("{ \"scm.inputFontFamily\": \"Courier\" }")
+            assert a.message_type().face == FACE_SCM && a.types_used().any({ (t: Type) -> bool => t.face == FACE_SCM })
+            a.gt_with("{ \"scm.inputFontFamily\": \" Default \" }")
+            assert a.message_type().face == 0
+        }?
+    }
+}
+
+test "scm.diffDecorationsGutterAction and GutterPattern" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.gt_repo(dir)
+            assert (try write("$dir/b.txt", "one\ntwo\nthree\n")).is_ok()
+            let _ = sh(dir, ["add", "-A"])
+            let _ = sh(dir, ["commit", "-q", "-m", "b"])
+            assert (try write("$dir/b.txt", "one\nTWO\nthree\nfour\n")).is_ok()
+            assert a.open("$dir/b.txt")
+            let solid: Vec<u64> = []
+            // The pieces drawn for the marks of the changed and of the added line.
+            for json in ["{}", "{ \"scm.diffDecorationsGutterPattern\": { \"added\": true, \"modified\": false } }"] {
+                a.gt_with(json)
+                a.gt_refresh()
+                a.paint()
+                solid.push(a.gx_pieces(a.theme.mark_mod))
+                solid.push(a.gx_pieces(a.theme.mark_new))
+            }
+            assert solid[0] > solid[2] && solid[1] < solid[3]
+            let at: Option<u64> = .None
+            for s in a.canvas.spots { if s.act is .ChangeMark { .. } && at is .None { a.do_act(s.act, 1); at = .Some(0) } }
+            a.paint()
+            assert at is .Some(_) && a.change.seen && a.canvas.spots.any({ (s: Spot) -> bool => s.act is .ChangeClose })
+            a.do_act(.ChangeClose, 1)
+            a.gt_with("{ \"scm.diffDecorationsGutterAction\": \"none\" }")
+            a.paint()
+            assert !a.canvas.spots.any({ (s: Spot) -> bool => s.act is .ChangeMark { .. } })
+        }?
+    }
+}
+priv fn App.gx_pieces(a: App, ink: ui.Color) -> u64 {
+    let gutter = a.frame().groups[0].gutter
+    let n: u64 = 0
+    for l in a.canvas.layers { for r in l.rects { if r.fill == ink && inside(gutter, r.at.x, r.at.y) { n += 1 } } }
+    n
+}
