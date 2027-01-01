@@ -260,8 +260,6 @@ PARTLY = {
     'workbench.list.keyboardNavigation': 'Only the explorer has find in the list, and it looks at the rows that show, not inside closed folders.',
     'workbench.list.typeNavigationMode': 'Only the explorer goes to names by typing.',
     'workbench.list.multiSelectModifier': 'Only the explorer selects several rows; the Open Editors and Source Control views do not.',
-    'workbench.list.openMode': 'The Run and Debug and Testing views and the pickers still act on one click.',
-    'workbench.tree.expandMode': 'The Run and Debug and Testing views still fold on one click.',
     'workbench.tree.collapseRecursive': 'Only the explorer folds recursively, by this setting or by Alt.',
     'workbench.list.scrollByPage': 'The debug console, the breadcrumbs lists, the references beside a peek and the Source Control graph and timeline do not follow it.',
     'workbench.list.smoothScrolling': 'The debug console, the breadcrumbs lists, the references beside a peek and the Source Control graph and timeline do not follow it.',
