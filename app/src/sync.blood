@@ -1,0 +1,1300 @@
+/// Exporting and importing profiles as `.code-profile` files, and Settings Sync over a local
+/// folder (optionally a Git repository, run through the ordinary errand runner). Nothing reaches
+/// the network directly: sync folders and Git do that, and only after the user turns sync on.
+namespace codered
+
+// --- JSON helpers ---------------------------------------------------------------------------------------
+
+pub fn sync_quote(s: str) -> str { let w = std.json.Writer.new(); w.str(s); std.json.Writer.finish(move w) }
+
+priv fn sync_spaces(n: u64) -> str { let out = ""; for _ in 0..n { out.push("    ") }; out }
+
+/// One line of JSON with the same keys in the same order wherever it's called.
+pub fn sync_canon(v: std.json.Value) -> str {
+    if v.is_array() {
+        let parts: Vec<str> = []
+        for i in 0..v.len() { if v.at_view(i) is .Some(x) { parts.push(sync_canon(x.to_owned())) } }
+        return "[${std.text.join(parts, ",")}]"
+    }
+    if v.is_object() {
+        let keys = names(v)
+        keys.sort()
+        let parts: Vec<str> = []
+        for k in keys { if v.get_view(k) is .Some(x) { parts.push("${sync_quote(k)}:${sync_canon(x.to_owned())}") } }
+        return "{${std.text.join(parts, ",")}}"
+    }
+    v.encode()
+}
+
+/// Pretty JSON with sorted keys, so synced files stay diff-friendly.
+pub fn sync_json_pretty(v: std.json.Value, level: u64) -> str {
+    if v.is_array() {
+        if v.len() == 0 { return "[]" }
+        let out = "[\n"
+        for i in 0..v.len() {
+            let .Some(x) = v.at_view(i) else { continue }
+            out.push("${sync_spaces(level + 1)}${sync_json_pretty(x.to_owned(), level + 1)}")
+            if i + 1 < v.len() { out.push(",") }
+            out.push("\n")
+        }
+        out.push("${sync_spaces(level)}]")
+        return out
+    }
+    if v.is_object() {
+        let keys = names(v)
+        keys.sort()
+        if keys.is_empty() { return "{}" }
+        let out = "{\n"
+        for i in 0..keys.len() {
+            let k = keys[i]
+            let .Some(x) = v.get_view(k) else { continue }
+            out.push("${sync_spaces(level + 1)}${sync_quote(k)}: ${sync_json_pretty(x.to_owned(), level + 1)}")
+            if i + 1 < keys.len() { out.push(",") }
+            out.push("\n")
+        }
+        out.push("${sync_spaces(level)}}")
+        return out
+    }
+    v.encode()
+}
+
+priv fn sync_empty_obj() -> std.json.Value { let o = std.json.object(); std.json.ObjectBuilder.finish(move o) }
+
+// --- paths and platforms --------------------------------------------------------------------------------
+
+/// A path written for any system, with "~" as the person's folder and "/" between the parts.
+pub fn sync_clean_path(raw: str, home: str, windows: bool) -> str {
+    let p = raw.trim().clone()
+    if p.is_empty() { return "" }
+    if windows { p = clean_windows(p) }
+    let h = if windows { clean_windows(home) } else { home.clone() }
+    if p == "~" { p = h.clone() }
+    else if p.starts_with("~/") || (windows && p.starts_with("~\\")) {
+        let all = std.bytes.of_str(p.clone())
+        let rest = if windows { std.text.from_utf8_lossy(all.view_of()[2..]).replace("\\", "/") } else { std.text.from_utf8_lossy(all.view_of()[2..]) }
+        p = if h.is_empty() { rest } else { join(h.clone(), rest) }
+    }
+    while p.len() > 1 && p.ends_with("/") && !(p.len() == 3 && p.byte(1) == ':') { p = p[..p.len() - 1].clone() }
+    p
+}
+
+pub fn sync_platform_name(os: str) -> str {
+    match os { "macos" | "mac" | "MacOs" => "mac", "windows" | "win" | "Windows" => "win", _ => "linux" }
+}
+
+pub fn sync_platform() -> str { match std.os.target() { .MacOs => "mac", .Windows => "win", _ => "linux" } }
+
+pub fn sync_platform_number(os: str) -> u64 {
+    match sync_platform_name(os) { "mac" => 1, "win" => 3, _ => 2 }
+}
+
+pub fn sync_keybindings_name(per_platform: bool, platform: str) -> str {
+    if per_platform { "keybindings.$platform.json" } else { "keybindings.json" }
+}
+
+pub fn sync_here_path(a: App, raw: str) -> str {
+    sync_clean_path(raw, a.user_home, std.os.target() is .Windows)
+}
+
+priv fn sync_read(path: str) -> Option<str> needs { std.sys.Fs } {
+    match (try std.sys.Fs.read_text(path)).ok() { .Some(t) => .Some(t), .None => .None }
+}
+
+priv fn sync_write(path: str, text: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    let dir = parent_of(path)
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    (try std.sys.Fs.write_atomic(path, std.bytes.of_str(text))).is_ok()
+}
+
+priv fn sync_mtime(path: str) -> i64 needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(path)) { .Ok(s) => s.modified.ns, .Err(_) => 0 }
+}
+
+priv fn sync_exists(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.stat(path)).is_ok() }
+
+/// Copies an existing file beside itself before it's replaced, and names the copy.
+priv fn sync_backup(path: str) -> Option<str> needs { std.sys.Fs } {
+    if !sync_exists(path) { return .None }
+    let n: u64 = 1
+    while sync_exists("$path.before-sync-$n") { n += 1 }
+    let copy = "$path.before-sync-$n"
+    let bytes = match (try std.sys.Fs.read(path)) { .Ok(b) => b, .Err(_) => return .None }
+    match (try std.sys.Fs.write_atomic(copy, bytes)) { .Ok(_) => .Some(copy), .Err(_) => .None }
+}
+
+// --- three-way merging ----------------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum MergeMood { Local, Remote, Newest }
+
+pub struct Merged {
+    pub local: str = ""
+    pub remote: str = ""
+    pub base: str = ""
+    pub conflicts: u64 = 0
+    pub notes: Vec<str> = []
+    pub problem: str = ""
+}
+
+priv fn sync_same(a: Option<std.json.Value>, b: Option<std.json.Value>) -> bool {
+    match a {
+        .None => b is .None,
+        .Some(x) => match b { .None => false, .Some(y) => sync_canon(x) == sync_canon(y) }
+    }
+}
+
+priv fn sync_child(v: Option<std.json.Value>, key: str) -> Option<std.json.Value> {
+    match v {
+        .Some(x) => match x.get_view(key) { .Some(y) => .Some(y.to_owned()), .None => .None },
+        .None => .None
+    }
+}
+
+priv fn sync_is_obj(v: Option<std.json.Value>) -> bool {
+    match v { .Some(x) => x.is_object(), .None => false }
+}
+
+priv fn sync_keys_of(v: Option<std.json.Value>, mut out: Vec<str>) {
+    match v {
+        .Some(x) => if x.is_object() { for k in names(x) { if !out.contains(k.clone()) { out.push(k.clone()) } } },
+        .None => ()
+    }
+}
+
+/// Merges JSON values, descending into objects so that two settings changed in one language block
+/// both survive. Only real conflicts go to the mood; a tie keeps the local side.
+priv fn sync_merge_value(
+    base: Option<std.json.Value>, local: Option<std.json.Value>, remote: Option<std.json.Value>,
+    mood: MergeMood, ltime: i64, rtime: i64,
+    mut conflicts: u64, mut notes: Vec<str>, path: str
+) -> Option<std.json.Value> {
+    if sync_same(local.clone(), remote.clone()) { return local.clone() }
+    if sync_same(base.clone(), local.clone()) { return remote.clone() }
+    if sync_same(base.clone(), remote.clone()) { return local.clone() }
+    let base_ok = match base { .None => true, .Some(x) => x.is_object() }
+    if base_ok && sync_is_obj(local.clone()) && sync_is_obj(remote.clone()) {
+        let keys: Vec<str> = []
+        sync_keys_of(base.clone(), mut keys)
+        sync_keys_of(local.clone(), mut keys)
+        sync_keys_of(remote.clone(), mut keys)
+        keys.sort()
+        let o = std.json.object()
+        for k in keys {
+            let b = sync_child(base.clone(), k.clone())
+            let l = sync_child(local.clone(), k.clone())
+            let r = sync_child(remote.clone(), k.clone())
+            let p = if path.is_empty() { k.clone() } else { "$path.$k" }
+            match sync_merge_value(b, l, r, mood, ltime, rtime, mut conflicts, mut notes, p) {
+                .Some(x) => o.push(k, x),
+                .None => ()
+            }
+        }
+        return .Some(std.json.ObjectBuilder.finish(move o))
+    }
+    conflicts += 1
+    notes.push(if path.is_empty() { "(whole file)".clone() } else { path.clone() })
+    let pick_local = match mood { .Local => true, .Remote => false, .Newest => ltime >= rtime }
+    if pick_local { local.clone() } else { remote.clone() }
+}
+
+pub fn sync_merge_value_at(base: Option<std.json.Value>, local: Option<std.json.Value>, remote: Option<std.json.Value>, mood: MergeMood, ltime: i64, rtime: i64) -> (Option<std.json.Value>, u64, Vec<str>, str) {
+    let conflicts: u64 = 0
+    let notes: Vec<str> = []
+    let v = sync_merge_value(base, local, remote, mood, ltime, rtime, mut conflicts, mut notes, "")
+    (v, conflicts, notes, "")
+}
+
+priv fn sync_parse_obj(text: Option<str>) -> (std.json.Value, str) {
+    match text {
+        .None => (sync_empty_obj(), ""),
+        .Some(t) => if t.trim().is_empty() { (sync_empty_obj(), "") } else {
+            match read(t) {
+                .Some(v) => if v.is_object() { (v, "") } else { (sync_empty_obj(), "It isn't a JSON object.") },
+                .None => (sync_empty_obj(), "It isn't valid JSON.")
+            }
+        }
+    }
+}
+
+priv fn sync_parse_base_obj(text: Option<str>) -> Option<std.json.Value> {
+    match text {
+        .None => .None,
+        .Some(t) => if t.trim().is_empty() { .None } else {
+            match read(t) { .Some(v) => if v.is_object() { .Some(v) } else { .None }, .None => .None }
+        }
+    }
+}
+
+priv fn sync_strip_ignored(v: std.json.Value, ignored: Vec<str>) -> std.json.Value {
+    if !v.is_object() { return v.clone() }
+    let keys = names(v)
+    keys.sort()
+    let o = std.json.object()
+    for k in keys {
+        if ignored.contains(k) { continue }
+        if v.get_view(k) is .Some(x) { o.push(k, x.to_owned()) }
+    }
+    std.json.ObjectBuilder.finish(move o)
+}
+
+priv fn sync_overlay_ignored(merged: std.json.Value, local_orig: std.json.Value, ignored: Vec<str>) -> std.json.Value {
+    let o = std.json.object()
+    for k in names(merged) {
+        if ignored.contains(k.clone()) { continue }
+        if merged.get_view(k) is .Some(x) { o.push(k.clone(), x.to_owned()) }
+    }
+    let done: Vec<str> = []
+    for k in ignored {
+        if done.contains(k.clone()) { continue }
+        done.push(k.clone())
+        if local_orig.get_view(k) is .Some(x) { o.push(k.clone(), x.to_owned()) }
+    }
+    std.json.ObjectBuilder.finish(move o)
+}
+
+/// Settings as both sides get them: ignored settings stay only where they are locally.
+pub fn sync_merge_settings(
+    base: Option<str>, local: Option<str>, remote: Option<str>,
+    ignored: Vec<str>, mood: MergeMood, ltime: i64, rtime: i64
+) -> Merged {
+    let (lv, lp) = sync_parse_obj(local)
+    if !lp.is_empty() { return Merged { problem: "Local settings: $lp" } }
+    let (rv, rp) = sync_parse_obj(remote)
+    if !rp.is_empty() { return Merged { problem: "Synced settings: $rp" } }
+    let base_v = sync_parse_base_obj(base)
+    let l_sync = sync_strip_ignored(lv.clone(), ignored.clone())
+    let r_sync = sync_strip_ignored(rv.clone(), ignored.clone())
+    let b_sync: Option<std.json.Value> = match base_v { .Some(v) => Option.Some(sync_strip_ignored(v, ignored.clone())), .None => Option.None }
+    let (merged_opt, conflicts, notes, _) = sync_merge_value_at(b_sync, .Some(l_sync), .Some(r_sync), mood, ltime, rtime)
+    let merged = match merged_opt { .Some(v) => v, .None => sync_empty_obj() }
+    let local_v = sync_overlay_ignored(merged.clone(), lv, ignored)
+    let remote_text = "${sync_json_pretty(merged, 0)}\n"
+    let local_text = "${sync_json_pretty(local_v, 0)}\n"
+    Merged { local: local_text, remote: remote_text.clone(), base: remote_text, conflicts, notes, problem: "" }
+}
+
+/// A whole snippet or JSON object file merged the same way.
+pub fn sync_merge_objects(
+    base: Option<str>, local: Option<str>, remote: Option<str>,
+    mood: MergeMood, ltime: i64, rtime: i64
+) -> Merged {
+    let (lv, lp) = sync_parse_obj(local)
+    if !lp.is_empty() { return Merged { problem: "Local file: $lp" } }
+    let (rv, rp) = sync_parse_obj(remote)
+    if !rp.is_empty() { return Merged { problem: "Synced file: $rp" } }
+    let bv = sync_parse_base_obj(base)
+    let (merged_opt, conflicts, notes, _) = sync_merge_value_at(bv, .Some(lv), .Some(rv), mood, ltime, rtime)
+    let merged = match merged_opt { .Some(v) => v, .None => sync_empty_obj() }
+    let text = "${sync_json_pretty(merged, 0)}\n"
+    Merged { local: text.clone(), remote: text.clone(), base: text, conflicts, notes, problem: "" }
+}
+
+priv fn sync_parse_array(text: Option<str>) -> (Vec<std.json.Value>, str) {
+    match text {
+        .None => ([], ""),
+        .Some(t) => if t.trim().is_empty() { ([], "") } else {
+            match read(t) {
+                .Some(v) => if v.is_array() {
+                    let out: Vec<std.json.Value> = []
+                    for i in 0..v.len() { if v.at_view(i) is .Some(x) { out.push(x.to_owned()) } }
+                    (out, "")
+                } else { ([], "It isn't a JSON array.") },
+                .None => ([], "It isn't valid JSON.")
+            }
+        }
+    }
+}
+
+priv fn sync_parse_base_array(text: Option<str>) -> Option<Vec<std.json.Value>> {
+    match text {
+        .None => .None,
+        .Some(t) => if t.trim().is_empty() { .None } else {
+            let (all, problem) = sync_parse_array(Option.Some(t.clone()))
+            if problem.is_empty() { .Some(all) } else { .None }
+        }
+    }
+}
+
+priv fn sync_entries(items: Vec<std.json.Value>) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    for it in items {
+        let c = sync_canon(it)
+        let there = false
+        for (k, _) in out { if k == c { there = true } }
+        if !there { out.push((c.clone(), it.clone())) }
+    }
+    out
+}
+
+priv fn sync_entry_in(entries: Vec<(str, std.json.Value)>, key: str) -> bool {
+    for (k, _) in entries { if k == key { return true } }
+    false
+}
+
+/// Keybindings are merged entry by entry, so neither side's additions are lost.
+pub fn sync_merge_keybindings(
+    base: Option<str>, local: Option<str>, remote: Option<str>,
+    mood: MergeMood, ltime: i64, rtime: i64
+) -> Merged {
+    let (l_items, lp) = sync_parse_array(local)
+    if !lp.is_empty() { return Merged { problem: "Local shortcuts: $lp" } }
+    let (r_items, rp) = sync_parse_array(remote)
+    if !rp.is_empty() { return Merged { problem: "Synced shortcuts: $rp" } }
+    let base_items = sync_parse_base_array(base)
+    let base_e: Option<Vec<(str, std.json.Value)>> = match base_items { .Some(xs) => Option.Some(sync_entries(xs)), .None => Option.None }
+    let local_e = sync_entries(l_items)
+    let remote_e = sync_entries(r_items)
+    let result: Vec<(str, std.json.Value)> = []
+    let conflicts: u64 = 0
+    let notes: Vec<str> = []
+    for (c, v) in local_e.clone() {
+        let from_base = match base_e { .Some(xs) => sync_entry_in(xs.clone(), c.clone()), .None => false }
+        if from_base { if sync_entry_in(remote_e.clone(), c.clone()) { result.push((c.clone(), v.clone())) } }
+        else { result.push((c.clone(), v.clone())) }
+    }
+    for (c, v) in remote_e.clone() {
+        if sync_entry_in(result.clone(), c.clone()) { continue }
+        let from_base = match base_e { .Some(xs) => sync_entry_in(xs.clone(), c.clone()), .None => false }
+        if !from_base { result.push((c.clone(), v.clone())) }
+    }
+    // The result is kept in a deterministic order: local entries first, then remote additions.
+    let text = if result.is_empty() { "[]\n".clone() } else {
+        let out = "[\n"
+        for i in 0..result.len() {
+            out.push("${sync_spaces(1)}${sync_json_pretty(result[i].1.clone(), 1)}")
+            if i + 1 < result.len() { out.push(",") }
+            out.push("\n")
+        }
+        out.push("]\n")
+        out
+    }
+    Merged { local: text.clone(), remote: text.clone(), base: text, conflicts, notes, problem: "" }
+}
+
+// --- Settings Sync state and files ----------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum SyncJob { Pull, Add, Commit, Push }
+
+pub struct SyncReport {
+    pub ok: bool = true,
+    pub changed: u64 = 0,
+    pub conflicts: u64 = 0,
+    pub local_changed: bool = false,
+    pub remote_changed: bool = false,
+    pub git_used: bool = false,
+    pub backups: Vec<str> = [],
+    pub notes: Vec<str> = [],
+    pub problem: str = "",
+}
+
+pub struct SyncState {
+    pub busy: bool = false,
+    pub jobs: Vec<(u64, SyncJob)> = [],
+    pub dir: str = "",
+    pub git_used: bool = false,
+    pub last: SyncReport = SyncReport {},
+}
+
+pub fn sync_report_summary(r: SyncReport) -> str {
+    let out = "${r.changed} change${if r.changed == 1 { "" } else { "s" }}"
+    if r.conflicts > 0 { out = "$out, ${r.conflicts} conflict${if r.conflicts == 1 { "" } else { "s" }}" }
+    if !r.backups.is_empty() { out = "$out, ${r.backups.len()} backup${if r.backups.len() == 1 { "" } else { "s" }}" }
+    out
+}
+
+priv fn sync_state_dir(a: App) -> str {
+    let key = std.hash.fnv1a(std.bytes.of_str(a.home))
+    join(a.shared(), "settings-sync/f$key")
+}
+
+priv fn sync_enabled_path(a: App) -> str { join(a.shared(), "settings-sync/enabled") }
+
+pub fn App.sync_on(a: App) -> bool needs { std.sys.Fs } {
+    match sync_read(sync_enabled_path(a)) { .Some(t) => t.trim() == "1", .None => false }
+}
+
+priv fn App.set_sync_on(mut a: App, on: bool) needs { std.sys.Fs } {
+    let _ = sync_write(sync_enabled_path(a), if on { "1" } else { "0" })
+}
+
+priv fn sync_snippet_names(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for e in (try std.sys.Fs.list(dir)).ok() ?? Vec.new<std.sys.DirEntry>() {
+        if !(e.kind is .File) || e.name.starts_with(".") { continue }
+        if (e.name.ends_with(".json") || e.name.ends_with(".code-snippets")) && out.len() < 200 { out.push(e.name.clone()) }
+    }
+    out.sort()
+    out
+}
+
+priv fn sync_snippet_ok(name: str) -> bool {
+    if name.is_empty() || name.starts_with(".") || name.contains("/") || name.contains("\\") || name.contains("\0") || name.contains("..") { return false }
+    name.ends_with(".json") || name.ends_with(".code-snippets")
+}
+
+priv fn sync_apply_text(
+    mut report: SyncReport, local_path: str, remote_path: str, base_path: str,
+    local_old: Option<str>, remote_old: Option<str>, merged: Merged
+) needs { std.sys.Fs } {
+    if !merged.problem.is_empty() { report.problem = merged.problem.clone(); return }
+    let local_new = merged.local.clone()
+    let remote_new = merged.remote.clone()
+    let local_same = match local_old { .Some(t) => t == local_new, .None => false }
+    if !local_same {
+        match local_old {
+            .Some(t) => if !t.is_empty() { if sync_backup(local_path) is .Some(b) { report.backups.push(b) } },
+            .None => ()
+        }
+        if sync_write(local_path, local_new) { report.changed += 1; report.local_changed = true }
+        else { report.problem = "Couldn't write ${base_name(local_path)}."; return }
+    }
+    let remote_same = match remote_old { .Some(t) => t == remote_new, .None => false }
+    if !remote_same {
+        match remote_old {
+            .Some(t) => if !t.is_empty() { if sync_backup(remote_path) is .Some(b) { report.backups.push(b) } },
+            .None => ()
+        }
+        if sync_write(remote_path, remote_new) { report.changed += 1; report.remote_changed = true }
+        else { report.problem = "Couldn't write ${base_name(remote_path)}."; return }
+    }
+    if !base_path.is_empty() { let _ = sync_write(base_path, merged.base) }
+    report.conflicts += merged.conflicts
+    for n in merged.notes { report.notes.push(n.clone()) }
+}
+
+priv fn sync_delete(mut report: SyncReport, path: str, is_local: bool) needs { std.sys.Fs } {
+    if !sync_exists(path) { return }
+    if sync_backup(path) is .Some(b) { report.backups.push(b) }
+    if (try std.sys.Fs.remove(path)).is_ok() {
+        report.changed += 1
+        if is_local { report.local_changed = true } else { report.remote_changed = true }
+    } else {
+        report.problem = "Couldn't remove ${base_name(path)}."
+    }
+}
+
+pub fn App.sync_apply_core(mut a: App, mood: MergeMood) -> SyncReport needs { std.sys.Fs } {
+    let report = SyncReport {}
+    let dir = sync_here_path(a, a.settings.sync_path)
+    if dir.is_empty() {
+        report.problem = "No sync folder is set. Use Settings Sync: Configure..."
+        report.ok = false
+        a.sync.last = report.clone()
+        return report
+    }
+    if (try std.sys.Fs.make_dir_all(dir.clone())) is .Err(e) {
+        report.problem = "Couldn't create the sync folder. ${explain(e)}"
+        report.ok = false
+        a.sync.last = report.clone()
+        return report
+    }
+    let settings_local = join(a.home, "settings.json")
+    let keys_name = sync_keybindings_name(a.settings.sync_per_platform, sync_platform())
+    let keys_local = join(a.home, "keybindings.json")
+    let snippets_local = join(a.home, "snippets")
+    let state = sync_state_dir(a)
+    let base_dir = join(state, "base")
+    let base_settings = join(base_dir, "settings.json")
+    let base_keys = join(base_dir, keys_name)
+    let settings_remote = join(dir, "settings.json")
+    let keys_remote = join(dir, keys_name)
+    let snippets_remote = join(dir, "snippets")
+    let base_snippets = join(base_dir, "snippets")
+    for f in a.files {
+        if !f.doc.dirty() { continue }
+        if f.path == settings_local || f.path == keys_local || f.path == settings_remote || f.path == keys_remote || parent_of(f.path) == snippets_local || parent_of(f.path) == snippets_remote {
+            report.problem = "Save or close ${f.name} first. Syncing would replace it."
+            report.ok = false
+            a.sync.last = report.clone()
+            return report
+        }
+    }
+    // Settings.
+    let ls = sync_read(settings_local)
+    let rs = sync_read(settings_remote)
+    let bs = sync_read(base_settings)
+    if ls is .Some || rs is .Some || bs is .Some {
+        let m = sync_merge_settings(bs, ls.clone(), rs.clone(), a.settings.sync_ignored.clone(), mood, sync_mtime(settings_local), sync_mtime(settings_remote))
+        if !m.problem.is_empty() {
+            report.problem = m.problem
+            report.ok = false
+            a.sync.last = report.clone()
+            return report
+        }
+        sync_apply_text(mut report, settings_local.clone(), settings_remote.clone(), base_settings, ls, rs, m)
+        if !report.problem.is_empty() {
+            report.ok = false
+            a.sync.last = report.clone()
+            return report
+        }
+    }
+    // Keybindings.
+    let lk = sync_read(keys_local)
+    let rk = sync_read(keys_remote)
+    let bk = sync_read(base_keys)
+    if lk is .Some || rk is .Some || bk is .Some {
+        let m = sync_merge_keybindings(bk, lk.clone(), rk.clone(), mood, sync_mtime(keys_local), sync_mtime(keys_remote))
+        if !m.problem.is_empty() {
+            report.problem = m.problem
+            report.ok = false
+            a.sync.last = report.clone()
+            return report
+        }
+        sync_apply_text(mut report, keys_local.clone(), keys_remote.clone(), base_keys, lk, rk, m)
+        if !report.problem.is_empty() {
+            report.ok = false
+            a.sync.last = report.clone()
+            return report
+        }
+    }
+    // Snippets.
+    let names: Vec<str> = []
+    for n in sync_snippet_names(snippets_local) { if sync_snippet_ok(n) && !names.contains(n) { names.push(n.clone()) } }
+    for n in sync_snippet_names(snippets_remote) { if sync_snippet_ok(n) && !names.contains(n) { names.push(n.clone()) } }
+    for n in sync_snippet_names(base_snippets) { if sync_snippet_ok(n) && !names.contains(n) { names.push(n.clone()) } }
+    names.sort()
+    let snippet_base: Vec<(str, str)> = []
+    for i in 0..names.len() {
+        let rel = names[i].clone()
+        let lp = join(snippets_local.clone(), rel.clone())
+        let rp = join(snippets_remote.clone(), rel.clone())
+        let l = sync_read(lp.clone())
+        let r = sync_read(rp.clone())
+        let b = sync_read(join(base_snippets.clone(), rel.clone()))
+        let has_l = l is .Some
+        let has_r = r is .Some
+        if !has_l && !has_r { continue }
+        if has_l && has_r {
+            let m = sync_merge_objects(b.clone(), l.clone(), r.clone(), mood, sync_mtime(lp.clone()), sync_mtime(rp.clone()))
+            if !m.problem.is_empty() { report.problem = "Snippet $rel: ${m.problem}"; continue }
+            let base_text = m.base.clone()
+            sync_apply_text(mut report, lp.clone(), rp.clone(), "", l.clone(), r.clone(), m)
+            snippet_base.push((rel.clone(), base_text))
+        } else if !has_l {
+            let rt = match r { .Some(t) => t.clone(), .None => "".clone() }
+            let unchanged = match b { .Some(bt) => bt == rt, .None => false }
+            if unchanged {
+                sync_delete(mut report, rp.clone(), false)
+            } else {
+                if b is .Some { report.conflicts += 1; report.notes.push("Snippet $rel: one side deleted it while the other changed it.") }
+                let keep_local = mood is .Local
+                if keep_local && b is .Some {
+                    sync_delete(mut report, rp.clone(), false)
+                } else {
+                    let m = Merged { local: rt.clone(), remote: rt.clone(), base: rt.clone() }
+                    sync_apply_text(mut report, lp.clone(), rp.clone(), "", l.clone(), r.clone(), m)
+                    snippet_base.push((rel.clone(), rt.clone()))
+                }
+            }
+        } else if !has_r {
+            let lt = match l { .Some(t) => t.clone(), .None => "".clone() }
+            let unchanged = match b { .Some(bt) => bt == lt, .None => false }
+            if unchanged {
+                sync_delete(mut report, lp.clone(), true)
+            } else {
+                if b is .Some { report.conflicts += 1; report.notes.push("Snippet $rel: one side deleted it while the other changed it.") }
+                let keep_remote = mood is .Remote
+                if keep_remote && b is .Some {
+                    sync_delete(mut report, lp.clone(), true)
+                } else {
+                    let m = Merged { local: lt.clone(), remote: lt.clone(), base: lt.clone() }
+                    sync_apply_text(mut report, lp.clone(), rp.clone(), "", l.clone(), r.clone(), m)
+                    snippet_base.push((rel.clone(), lt.clone()))
+                }
+            }
+        }
+    }
+    if sync_exists(base_snippets.clone()) { let _ = try std.sys.Fs.remove_tree(base_snippets.clone()) }
+    for i in 0..snippet_base.len() {
+        let rel = snippet_base[i].0.clone()
+        let content = snippet_base[i].1.clone()
+        let _ = sync_write(join(base_snippets.clone(), rel), content)
+    }
+    // Remember when this ran and how it went.
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("at")
+    w.u64(a.now)
+    w.key("profile")
+    w.str(if a.profile.is_empty() { "Default" } else { a.profile.clone() })
+    w.key("changed")
+    w.u64(report.changed)
+    w.key("conflicts")
+    w.u64(report.conflicts)
+    w.key("backups")
+    w.begin_array()
+    for b in report.backups { w.str(b.clone()) }
+    w.end_array()
+    w.end_object()
+    let _ = sync_write(join(state, "meta.json"), "${std.json.Writer.finish(move w)}\n")
+    report.ok = report.problem.is_empty()
+    a.sync.last = report.clone()
+    if report.ok && report.local_changed {
+        a.load_config()
+        a.restart_servers()
+        a.check_disk()
+    }
+    a.sync.last = report.clone()
+    report
+}
+
+priv fn App.sync_apply_and_say(mut a: App, mood: MergeMood) needs { std.sys.Fs } {
+    if !a.sync_on() { a.say("Settings Sync is off. Turn it on first."); return }
+    let report = a.sync_apply_core(mood)
+    if !report.problem.is_empty() { a.say("Settings Sync: ${report.problem}") }
+    else { a.say("Settings Sync: ${sync_report_summary(report)}.") }
+}
+
+pub fn App.sync_push(mut a: App) needs { std.sys.Fs } { a.sync_apply_and_say(.Local) }
+pub fn App.sync_pull(mut a: App) needs { std.sys.Fs } { a.sync_apply_and_say(.Remote) }
+
+// --- Git beside the sync folder -------------------------------------------------------------------------
+
+pub fn App.sync_has_errand(a: App, id: u64) -> bool {
+    for (jid, _) in a.sync.jobs { if jid == id { return true } }
+    false
+}
+
+priv fn sync_git_repo(a: App, dir: str) -> bool needs { std.sys.Fs } {
+    // Git is a program; it waits for the user to trust the window, as every other program does.
+    if !a.trusted() { return false }
+    sync_exists(join(dir, ".git"))
+}
+
+priv fn sync_git_errand(mut a: App, args: Vec<str>, dir: str, job: SyncJob) -> u64 {
+    a.errand_ids += 1
+    let argv: Vec<str> = ["git"]
+    for w in args { argv.push(w.clone()) }
+    let env: Vec<(str, str)> = [("LANGUAGE", "en"), ("LC_ALL", "en_US.UTF-8"), ("LANG", "en_US.UTF-8"), ("GIT_PAGER", "cat"), ("GIT_TERMINAL_PROMPT", "0"), ("GIT_EDITOR", "true"), ("GIT_MERGE_AUTOEDIT", "no")]
+    a.log("Settings Sync", "> git ${std.text.join(args, " ")}\n")
+    a.errands.push(Errand { id: a.errand_ids, lane: "sync".clone(), argv: move argv, dir: dir.clone(), env: move env, input: [] })
+    a.sync.jobs.push((a.errand_ids, job))
+    a.running = true
+    a.errand_ids
+}
+
+pub fn App.sync_errand_done(mut a: App, d: Done) needs { std.sys.Fs, std.os.Libc } {
+    let job: Option<SyncJob> = .None
+    for (jid, j) in a.sync.jobs { if jid == d.id { job = .Some(j) } }
+    a.sync.jobs = [(jid, j) for (jid, j) in a.sync.jobs if jid != d.id]
+    let .Some(which) = job else { return }
+    let out = std.text.from_utf8_lossy(d.out)
+    let err = std.text.from_utf8_lossy(d.err).trim().clone()
+    if !err.is_empty() { a.log("Settings Sync", "$err\n") }
+    let dir = a.sync.dir.clone()
+    match which {
+        .Pull => {
+            if d.code != 0 {
+                let why = if !err.is_empty() { err } else { out.trim().clone() }
+                a.log("Settings Sync", "Git pull: $why\n")
+            }
+            let report = a.sync_apply_core(.Newest)
+            if !report.ok {
+                a.sync.busy = false
+                a.say("Settings Sync: ${report.problem}")
+                return
+            }
+            a.sync.last.git_used = true
+            let _ = sync_git_errand(mut a, ["add", "-A", "--", "."], dir, .Add)
+        }
+        .Add => {
+            if d.code != 0 {
+                a.sync.busy = false
+                a.say("Settings Sync: Git couldn't stage the synced files.")
+                return
+            }
+            let _ = sync_git_errand(mut a, ["commit", "--quiet", "-m", "CodeRed Settings Sync"], dir, .Commit)
+        }
+        .Commit => {
+            let nothing = out.contains("nothing to commit") || err.contains("nothing to commit") || out.contains("nothing added to commit") || err.contains("nothing added to commit")
+            if d.code != 0 && !nothing { a.log("Settings Sync", "Git commit failed: $err\n") }
+            let _ = sync_git_errand(mut a, ["push", "--quiet"], dir, .Push)
+        }
+        .Push => {
+            a.sync.busy = false
+            let report = a.sync.last.clone()
+            let note = if d.code != 0 {
+                let why = if !err.is_empty() { err.clone() } else { out.trim().clone() }
+                a.log("Settings Sync", "Git push: $why\n")
+                if why.is_empty() { "Git push didn't finish".clone() } else { "Git push: $why" }
+            } else { "" }
+            if note.is_empty() { a.say("Settings Sync: ${sync_report_summary(report)}.") }
+            else { a.say("Settings Sync: ${sync_report_summary(report)} ($note).") }
+            a.sync.git_used = true
+            a.stale = true
+        }
+    }
+}
+
+pub fn App.sync_now(mut a: App) needs { std.sys.Fs, std.os.Libc } {
+    if !a.sync_on() { a.say("Settings Sync is off. Turn it on first."); return }
+    let dir = sync_here_path(a, a.settings.sync_path)
+    if dir.is_empty() { a.say("Set a sync folder first with Settings Sync: Configure..."); return }
+    if a.sync.busy { a.say("Settings Sync is already running."); return }
+    if sync_git_repo(a, dir.clone()) {
+        let _ = try std.sys.Fs.make_dir_all(dir.clone())
+        a.sync.busy = true
+        a.sync.dir = dir.clone()
+        a.sync.git_used = true
+        let _ = sync_git_errand(mut a, ["pull", "--ff-only", "--quiet"], dir, .Pull)
+        a.stale = true
+        return
+    }
+    a.sync_apply_and_say(.Newest)
+}
+
+// --- Settings Sync commands and picker ------------------------------------------------------------------
+
+pub fn sync_ask_prompt(what: str) -> str {
+    if what == "watch" { return "Type an expression" }
+    if what == "profile" || what == "profile-copy" || what == "profile-name" || what == "profile-import-name" { return "Type a name" }
+    if what == "profile-export-path" { return "Type a file path for the profile" }
+    if what == "profile-import-path" { return "Type the .code-profile path" }
+    if what == "sync-path" || what == "sync-path-on" { return "Type a sync folder path" }
+    if what == "sync-ignored" { return "Type setting names, comma separated" }
+    if what.starts_with("task") { return "Leave it empty" }
+    "None"
+}
+
+priv fn sync_ask(mut a: App, what: str, was: str, hint: str) {
+    a.picker = .Some(Picker { field: field(was), fixed: true, asking: what.clone(), hint: hint.clone() })
+    a.focus = .In { field: .Palette }
+    a.refill()
+    a.stale = true
+}
+
+fn sync_default_sync_path(a: App) -> str {
+    if !a.settings.sync_path.trim().is_empty() { return a.settings.sync_path.clone() }
+    if !a.user_home.is_empty() { return join(a.user_home, "CodeRedSync") }
+    "~/CodeRedSync"
+}
+
+pub fn App.open_sync_configure(mut a: App) needs { std.sys.Fs } {
+    let path = if a.settings.sync_path.trim().is_empty() { "Not set" } else { a.settings.sync_path.clone() }
+    let ignored = if a.settings.sync_ignored.is_empty() { "None".clone() } else { std.text.join(a.settings.sync_ignored.clone(), ", ") }
+    let on = a.sync_on()
+    let per = if a.settings.sync_per_platform { "On" } else { "Off" }
+    let picks: Vec<Pick> = [
+        Pick { label: "Sync Folder: $path", detail: "Local folder to sync with", choice: .SyncAct { what: "path".clone() } },
+        Pick { label: "Ignored Settings: $ignored", detail: "Settings left out of sync", choice: .SyncAct { what: "ignored".clone() } },
+        Pick { label: "Keybindings Per Platform: $per", detail: "Sync each system's shortcuts separately", choice: .SyncAct { what: "per-platform".clone() } },
+        Pick { label: if on { "Turn Off Settings Sync" } else { "Turn On Settings Sync..." }, detail: if on { "Settings Sync is on" } else { "Settings Sync is off" }, choice: .SyncAct { what: if on { "off".clone() } else { "on".clone() } } },
+        Pick { label: "Sync Now", detail: "Merge and sync settings, shortcuts and snippets", choice: .SyncAct { what: "now".clone() } },
+        Pick { label: "Show Synced Data", detail: "See what is synced and where backups are", choice: .SyncAct { what: "show".clone() } }
+    ]
+    a.picker = .Some(Picker { field: field(""), given: move picks, fixed: true, hint: "Settings Sync".clone() })
+    a.focus = .In { field: .Palette }
+    a.refill()
+    a.stale = true
+}
+
+pub fn App.take_sync_act(mut a: App, what: str) needs { std.sys.Fs, std.os.Libc } {
+    match what {
+        "path" => sync_ask(mut a, "sync-path", sync_default_sync_path(a), "Folder to sync settings with"),
+        "ignored" => sync_ask(mut a, "sync-ignored", std.text.join(a.settings.sync_ignored.clone(), ", "), "Setting names to leave out of sync, comma separated"),
+        "per-platform" => {
+            let to = if a.settings.sync_per_platform { "false" } else { "true" }
+            if a.set_setting("settingsSync.keybindingsPerPlatform", to) {
+                a.say("Keybindings are ${if a.settings.sync_per_platform { "synced" } else { "not synced" }} per platform.")
+                a.open_sync_configure()
+            }
+        }
+        "on" => a.sync_turn_on(),
+        "off" => a.sync_turn_off(),
+        "now" => a.sync_now(),
+        "show" => a.sync_show_data(),
+        _ => ()
+    }
+}
+
+pub fn App.sync_turn_on(mut a: App) needs { std.sys.Fs, std.os.Libc } {
+    if a.settings.sync_path.trim().is_empty() {
+        sync_ask(mut a, "sync-path-on", sync_default_sync_path(a), "Folder to sync settings with")
+        return
+    }
+    let _ = try std.sys.Fs.make_dir_all(sync_here_path(a, a.settings.sync_path))
+    a.set_sync_on(true)
+    a.say("Settings Sync is on.")
+    a.stale = true
+    a.sync_now()
+}
+
+pub fn App.sync_turn_off(mut a: App) needs { std.sys.Fs } {
+    a.set_sync_on(false)
+    a.sync.busy = false
+    a.say("Settings Sync is off.")
+    a.stale = true
+}
+
+pub fn App.take_sync_path(mut a: App, what: str, text: str) needs { std.sys.Fs, std.os.Libc } {
+    a.focus = .Editor
+    let path = text.trim().clone()
+    if path.is_empty() { a.say("A sync folder needs a path."); return }
+    if !a.set_setting("codered.settingsSync.path", sync_quote(path.clone())) { return }
+    a.say("Sync folder set to $path.")
+    if what == "sync-path-on" {
+        let _ = try std.sys.Fs.make_dir_all(sync_here_path(a, path));
+        a.set_sync_on(true)
+        a.say("Settings Sync is on.")
+        a.sync_now()
+    }
+}
+
+pub fn App.take_sync_ignored(mut a: App, text: str) needs { std.sys.Fs } {
+    a.focus = .Editor
+    let names_out: Vec<str> = []
+    for part in text.split(",") {
+        let n = part.trim().clone()
+        if !n.is_empty() && !names_out.contains(n) { names_out.push(n) }
+    }
+    let parts: Vec<str> = [sync_quote(n) for n in names_out.clone()]
+    let value = "[${std.text.join(parts, ",")}]"
+    if !a.set_setting("settingsSync.ignoredSettings", value) { return }
+    a.say(if names_out.is_empty() { "No settings are ignored by sync." } else { "${names_out.len()} setting(s) are ignored by sync." })
+}
+
+pub fn App.sync_show_data(mut a: App) needs { std.sys.Fs } {
+    let dir = sync_here_path(a, a.settings.sync_path)
+    let text = "# Synced Data\n\n"
+    text = "$text- Settings Sync: ${if a.sync_on() { "On" } else { "Off" }}\n"
+    text = "$text- Profile: ${sync_profile_label(a)}\n"
+    text = "$text- Sync folder: ${if dir.is_empty() { "Not set" } else { dir.clone() }}\n"
+    if !dir.is_empty() {
+        let repo = sync_exists(join(dir.clone(), ".git"))
+        text = "$text- Git repository: ${if repo { "yes (pull, commit and push follow when sync is on and the window is trusted)" } else { "no" }}\n"
+        text = "$text\n## In the sync folder\n\n"
+        let items = (try std.sys.Fs.list(dir.clone())).ok() ?? Vec.new<std.sys.DirEntry>()
+        if items.is_empty() { text = "$text- (nothing yet)\n" }
+        for e in items {
+            if e.name.starts_with(".") { continue }
+            let full = join(dir.clone(), e.name)
+            if e.kind is .Dir {
+                let inside = (try std.sys.Fs.list(full.clone())).ok() ?? Vec.new<std.sys.DirEntry>()
+                text = "$text- ${e.name}/ (${inside.len()} file${if inside.len() == 1 { "" } else { "s" }})\n"
+            } else {
+                let size = match (try std.sys.Fs.stat(full)) { .Ok(s) => s.len, .Err(_) => 0 }
+                text = "$text- ${e.name} ($size bytes)\n"
+            }
+        }
+    }
+    let ignored = if a.settings.sync_ignored.is_empty() { "None".clone() } else { std.text.join(a.settings.sync_ignored.clone(), ", ") }
+    text = "$text\n## Settings\n\n- Ignored settings: $ignored\n- Keybindings per platform: ${if a.settings.sync_per_platform { "On" } else { "Off" }}\n- Shortcut file synced: ${sync_keybindings_name(a.settings.sync_per_platform, sync_platform())}\n"
+    text = "$text\n## Last result\n\n"
+    let last = a.sync.last.clone()
+    if last.changed == 0 && last.conflicts == 0 && last.backups.is_empty() && last.problem.is_empty() && !last.remote_changed && !last.local_changed {
+        text = "${text}No sync has run in this window yet.\n"
+    } else if !last.problem.is_empty() {
+        text = "${text}Failed: ${last.problem}\n"
+    } else {
+        text = "$text${sync_report_summary(last)}.${if last.git_used { " Git was used." } else { "" }}\n"
+        if !last.notes.is_empty() {
+            text = "$text\n### Conflicts\n\n"
+            for n in last.notes { text = "$text- $n\n" }
+        }
+        if !last.backups.is_empty() {
+            text = "$text\n### Backups kept\n\n"
+            for b in last.backups { text = "$text- $b\n" }
+        }
+    }
+    a.show_text("Synced Data.md", text)
+}
+
+// --- Profiles export and import (.code-profile) ---------------------------------------------------------
+
+pub struct ProfileImport {
+    pub name: str = ""
+    pub settings: Option<str> = .None
+    pub keybindings: Option<str> = .None
+    pub snippets: Vec<(str, str)> = []
+    pub extensions: Vec<str> = []
+    pub from: str = ""
+}
+
+pub struct ImportReport {
+    pub settings: bool = false,
+    pub keybindings: bool = false,
+    pub snippets: u64 = 0,
+    pub backups: Vec<str> = [],
+    pub problem: str = "",
+}
+
+pub enum ProfileParse { Good { data: ProfileImport }, Bad { why: str } }
+
+fn sync_profile_label(a: App) -> str { if a.profile.is_empty() { PLAIN_PROFILE.clone() } else { a.profile.clone() } }
+
+fn sync_profile_file_name(name: str) -> str {
+    let out = ""
+    for ch in name.chars() {
+        let one = std.text.from_scalar(ch)
+        if ch == '/' || ch == '\\' || ch == ':' || ch == '*' || ch == '?' || ch == '"' || ch == '<' || ch == '>' || ch == '|' || ch < 0x20 { out.push("-") } else { out.push(one) }
+    }
+    if out.is_empty() { return "Default".clone() }
+    out
+}
+
+/// Takes apart one `.code-profile`, checking every part before anything is written anywhere.
+/// Both VS Code's own string-of-JSON fields and plain JSON fields are accepted.
+pub fn profile_parse(text: str, from: str = "") -> ProfileParse {
+    let .Some(root) = read(text) else { return .Bad { why: "The file isn't valid JSON." } }
+    if !root.is_object() { return .Bad { why: "The profile isn't a JSON object." } }
+    let name = match root.get_view("name") {
+        .Some(x) => match x.as_str() { .Some(s) => s.trim().clone(), .None => "" },
+        .None => ""
+    }
+    if name.is_empty() { return .Bad { why: "The profile has no name." } }
+    let data = ProfileImport { name: name.clone(), from: from.clone() }
+    // Settings.
+    match root.get_view("settings") {
+        .None => ()
+        .Some(x) => {
+            if x.is_null() { () }
+            else if x.is_object() {
+                let content = sync_json_pretty(x.to_owned(), 0)
+                match read(content.clone()) { .Some(_) => data.settings = .Some(content), .None => return .Bad { why: "The profile's settings aren't valid JSON." } }
+            } else if x.as_str() is .Some(s) {
+                if s.trim().is_empty() { () }
+                else {
+                    let .Some(inner) = read(s) else { return .Bad { why: "The profile's settings aren't valid JSON." } }
+                    if inner.is_object() && inner.get_view("settings") is .Some(one) {
+                        if one.is_null() { () }
+                        else if one.as_str() is .Some(content) {
+                            if content.trim().is_empty() { () }
+                            else if read(content.clone()) is .Some(v) && v.is_object() { data.settings = .Some(content.clone()) }
+                            else { return .Bad { why: "The profile's settings aren't a JSON object." } }
+                        } else { return .Bad { why: "The profile's settings are malformed." } }
+                    } else if inner.is_object() {
+                        if read(s) is .Some(_) { data.settings = .Some(s.clone()) } else { return .Bad { why: "The profile's settings aren't valid JSON." } }
+                    } else { return .Bad { why: "The profile's settings aren't a JSON object." } }
+                }
+            } else { return .Bad { why: "The profile's settings are malformed." } }
+        }
+    }
+    // Keybindings.
+    match root.get_view("keybindings") {
+        .None => ()
+        .Some(x) => {
+            if x.is_null() { () }
+            else if x.is_array() {
+                data.keybindings = .Some("${sync_json_pretty(x.to_owned(), 0)}\n")
+            } else if x.as_str() is .Some(s) {
+                if s.trim().is_empty() { () }
+                else {
+                    let .Some(inner) = read(s) else { return .Bad { why: "The profile's shortcuts aren't valid JSON." } }
+                    if inner.is_array() {
+                        if read(s) is .Some(_) { data.keybindings = .Some(s.clone()) } else { return .Bad { why: "The profile's shortcuts aren't valid JSON." } }
+                    } else if inner.is_object() && inner.get_view("keybindings") is .Some(one) {
+                        if one.is_null() { () }
+                        else if one.as_str() is .Some(content) {
+                            if content.trim().is_empty() { () }
+                            else if read(content.clone()) is .Some(v) && v.is_array() { data.keybindings = .Some(content.clone()) }
+                            else { return .Bad { why: "The profile's shortcuts aren't a JSON array." } }
+                        } else { return .Bad { why: "The profile's shortcuts are malformed." } }
+                    } else { return .Bad { why: "The profile's shortcuts aren't a JSON array." } }
+                }
+            } else { return .Bad { why: "The profile's shortcuts are malformed." } }
+        }
+    }
+    // Snippets.
+    match root.get_view("snippets") {
+        .None => ()
+        .Some(x) => {
+            let map: Option<std.json.Value> = if x.is_null() { .None }
+                else if x.is_object() { .Some(x.to_owned()) }
+                else if x.as_str() is .Some(s) {
+                    if s.trim().is_empty() { .None }
+                    else {
+                        let .Some(inner) = read(s) else { return .Bad { why: "The profile's snippets aren't valid JSON." } }
+                        if inner.is_object() && inner.get_view("snippets") is .Some(one) && one.is_object() { .Some(one.to_owned()) }
+                        else if inner.is_object() { .Some(inner) }
+                        else { return .Bad { why: "The profile's snippets aren't a JSON object." } }
+                    }
+                } else { return .Bad { why: "The profile's snippets are malformed." } }
+            if map is .Some(smap) {
+                for key in names(smap) {
+                    if !sync_snippet_ok(key) { return .Bad { why: "The profile's snippet \"$key\" escapes the snippets folder." } }
+                    let .Some(content) = smap.get_view(key) else { continue }
+                    let .Some(body) = content.as_str() else { return .Bad { why: "The profile's snippet \"$key\" isn't text." } }
+                    match read(body.clone()) {
+                        .Some(v) => if !v.is_object() { return .Bad { why: "The profile's snippet \"$key\" isn't a JSON object." } },
+                        .None => return .Bad { why: "The profile's snippet \"$key\" isn't valid JSON." }
+                    }
+                    data.snippets.push((key.clone(), body.clone()))
+                }
+            }
+        }
+    }
+    // Extensions: a manifest list (strings or objects with identifier.id) is remembered, never installed.
+    match root.get_view("extensions") {
+        .None => ()
+        .Some(x) => {
+            let list: Option<std.json.Value> = if x.is_null() { .None }
+                else if x.is_array() { .Some(x.to_owned()) }
+                else if x.as_str() is .Some(s) {
+                    if s.trim().is_empty() { .None }
+                    else {
+                        let .Some(inner) = read(s) else { return .Bad { why: "The profile's extension list isn't valid JSON." } }
+                        if inner.is_array() { .Some(inner) } else { return .Bad { why: "The profile's extension list isn't a JSON array." } }
+                    }
+                } else { return .Bad { why: "The profile's extension list is malformed." } }
+            if list is .Some(xs) {
+                for i in 0..xs.len() {
+                    let .Some(item) = xs.at_view(i) else { continue }
+                    let id = if item.as_str() is .Some(s) { s.trim().clone() }
+                        else if item.get_view("identifier") is .Some(sym) && sym.get_view("id") is .Some(idv) { (idv.as_str() ?? "").trim().clone() }
+                        else if item.get_view("id") is .Some(idv) { (idv.as_str() ?? "").trim().clone() }
+                        else { "" }
+                    if id.is_empty() { return .Bad { why: "The profile's extension list is malformed." } }
+                    if !data.extensions.contains(id) { data.extensions.push(id) }
+                }
+            }
+        }
+    }
+    return .Good { data }
+}
+
+/// What an export of the active profile looks like as a `.code-profile` file.
+pub fn profile_build(a: App) -> str needs { std.sys.Fs } {
+    let name = sync_profile_label(a)
+    let settings = sync_read(join(a.home, "settings.json"))
+    let settings_inner = match settings {
+        .Some(t) => "{\"settings\":${sync_quote(t)}}",
+        .None => "{\"settings\":null}".clone()
+    }
+    let keys_text = sync_read(join(a.home, "keybindings.json"))
+    let key_inner = match keys_text {
+        .Some(t) => "{\"keybindings\":${sync_quote(t)},\"platform\":${sync_platform_number(sync_platform())}}",
+        .None => "{\"keybindings\":null,\"platform\":${sync_platform_number(sync_platform())}}"
+    }
+    let snippet_pairs: Vec<(str, str)> = []
+    for e in (try std.sys.Fs.list(join(a.home, "snippets"))).ok() ?? Vec.new<std.sys.DirEntry>() {
+        if !(e.kind is .File) || !(e.name.ends_with(".json") || e.name.ends_with(".code-snippets")) || e.name.starts_with(".") { continue }
+        if sync_read(join(join(a.home, "snippets"), e.name)) is .Some(t) { snippet_pairs.push((e.name.clone(), t)) }
+    }
+    snippet_pairs.sort_by({ (x: (str, str), y: (str, str)) -> Ordering => x.0.cmp(y.0) })
+    let snippet_parts: Vec<str> = []
+    for (n, t) in snippet_pairs { snippet_parts.push("${sync_quote(n)}:${sync_quote(t)}") }
+    let snippets_inner = "{\"snippets\":{${std.text.join(snippet_parts, ",")}}}"
+    let ext_parts: Vec<str> = []
+    let seen: Vec<str> = []
+    let ext_dirs: Vec<str> = []
+    for e in (try std.sys.Fs.list(join(a.home, "extensions"))).ok() ?? Vec.new<std.sys.DirEntry>() {
+        if e.kind is .Dir && !e.name.starts_with(".") { ext_dirs.push(e.name.clone()) }
+    }
+    ext_dirs.sort()
+    for dir_name in ext_dirs {
+        let manifest_path = join(join(a.home, "extensions"), join(dir_name.clone(), "package.json"))
+        let manifest_text = if (try std.sys.Fs.stat(manifest_path.clone())) is .Ok(s) && s.kind is .File && s.len < 1_000_000 { (try std.sys.Fs.read_text(manifest_path)).ok() ?? "" } else { "" }
+        let manifest = read(manifest_text)
+        let id = if manifest is .Some(m) && !json_s(m, "publisher").is_empty() && !json_s(m, "name").is_empty() { "${json_s(m, "publisher")}.${json_s(m, "name")}" } else { dir_name.clone() }
+        if seen.contains(id) { continue }
+        seen.push(id.clone())
+        let label = if manifest is .Some(m) { json_s(m, "displayName") } else { "" }
+        if label.is_empty() || label.starts_with("%") { label = id.clone() }
+        ext_parts.push("{\"identifier\":{\"id\":${sync_quote(id)}},\"displayName\":${sync_quote(label)}}")
+    }
+    let ext_inner = "[${std.text.join(ext_parts, ",")}]"
+    "{\n  \"name\": ${sync_quote(name)},\n  \"settings\": ${sync_quote(settings_inner)},\n  \"keybindings\": ${sync_quote(key_inner)},\n  \"snippets\": ${sync_quote(snippets_inner)},\n  \"extensions\": ${sync_quote(ext_inner)}\n}\n"
+}
+
+pub fn App.profile_export_ask(mut a: App) {
+    if a.shared().is_empty() { a.say("There's no settings folder to export from."); return }
+    let dir = if !a.user_home.is_empty() { a.user_home.clone() } else { a.shared().clone() }
+    let path = join(dir, "${sync_profile_file_name(sync_profile_label(a))}.code-profile")
+    sync_ask(mut a, "profile-export-path", path, "Save profile as...")
+}
+
+pub fn App.export_profile_to(mut a: App, given: str) needs { std.sys.Fs } {
+    let path = sync_here_path(a, given)
+    if path.is_empty() { a.say("Say where to save the profile."); return }
+    let text = profile_build(a)
+    if !sync_write(path.clone(), text) { a.say("Couldn't write ${base_name(path)}."); return }
+    a.log("Profiles", "Exported to $path\n")
+    a.say("Exported the ${sync_profile_label(a)} profile to ${base_name(path)}.")
+}
+
+pub fn App.profile_import_ask(mut a: App) {
+    if a.shared().is_empty() { a.say("There's no settings folder to import into."); return }
+    let path = if a.user_home.is_empty() { "" } else { join(a.user_home, "profile.code-profile") }
+    sync_ask(mut a, "profile-import-path", path, "Path of the .code-profile to import")
+}
+
+pub fn App.read_profile_file(mut a: App, given: str) needs { std.sys.Fs } {
+    a.focus = .Editor
+    let path = sync_here_path(a, given)
+    if path.is_empty() { a.say("Say which .code-profile to import."); return }
+    let text = match sync_read(path.clone()) {
+        .Some(t) => t,
+        .None => { a.say("Can't read ${base_name(path)}."); return }
+    }
+    if text.len() > 8_000_000 { a.say("That profile is too large to import."); return }
+    match profile_parse(text, path) {
+        .Bad { why } => a.say("Can't import the profile. $why"),
+        .Good { data } => {
+            a.importing = .Some(move data)
+            a.open_import_targets()
+        }
+    }
+}
+
+pub fn App.open_import_targets(mut a: App) needs { std.sys.Fs } {
+    let .Some(data) = a.importing.clone() else { return }
+    let picks: Vec<Pick> = [
+        Pick { label: "New Profile...", detail: "Name it, starting from \"${data.name}\"", choice: .ProfileImportInto { name: "" } },
+        Pick { label: PLAIN_PROFILE.clone(), detail: "Import into the default profile", choice: .ProfileImportInto { name: PLAIN_PROFILE.clone() } }
+    ]
+    for n in profile_names(a.shared()) { picks.push(Pick { label: n.clone(), detail: "Import into this profile", choice: .ProfileImportInto { name: n.clone() } }) }
+    a.picker = .Some(Picker { field: field(""), given: move picks, fixed: true, hint: "Import Profile Into".clone() })
+    a.focus = .In { field: .Palette }
+    a.refill()
+    a.stale = true
+}
+
+pub fn App.take_profile_import(mut a: App, name: str) needs { std.sys.Fs } {
+    let .Some(data) = a.importing.clone() else { return }
+    if name.is_empty() {
+        sync_ask(mut a, "profile-import-name", data.name.clone(), "Name of the new profile")
+        return
+    }
+    let plain = if name == PLAIN_PROFILE { "" } else { name.clone() }
+    let .Some(home) = profile_home(a.shared(), plain) else { a.say("That profile can't be imported into."); return }
+    let blocked = import_blocked(a, home.clone(), data.clone())
+    if !blocked.is_empty() { a.say(blocked); return }
+    a.importing_to = name.clone()
+    let title = if name == PLAIN_PROFILE { "Import \"${data.name}\" into the default profile?".clone() } else { "Import \"${data.name}\" into the $name profile?" }
+    a.question = .Some(Question { file: 0, title: title.clone(), detail: "Its settings, shortcuts and snippets replace those in the profile. A copy of what is there now is kept beside them.", answers: [("Import", .ProfileImport), ("Cancel", .Cancel)] })
+    a.stale = true
+}
+
+priv fn import_blocked(a: App, home: str, data: ProfileImport) -> str needs { std.sys.Fs } {
+    let real = real_path(home)
+    for f in a.files {
+        if !f.doc.dirty() { continue }
+        let settings_path = join(real.clone(), "settings.json")
+        let keys_path = join(real.clone(), "keybindings.json")
+        if data.settings is .Some(_) && f.path == settings_path { return "Save or close ${f.name} first. Importing would replace it." }
+        if data.keybindings is .Some(_) && f.path == keys_path { return "Save or close ${f.name} first. Importing would replace it." }
+        for (key, _) in data.snippets {
+            if f.path == join(join(real.clone(), "snippets"), key) { return "Save or close ${f.name} first. Importing would replace it." }
+        }
+    }
+    ""
+}
+
+priv fn write_import_files(mut a: App, home: str, data: ProfileImport) -> ImportReport needs { std.sys.Fs } {
+    let report = ImportReport {}
+    if (try std.sys.Fs.make_dir_all(home.clone())) is .Err(e) {
+        report.problem = "Couldn't create the profile's folder. ${explain(e)}"
+        return report
+    }
+    if data.settings is .Some(content) {
+        let path = join(home.clone(), "settings.json")
+        if sync_exists(path.clone()) { if sync_backup(path.clone()) is .Some(b) { report.backups.push(b) } }
+        if sync_write(path, content) { report.settings = true } else { report.problem = "Couldn't write settings.json."; return report }
+    }
+    if data.keybindings is .Some(content) {
+        let path = join(home.clone(), "keybindings.json")
+        if sync_exists(path.clone()) { if sync_backup(path.clone()) is .Some(b) { report.backups.push(b) } }
+        if sync_write(path, content) { report.keybindings = true } else { report.problem = "Couldn't write keybindings.json."; return report }
+    }
+    for (key, content) in data.snippets {
+        if !sync_snippet_ok(key) { continue }
+        let path = join(join(home.clone(), "snippets"), key)
+        if sync_exists(path.clone()) { if sync_backup(path.clone()) is .Some(b) { report.backups.push(b) } }
+        if sync_write(path, content) { report.snippets += 1 } else { report.problem = "Couldn't write snippet $key."; return report }
+    }
+    report
+}
+
+priv fn show_import_report(mut a: App, data: ProfileImport, report: ImportReport) {
+    let text = "# Imported the ${data.name} profile\n\n"
+    if !report.problem.is_empty() { text = "$text**Problem:** ${report.problem}\n\n" }
+    text = "$text- Settings: ${if report.settings { "imported" } else { "not in the profile" }}\n"
+    text = "$text- Keyboard shortcuts: ${if report.keybindings { "imported" } else { "not in the profile" }}\n"
+    text = "$text- Snippets: ${report.snippets}\n"
+    if !data.extensions.is_empty() {
+        text = "$text\n## Extensions\n\nCodeRed doesn't install or run extension code. The profile listed these:\n\n"
+        for id in data.extensions { text = "$text- $id\n" }
+    }
+    if !report.backups.is_empty() {
+        text = "$text\n## Copies of what was there before\n\n"
+        for b in report.backups { text = "$text- $b\n" }
+    }
+    a.show_text("Imported Profile.md", text)
+}
+
+pub fn App.finish_new_profile_import(mut a: App, given: str) needs { std.sys.Fs } {
+    a.focus = .Editor
+    let name = given.trim().clone()
+    if name.is_empty() { return }
+    let .Some(data) = a.importing.clone() else { return }
+    let base = a.shared()
+    let .Some(home) = profile_home(base, name.clone()) else { a.say("A profile's name can have up to 60 bytes, and doesn't start with \"--\"."); return }
+    if home == base || sync_exists(home.clone()) { a.say("There's a profile $name already."); return }
+    if (try std.sys.Fs.make_dir_all(home.clone())) is .Err(e) { a.say("Couldn't create the profile. ${explain(e)}"); return }
+    let report = write_import_files(mut a, home, data.clone())
+    a.importing = .None
+    a.switch_profile(name)
+    show_import_report(mut a, data, report)
+}
+
+pub fn App.finish_profile_import(mut a: App) needs { std.sys.Fs } {
+    let .Some(data) = a.importing.clone() else { return }
+    let target = a.importing_to.clone()
+    a.importing_to = ""
+    let plain = if target == PLAIN_PROFILE { "" } else { target.clone() }
+    let .Some(home) = profile_home(a.shared(), plain) else { a.importing = .None; a.say("That profile can't be imported into."); return }
+    let blocked = import_blocked(a, home.clone(), data.clone())
+    if !blocked.is_empty() { a.importing = .None; a.say(blocked); return }
+    let report = write_import_files(mut a, home.clone(), data.clone())
+    a.importing = .None
+    let current = home == a.home || real_path(home.clone()) == real_path(a.home.clone())
+    if current {
+        a.load_config()
+        a.restart_servers()
+        a.check_disk()
+    }
+    show_import_report(mut a, data, report)
+}
+
+// --- commands and servers -------------------------------------------------------------------------------
+
+pub fn App.sync_do(mut a: App, cmd: Cmd) needs { std.sys.Fs, std.os.Libc } {
+    match cmd {
+        .ProfileExport => a.profile_export_ask()
+        .ProfileImport => a.profile_import_ask()
+        .SyncConfigure => a.open_sync_configure()
+        .SyncNow => a.sync_now()
+        .SyncTurnOn => a.sync_turn_on()
+        .SyncTurnOff => a.sync_turn_off()
+        .SyncShow => a.sync_show_data()
+        _ => ()
+    }
+}
+
+/// Restarts every running language server with the settings of the profile just switched to.
+pub fn App.restart_servers(mut a: App) {
+    let names = a.named_folders()
+    let dir = if a.space.is_empty() { a.root.clone() } else { a.base_root() }
+    for t in 0..a.talks.len() {
+        let language = a.talks[t].language.clone()
+        for i in 0..a.files.len() {
+            if language_id(a.files[i].paint.language) == language {
+                a.files[i].told = 0
+                a.files[i].problems.clear()
+            }
+        }
+        a.drop_problems(language.clone())
+        a.drop_outlines(language.clone())
+        a.drop_meant(language.clone())
+        let command: Vec<str> = []
+        for (name, cmd) in a.settings.servers { if name == language { command = cmd.clone() } }
+        let where = if dir.is_empty() { a.talks[t].dir.clone() } else { dir.clone() }
+        a.talks[t].command = command
+        a.talks[t].dir = where.clone()
+        a.talks[t].session = codered.lsp.Session.new(where, 0, names.clone())
+        a.talks[t].renew = true
+        if a.talks[t].command.is_empty() { a.talks[t].session.phase = .Down }
+    }
+}
