@@ -1,0 +1,198 @@
+/// Lines joining a pair of brackets: `editor.guides.bracketPairs`, `bracketPairsHorizontal` and
+/// `highlightActiveBracketPair`. As upstream's `getLinesBracketGuides`, but only pairs that open
+/// near the view are looked for, so nothing reads the whole file.
+namespace codered
+
+/// What `Format.guide_pairs` holds.
+pub struct EditorGuides {
+    /// "false", "true" or "active".
+    pub pairs: str = "false"
+    pub across: str = "active"
+    pub lit: bool = true
+    /// `editor.guides.highlightActiveIndentation` is "always".
+    pub always: bool = false
+}
+
+pub fn EditorGuides.take(mut g: EditorGuides, v: std.json.Value) {
+    for (name, across) in [("editor.guides.bracketPairs", false), ("editor.guides.bracketPairsHorizontal", true)] {
+        let .Some(x) = v.get_view(name) else { continue }
+        let said = if x.as_bool() is .Some(b) { if b { "true" } else { "false" } } else if x.as_str() is .Some(w) && w == "active" { "active" } else { continue }
+        if across { g.across = said } else { g.pairs = said }
+    }
+    if v.get_view("editor.guides.highlightActiveBracketPair") is .Some(x) && x.as_bool() is .Some(b) { g.lit = b }
+    if v.get_view("editor.guides.highlightActiveIndentation") is .Some(x) { g.always = x.as_str() is .Some(w) && w == "always" }
+}
+
+/// A pair of brackets: where they are (lines, and bytes in those), how deep, the column the upright
+/// line runs down and the columns of the two brackets. An unclosed one ends past the last line.
+@derive(Copy)
+pub struct Joined {
+    pub from: u64
+    pub from_at: u64
+    pub to: u64
+    pub to_at: u64
+    pub deep: u64
+    pub same: u64
+    pub col: u64
+    pub from_col: u64
+    pub to_col: u64
+    /// There's text before the closing bracket, so the line goes down beside it and turns under it.
+    pub below: bool
+    pub closed: bool
+}
+
+@derive(Copy)
+priv struct Opened { closer: u8, line: u64, at: u64, col: u64, least: u64, deep: u64, same: u64 }
+
+priv const PAIR_NONE: u64 = 1_000_000_000
+
+/// The column, as drawn, of byte `at`.
+priv fn col_of(text: str, at: u64, tab: u64) -> u64 { codered.core.visual_len(text[..std.num.min(at, text.len())], tab) }
+
+/// The pairs among `texts`, which are the lines from `first` on, with their colours in `spans` so
+/// that brackets in strings and comments are passed over.
+pub fn joined_pairs(texts: Vec<str>, spans: Vec<Vec<syntax.Span>>, first: u64, tab: u64) -> Vec<Joined> {
+    let open: Vec<Opened> = []
+    let out: Vec<Joined> = []
+    for n in 0..texts.len() {
+        let text = texts[n].clone()
+        let line = first + n
+        // How far in this line starts counts for every pair around it.
+        let lead: u64 = 0
+        while lead < text.len() && (text.byte(lead) == ' ' || text.byte(lead) == '\t') { lead += 1 }
+        if lead < text.len() {
+            let col = col_of(text, lead, tab)
+            for k in 0..open.len() { if open[k].line < line && col < open[k].least { open[k].least = col } }
+        }
+        let s: u64 = 0
+        let at: u64 = 0
+        while at < text.len() {
+            let b = text.byte(at)
+            let closer: u8 = match b { '(' => ')', '[' => ']', '{' => '}', ')' | ']' | '}' => b, _ => 0 }
+            if closer == 0 { at += 1; continue }
+            if n < spans.len() {
+                while s < spans[n].len() && spans[n][s].end <= at { s += 1 }
+                if s < spans[n].len() && spans[n][s].start <= at && spans[n][s].tone is .StringLit | .Comment { at = spans[n][s].end; continue }
+            }
+            if closer != b {
+                if open.len() < 300 {
+                    let same: u64 = 0
+                    for o in open { if o.closer == closer { same += 1 } }
+                    open.push(Opened { closer, line, at, col: col_of(text, at, tab), least: PAIR_NONE, deep: open.len(), same })
+                }
+            } else {
+                let found: Option<u64> = .None
+                let k = open.len()
+                while k > 0 { k -= 1; if open[k].closer == closer { found = .Some(k); break } }
+                if found is .Some(k) {
+                    let o = open[k]
+                    // Whatever was opened since then never got closed.
+                    open.truncate(k)
+                    let col = col_of(text, at, tab)
+                    out.push(Joined { from: o.line, from_at: o.at, to: line, to_at: at, deep: o.deep, same: o.same, col: std.num.min(std.num.min(o.col, col), o.least), from_col: o.col, to_col: col, below: lead < at, closed: true })
+                }
+            }
+            at += 1
+        }
+    }
+    let past = first + texts.len()
+    for o in open { out.push(Joined { from: o.line, from_at: o.at, to: past, to_at: 0, deep: o.deep, same: o.same, col: std.num.min(o.col, o.least), from_col: o.col, to_col: o.col, below: false, closed: false }) }
+    out
+}
+
+/// Which of the pairs holds the place `(line, at)` most closely, strictly between its brackets.
+pub fn innermost(all: Vec<Joined>, line: u64, at: u64) -> Option<u64> {
+    let found: Option<u64> = .None
+    for k in 0..all.len() {
+        let p = all[k]
+        let after = line > p.from || (line == p.from && at > p.from_at)
+        let before = line < p.to || (line == p.to && at <= p.to_at)
+        if !(p.closed && after && before) { continue }
+        if found is .Some(f) && (all[f].from > p.from || (all[f].from == p.from && all[f].from_at > p.from_at)) { continue }
+        found = .Some(k)
+    }
+    found
+}
+
+/// The guides of one editor: the pairs to draw, and which of them the cursor is in.
+pub struct PairGuides {
+    pub all: Vec<Joined> = []
+    pub on: Option<u64> = .None
+}
+
+/// Lines looked through above and below the view.
+priv const PAIR_REACH: u64 = 500
+priv const PAIR_BYTES: u64 = 400_000
+
+pub fn App.pair_guides(mut a: App, i: u64, first: u64, last: u64, how: EditorGuides) -> PairGuides {
+    if how.pairs == "false" || a.files[i].big() { return PairGuides {} }
+    let count = a.files[i].doc.buf.line_count()
+    let from = if first > PAIR_REACH { first - PAIR_REACH } else { 0 }
+    let to = std.num.min(last + PAIR_REACH, count)
+    if a.files[i].doc.buf.line_start(std.num.min(to, count - 1)) - a.files[i].doc.buf.line_start(from) > PAIR_BYTES { from = first; to = std.num.min(last + 1, count) }
+    let texts: Vec<str> = []
+    for line in from..to { texts.push(a.files[i].doc.row_text(line)) }
+    let spans = a.files[i].colours(from, to)
+    let all = joined_pairs(texts, spans, from, a.files[i].doc.indent.size)
+    let head = a.files[i].doc.cursor().head
+    let line = a.files[i].doc.buf.line_of(head)
+    let on = innermost(all, line, head - a.files[i].doc.buf.line_start(line))
+    // "active" shows that one pair and no other.
+    let shown: Vec<Joined> = []
+    let mine: Option<u64> = .None
+    for k in 0..all.len() {
+        let active = on == Option<u64>.Some(k)
+        if !active && how.pairs != "true" { continue }
+        if all[k].to < first || all[k].from >= last + 1 { continue }
+        if active { mine = .Some(shown.len()) }
+        shown.push(all[k])
+    }
+    PairGuides { all: shown, on: mine }
+}
+
+/// The columns where upright lines run through `line`.
+pub fn PairGuides.uprights(g: PairGuides, line: u64) -> Vec<u64> {
+    [p.col for p in g.all if p.from < line && (line < p.to || (line == p.to && p.below))]
+}
+
+/// Whether any of the lines is on `line`.
+pub fn PairGuides.touches(g: PairGuides, line: u64) -> bool { g.all.any({ (p: Joined) -> bool => p.from <= line && line <= p.to }) }
+
+priv fn Theme.pair_ink(t: Theme, level: u64, lit: bool) -> Option<ui.Color> {
+    // Those a theme leaves see-through don't count.
+    let some = [c for c in t.brackets if c.a > 0.0]
+    if some.is_empty() { return .None }
+    let c = some[level % some.len()]
+    .Some(if lit { c } else { c.with_alpha(c.a * 0.3) })
+}
+
+/// Where byte `at` of the file is drawn, if it's on row `r`.
+priv fn App.place_in(a: App, r: Strip, text: str, x0: f32, at: u64, tab: u64) -> Option<f32> {
+    if at < r.start + r.lo || at >= r.start + r.hi { return .None }
+    .Some(x0 + codered.core.visual_len(text[..at - r.start], tab).to_f32() * a.cell)
+}
+
+/// The lines of the pairs across row `r`, whose text starts at `x` for column 0 of the line and
+/// whose row starts at `x0`.
+pub fn App.paint_pairs(mut a: App, g: PairGuides, how: EditorGuides, apart: bool, r: Strip, text: str, x: f32, x0: f32, y: f32, tab: u64) {
+    let lh = a.line_h()
+    // `r.start` is where the row's line starts.
+    let begin = r.start
+    for k in 0..g.all.len() {
+        let p = g.all[k]
+        let active = g.on == Option<u64>.Some(k)
+        let .Some(ink) = a.theme.pair_ink(if apart { p.same } else { p.deep }, active && how.lit) else { return }
+        let left = x + p.col.to_f32() * a.cell
+        // A wrapped line's later rows may start further left than its text.
+        if r.line > p.from && (r.line < p.to || (r.line == p.to && p.below)) && (r.first || p.col < r.indent) { a.canvas.fill(rect(left, y, 1.0, lh), ink) }
+        let across = how.across == "true" || (how.across == "active" && active)
+        if !across || !p.closed { continue }
+        if p.from == p.to {
+            if r.line != p.from { continue }
+            if a.place_in(r, text, x0, begin + p.from_at + 1, tab) is .Some(s) && a.place_in(r, text, x0, begin + p.to_at, tab) is .Some(e) { a.canvas.fill(rect(s, y + lh - 1.0, e - s, 1.0), ink) }
+            continue
+        }
+        if r.line == p.from && p.from_col > p.col && a.place_in(r, text, x0, begin + p.from_at, tab) is .Some(e) { a.canvas.fill(rect(left, y + lh - 1.0, e - left, 1.0), ink) }
+        if r.line == p.to && p.to_col > p.col && a.place_in(r, text, x0, begin + p.to_at, tab) is .Some(e) { a.canvas.fill(rect(left, if p.below { y + lh - 1.0 } else { y }, e - left, 1.0), ink) }
+    }
+}

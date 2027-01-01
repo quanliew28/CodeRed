@@ -10,9 +10,9 @@ pub fn App.input(mut a: App, move e: ui.InputEvent) needs { std.sys.Fs, std.os.L
         .Mods => { a.held_mods = e.mods; a.stale = true }
         .Up { .. } if a.lift is .Some(_) => { a.grab = .None; a.drop_rows(e.x, e.y, e.mods) }
         .Up { .. } if a.grab is .Lifted { .. } => a.drop_text(e.x, e.y, e.mods)
-        .Up { .. } | .Cancel => { a.lift = .None; a.drop_mouse(); a.grab = .None; a.stale = true }
+        .Up { .. } | .Cancel => { a.lift = .None; a.drop_mouse(); a.grab = .None; a.stale = true; a.autoscroll_up(); a.middle_up(e.x, e.y); a.keep_primary() }
         .Leave => { a.point_away(); a.canvas.mouse_x = -1.0; a.canvas.mouse_y = -1.0; a.stale = true }
-        .Wheel { dx, dy, precise } => { let k: f32 = if precise { 1.0 } else { a.line_h() * 3.0 }; a.wheel(e.x, e.y, dx * k, dy * k, e.mods) }
+        .Wheel { dx, dy, precise } => { a.wheel_precise = precise; let k: f32 = if precise { 1.0 } else { a.line_h() * 3.0 }; a.wheel(e.x, e.y, dx * k, dy * k, e.mods) }
         .Key { key, .. } => a.press_key(key, e.mods)
         .Text { text } => { let composed = !a.preedit.is_empty(); a.preedit = ""; if a.focus is .Term && a.question is .None && a.menu is .None { a.term_type(text) } else if composed || !a.letter_key(text) { a.put(text) } }
         .Composing { text, .. } => { a.preedit = text; a.typed_at = a.now; a.stale = true }
@@ -81,6 +81,7 @@ priv fn App.letter_key(mut a: App, text: str) -> bool needs { std.sys.Fs, std.os
 }
 
 pub fn App.press_key(mut a: App, key: ui.KeyIn, m: ui.Mods) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let _ = a.end_autoscroll()
     // While an input method is composing, the keys are its own.
     if !a.preedit.is_empty() { return }
     a.stop_quick()
@@ -138,6 +139,8 @@ pub fn App.press_key(mut a: App, key: ui.KeyIn, m: ui.Mods) needs { std.sys.Fs, 
                 return
             }
             "shift+enter" => { a.find_step(true); return }
+            "up" | "alt+up" => { a.recall_step(with, true); return }
+            "down" | "alt+down" => { a.recall_step(with, false); return }
             "cmd+enter" => { if with && std.os.target() is .MacOs { a.replace_all(); return } }
             "tab" | "shift+tab" => { if a.finder.replacing { a.focus = .In { field: if find { .Replace } else { .Find } } }; return }
             "escape" => { a.close_find(); return }
@@ -181,7 +184,7 @@ priv fn App.edit_key(mut a: App, key: ui.KeyIn, m: ui.Mods, c: str) {
         // The space bar comes as a key and never as text.
         .Space => if !m.cmd && !m.ctrl { a.put(" ") }
         .Enter => if editor && !m.cmd && !m.ctrl { a.with_doc { mut d => { let _ = d.newline() } }; a.format_typed("\n") }
-        .Tab => if editor && !a.tab_key(s) { a.with_doc { mut d => { let _ = if s { d.outdent_lines() } else { d.tab() } } } }
+        .Tab => if editor && a.tab_leaves() { a.leave_by_tab() } else if editor && !a.tab_key(s) { a.with_doc { mut d => { let _ = if s { d.outdent_lines() } else { d.tab() } } } }
         .Backspace => {
             let plain = !(mac && m.cmd) && !word
             a.with_doc { mut d => { let _ = if mac && m.cmd { d.delete_line_left() } else if word { d.delete_word_left() } else { d.backspace() } } }
@@ -316,13 +319,13 @@ priv fn App.press(mut a: App, x: f32, y: f32, m: ui.Mods, clicks: u64, button: u
     a.pressed = ""
     a.stale = true
     a.typed_at = a.now
+    if a.end_autoscroll() { return }
     let .Some(s) = a.canvas.hit(x, y) else { return }
     if button is .Middle {
         if s.act is .Tab { group, at } | .CloseTab { group, at } | .UnpinTab { group, at } { a.close_by_mouse(group, at) }
         // `debug.gutterMiddleClickAction`.
         if s.act is .Dots { group } { a.to_group(group); let at = a.offset_at(group, x, y); if a.here() is .Some(i) { let l = a.files[i].doc.buf.line_of(at); a.middle_dot(i, l) } }
-        // On Linux upstream pastes with it.
-        if s.act is .Text { group } && !(std.os.target() is .Linux) { a.to_group(group); a.focus = .Editor; let from = a.place_at(group, x, y); a.drag_box(group, .Some(from), x, y) }
+        if s.act is .Text { group } { a.middle_text(group, x, y, m) }
         return
     }
     if a.menu is .Some(_) && !(s.act is .Item { .. } | .BarName { .. } | .CompactMenu) { a.menu = .None; return }
@@ -467,6 +470,8 @@ priv fn App.press_text(mut a: App, g: u64, x: f32, y: f32, m: ui.Mods, clicks: u
     if clicks == 1 && !gutter && !m.shift && !m.opt && a.format_of(i).unfold_after && a.past_fold(g, i, x, y) { a.files[i].doc.set_cursor(at); a.click_fold(g, a.files[i].doc.buf.line_of(at)); return }
     let unit = if gutter { 3 } else { (clicks + 2) % 3 + 1 }
     let (from, to) = a.unit_at(i, at, unit)
+    // `editor.doubleClickSelectsBlock`.
+    if unit == 2 && !gutter && !m.shift && !(m.opt || m.cmd || m.ctrl) && a.block_clicked(i, at) is .Some((lo, hi)) { a.files[i].doc.set_sel(lo, hi); a.grab = .Text { group: g, unit: 1, from: lo, to: hi }; return }
     if m.shift && !gutter && (m.opt || a.format_of(i).boxes) { a.drag_box(g, .None, x, y); return }
     if m.shift { let s = a.files[i].doc.cursor(); a.files[i].doc.set_sel(s.anchor, at); a.grab = .Text { group: g, unit: 1, from: s.anchor, to: s.anchor }; return }
     if !gutter && a.goto_click(at, m, clicks) { return }
@@ -567,10 +572,16 @@ priv fn App.wheel(mut a: App, x: f32, y: f32, dx: f32, dy: f32, m: ui.Mods) need
         let by = fmt.wheel * if m.opt { fmt.fast_wheel } else { 1.0 }
         // `editor.scrollPredominantAxis`: a mostly vertical swipe stays vertical, and the other way round.
         let across = std.f32.abs(dx) > std.f32.abs(dy)
-        if !(fmt.one_axis && across) { a.groups[g].tabs[n].top += (dy * by).to_f64() }
-        if !(fmt.one_axis && !across) { a.groups[g].tabs[n].left += dx * by }
+        let (sx, sy) = (if !(fmt.one_axis && !across) { dx * by } else { 0.0 }, if !(fmt.one_axis && across) { dy * by } else { 0.0 })
+        let shown = (was.top, was.left)
+        a.glide_end(g)
+        a.groups[g].tabs[n].top += sy.to_f64()
+        a.groups[g].tabs[n].left += sx
         a.clamp(g)
-        if a.groups[g].tabs[n].top != was.top || a.groups[g].tabs[n].left != was.left { a.stale = true }
+        if a.groups[g].tabs[n].top != shown.0 || a.groups[g].tabs[n].left != shown.1 { a.stale = true }
+        // A wheel that clicks glides; a trackpad may run on.
+        if fmt.motion.smooth_scroll && !a.wheel_precise { a.glide_from(g, shown) }
+        if fmt.motion.inertial && a.wheel_precise { a.coast(g, sx, sy) }
     }
 }
 

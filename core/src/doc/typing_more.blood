@@ -1,0 +1,195 @@
+/// Closing block comments, indenting what was pasted, and line endings nobody means to have.
+/// Follows upstream's cursorTypeEditOperations.ts, indentation.ts and textModel.ts.
+namespace codered.core
+
+/// The opening and closing of the block comments a language's `autoClosingPairs` name.
+priv fn comment_pairs(language: str) -> Vec<(str, str)> {
+    match language {
+        "c" | "cpp" => [("/**", " */"), ("/*", "*/")]
+        "java" | "javascript" | "javascriptreact" | "typescript" | "typescriptreact" | "php" | "dart" => [("/**", " */")]
+        _ => []
+    }
+}
+
+/// Upstream's `autoCloseBefore`, which these two name and the others leave to the default.
+priv fn closes_before(language: str) -> str {
+    if language.starts_with("javascript") || language.starts_with("typescript") { ";:.,=}])>` \n\t" } else { "'\"`;:.,=}])> \n\t" }
+}
+
+/// Types `key` and closes the block comment it opens, by `editor.autoClosingComments`.
+/// None when it opens none. The closing is a step of its own to undo.
+pub fn Doc.close_comment(mut d: Doc, key: str) -> Option<bool> {
+    let when = d.manner.comments
+    if when == Closing.Never || key != "*" || d.replacing { return .None }
+    let pairs = comment_pairs(d.language)
+    let found: Option<(str, str)> = .None
+    for (open, close) in pairs {
+        if found is .Some(_) { break }
+        let all = true
+        for s in d.sels {
+            let need = open.len() - 1
+            if !s.is_empty() || s.head < need || d.buf.text(s.head - need, s.head) != open[..need] { all = false; break }
+        }
+        if all { found = .Some((open.clone(), close.clone())) }
+    }
+    let .Some((open, close)) = found else { return .None }
+    // `/**` typed inside a `/*` that was closed already only needs what the other didn't put.
+    let contained = open == "/**" && pairs.len() > 1
+    for s in d.sels {
+        if contained && !(s.head + 2 <= d.buf.len() && d.buf.text(s.head, s.head + 2) == "*/") { contained = false }
+    }
+    let close = if contained { close[..close.len() - 2].clone() } else { close }
+    for s in d.sels {
+        if s.head >= d.buf.len() { continue }
+        let next = d.buf.byte_at(s.head)
+        let fits = match when {
+            .Always => true
+            .BeforeSpace => next == ' ' || next == '\t' || next == '\n' || next == '\r'
+            _ => next == '\r' || closes_before(d.language).contains(std.text.from_scalar(next.to_u32()))
+        }
+        let closer = next == ')' || next == ']' || next == '}' || (next == '*' && s.head + 1 < d.buf.len() && d.buf.byte_at(s.head + 1) == '/')
+        if !fits && !closer { return .None }
+    }
+    let one = d.with_eol(key)
+    d.sealed = true
+    if !d.replace_sels([move one], .Typing) { return .Some(false) }
+    d.sealed = true
+    let changes = [Change { from: s.head, to: s.head, text: std.bytes.of_str(close) } for s in d.sels]
+    let after: Vec<Sel> = []
+    for i in 0..d.sels.len() { after.push(Sel.at(d.sels[i].head + i * close.len())) }
+    let main = d.main
+    let ok = d.apply(move changes, move after, main, .Other)
+    d.sealed = true
+    .Some(ok)
+}
+
+priv fn width(d: Doc, white: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..white.len() { n = if white.byte(i) == '\t' { n + d.indent.size - n % d.indent.size } else { n + 1 } }
+    n
+}
+
+priv fn blanks(d: Doc, w: u64) -> str {
+    let out = ""
+    let tabs = if d.indent.tabs { w / d.indent.size } else { 0 }
+    for _ in 0..tabs { out.push("\t") }
+    for _ in 0..w - tabs * d.indent.size { out.push(" ") }
+    out
+}
+
+/// Upstream's `autoIndentOnPaste` command: what was pasted, from `from` to `to`, takes the
+/// indentation the language's rules give it. True when anything moved.
+pub fn Doc.indent_pasted(mut d: Doc, from: u64, to: u64) -> bool {
+    if !d.manner.full || d.sels.len() != 1 || from >= to || to > d.buf.len() { return false }
+    let j = judge(d.language, d.manner, true)
+    if !j.full || d.buf.text(from, to).trim().is_empty() { return false }
+    let first = d.buf.line_of(from)
+    let last = d.buf.line_of(to)
+    let head = d.buf.line(first)
+    let wanted: Vec<(u64, u64)> = []
+    if d.buf.text(d.buf.line_start(first), from).trim().is_empty() {
+        if j.good_indent(d, first, 0, "") is .Some(w) {
+            let old = lead_of(head)
+            if width(d, w) != width(d, old) {
+                wanted.push((first, width(d, w)))
+                head = "${blanks(d, width(d, w))}${head[old.len()..]}"
+            } else if !j.says_something(head) { return false }
+        }
+    }
+    let start = first
+    while start < last && d.buf.line(start + 1).trim().is_empty() { start += 1 }
+    if start != last {
+        if j.good_indent(d, start + 1, first + 1, head) is .Some(w) {
+            let now = width(d, lead_of(d.buf.line(start + 1)))
+            let new = width(d, w)
+            if new != now {
+                for n in start + 1..last + 1 {
+                    let old = width(d, lead_of(d.buf.line(n)))
+                    let moved = if new >= now { old + (new - now) } else if old > now - new { old - (now - new) } else { 0 }
+                    wanted.push((n, moved))
+                }
+            }
+        }
+    }
+    let changes: Vec<Change> = []
+    for (n, w) in wanted {
+        let old = lead_of(d.buf.line(n))
+        let new = blanks(d, w)
+        if old == new { continue }
+        let at = d.buf.line_start(n)
+        changes.push(Change { from: at, to: at + old.len(), text: std.bytes.of_str(new) })
+    }
+    if changes.is_empty() { return false }
+    d.seal()
+    let did = d.apply_keeping(move changes, .Other)
+    d.seal()
+    did
+}
+
+/// Whether any of the language's indentation expressions matches the line.
+priv fn Judge.says_something(j: Judge, line: str) -> bool { hits(j.more, line) || hits(j.next, line) || hits(j.less, line) }
+
+/// Upstream's `getGoodIndentForLine`, with line `cut`, counted from 1, read as `text`.
+priv fn Judge.good_indent(j: Judge, d: Doc, line: u64, cut: u64, text: str) -> Option<str> {
+    let own = if line + 1 == cut { text.clone() } else { d.buf.line(line) }
+    let (white, more) = j.inherit(d, line + 1, cut, text, true)?
+    let above = line
+    let prev = ""
+    while above > 0 {
+        above -= 1
+        prev = if above + 1 == cut { text.clone() } else { d.buf.line(above) }
+        if !prev.trim().is_empty() { break }
+    }
+    let less = hits(j.less, own)
+    if !prev.trim().is_empty() && j.on_enter("", prev, "") is .Some((turn, append, remove)) {
+        let lead = lead_of(prev)
+        let base = lead[..lead.len() - std.num.min(remove, lead.len())].clone()
+        if turn == Turn.Indent || turn == Turn.Both { base = d.deeper(base) }
+        if turn == Turn.Outdent { base = d.shallower(base) }
+        if less { base = d.shallower(base) }
+        base.push(append)
+        return .Some(lead_of(base))
+    }
+    let out = if less { if more { white } else { d.shallower(white) } } else if more { d.deeper(white) } else { white }
+    .Some(out)
+}
+
+/// Whether the text has U+2028 or U+2029 in it, which end no line here.
+pub fn Doc.has_odd_ends(d: Doc) -> bool { !d.odd_ends().is_empty() }
+
+priv fn Doc.odd_ends(d: Doc) -> Vec<u64> {
+    let all = d.buf.read(0, d.buf.len())
+    let out: Vec<u64> = []
+    let at: u64 = 0
+    while at < all.len() {
+        at = std.bytes.find_byte(all, at, all.len(), 0xE2)
+        if at + 2 >= all.len() { break }
+        if all[at + 1] == 0x80 && (all[at + 2] == 0xA8 || all[at + 2] == 0xA9) { out.push(at); at += 3 } else { at += 1 }
+    }
+    out
+}
+
+/// Takes them out, as upstream's `removeUnusualLineTerminators`.
+pub fn Doc.drop_odd_ends(mut d: Doc) -> bool {
+    let changes = [Change { from: at, to: at + 3, text: [] } for at in d.odd_ends()]
+    if changes.is_empty() { return false }
+    d.seal()
+    let did = d.apply_keeping(move changes, .Other)
+    d.seal()
+    did
+}
+
+/// The inside of the brackets when `at` is just after an opening one or just before a closing one,
+/// as upstream's `_trySelectBracketContent`.
+pub fn Doc.block_at(d: Doc, at: u64) -> Option<(u64, u64)> {
+    let reach: u64 = 100_000
+    if at > 0 {
+        let b = d.buf.byte_at(at - 1)
+        if (b == '(' || b == '[' || b == '{') && d.partner(at - 1, reach) is .Some(z) { return .Some((at, z)) }
+    }
+    if at < d.buf.len() {
+        let b = d.buf.byte_at(at)
+        if (b == ')' || b == ']' || b == '}') && d.partner(at, reach) is .Some(a) { return .Some((a + 1, at)) }
+    }
+    .None
+}

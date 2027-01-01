@@ -1,0 +1,258 @@
+/// Settings in editor_more.blood, and what else typing and selecting go by.
+namespace codered
+
+priv fn em_open(mut a: App, dir: str, name: str, json: str, text: str) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let path = "$dir/$name"
+    assert (try write(path, text)).is_ok()
+    // A file that's open keeps what it had.
+    a.settings = Settings.parse(json)
+    assert a.open(path)
+}
+
+priv fn em_text(a: App) -> str { a.text().replace("\r\n", "\n") }
+
+priv fn em_at(mut a: App, at: u64) { a.with_doc { mut d => d.set_cursor(at) } }
+
+priv fn em_inked(a: App, ink: ui.Color) -> u64 {
+    let n: u64 = 0
+    for l in a.canvas.layers { for r in l.rects { if r.fill == ink { n += 1 } } }
+    n
+}
+
+priv fn em_click(mut a: App, row: u64, col: u64, clicks: u32) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    a.paint()
+    let t = a.frame().groups[0].text
+    let (x, y) = (t.x + col.to_f32() * a.cell, t.y + row.to_f32() * a.line_h() + 2.0)
+    a.input(ui.InputEvent { kind: .Down { button: .Left, clicks }, x, y, rect: rect(0.0, 0.0, 0.0, 0.0), mods: ui.Mods {}, time_ns: 0 })
+    a.input(ui.InputEvent { kind: .Up { button: .Left }, x, y, rect: rect(0.0, 0.0, 0.0, 0.0), mods: ui.Mods {}, time_ns: 0 })
+}
+
+priv fn em_picked(a: App) -> str {
+    let .Some(i) = a.here() else { return "" }
+    let s = a.files[i].doc.cursor()
+    a.files[i].doc.buf.text(s.from(), s.to())
+}
+
+test "the editing settings are read for a language, and odd values are left" {
+    let s = Settings.parse("{ \"editor.autoIndentOnPaste\": true, \"editor.accessibilityPageSize\": 7, \"editor.selectedTextMatchMode\": \"caseSensitive\", \"[c]\": { \"editor.tabFocusMode\": true, \"editor.maxTokenizationLineLength\": 12, \"editor.autoClosingComments\": \"never\" } }")
+    let c = s.of("c")
+    assert c.more.indent_paste && c.more.page == 7 && c.more.match_mode == "caseSensitive" && c.more.tab_leaves && c.more.line_max == 12 && c.manner.comments == codered.core.Closing.Never
+    assert !s.of("rust").more.tab_leaves
+    let d = Settings.parse("{ \"editor.accessibilityPageSize\": 0, \"editor.selectedTextMatchMode\": \"loud\", \"editor.unusualLineTerminators\": 3, \"editor.autoClosingComments\": \"sometimes\" }").of("c").more
+    assert !d.indent_paste && d.paste_in_string && d.block_click && d.page == 500 && !d.same_lines && d.match_mode == "findOptions" && d.large_care && d.line_max == 20000 && d.pairs is .None && d.odd_ends == "prompt" && !d.tab_leaves
+    assert unused_settings("{ \"editor.tabFocusMode\": true, \"editor.unusualLineTerminators\": \"off\", \"editor.language.colorizedBracketPairs\": [] }", false).is_empty()
+}
+
+test "block comments are closed as editor.autoClosingComments says" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            em_open(mut a, dir, "a.ts", "", "")
+            a.put("/")
+            a.put("*")
+            a.put("*")
+            assert em_text(a) == "/** */" && a.with_cursor() == 3
+            // One step takes back the closing alone.
+            a.run(.Undo)
+            assert em_text(a) == "/**"
+            em_open(mut a, dir, "b.c", "", "")
+            a.put("/")
+            a.put("*")
+            assert em_text(a) == "/**/"
+            a.put("*")
+            assert em_text(a) == "/** */" && a.with_cursor() == 3
+            em_open(mut a, dir, "c.ts", "{ \"editor.autoClosingComments\": \"never\" }", "")
+            a.put("/")
+            a.put("*")
+            a.put("*")
+            assert em_text(a) == "/**"
+            // Before a word, only "always" closes.
+            for (name, way, want) in [("d.ts", "languageDefined", "/**x"), ("e.ts", "always", "/** */x")] {
+                em_open(mut a, dir, name, "{ \"editor.autoClosingComments\": \"$way\" }", "/*x")
+                em_at(mut a, 2)
+                a.put("*")
+                assert em_text(a) == want
+            }
+            // Before a semicolon the language closes, and "beforeWhitespace" doesn't.
+            em_open(mut a, dir, "f.ts", "{ \"editor.autoClosingComments\": \"beforeWhitespace\" }", "/*;")
+            em_at(mut a, 2)
+            a.put("*")
+            assert em_text(a) == "/**;"
+        }?
+    }
+}
+
+priv fn App.with_cursor(a: App) -> u64 { match a.here() { .Some(i) => a.files[i].doc.cursor().head, .None => 0 } }
+
+test "pasted lines are indented when editor.autoIndentOnPaste is on" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            let text = "function f() {\n    \n}\n"
+            let pasted = "if (a) {\n    b();\n}"
+            em_open(mut a, dir, "off.ts", "", text)
+            em_at(mut a, 19)
+            a.pasted(pasted)
+            assert em_text(a) == "function f() {\n    if (a) {\n    b();\n}\n}\n"
+            em_open(mut a, dir, "on.ts", "{ \"editor.autoIndentOnPaste\": true }", text)
+            em_at(mut a, 19)
+            a.pasted(pasted)
+            assert em_text(a) == "function f() {\n    if (a) {\n        b();\n    }\n}\n"
+            // Its own step to undo.
+            a.run(.Undo)
+            assert em_text(a) == "function f() {\n    if (a) {\n    b();\n}\n}\n"
+            // Inside a string only where `autoIndentOnPasteWithinString` allows it.
+            let quoted = "{\n    let s = \"ab\"\n}\n"
+            for (name, within, moved) in [("in.ts", "false", false), ("out.ts", "true", true)] {
+                em_open(mut a, dir, name, "{ \"editor.autoIndentOnPaste\": true, \"editor.autoIndentOnPasteWithinString\": $within }", quoted)
+                em_at(mut a, 16)
+                a.pasted("{\nc\n}")
+                let got = em_text(a)
+                assert (got != "{\n    let s = \"a{\nc\n}b\"\n}\n") == moved
+            }
+        }?
+    }
+}
+
+test "a double click beside a bracket or quote selects what's inside" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            em_open(mut a, dir, "a.ts", "", "f(ab cd)\nx = \"ef gh\"\n")
+            em_click(mut a, 0, 2, 2)
+            assert em_picked(a) == "ab cd"
+            em_click(mut a, 0, 7, 2)
+            assert em_picked(a) == "ab cd"
+            em_click(mut a, 1, 5, 2)
+            assert em_picked(a) == "ef gh"
+            a.settings = Settings.parse("{ \"editor.doubleClickSelectsBlock\": false }")
+            em_click(mut a, 0, 2, 2)
+            assert em_picked(a) == "ab"
+        }?
+    }
+}
+
+test "a screen reader gets editor.accessibilityPageSize lines" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            let text = std.text.join(["l" for _ in 0..40], "\n")
+            em_open(mut a, dir, "a.txt", "", text)
+            a.focus = .Editor
+            assert a.typing().value.split("\n").len() == 40
+            a.settings = Settings.parse("{ \"editor.accessibilityPageSize\": 10 }")
+            assert a.typing().value.split("\n").len() == 11
+        }?
+    }
+}
+
+test "matches of several selected lines are marked with editor.selectionHighlightMultiline" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            em_open(mut a, dir, "a.txt", "", "ab\ncd\nab\ncd\n")
+            a.theme.same = ui.Color.from_rgb(0x135799, 1.0)
+            let end = if std.os.target() is .Windows { 6 } else { 5 }
+            a.with_doc { mut d => d.set_sel(0, end) }
+            a.focus = .Editor
+            a.paint()
+            assert em_inked(a, a.theme.same) == 0
+            a.settings = Settings.parse("{ \"editor.selectionHighlightMultiline\": true }")
+            a.paint()
+            assert em_inked(a, a.theme.same) == 2
+        }?
+    }
+}
+
+test "Add Selection to Next Find Match minds case as editor.selectedTextMatchMode says" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            let cases: Vec<(str, bool, u64)> = [("findOptions", false, 4), ("findOptions", true, 8), ("caseSensitive", false, 8), ("caseInsensitive", true, 4)]
+            for k in 0..cases.len() {
+                let (mode, minded, want) = cases[k]
+                em_open(mut a, dir, "m$k.txt", "{ \"editor.selectedTextMatchMode\": \"$mode\" }", "foo Foo foo")
+                a.finder.case = minded
+                a.with_doc { mut d => d.set_sel(0, 3) }
+                a.run(.AddNext)
+                let .Some(i) = a.here() else { assert false; return }
+                assert a.files[i].doc.sels.len() == 2 && a.files[i].doc.sels[1].from() == want
+            }
+        }?
+    }
+}
+
+test "large files keep their features with editor.largeFileOptimizations off" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            let text = std.text.join(["" for _ in 0..300_002], "\n")
+            for (name, on, big) in [("on.txt", "true", true), ("off.txt", "false", false)] {
+                em_open(mut a, dir, name, "{ \"editor.largeFileOptimizations\": $on }", text)
+                a.paint()
+                let .Some(i) = a.here() else { assert false; return }
+                assert a.files[i].big() == big && a.folds(i) == !big
+            }
+        }?
+    }
+}
+
+test "lines past editor.maxTokenizationLineLength stay plain, and only the named pairs are coloured" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            em_open(mut a, dir, "a.ts", "", "const x = <a>(1)\n")
+            let .Some(i) = a.here() else { assert false; return }
+            a.paint()
+            assert !a.files[i].colours(0, 1)[0].is_empty()
+            assert [t.at for t in a.files[i].paint.tints[0]] == [13, 15]
+            a.settings = Settings.parse("{ \"editor.maxTokenizationLineLength\": 16 }")
+            a.paint()
+            assert a.files[i].colours(0, 1)[0].is_empty()
+            a.settings = Settings.parse("{ \"editor.maxTokenizationLineLength\": 17 }")
+            a.paint()
+            assert !a.files[i].colours(0, 1)[0].is_empty()
+            a.settings = Settings.parse("{ \"editor.language.colorizedBracketPairs\": [[\"<\", \">\"]] }")
+            a.paint()
+            let _ = a.files[i].colours(0, 1)
+            assert [t.at for t in a.files[i].paint.tints[0]] == [10, 12]
+            a.settings = Settings.parse("{ \"editor.language.colorizedBracketPairs\": [] }")
+            a.paint()
+            let _ = a.files[i].colours(0, 1)
+            assert a.files[i].paint.tints[0].is_empty()
+        }?
+    }
+}
+
+test "unusual line terminators are asked about before they're taken out" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            let text = "a\u{2028}b\u{2029}c"
+            em_open(mut a, dir, "ignore.txt", "", text)
+            // Nothing goes before the answer, and Escape keeps it.
+            assert a.question is .Some(q) && q.title == "Unusual Line Terminators" && em_text(a) == text
+            a.answer(1)
+            assert a.question is .None && em_text(a) == text
+            em_open(mut a, dir, "drop.txt", "", text)
+            a.answer(0)
+            assert em_text(a) == "abc"
+            a.run(.Undo)
+            assert em_text(a) == text
+            em_open(mut a, dir, "auto.txt", "{ \"editor.unusualLineTerminators\": \"auto\" }", text)
+            assert a.question is .None && em_text(a) == "abc"
+            em_open(mut a, dir, "off.txt", "{ \"editor.unusualLineTerminators\": \"off\" }", text)
+            assert a.question is .None && em_text(a) == text
+        }?
+    }
+}
+
+test "Tab leaves the editor with editor.tabFocusMode, and the command turns it round" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            em_open(mut a, dir, "a.txt", "", "x")
+            a.focus = .Editor
+            a.keys("tab")
+            assert em_text(a) != "x" && a.focus is .Editor && !a.tab_leaves()
+            em_open(mut a, dir, "b.txt", "{ \"editor.tabFocusMode\": true }", "x")
+            a.focus = .Editor
+            a.keys("tab")
+            assert em_text(a) == "x" && a.focus is .Tree
+            a.focus = .Editor
+            a.run(.TabFocusMode)
+            a.keys("tab")
+            assert em_text(a) != "x" && a.focus is .Editor
+        }?
+    }
+}

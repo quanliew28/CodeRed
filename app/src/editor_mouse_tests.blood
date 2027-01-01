@@ -1,0 +1,199 @@
+/// Settings in editor_mouse.blood and find_history.blood.
+namespace codered
+
+priv fn eh_open(mut a: App, dir: str, name: str, json: str, text: str) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let path = "$dir/$name"
+    assert (try write(path, text)).is_ok()
+    a.settings = Settings.parse(json)
+    assert a.open(path)
+    a.paint()
+}
+
+/// A mouse event over column `col` of the row `row` rows down the text.
+priv fn eh_mouse(mut a: App, kind: u64, row: u64, col: u64) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let t = a.frame().groups[0].text
+    let (x, y) = (t.x + col.to_f32() * a.cell, t.y + row.to_f32() * a.line_h() + 2.0)
+    let what: ui.InputKind = match kind { 0 => .Down { button: .Middle, clicks: 1 }, 1 => .Up { button: .Middle }, _ => .Move }
+    a.input(ui.InputEvent { kind: what, x, y, rect: rect(0.0, 0.0, 0.0, 0.0), mods: ui.Mods {}, time_ns: 0 })
+}
+
+priv fn eh_later(mut a: App, ms: u64) needs { std.sys.Fs, std.os.Libc, std.sys.Process } { let at = a.now + ms * MS; a.tick(at) }
+
+priv fn eh_lines(n: u64) -> str { let out = ""; for k in 0..n { out.push("line $k\n") }; out }
+
+priv fn eh_find(a: App) -> str { a.finder.what.buf.all() }
+
+test "the mouse and find settings are read, and odd values are left" {
+    let h = Settings.parse("{ \"editor.mouseMiddleClickAction\": \"openLink\", \"editor.scrollOnMiddleClick\": true, \"editor.selectionClipboard\": false, \"editor.find.history\": \"never\", \"editor.find.replaceHistory\": \"never\", \"editor.find.addExtraSpaceOnTop\": false }").of("c").hands
+    assert h.middle_action == "openLink" && h.middle_scroll && !h.primary && h.find_history == "never" && h.replace_history == "never" && !h.find_space
+    let d = Settings.parse("{ \"editor.mouseMiddleClickAction\": \"paste\", \"editor.scrollOnMiddleClick\": 1, \"editor.find.history\": \"global\" }").of("c").hands
+    assert d.middle_action == "default" && !d.middle_scroll && d.primary && d.find_history == "workspace" && d.replace_history == "workspace" && d.find_space
+    assert unused_settings("{ \"editor.mouseMiddleClickAction\": \"default\", \"editor.find.history\": \"never\", \"editor.find.addExtraSpaceOnTop\": true }", false).is_empty()
+}
+
+test "what was looked for comes back with Up and Down, and is kept for the folder" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            eh_open(mut a, dir, "a.txt", "", "foo bar\n")
+            a.keys("cmd+f")
+            a.types("foo")
+            eh_later(mut a, 10)
+            eh_later(mut a, 600)
+            a.keys("cmd+a")
+            a.types("bar")
+            eh_later(mut a, 10)
+            eh_later(mut a, 600)
+            a.keys("up")
+            assert eh_find(a) == "foo"
+            a.keys("down")
+            assert eh_find(a) == "bar"
+            a.keys("down")
+            assert eh_find(a) == ""
+            let again = App.new("$dir/../home")
+            again.now = 1000 * MS
+            again.set_root(dir)
+            eh_open(mut again, dir, "a.txt", "", "foo bar\n")
+            again.keys("cmd+f")
+            again.keys("up")
+            again.keys("up")
+            assert eh_find(again) == "foo"
+        }?
+    }
+}
+
+test "find history that is never kept lasts only as long as the window" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            let json = "{ \"editor.find.history\": \"never\", \"editor.find.replaceHistory\": \"never\" }"
+            eh_open(mut a, dir, "a.txt", json, "x\n")
+            a.keys("cmd+f")
+            a.types("one")
+            eh_later(mut a, 10)
+            eh_later(mut a, 600)
+            a.keys("cmd+a")
+            a.types("two")
+            eh_later(mut a, 10)
+            eh_later(mut a, 600)
+            a.keys("up")
+            assert eh_find(a) == "one"
+            assert (try std.sys.Fs.list("$dir/../home/find-history")).is_err()
+            let again = App.new("$dir/../home")
+            again.set_root(dir)
+            eh_open(mut again, dir, "a.txt", json, "x\n")
+            again.keys("cmd+f")
+            let was = eh_find(again)
+            again.keys("up")
+            assert eh_find(again) == was
+        }?
+    }
+}
+
+test "what was put in place of it has a history of its own" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            eh_open(mut a, dir, "a.txt", "", "x\n")
+            a.keys("cmd+f")
+            a.keys("cmd+alt+f")
+            a.focus = .In { field: .Replace }
+            a.types("uno")
+            eh_later(mut a, 10)
+            eh_later(mut a, 600)
+            a.keys("cmd+a")
+            a.types("dos")
+            eh_later(mut a, 10)
+            eh_later(mut a, 600)
+            a.keys("up")
+            assert a.finder.with.buf.all() == "uno"
+        }?
+    }
+}
+
+test "the find box gets room above the text unless editor.find.addExtraSpaceOnTop is off" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            eh_open(mut a, dir, "a.txt", "", eh_lines(200))
+            a.keys("cmd+f")
+            // The text stays where it was, with room above it to scroll into.
+            assert a.pads(0).0 == 42.0 && a.groups[0].tabs[0].top == 42.0 && a.past_rows(0) == 0.0
+            a.keys("cmd+alt+f")
+            assert a.pads(0).0 == 76.0 && a.past_rows(0) == 0.0
+            a.keys("escape")
+            assert a.pads(0).0 == 0.0 && a.groups[0].tabs[0].top == 0.0
+            eh_open(mut a, dir, "b.txt", "{ \"editor.find.addExtraSpaceOnTop\": false }", eh_lines(200))
+            a.keys("cmd+f")
+            assert a.pads(0).0 == 0.0 && a.groups[0].tabs[a.groups[0].at].top == 0.0
+        }?
+    }
+}
+
+test "editor.mouseMiddleClickAction opens the link under the middle button" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.linux_mouse = false
+            for (name, way, asks) in [("a.txt", "default", false), ("b.txt", "openLink", true), ("c.txt", "ctrlLeftClick", true)] {
+                eh_open(mut a, dir, name, "{ \"editor.mouseMiddleClickAction\": \"$way\" }", "see https://example.com/x. now\n")
+                eh_mouse(mut a, 0, 0, 10)
+                eh_mouse(mut a, 1, 0, 10)
+                assert (a.question is .Some(_)) == asks
+                if a.question is .Some(q) { assert q.detail == "https://example.com/x" }
+                a.question = .None
+            }
+            // Beside the link there's nothing to open.
+            eh_open(mut a, dir, "d.txt", "{ \"editor.mouseMiddleClickAction\": \"openLink\" }", "see https://example.com/x. now\n")
+            eh_mouse(mut a, 0, 0, 1)
+            eh_mouse(mut a, 1, 0, 1)
+            assert a.question is .None
+            // A drag is a column selection, not a click.
+            eh_mouse(mut a, 0, 0, 10)
+            eh_mouse(mut a, 2, 0, 14)
+            eh_mouse(mut a, 1, 0, 14)
+            assert a.question is .None
+        }?
+    }
+}
+
+test "editor.scrollOnMiddleClick scrolls by how far the pointer has gone" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.linux_mouse = false
+            eh_open(mut a, dir, "a.txt", "{ \"editor.scrollOnMiddleClick\": true }", eh_lines(300))
+            eh_mouse(mut a, 0, 1, 1)
+            assert a.autoscroll is .Some(_)
+            // Within five points nothing moves.
+            eh_later(mut a, 32)
+            assert a.groups[0].tabs[0].top == 0.0
+            eh_mouse(mut a, 2, 11, 1)
+            let far = (a.line_h() * 10.0 - 5.0).to_f64()
+            eh_later(mut a, 32)
+            assert std.f64.abs(a.groups[0].tabs[0].top - far) < 0.5
+            eh_mouse(mut a, 1, 11, 1)
+            assert a.autoscroll is .None
+            // Let go without moving, it goes on until the next press.
+            eh_mouse(mut a, 0, 1, 1)
+            eh_mouse(mut a, 1, 1, 1)
+            assert a.autoscroll is .Some(_)
+            eh_mouse(mut a, 0, 1, 1)
+            assert a.autoscroll is .None
+            eh_open(mut a, dir, "b.txt", "", eh_lines(300))
+            eh_mouse(mut a, 0, 1, 1)
+            assert a.autoscroll is .None
+        }?
+    }
+}
+
+test "on Linux the middle button pastes what was selected, unless editor.selectionClipboard is off" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.linux_mouse = true
+            for (name, json, want) in [("a.txt", "", "ab cdab"), ("b.txt", "{ \"editor.selectionClipboard\": false }", "ab cd")] {
+                a.primary = ""
+                eh_open(mut a, dir, name, json, "ab cd")
+                a.files[a.files.len() - 1].doc.set_sel(0, 2)
+                a.keep_primary()
+                eh_mouse(mut a, 0, 0, 5)
+                eh_mouse(mut a, 1, 0, 5)
+                assert a.text() == want
+            }
+        }?
+    }
+}

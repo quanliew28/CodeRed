@@ -1,0 +1,134 @@
+/// What the mouse's middle button does, and the settings of the editor that go with the mouse and
+/// the find box.
+namespace codered
+
+/// What `Format.hands` holds.
+pub struct EditorHands {
+    /// `editor.mouseMiddleClickAction`: "default", "openLink" or "ctrlLeftClick".
+    pub middle_action: str = "default"
+    /// `editor.scrollOnMiddleClick`.
+    pub middle_scroll: bool = false
+    /// `editor.selectionClipboard`.
+    pub primary: bool = true
+    /// `editor.find.history` and `replaceHistory`: "workspace" or "never".
+    pub find_history: str = "workspace"
+    pub replace_history: str = "workspace"
+    /// `editor.find.addExtraSpaceOnTop`.
+    pub find_space: bool = true
+}
+
+pub fn EditorHands.take(mut h: EditorHands, v: std.json.Value) {
+    if hand_word(v, "editor.mouseMiddleClickAction") is .Some(w) && (w == "default" || w == "openLink" || w == "ctrlLeftClick") { h.middle_action = w }
+    if v.get_view("editor.scrollOnMiddleClick") is .Some(x) && x.as_bool() is .Some(b) { h.middle_scroll = b }
+    if v.get_view("editor.selectionClipboard") is .Some(x) && x.as_bool() is .Some(b) { h.primary = b }
+    if hand_word(v, "editor.find.history") is .Some(w) && (w == "workspace" || w == "never") { h.find_history = w }
+    if hand_word(v, "editor.find.replaceHistory") is .Some(w) && (w == "workspace" || w == "never") { h.replace_history = w }
+    if v.get_view("editor.find.addExtraSpaceOnTop") is .Some(x) && x.as_bool() is .Some(b) { h.find_space = b }
+}
+
+priv fn hand_word(v: std.json.Value, name: str) -> Option<str> { match v.get_view(name) { .Some(x) => match x.as_str() { .Some(w) => .Some(w.clone()), .None => .None }, .None => .None } }
+
+/// Scrolling that follows the pointer after a middle press: `editor.scrollOnMiddleClick`.
+pub struct AutoScroll {
+    pub group: u64
+    pub x: f32
+    pub y: f32
+    pub last: u64
+    pub scrolled: bool = false
+}
+
+/// A pointer this near where the button went down scrolls nothing, as upstream's `withThreshold(5)`.
+priv fn past(d: f32) -> f32 { if d > 5.0 { d - 5.0 } else if d < -5.0 { d + 5.0 } else { 0.0 } }
+
+/// Whether a press ends the scrolling that was going on, and does nothing else.
+pub fn App.end_autoscroll(mut a: App) -> bool {
+    if a.autoscroll is .None { return false }
+    a.autoscroll = .None
+    a.stale = true
+    true
+}
+
+/// Releasing the button after the view moved ends it; releasing without moving leaves it on.
+pub fn App.autoscroll_up(mut a: App) {
+    if a.autoscroll is .Some(s) && s.scrolled { a.autoscroll = .None; a.stale = true }
+}
+
+/// Moves the view by how far the pointer is from where it started, every 32 ms that much.
+pub fn App.autoscroll_tick(mut a: App) {
+    let .Some(s) = a.autoscroll else { return }
+    let g = s.group
+    if g >= a.groups.len() || a.groups[g].tabs.is_empty() { a.autoscroll = .None; return }
+    let passed = (a.now - std.num.min(a.now, s.last)) / MS
+    if passed == 0 { return }
+    let factor = std.num.min(passed, 1000).to_f32() / 32.0
+    let dx = past(a.canvas.mouse_x - s.x)
+    let dy = past(a.canvas.mouse_y - s.y)
+    let n = a.groups[g].at
+    let was = a.groups[g].tabs[n]
+    a.groups[g].tabs[n].top += (dy * factor).to_f64()
+    a.groups[g].tabs[n].left += dx * factor
+    a.clamp(g)
+    let moved = a.groups[g].tabs[n].top != was.top || a.groups[g].tabs[n].left != was.left
+    if moved { a.stale = true }
+    a.autoscroll = .Some(AutoScroll { group: g, x: s.x, y: s.y, last: a.now, scrolled: s.scrolled || dx != 0.0 || dy != 0.0 })
+}
+
+/// A middle press on the text of group `g`.
+pub fn App.middle_text(mut a: App, g: u64, x: f32, y: f32, m: ui.Mods) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    a.to_group(g)
+    a.focus = .Editor
+    let .Some(i) = a.here() else { return }
+    let hands = a.format_of(i).hands.clone()
+    // On Linux the button pastes what was selected last.
+    if a.linux_mouse && hands.primary {
+        let at = a.offset_at(g, x, y)
+        a.files[i].doc.set_cursor(at)
+        let text = a.primary.clone()
+        if !text.is_empty() { a.pasted(text) }
+        return
+    }
+    let at = a.offset_at(g, x, y)
+    if hands.middle_action != "default" && !m.shift { a.middle_at = .Some((g, at)) }
+    if hands.middle_scroll { a.autoscroll = .Some(AutoScroll { group: g, x, y, last: a.now }) }
+    else { let from = a.place_at(g, x, y); a.drag_box(g, .Some(from), x, y) }
+}
+
+/// The middle button let go: `editor.mouseMiddleClickAction` acts if the pointer stayed put.
+pub fn App.middle_up(mut a: App, x: f32, y: f32) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let .Some((g, at)) = std.mem.take(mut a.middle_at) else { return }
+    if g >= a.groups.len() || a.offset_at(g, x, y) != at { return }
+    let .Some(i) = a.here() else { return }
+    let action = a.format_of(i).hands.middle_action.clone()
+    if action == "openLink" {
+        if a.link_at(i, at) is .Some(url) {
+            a.link = url.clone()
+            a.question = .Some(Question { file: 0, title: "Do you want CodeRed to open the external website?", detail: url, answers: [("Open", .LinkOpen), ("Copy", .LinkCopy), ("Cancel", .Cancel)] })
+            a.stale = true
+        }
+    } else if action == "ctrlLeftClick" {
+        a.files[i].doc.set_cursor(at)
+        match a.link_at(i, at) {
+            .Some(url) => { a.link = url.clone(); a.question = .Some(Question { file: 0, title: "Do you want CodeRed to open the external website?", detail: url, answers: [("Open", .LinkOpen), ("Copy", .LinkCopy), ("Cancel", .Cancel)] }); a.stale = true }
+            .None => a.run(.Definition)
+        }
+    }
+}
+
+/// Keeps what is selected for the middle button, on Linux: `editor.selectionClipboard`.
+pub fn App.keep_primary(mut a: App) {
+    if !a.linux_mouse || a.grab is .Text { .. } | .Box { .. } { return }
+    let .Some(i) = a.here() else { return }
+    if !a.format_of(i).hands.primary { return }
+    let total: u64 = 0
+    for s in a.files[i].doc.sels { if s.anchor == s.head { return }; total += s.to() - s.from() }
+    // Upstream leaves very large selections alone.
+    if total > 65536 { return }
+    let parts: Vec<str> = []
+    let order = [(s.from(), s.to()) for s in a.files[i].doc.sels]
+    for (from, to) in order { parts.push(a.files[i].doc.buf.text(from, to)) }
+    let nl = if a.files[i].doc.eol is .CrLf { "\r\n" } else { "\n" }
+    let out = ""
+    let first = true
+    for part in parts { if !first { out.push(nl) }; first = false; out.push(part) }
+    a.primary = move out
+}
