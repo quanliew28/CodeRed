@@ -35,7 +35,7 @@ PY
 |---|---|---|---|
 | core | 61 | 58 | 95% |
 | ui | 27 | 23 | 85% |
-| workbench | 108 | 99 | 91% |
+| workbench | 112 | 103 | 91% |
 | extensions | 6 | 0 | 0% |
 | platform | 12 | 3 | 25% |
 | performance | 11 | 11 | 100% |
@@ -240,7 +240,11 @@ PY
 | `workbench.layout-settings` | P1 | TESTED | Compact activity bar, icon click behaviour, panel and chat titles as pictures, header actions on hover, title bar layout buttons, notification position |  |
 | `workbench.startup-and-secondary-side-bar` | P1 | TESTED | startupEditor, watermark tips, secondary side bar default visibility and maximizing |  |
 | `workbench.ask-in-chat` | P1 | TESTED | Ask in Chat at the end of the command palette |  |
-| `workbench.settings-editor` | P1 | TESTED | Settings editor with search, table of contents and user and folder targets; default settings and shortcuts as files; settings applied to all profiles |  |
+| `workbench.editor.modal` | P2 | TESTED | useModal all: editors open in a group over the window that can be moved into the editor area and asks about unsaved text | The overlay cannot be maximized, moved to a window or split, and has no previous and next arrows |
+| `workbench.editor.split-in-group` | P2 | TESTED | Split Editor in Group: two views of one file in one tab with their own cursors and scroll positions, horizontal or vertical, kept in the session | Text files only; the divider between the sides cannot be dragged |
+| `workbench.layout-control` | P2 | TESTED | Layout control: Customize Layout with toggles, the menu dropdown, the editor actions' menu, and a title bar under a compact or hidden menu bar with the command center and its hover | Customize Layout has no panel alignment or quick input position, which CodeRed does not have |
+| `workbench.editor.handoff` | P2 | TESTED | Moving an editor with unsaved or untitled text into a new window: written down first, and the tab goes only once the new window has it | Undo history does not go along, and text that is not saved cannot be copied, only moved |
+| `workbench.settings-editor` | P1 | TESTED | Settings editor with search and its filters (@modified, @id, @tag, @feature, @lang), table of contents, User, Workspace and folder targets, a gear per row and lists and objects changed in place; default settings and shortcuts as files; settings applied to all profiles |  |
 | `workbench.editors.which-editor` | P2 | TESTED | Editor associations, Reopen Editor With, default editor, and the question before a very large or binary file | Only the text and notebook editors can be named; The large and binary file questions are dialogs, not pages in the editor; workbench.diffEditorAssociations is not read: every comparison is a text comparison |
 | `workbench.editors.view-state` | P2 | TESTED | Each editor's scroll position, cursors and closed folds per group, shared across groups, and over restarts | Two windows on one folder write the same file; the last one wins |
 | `workbench.editors.navigation-history` | P2 | TESTED | Go Back and Go Forward, their scope, recently used editors, mouse buttons 4 and 5 and swipes | Mouse buttons and swipes on macOS only, not tested with hardware; No Go Back in Edit or Navigation Locations |
