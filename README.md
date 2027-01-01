@@ -10,20 +10,18 @@ A native, cross-platform code editor that works the way VS Code does, written in
 No Electron, no browser engine, no JavaScript. For macOS and Linux, with Windows on the way. The Mac program is 5.3 MB.
 
 [![Listed on blood.so](https://blood.so/badges/quanliew28--codered.svg)](https://blood.so/project/quanliew28--codered/?utm_source=github&utm_medium=badge)
-<a href="https://github.com/quanliew28/CodeRed/stargazers"><img alt="Stars" height="26" src="https://img.shields.io/github/stars/quanliew28/CodeRed?style=flat&amp;color=dc1019&amp;labelColor=18181b"></a>
-<a href="LICENSE"><img alt="License: MIT" height="26" src="https://img.shields.io/github/license/quanliew28/CodeRed?style=flat&amp;color=dc1019&amp;labelColor=18181b"></a>
-<a href="https://github.com/quanliew28/CodeRed/commits/main"><img alt="Last commit" height="26" src="https://img.shields.io/github/last-commit/quanliew28/CodeRed?style=flat&amp;color=dc1019&amp;labelColor=18181b"></a>
+<a href="LICENSE"><img alt="License: MIT" src="assets/badges/license.svg"></a>
+<a href="docs/PROGRESS.md"><img alt="Status: developer preview" src="assets/badges/status.svg"></a>
 <br>
-<a href="docs/PROGRESS.md"><img alt="Status: developer preview" height="26" src="https://img.shields.io/badge/status-developer_preview-dc1019?style=flat&amp;labelColor=18181b"></a>
-<a href="#platforms"><img alt="macOS: works" height="26" src="https://img.shields.io/badge/macOS-works-dc1019?style=flat&amp;labelColor=18181b"></a>
-<a href="#platforms"><img alt="Linux: early" height="26" src="https://img.shields.io/badge/Linux-early-dc1019?style=flat&amp;labelColor=18181b"></a>
-<a href="#platforms"><img alt="Windows: in progress" height="26" src="https://img.shields.io/badge/Windows-in_progress-dc1019?style=flat&amp;labelColor=18181b"></a>
+<a href="#platforms"><img alt="macOS: works" src="assets/badges/macos.svg"></a>
+<a href="#platforms"><img alt="Linux: early" src="assets/badges/linux.svg"></a>
+<a href="#platforms"><img alt="Windows: in progress" src="assets/badges/windows.svg"></a>
 
-<a href="https://quanliew28.github.io/CodeRed/"><img alt="Website" height="26" src="https://img.shields.io/badge/Website-18181b?style=flat"></a>
-<a href="#build-and-run"><img alt="Build it" height="26" src="https://img.shields.io/badge/Build_it-dc1019?style=flat"></a>
-<a href="docs/COMPATIBILITY-MATRIX.md"><img alt="What works" height="26" src="https://img.shields.io/badge/What_works-18181b?style=flat"></a>
-<a href="docs/ROADMAP.md"><img alt="Roadmap" height="26" src="https://img.shields.io/badge/Roadmap-18181b?style=flat"></a>
-<a href="https://github.com/quanliew28/CodeRed/issues/new"><img alt="Report a bug" height="26" src="https://img.shields.io/badge/Report_a_bug-18181b?style=flat"></a>
+<a href="https://quanliew28.github.io/CodeRed/"><img alt="Website" src="assets/badges/website.svg"></a>
+<a href="#build-and-run"><img alt="Build it" src="assets/badges/build-it.svg"></a>
+<a href="docs/COMPATIBILITY-MATRIX.md"><img alt="What works" src="assets/badges/what-works.svg"></a>
+<a href="docs/ROADMAP.md"><img alt="Roadmap" src="assets/badges/roadmap.svg"></a>
+<a href="https://github.com/quanliew28/CodeRed/issues/new"><img alt="Report a bug" src="assets/badges/report-a-bug.svg"></a>
 
 ![The editor, with a problem found by a language server](docs/images/servers.png)
 
@@ -208,6 +206,9 @@ Loading is about four times as fast as VS Code's: a small file is on screen 0.17
 More to read: [Architecture](docs/ARCHITECTURE.md) · [Measurements](docs/BENCHMARKS.md) · [Progress](docs/PROGRESS.md)
 
 ## Star history
+
+<a href="https://github.com/quanliew28/CodeRed/stargazers"><img alt="Stars" src="https://img.shields.io/github/stars/quanliew28/CodeRed?style=flat&amp;color=dc1019&amp;labelColor=18181b"></a>
+<a href="https://github.com/quanliew28/CodeRed/commits/main"><img alt="Last commit" src="https://img.shields.io/github/last-commit/quanliew28/CodeRed?style=flat&amp;color=dc1019&amp;labelColor=18181b"></a>
 
 <a href="https://www.star-history.com/#quanliew28/CodeRed&Date">
   <picture>
