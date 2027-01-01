@@ -1,6 +1,6 @@
 # Working on CodeRed
 
-Blood 0.0.28, pinned in `workspace.blood`. `scripts/dev` lists every command; it finds Blood in `~/.blood/bin`.
+Blood 0.0.30, pinned in `workspace.blood`. `scripts/dev` lists every command; it finds Blood in `~/.blood/bin`.
 
 | Do | Run | Takes |
 |---|---|---|

@@ -4,7 +4,7 @@
 ./probes/run_all.sh
 ```
 
-Needs Blood 0.0.28, Xcode command line tools; the wasm steps also need `wasm-ld` and `node` (skipped if absent). The first run fetches packages. Opens one window for about a second. Does not touch the system clipboard or open file dialogs. Outputs and compiler stores go to `${PROBE_TMP:-$TMPDIR/codered-probes}`.
+Needs Blood 0.0.30, Xcode command line tools; the wasm steps also need `wasm-ld` and `node` (skipped if absent). The first run fetches packages. Opens one window for about a second. Does not touch the system clipboard or open file dialogs. Outputs and compiler stores go to `${PROBE_TMP:-$TMPDIR/codered-probes}`.
 
 | Path | Probes |
 |---|---|

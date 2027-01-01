@@ -4,7 +4,7 @@ RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends \
     ca-certificates clang clangd curl git lld llvm mesa-vulkan-drivers pkg-config unzip fonts-dejavu-core fonts-inter \
     libfontconfig-dev libfreetype-dev libharfbuzz-dev libwayland-dev libxcb-randr0-dev libxcb1-dev libxkbcommon-dev \
     libglib2.0-bin xdg-utils && rm -rf /var/lib/apt/lists/*
-ARG BLOOD=0.0.28
+ARG BLOOD=0.0.30
 ARG WGPU=v29.0.1.1
 RUN set -eu; cd /tmp; case "$(uname -m)" in aarch64) b=arm64; w=aarch64 ;; *) b=x86_64; w=x86_64 ;; esac; \
     curl -fsSLO "https://github.com/anomalyco/blood/releases/download/v$BLOOD/blood-$BLOOD-linux-$b.tar.gz"; \

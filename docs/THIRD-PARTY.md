@@ -5,7 +5,7 @@ CodeRed is MIT licensed (`LICENSE`). The notice texts to distribute are in `THIR
 ## Shipped in a binary
 | Component | Version | Licence | Notes |
 |---|---|---|---|
-| Blood compiler runtime and `std` | 0.0.28 | MIT, (c) 2026 Anomaly | compiled into every program |
+| Blood compiler runtime and `std` | 0.0.30 | MIT, (c) 2026 Anomaly | compiled into every program |
 | Third-party data and algorithms inside `std` | same | Unicode-3.0; FDLIBM; MIT; BSD; Apache-2.0 (which apply depends on the modules linked) | listed in Blood's `THIRD-PARTY-NOTICES.md` |
 | Blood `pkg/ui` and its deps (`abi`, `color`, `gpu`, `motion`, `ui.*`), and `ui.desktop` and `pty` | same | MIT | `ui.tokens` includes a Ghostty-derived table (MIT) |
 | Blood `pkg/diff` | same | MIT | compares lines for the change marks |

@@ -60,7 +60,7 @@ SOFTWARE.
 
 ## Blood (compiler runtime, standard library, packages)
 
-https://github.com/anomalyco/blood (v0.0.28)
+https://github.com/anomalyco/blood (v0.0.30)
 
 ````text
 MIT License

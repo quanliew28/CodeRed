@@ -153,7 +153,7 @@ An agent starts only in a folder you trust, and ending it ends the processes it 
 
 ## Build and run
 
-On a Mac you need Apple silicon, Xcode's command line tools and Blood 0.0.28 ([how](docs/TOOLCHAIN.md)). For Linux, [the Dockerfile](scripts/linux.Dockerfile) lists what to install, and `scripts/dev linux` runs every test in it.
+On a Mac you need Apple silicon, Xcode's command line tools and Blood 0.0.30 ([how](docs/TOOLCHAIN.md)). For Linux, [the Dockerfile](scripts/linux.Dockerfile) lists what to install, and `scripts/dev linux` runs every test in it.
 
 ```sh
 git clone https://github.com/quanliew28/CodeRed.git

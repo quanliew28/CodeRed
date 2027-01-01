@@ -1,6 +1,6 @@
 # Toolchain
 
-Blood 0.0.28 (`#43475fb3`, tag `v0.0.28` = `c3b7430d`), `~/.blood/bin/blood`. Host used: macOS 26.6 arm64 (M5, 10 cores, 24 GB), Xcode 27.3, clang 21. Pre-alpha: no back-compat before 1.0.
+Blood 0.0.30 (`#76630ce8`, tag `v0.0.30` = `c28f0905`), `~/.blood/bin/blood`. Host used: macOS 26.6 arm64 (M5, 10 cores, 24 GB), Xcode 27.3, clang 21. Pre-alpha: no back-compat before 1.0.
 
 ## Commands
 
@@ -27,7 +27,7 @@ macOS output requires macOS 15.0+ (`MACOSX_DEPLOYMENT_TARGET` overrides).
 
 ## Targets
 
-From `docs/targets.md` in the v0.0.28 source. Only the first and wasm were built here.
+From `docs/targets.md` in the v0.0.28 source, not checked again since. Only the first and wasm were built here.
 
 | `--target` | Outputs | Upstream status |
 |---|---|---|
@@ -46,8 +46,9 @@ From `docs/targets.md` in the v0.0.28 source. Only the first and wasm were built
 - `package.lock` pins commit and content hash. First-party deps (`source: .Blood`) fetch at the compiler's tag from GitHub; also `.Path` and `.Git`. No central registry.
 - `blood pkg add|remove|update|lock|fetch|why|info|search` (`lock` and `update` run here). Cache: `~/.cache/blood/v1/pkgs`.
 - FFI is deny-by-default: a package lists C symbols in `ffi.symbols`; a dependency with native code needs `allow_ffi: true`, and `ui` also `allow_callbacks: ["blood_ui_live_relayout_cb"]`.
-- `toolchain: "0.0.28"` pins the compiler. After changing it run `blood pkg update`.
-- `app/package.blood` pins just `ui.desktop` to the merge of [Blood #13413](https://github.com/anomalyco/blood/pull/13413). This removes a Windows header that led to an inline assembly refusal during linking. Return it to `.Blood` when the pinned compiler release contains the fix.
+- `toolchain: "0.0.30"` pins the compiler. After changing it run `blood pkg update`.
+- From 0.0.30 on, macOS and Linux on arm64 need Apple Clang 17 or Clang 18. `blood` runs the version `workspace.blood` names, whichever is the default.
+- To upgrade: change the pins in `workspace.blood`, `probes/`, `.github/workflows/build.yml` (and its checksum of `install.sh`, after reading what changed in it) and `scripts/linux.Dockerfile`; run `blood pkg update` here and in `probes/`; then `blood rewrite --to NEW --from OLD` lists what needs a hand. From 0.0.28 to 0.0.30 that was one thing: watching files needs `std.os.Libc`.
 
 ## Compile time
 
