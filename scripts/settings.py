@@ -228,7 +228,7 @@ PARTLY = {
     'workbench.list.multiSelectModifier': 'The Testing tree and Timeline choose one row at a time.',
     'workbench.list.horizontalScrolling': 'Only the explorer scrolls sideways, and it shows no horizontal scroll bar.',
     'explorer.compactFolders': 'Folders merged into one row cannot be chosen one by one, and they stay merged when a screen reader is in use.',
-    'workbench.localHistory.enabled': 'Remote files are not kept, and the Timeline view does not list local history: entries are reached from the Local History commands.',
+    'workbench.localHistory.enabled': 'Remote files are not kept; the Timeline has no Rename or Delete on an entry.',
     'workbench.externalBrowser': "Taken from the user's settings only, never a workspace's, trusted or not; a browser that starts and then fails is not noticed, so the system's does not take over.",
     'workbench.secondarySideBar.showLabels': 'The secondary side bar holds the Chat view only, so only its title changes, and the picture has no hover that names it.',
     'workbench.layoutControl.type': "The layout button opens a list of the layout commands in the command box, not upstream's dropdown or Customize Layout picker with its toggles.",
