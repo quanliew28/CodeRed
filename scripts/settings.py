@@ -159,6 +159,10 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # Read, but not all of it does what upstream does.
 PARTLY = {
+    'workbench.list.defaultFindMode': 'Only the explorer has find in the list, and it looks at the rows that show, not inside closed folders.',
+    'workbench.list.defaultFindMatchType': 'Only the explorer has find in the list, and it looks at the rows that show, not inside closed folders.',
+    'workbench.list.keyboardNavigation': 'Only the explorer has find in the list, and it looks at the rows that show, not inside closed folders.',
+    'workbench.list.typeNavigationMode': 'Only the explorer goes to names by typing.',
     'workbench.list.multiSelectModifier': 'Only the explorer selects several rows; the Open Editors and Source Control views do not.',
     'workbench.list.openMode': 'The Run and Debug and Testing views and the pickers still act on one click.',
     'workbench.tree.expandMode': 'The Run and Debug and Testing views still fold on one click.',
