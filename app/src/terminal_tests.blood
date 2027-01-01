@@ -1,0 +1,90 @@
+/// Splitting terminals, searching them, following links in them, and their settings.
+namespace codered
+
+test "terminal: splits sit side by side, take the keyboard in turn and come apart" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, _dir =>
+            a.run(.Terminal)
+            a.paint()
+            let whole = a.terms[0].screen.size().cols
+            a.keys(if std.os.target() is .MacOs { "cmd+\\" } else { "ctrl+shift+5" })
+            assert a.terms.len() == 2 && a.term() == .Some(1) && a.panes() == [0u64, 1]
+            a.paint()
+            let half = a.terms[0].screen.size().cols
+            assert half == a.terms[1].screen.size().cols && half * 2 < whole && half * 3 > whole
+            assert a.canvas.words().contains("┌ ")
+            // Each side has its own screen, and a click gives it the keyboard.
+            a.terms[0].screen.feed_str("left side\r\n")
+            a.terms[1].screen.feed_str("right side\r\n")
+            a.paint()
+            assert a.canvas.words().contains("left side") && a.canvas.words().contains("right side")
+            let right = a.term_area()
+            let left_x = right.x - a.term_cell_w() * 10.0
+            a.input(ui.InputEvent { kind: .Down { button: .Left, clicks: 1 }, x: left_x, y: right.y + 3.0, rect: right, mods: ui.Mods {}, time_ns: 0 })
+            assert a.term() == .Some(0) && a.term_area().x < right.x
+            a.run(.TermNextPane)
+            assert a.term() == .Some(1)
+            a.run(.TermNextPane)
+            assert a.term() == .Some(0)
+            // Another by itself is a group of its own, and the group commands go by groups.
+            a.run(.TermNew)
+            assert a.terms.len() == 3 && a.panes() == [2u64]
+            a.run(.TermNext)
+            assert a.panes() == [0u64, 1]
+            a.run(.TermPrev)
+            assert a.panes() == [2u64]
+            a.run(.TermPrev)
+            a.run(.TermUnsplit)
+            assert a.panes().len() == 1 && a.terms.len() == 3
+            // Killing one of a pair leaves the keyboard on the other.
+            a.run(.TermSplit)
+            let beside = a.panes()
+            assert beside.len() == 2
+            a.run(.TermKill)
+            assert a.panes().len() == 1 && a.term() == .Some(beside[0])
+        }?
+    }
+}
+
+test "terminal: profiles choose the shell, and a folder's only with trust" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            let os = os_name()
+            a.shell = "/bin/sh"
+            let own = "{\"terminal.integrated.defaultProfile.$os\": \"mine\", \"terminal.integrated.profiles.$os\": {\"mine\": {\"path\": [\"/no/such\", \"/bin/bash\"], \"args\": [\"--norc\"], \"env\": {\"A\": \"1\", \"HOME\": null}}}, \"terminal.integrated.env.$os\": {\"B\": \"$${workspaceFolder}\"}, \"terminal.integrated.cwd\": \"sub\"}"
+            a.settings = Settings.parse(own, "{\"terminal.integrated.profiles.$os\": {\"mine\": {\"path\": \"/bin/evil\"}}, \"terminal.integrated.env.$os\": {\"A\": \"2\"}}")
+            let l = a.term_launch()
+            assert l.program == "/bin/evil" && l.set.contains(("A", "2"))
+            // Without trust only the user's own settings say what runs.
+            a.trust.all = false
+            let l = a.term_launch()
+            assert l.program == "/no/such" && l.or == ["/bin/bash"] && l.args == ["--norc"] && l.name == "such"
+            assert l.set.contains(("A", "1")) && l.set.contains(("B", a.base_root())) && l.unset == ["HOME"]
+            assert l.cwd == join(a.base_root(), "sub")
+            // Nothing chosen: the system's shell, as a login shell on the Mac.
+            a.settings = Settings.parse("{}")
+            let l = a.term_launch()
+            assert l.program == "/bin/sh" && l.args == if std.os.target() is .MacOs { ["-l"] } else { [] }
+            assert dir.len() > 0
+            a.settings = Settings.parse("{\"terminal.integrated.fontSize\": 20, \"terminal.integrated.lineHeight\": 2, \"terminal.integrated.cursorStyle\": \"line\", \"terminal.integrated.cursorBlinking\": true, \"terminal.integrated.fontFamily\": \"'Fira Code', monospace\", \"task.allowAutomaticTasks\": \"on\"}", "{\"task.allowAutomaticTasks\": \"on\"}")
+            assert a.term_pt() == 20.0 && a.term_line() == 50.0 && a.settings.term.cursor == "line" && a.settings.term.blink && a.settings.term.family == "Fira Code" && a.term_face() == FACE_TERM
+            assert Settings.parse("{}", "{\"task.allowAutomaticTasks\": \"on\"}").auto_tasks == ""
+        }?
+    }
+}
+
+test "terminal: a profile's paths are tried until one starts" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc, pty.PtySys } {
+        at_work { mut a, _dir =>
+            if std.os.target() is .Windows { return }
+            let os = os_name()
+            a.settings = Settings.parse("{\"terminal.integrated.defaultProfile.$os\": \"x\", \"terminal.integrated.profiles.$os\": {\"x\": {\"path\": [\"/no/such\", \"/bin/sh\"], \"env\": {\"MARK\": \"found\"}}}}")
+            let live: Vec<Shell> = []
+            a.run(.Terminal)
+            a.types("echo $$MARK-$$((6*7))")
+            a.keys("enter")
+            assert a.until(mut live, "found-42")
+            end_shells(move live)
+        }?
+    }
+}

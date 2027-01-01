@@ -12,9 +12,14 @@ pub struct Term {
     /// The program and its arguments; the user's shell when there are none.
     pub argv: Vec<str> = []
     pub env: Vec<(str, str)> = []
+    /// Variables the shell isn't to have, and other places it may be.
+    pub unset: Vec<str> = []
+    pub or: Vec<str> = []
     /// The task that runs here, and whether other tasks may have this terminal after it.
     pub step: u64 = 0
     pub shared: bool = false
+    /// The terminals side by side have one number here; 0 for one by itself.
+    pub group: u64 = 0
     started: bool = false
     /// Set once a task's program has ended: whether it went well.
     pub over: Option<bool> = .None
@@ -94,15 +99,34 @@ pub fn readable(ink: u32, ground: u32, least: f32) -> u32 {
 
 // --- opening and closing -------------------------------------------------------------------------------
 
+pub fn Term.pane(t: Term) -> u64 { if t.group == 0 { t.id } else { t.group } }
+
+/// The terminals that are side by side with the active one, from the left.
+pub fn App.panes(a: App) -> Vec<u64> {
+    let .Some(i) = a.term() else { return [] }
+    let pane = a.terms[i].pane()
+    [k for k in 0..a.terms.len() if a.terms[k].pane() == pane]
+}
+
 pub fn App.term(a: App) -> Option<u64> { for i in 0..a.terms.len() { if a.terms[i].id == a.term_at { return .Some(i) } }; .None }
 
 /// Starts another shell in the folder. A shell reads files from there, so the folder has to be trusted.
-pub fn App.new_term(mut a: App) {
+pub fn App.new_term(mut a: App, beside: bool = false) {
     if !a.trusted() { a.ask_trust(true); return }
+    let parent: Option<u64> = if beside { a.term() } else { .None }
     a.next_term += 1
-    let t = Term { id: a.next_term, name: base_name(a.shell), screen: vt.Terminal.with_config(vt.Config { size: a.term_grid(), scrollback: .Lines(a.settings.term_lines) }), dir: if a.root.is_empty() { a.user_home.clone() } else { a.base_root() } }
+    let l = a.term_launch()
+    let argv: Vec<str> = [l.program.clone()]
+    for x in l.args { argv.push(x.clone()) }
+    let t = Term { id: a.next_term, name: l.name.clone(), screen: vt.Terminal.with_config(vt.Config { size: a.term_grid(), scrollback: .Lines(a.settings.term_lines) }), dir: l.cwd.clone(), argv: move argv, env: l.set.clone(), unset: l.unset.clone(), or: l.or.clone() }
     t.dress(a.theme.dark, a.shades)
-    a.terms.push(move t)
+    if parent is .Some(i) {
+        if a.terms[i].group == 0 { a.terms[i].group = a.terms[i].id }
+        t.group = a.terms[i].group
+        // It starts where the one beside it did, as upstream's `splitCwd` has it.
+        t.dir = a.terms[i].dir.clone()
+        let _ = try a.terms.insert(i + 1, move t)
+    } else { a.terms.push(move t) }
     a.term_at = a.next_term
     a.dock_opens()
     a.dock.tab = .Terminal
@@ -135,11 +159,46 @@ pub fn App.shut_term(mut a: App, id: u64) { for i in 0..a.terms.len() { if a.ter
 priv fn App.lose_term(mut a: App, i: u64) {
     let id = a.terms[i].id
     let step = a.terms[i].step
+    let pane = a.terms[i].pane()
     if a.terms[i].started && a.terms[i].over is .None { a.dying.push(id) }
     let _ = try a.terms.remove(i)
     if step > 0 { a.task_cut(step) }
     a.stale = true
-    if a.term_at == id { a.term_at = if a.terms.is_empty() { 0 } else { a.terms[std.num.min(i, a.terms.len() - 1)].id } }
+    if a.term_at == id {
+        // The keyboard stays with the ones that were beside it.
+        let next = std.num.min(i, std.num.max(a.terms.len(), 1) - 1)
+        if i > 0 && i - 1 < a.terms.len() && a.terms[i - 1].pane() == pane && !(i < a.terms.len() && a.terms[i].pane() == pane) { next = i - 1 }
+        a.term_at = if a.terms.is_empty() { 0 } else { a.terms[next].id }
+    }
+}
+
+/// To the terminal beside the active one, around.
+priv fn App.turn_pane(mut a: App, back: bool) {
+    let all = a.panes()
+    let .Some(i) = a.term() else { return }
+    for k in 0..all.len() { if all[k] == i { a.term_at = a.terms[all[(k + if back { all.len() - 1 } else { 1 }) % all.len()]].id; break } }
+}
+
+/// To the first terminal of the next group, as the list has them.
+priv fn App.turn_group(mut a: App, back: bool) {
+    let firsts: Vec<u64> = []
+    let seen: Vec<u64> = []
+    for k in 0..a.terms.len() { if !seen.contains(a.terms[k].pane()) { seen.push(a.terms[k].pane()); firsts.push(k) } }
+    let .Some(i) = a.term() else { return }
+    let at: u64 = 0
+    for k in 0..seen.len() { if seen[k] == a.terms[i].pane() { at = k } }
+    a.term_at = a.terms[firsts[(at + if back { firsts.len() - 1 } else { 1 }) % firsts.len()]].id
+}
+
+/// The active terminal leaves the ones beside it and goes after them in the list.
+priv fn App.unsplit(mut a: App) {
+    let all = a.panes()
+    let .Some(i) = a.term() else { return }
+    if all.len() < 2 { return }
+    a.next_term += 1
+    a.terms[i].group = a.next_term
+    let last = all[all.len() - 1]
+    if i < last { if (try a.terms.remove(i)) is .Ok(t) { let _ = try a.terms.insert(last, move t) } }
 }
 
 pub fn App.theme_terms(mut a: App) { let all = a.shades.clone(); for i in 0..a.terms.len() { a.terms[i].dress(a.theme.dark, all) } }
@@ -150,17 +209,20 @@ pub fn App.term_do(mut a: App, cmd: Cmd) {
         .TermNew => { a.new_term(); return }
         .TermFocus => { a.show_term(); return }
         .TermRun => { a.run_selected(); return }
+        .TermSplit => { if a.terms.is_empty() { a.show_term() } else { a.new_term(true); a.fit_term() }; return }
         _ => ()
     }
     let .Some(i) = a.term() else { return }
-    let n = a.terms.len()
     a.stale = true
     match cmd {
         // The loop ends a shell once its terminal is gone.
         .TermKill => { let id = a.terms[i].id; a.drop_term(id) }
         .TermClear => { a.terms[i].screen.clear_scrollback(); a.terms[i].send("\x0c") }
-        .TermNext => a.term_at = a.terms[(i + 1) % n].id
-        .TermPrev => a.term_at = a.terms[(i + n - 1) % n].id
+        .TermNext => a.turn_group(false)
+        .TermPrev => a.turn_group(true)
+        .TermNextPane => a.turn_pane(false)
+        .TermPrevPane => a.turn_pane(true)
+        .TermUnsplit => a.unsplit()
         .TermUp => a.terms[i].screen.scroll(.PageUp)
         .TermDown => a.terms[i].screen.scroll(.PageDown)
         .TermTop => a.terms[i].screen.scroll(.Top)
@@ -205,7 +267,7 @@ pub fn App.term_type(mut a: App, text: str) {
 priv fn skips_shell(cmd: Cmd) -> bool {
     match cmd {
         .TaskRun | .TaskBuild | .TaskTest | .TaskAgain | .TaskEnd | .TaskRestart => true
-        .Terminal | .TermNew | .TermKill | .TermClear | .TermNext | .TermPrev | .TermUp | .TermDown | .TermTop | .TermBottom | .TermCopy | .TermPaste | .TermFocus | .TermRun => true
+        .Terminal | .TermNew | .TermKill | .TermClear | .TermNext | .TermPrev | .TermUp | .TermDown | .TermTop | .TermBottom | .TermCopy | .TermPaste | .TermFocus | .TermRun | .TermSplit | .TermNextPane | .TermPrevPane | .TermUnsplit => true
         .QuickOpen | .Palette | .Panel | .FullScreen | .NextTab | .PrevTab | .ZoomIn | .ZoomOut | .ZoomReset | .TextIn | .TextOut | .TextReset => true
         _ => false
     }
@@ -292,9 +354,13 @@ pub fn App.run_shells(mut a: App, mut live: Vec<Shell>) needs { std.sys.Env, pty
         let args: Vec<str> = if std.os.target() is .MacOs { ["-l"] } else { [] }
         let program = a.shell.clone()
         if !a.terms[t].argv.is_empty() { program = a.terms[t].argv[0].clone(); args = a.terms[t].argv[1..].to_vec() }
-        match try pty.Pty.spawn(program, args, pty.SpawnOptions { cwd: a.terms[t].dir.clone(), env: .Overlay { set: move more, unset: [] }, size: pty.WinSize.new(size.rows.to_u16(), size.cols.to_u16()) }) {
+        match try pty.Pty.spawn(program, args, pty.SpawnOptions { cwd: a.terms[t].dir.clone(), env: .Overlay { set: move more, unset: a.terms[t].unset.clone() }, size: pty.WinSize.new(size.rows.to_u16(), size.cols.to_u16()) }) {
             .Ok(p) => { a.terms[t].started = true; live.push(Shell { id, pty: move p, rows: size.rows, cols: size.cols, born: a.now }) }
-            .Err(e) => { a.say("Couldn't start $program. ${explain(e)}"); a.drop_term(id); return }
+            .Err(e) => {
+                // The next place the profile names, in the next turn.
+                if !a.terms[t].or.is_empty() { if let_next(mut a.terms[t]) { continue } }
+                a.say("Couldn't start $program. ${explain(e)}"); a.drop_term(id); return
+            }
         }
     }
     let i: u64 = 0
@@ -325,6 +391,13 @@ pub fn App.run_shells(mut a: App, mut live: Vec<Shell>) needs { std.sys.Env, pty
     a.dying = [s.id for s in live if s.hung > 0]
 }
 
+priv fn let_next(mut t: Term) -> bool {
+    if t.argv.is_empty() || t.or.is_empty() { return false }
+    t.argv[0] = t.or[0].clone()
+    t.or = t.or[1..].to_vec()
+    true
+}
+
 /// True once the shell has ended and all it wrote is on the screen.
 priv fn App.serve_shell(mut a: App, mut s: Shell, t: u64) -> bool needs { pty.PtySys, std.os.Libc } {
     let size = a.terms[t].screen.size()
@@ -343,7 +416,7 @@ priv fn App.serve_shell(mut a: App, mut s: Shell, t: u64) -> bool needs { pty.Pt
     // Asked before reading, so that nothing written before the end is missed.
     let ended = s.pty.try_wait() is .Some(_)
     let quiet = false
-    let shown = a.dock.open && a.dock.tab is .Terminal && a.term_at == a.terms[t].id
+    let shown = a.dock.open && a.dock.tab is .Terminal && a.term() is .Some(k) && a.terms[k].pane() == a.terms[t].pane()
     // Bounded, so that no program can hold up a frame.
     for _ in 0..32 {
         let got = std.bytes.Bytes.new()
@@ -385,7 +458,7 @@ priv fn App.term_place(a: App, i: u64, x: f32, y: f32) -> (u64, u64) {
     let f = a.term_area()
     let s = a.terms[i].screen.size()
     let row = std.num.min((std.f32.max(y - f.y, 0.0) / a.term_line()).to_u64(), s.rows - 1)
-    let col = std.num.min((std.f32.max(x - f.x, 0.0) / a.cell).to_u64(), s.cols - 1)
+    let col = std.num.min((std.f32.max(x - f.x, 0.0) / a.term_cell_w()).to_u64(), s.cols - 1)
     (a.terms[i].top() + row, col)
 }
 
@@ -422,6 +495,7 @@ priv fn App.term_mouse(mut a: App, i: u64, x: f32, y: f32, m: ui.Mods, button: v
 
 pub fn App.press_term(mut a: App, x: f32, y: f32, m: ui.Mods, clicks: u64) {
     a.focus = .Term
+    a.pick_pane(x)
     let .Some(i) = a.term() else { return }
     if a.term_mouse(i, x, y, m, .Left, .Press) { a.grab = .TermMouse; return }
     let (line, col) = a.term_place(i, x, y)
@@ -465,6 +539,14 @@ pub fn App.drop_mouse(mut a: App) {
 pub fn App.drag_mouse(mut a: App, x: f32, y: f32) { if a.term() is .Some(i) { let _ = a.term_mouse(i, x, y, ui.Mods {}, .Left, .Move) } }
 
 pub fn App.wheel_term(mut a: App, x: f32, y: f32, dy: f32) {
+    // The wheel turns the one under the pointer, without going to it.
+    let was = a.term_at
+    a.pick_pane(x)
+    a.wheel_active(x, y, dy)
+    a.term_at = was
+}
+
+priv fn App.wheel_active(mut a: App, x: f32, y: f32, dy: f32) {
     let .Some(i) = a.term() else { return }
     a.terms[i].left += dy / a.term_line()
     let n = a.terms[i].left.to_i64()
@@ -480,43 +562,91 @@ pub fn App.wheel_term(mut a: App, x: f32, y: f32, dy: f32) {
 
 // --- painting ------------------------------------------------------------------------------------------
 
-pub fn App.term_line(a: App) -> f32 { std.f32.ceil(a.settings.font_size * 1.25) }
-
-/// Where the characters are.
-pub fn App.term_area(a: App) -> ui.Rect {
+/// Where the characters of all of them are.
+priv fn App.term_frame(a: App) -> ui.Rect {
     let d = a.frame().dock
     let list = if a.terms.len() > 1 { TERM_LIST } else { 0.0 }
     rect(d.x + TERM_PAD, d.y + DOCK_HEAD + 4.0, d.w - TERM_PAD * 2.0 - list, d.h - DOCK_HEAD - 8.0)
 }
 
-/// How many letters fit, also while the panel is closed: programs break their lines by it.
-pub fn App.term_grid(a: App) -> vt.GridSize {
-    let f = a.term_area()
-    if a.cell <= 0.0 || f.w < a.cell * 20.0 { return vt.GridSize.new(24, 80) }
-    vt.GridSize.new(if f.h < a.term_line() { 24 } else { (f.h / a.term_line()).to_u64() }, (f.w / a.cell).to_u64())
+/// Where pane `k` of `n` side by side has its characters.
+priv fn App.pane_area(a: App, k: u64, n: u64) -> ui.Rect {
+    let f = a.term_frame()
+    let count = std.num.max(n, 1)
+    let w = std.f32.max((f.w - TERM_PAD * 2.0 * (count - 1).to_f32()) / count.to_f32(), 0.0)
+    rect(f.x + k.to_f32() * (w + TERM_PAD * 2.0), f.y, w, f.h)
 }
 
-/// Makes the screen as large as its place. The loop tells the shell.
+/// Where the active terminal's characters are.
+pub fn App.term_area(a: App) -> ui.Rect {
+    let all = a.panes()
+    let .Some(i) = a.term() else { return a.term_frame() }
+    let at: u64 = 0
+    for k in 0..all.len() { if all[k] == i { at = k } }
+    a.pane_area(at, all.len())
+}
+
+/// The active terminal is the one under `x`.
+pub fn App.pick_pane(mut a: App, x: f32) { if a.pane_at(x) is .Some(i) { a.term_at = a.terms[i].id } }
+
+priv fn App.pane_at(a: App, x: f32) -> Option<u64> {
+    let all = a.panes()
+    for k in 0..all.len() {
+        let r = a.pane_area(k, all.len())
+        if x >= r.x - TERM_PAD && x < r.x + r.w + TERM_PAD { return .Some(all[k]) }
+    }
+    .None
+}
+
+/// How many letters fit, also while the panel is closed: programs break their lines by it.
+pub fn App.term_grid(a: App) -> vt.GridSize {
+    let f = a.term_frame()
+    let cw = a.term_cell_w()
+    if cw <= 0.0 || f.w < cw * 20.0 { return vt.GridSize.new(24, 80) }
+    vt.GridSize.new(if f.h < a.term_line() { 24 } else { (f.h / a.term_line()).to_u64() }, (f.w / cw).to_u64())
+}
+
+/// Makes each screen in sight as large as its place. The loop tells the shells.
 pub fn App.fit_term(mut a: App) {
-    let .Some(i) = a.term() else { return }
-    let f = a.term_area()
-    let rows = std.num.max((f.h / a.term_line()).to_u64(), 1)
-    let cols = std.num.max((f.w / a.cell).to_u64(), 2)
-    let s = a.terms[i].screen.size()
-    if s.rows != rows || s.cols != cols { a.terms[i].screen.resize(rows, cols) }
+    let all = a.panes()
+    for k in 0..all.len() {
+        let i = all[k]
+        let f = a.pane_area(k, all.len())
+        let rows = std.num.max((f.h / a.term_line()).to_u64(), 1)
+        let cols = std.num.max((f.w / a.term_cell_w()).to_u64(), 2)
+        let s = a.terms[i].screen.size()
+        if s.rows != rows || s.cols != cols { a.terms[i].screen.resize(rows, cols) }
+    }
 }
 
 pub fn App.paint_term(mut a: App) {
     let t = a.skin(.Term)
     a.fit_term()
     let .Some(i) = a.term() else { return }
-    let f = a.term_area()
     let d = a.frame().dock
     let all = rect(d.x, d.y + DOCK_HEAD, d.w, d.h - DOCK_HEAD)
     a.canvas.sheet(all, .Some(t.bg))
+    let f = a.term_frame()
     let _ = a.canvas.spot(rect(all.x, all.y, f.x + f.w + TERM_PAD - all.x, all.h), .TermText, .Beam)
+    let panes = a.panes()
+    for k in 0..panes.len() {
+        let at = a.pane_area(k, panes.len())
+        // A line between two, and the scroll bar of one not past it.
+        if k > 0 { a.canvas.sheet(all, .None); a.canvas.fill(rect(at.x - TERM_PAD, all.y, 1.0, all.h), t.line) }
+        a.paint_pane(panes[k], at, panes[k] == i)
+    }
+    a.paint_term_list(all)
+}
+
+priv fn App.paint_pane(mut a: App, i: u64, f: ui.Rect, active: bool) {
+    let t = a.skin(.Term)
+    let d = a.frame().dock
+    let all = rect(d.x, d.y + DOCK_HEAD, d.w, d.h - DOCK_HEAD)
+    // Drawing after a caret's own sheet has to get back onto one over the ground.
+    a.canvas.sheet(all, .None)
     let lh = a.term_line()
-    let ty = Type { face: a.code_face(), pt: a.settings.font_size }
+    let cw = a.term_cell_w()
+    let ty = Type { face: a.term_face(), pt: a.term_pt() }
     let drop = (lh - line_box(ty)) / 2.0
     let snap = a.terms[i].screen.snapshot()
     let (_, ground) = term_ground(t.dark, a.shades)
@@ -525,10 +655,13 @@ pub fn App.paint_term(mut a: App) {
     let cols = a.terms[i].screen.cols()
     let chosen = a.terms[i].screen.selection()
     let caret: Option<(u64, u64)> = if snap.cursor is .Visible { row, col, .. } { .Some((row, col)) } else { .None }
-    let block = caret is .Some(_) && a.focus is .Term && a.focused
+    let focused = caret is .Some(_) && active && a.focus is .Term && a.focused
+    // A program may ask for another shape than the settings have.
+    let shape = if snap.cursor is .Visible { shape, .. } && !(shape is .Block) { if shape is .Bar { "line" } else { "underline" } } else { a.settings.term.cursor.clone() }
+    let block = focused && shape == "block"
     for r in 0..snap.rows.len() {
         let y = f.y + r.to_f32() * lh
-        for b in snap.rows[r].bg_spans { a.canvas.fill(rect(f.x + b.start_col.to_f32() * a.cell, y, (b.end_col - b.start_col).to_f32() * a.cell, lh), ui.Color.from_rgb(a.terms[i].colour(b.color, .Background), 1.0)) }
+        for b in snap.rows[r].bg_spans { a.canvas.fill(rect(f.x + b.start_col.to_f32() * cw, y, (b.end_col - b.start_col).to_f32() * cw, lh), ui.Color.from_rgb(a.terms[i].colour(b.color, .Background), 1.0)) }
         for run in snap.rows[r].runs {
             let st = run.style
             let swap = st.has_attr(vt.ATTR_REVERSE)
@@ -536,8 +669,8 @@ pub fn App.paint_term(mut a: App) {
             let fore = match st.fg() { .Indexed(n) => if n < 8 && st.has_attr(vt.ATTR_BOLD) { vt.Color.Indexed(n + 8) } else { st.fg() }, x => x }
             let ink = a.terms[i].colour(if swap { st.bg() } else { fore }, if swap { .Background } else { .Foreground })
             let back = a.terms[i].colour(if swap { fore } else { st.bg() }, if swap { .Foreground } else { .Background })
-            let x = f.x + run.start_col.to_f32() * a.cell
-            let w = (run.end_col - run.start_col).to_f32() * a.cell
+            let x = f.x + run.start_col.to_f32() * cw
+            let w = (run.end_col - run.start_col).to_f32() * cw
             if swap { a.canvas.fill(rect(x, y, w, lh), ui.Color.from_rgb(back, 1.0)) }
             if st.has_attr(vt.ATTR_HIDDEN) { continue }
             let dim = st.has_attr(vt.ATTR_DIM)
@@ -550,8 +683,8 @@ pub fn App.paint_term(mut a: App) {
             while at < run.text.len() && col < run.end_col {
                 let next = std.text.next_grapheme(run.text, at)
                 let g = run.text[at..next].clone()
-                let cx = f.x + col.to_f32() * a.cell
-                if !a.box_part(rect(cx, y, a.cell, lh), g, color) { a.canvas.text(cx, y + drop, g, ty, color) }
+                let cx = f.x + col.to_f32() * cw
+                if !a.box_part(rect(cx, y, cw, lh), g, color) { a.canvas.text(cx, y + drop, g, ty, color) }
                 col += std.num.max(std.text.grapheme_width(g), 1)
                 at = next
             }
@@ -563,18 +696,23 @@ pub fn App.paint_term(mut a: App) {
                 let whole = sel.kind is .Line
                 let from = if whole || line > p.abs_row { 0 } else { p.col }
                 let to = if whole || line < q.abs_row { cols } else { q.col + 1 }
-                a.canvas.fill(rect(f.x + from.to_f32() * a.cell, y, (to - from).to_f32() * a.cell, lh), t.accent.with_alpha(0.3))
+                a.canvas.fill(rect(f.x + from.to_f32() * cw, y, (to - from).to_f32() * cw, lh), t.accent.with_alpha(0.3))
             }
         }
     }
     if caret is .Some((row, col)) {
-        let at = rect(f.x + col.to_f32() * a.cell, f.y + row.to_f32() * lh, a.cell, lh)
-        a.canvas.caret = at
-        if !block { a.canvas.outline(at, ui.Color.clear(), t.dim, 0.0) } else if a.preedit.is_empty() {
+        let at = rect(f.x + col.to_f32() * cw, f.y + row.to_f32() * lh, cw, lh)
+        if active { a.canvas.caret = at }
+        // `cursorStyleInactive` is an outline unless the keyboard is here.
+        if !focused { a.canvas.outline(at, ui.Color.clear(), t.dim, 0.0) } else if !block && a.preedit.is_empty() {
+            if !a.settings.term.blink || a.caret_on() { a.canvas.fill(if shape == "line" { rect(at.x, at.y, 1.0, at.h) } else { rect(at.x, at.y + at.h - 2.0, at.w, 2.0) }, t.text) }
+        } else if a.preedit.is_empty() {
+            if a.settings.term.blink && !a.caret_on() { () } else {
             // On a sheet of its own, over the letter it stands on.
             a.canvas.sheet(at, .Some(t.text))
             let g = a.terms[i].letter(row, col)
             if !g.trim().is_empty() { a.canvas.text(at.x, at.y + drop, g, ty, ui.Color.from_rgb(ground, 1.0)) }
+            }
         } else {
             let w = a.canvas.width(a.preedit, ty)
             let said = a.preedit.clone()
@@ -591,7 +729,12 @@ pub fn App.paint_term(mut a: App) {
         let y = (all.h - h) * (scroll.scrollback_len - scroll.viewport_offset).to_f32() / scroll.scrollback_len.to_f32()
         a.canvas.fill(rect(f.x + f.w + 4.0, all.y + y, 6.0, h), t.active, 3.0)
     }
+}
+
+priv fn App.paint_term_list(mut a: App, all: ui.Rect) {
+    let t = a.skin(.Term)
     if a.terms.len() < 2 { return }
+    a.canvas.sheet(all, .None)
     let list = rect(all.x + all.w - TERM_LIST, all.y, TERM_LIST, all.h)
     a.canvas.sheet(list, .Some(t.side))
     a.canvas.fill(rect(list.x, list.y, 1.0, list.h), t.line)
@@ -599,7 +742,10 @@ pub fn App.paint_term(mut a: App) {
         let r = rect(list.x + 1.0, list.y + k.to_f32() * ROW_H, list.w - 1.0, ROW_H)
         let hot = a.canvas.spot(r, .TermPick { at: k }, .Hand)
         if a.terms[k].id == a.term_at { a.canvas.fill(r, t.active) } else if hot { a.canvas.fill(r, t.hover) }
-        let name = a.terms[k].name.clone()
+        // Those side by side are joined up, as upstream's list shows them.
+        let (above, below) = (k > 0 && a.terms[k - 1].pane() == a.terms[k].pane(), k + 1 < a.terms.len() && a.terms[k + 1].pane() == a.terms[k].pane())
+        let tree = if above && below { "├ " } else if below { "┌ " } else if above { "└ " } else { "" }
+        let name = "$tree${a.terms[k].name}"
         let _ = a.canvas.label(rect(r.x + 12.0, r.y, r.w - 40.0, ROW_H), name, T_UI, t.text)
         let x = rect(r.x + r.w - 26.0, r.y + 1.0, 20.0, 20.0)
         if hot || inside(x, a.canvas.mouse_x, a.canvas.mouse_y) { let _ = a.canvas.spot(x, .TermEnd { at: k }, .Hand); a.canvas.icon(x, "xmark", 9.0, t.dim) }
