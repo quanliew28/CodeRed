@@ -159,6 +159,10 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # Read, but not all of it does what upstream does.
 PARTLY = {
+    'git.useEditorAsCommitInput': 'Git fills the editor and CodeRed commits the file once it is closed, so a pre-commit hook runs then and prepare-commit-msg runs twice.',
+    'git.showActionButton': 'The button has no Continue form during a merge or rebase, and its menu has no Commit (Amend).',
+    'git.closeDiffOnOperation': 'A comparison with the file itself on the right turns back into the file rather than closing.',
+    'git.supportCancellation': 'Cancel is in the Source Control view and the command palette, not in a notification.',
     'git.inputValidation': 'Warns in one line under the commit message, about the line with the cursor; no underlines in the box and no quick fix to wrap lines.',
     'git.inputValidationLength': 'As git.inputValidation: only the line with the cursor is reported.',
     'git.inputValidationSubjectLength': 'As git.inputValidation: only the line with the cursor is reported.',
