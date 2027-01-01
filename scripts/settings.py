@@ -159,6 +159,9 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # Read, but not all of it does what upstream does.
 PARTLY = {
+    'editor.selectionClipboard': "On Linux, as upstream, but what's selected is kept within CodeRed's window rather than in the system's primary selection.",
+    'editor.mouseMiddleClickAction': '`openLink` and `ctrlLeftClick` know web addresses and definitions only, with no links from language servers.',
+    'editor.scrollOnMiddleClick': "The pointer doesn't change shape to show the direction.",
     'editor.autoClosingComments': 'Only the `/*` and `/**` pairs of C, C++, Java, JavaScript, TypeScript, PHP and Dart, and typing one inside a string or comment closes it too.',
     'editor.autoIndentOnPasteWithinString': 'A string is recognised by the colouring of the line the paste starts or ends on.',
     'editor.doubleClickSelectsBlock': 'Brackets in strings and comments count, and a string is recognised by its colouring.',

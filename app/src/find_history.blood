@@ -1,0 +1,153 @@
+/// What was looked for and put in its place, kept by `editor.find.history` and `replaceHistory`, and
+/// the room `editor.find.addExtraSpaceOnTop` makes above the text for the find box.
+namespace codered
+
+/// Upstream's HistoryInputBox keeps this many.
+priv const PAST_KEPT: u64 = 100
+/// How long the words rest before they are remembered, as the find widget's delayer.
+priv const PAST_AFTER: u64 = 500
+
+/// The history of one box. `at` is the item shown, or their number when none is.
+pub struct Recall {
+    pub items: Vec<str> = []
+    pub at: u64 = 0
+    pub loaded: bool = false
+    pub seen: str = ""
+    pub due: u64 = 0
+}
+
+/// Where the room above the text is: in which group, over which file and how high.
+@derive(Copy, Eq)
+pub struct FindZone { pub group: u64, pub file: u64, pub high: f64 }
+
+priv fn Recall.add(mut r: Recall, text: str) {
+    if text.is_empty() || (r.at < r.items.len() && r.items[r.at] == text) { return }
+    r.items = [t.clone() for t in r.items if t != text]
+    r.items.push(text.clone())
+    if r.items.len() > PAST_KEPT { let extra = r.items.len() - PAST_KEPT; r.items = [r.items[n].clone() for n in extra..r.items.len()] }
+    r.at = r.items.len()
+}
+
+/// The item before or after, as upstream's `showPreviousValue` and `showNextValue`. `.None` leaves
+/// the box as it is.
+priv fn Recall.step(mut r: Recall, shown: str, back: bool) -> Option<str> {
+    if !r.items.any({ (t: str) -> bool => t == shown }) { r.add(shown) }
+    for _ in 0..2u64 {
+        if back {
+            if r.at == 0 { return .None }
+            r.at -= 1
+        } else {
+            if r.at + 1 >= r.items.len() { r.at = r.items.len(); return .Some("") }
+            r.at += 1
+        }
+        if r.items[r.at] != shown { return .Some(r.items[r.at].clone()) }
+    }
+    .None
+}
+
+/// Where a box's history is written for this folder.
+priv fn App.past_path(a: App, replace: bool) -> str {
+    let n = std.hash.fnv1a(std.bytes.of_str(a.place_key()))
+    join(join(a.shared(), "find-history"), "f$n-${if replace { "replace" } else { "find" }}.json")
+}
+
+/// Whether this box's history is written down.
+priv fn App.past_kept(a: App, replace: bool) -> bool {
+    let .Some(i) = a.here() else { return false }
+    let h = a.format_of(i).hands
+    !a.shared().is_empty() && (if replace { h.replace_history } else { h.find_history }) == "workspace"
+}
+
+priv fn read_past(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(t) = move text else { return out }
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(t)
+    let .Some(v) = move parsed else { return out }
+    if v.is_array() { for n in 0..v.len() { if v.at_view(n) is .Some(x) && x.as_str() is .Some(w) { out.push(w.clone()) } } }
+    out
+}
+
+priv fn App.load_past(mut a: App, replace: bool) needs { std.sys.Fs } {
+    if (if replace { a.replace_past.loaded } else { a.find_past.loaded }) || !a.past_kept(replace) { return }
+    let r = Recall { loaded: true }
+    for t in read_past(a.past_path(replace)) { r.add(t) }
+    // What was typed before the file was read comes after it.
+    let typed = if replace { a.replace_past.items.clone() } else { a.find_past.items.clone() }
+    for t in typed { r.add(t) }
+    r.seen = if replace { a.replace_past.seen.clone() } else { a.find_past.seen.clone() }
+    if replace { a.replace_past = move r } else { a.find_past = move r }
+}
+
+priv fn App.store_past(mut a: App, replace: bool) needs { std.sys.Fs } {
+    if !a.past_kept(replace) { return }
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for t in (if replace { a.replace_past.items.clone() } else { a.find_past.items.clone() }) { w.str(t) }
+    w.end_array()
+    let path = a.past_path(replace)
+    let _ = try std.sys.Fs.make_dir_all(join(a.shared(), "find-history"))
+    let _ = try std.sys.Fs.write_atomic(path, std.bytes.of_str(std.json.Writer.finish(move w)))
+}
+
+priv fn App.past_remember(mut a: App, replace: bool, text: str) needs { std.sys.Fs } {
+    if text.is_empty() { return }
+    a.load_past(replace)
+    if replace { a.replace_past.add(text) } else { a.find_past.add(text) }
+    a.store_past(replace)
+}
+
+/// Remembers what has rested in the boxes long enough.
+pub fn App.recall_tick(mut a: App) needs { std.sys.Fs } {
+    for replace in [false, true] {
+        let text = if replace { a.finder.with.buf.all() } else { a.finder.what.buf.all() }
+        let seen = if replace { a.replace_past.seen.clone() } else { a.find_past.seen.clone() }
+        if a.finder.open && text != seen {
+            let due = a.now + PAST_AFTER * MS
+            if replace { a.replace_past.seen = text; a.replace_past.due = due } else { a.find_past.seen = text; a.find_past.due = due }
+            continue
+        }
+        let due = if replace { a.replace_past.due } else { a.find_past.due }
+        if due == 0 || a.now < due { continue }
+        if replace { a.replace_past.due = 0 } else { a.find_past.due = 0 }
+        a.past_remember(replace, seen)
+    }
+}
+
+/// Up and Down in the find and replace boxes.
+pub fn App.recall_step(mut a: App, replace: bool, back: bool) needs { std.sys.Fs } {
+    a.load_past(replace)
+    let shown = if replace { a.finder.with.buf.all() } else { a.finder.what.buf.all() }
+    let next = if replace { a.replace_past.step(shown, back) } else { a.find_past.step(shown, back) }
+    a.store_past(replace)
+    let .Some(text) = move next else { return }
+    a.stale = true
+    if replace { a.finder.with = field(text); a.replace_past.seen = a.finder.with.buf.all() }
+    else { a.finder.what = field(text); a.find_past.seen = a.finder.what.buf.all(); a.find_typed() }
+}
+
+/// The height of the room above group `g`'s text.
+pub fn App.zone_high(a: App, g: u64) -> f64 {
+    if a.find_zone is .Some(z) && z.group == g && g < a.groups.len() && !a.groups[g].tabs.is_empty() && a.groups[g].tabs[a.groups[g].at].file == z.file { z.high } else { 0.0 }
+}
+
+/// Makes or takes away the room, moving the scroll with it so that the text stays where it was.
+pub fn App.sync_find_zone(mut a: App) {
+    let want: Option<FindZone> = match a.here() {
+        .Some(i) if a.finder.open && a.book_here() is .None && a.format_of(i).hands.find_space && a.group < a.groups.len() && !a.groups[a.group].tabs.is_empty() =>
+            .Some(FindZone { group: a.group, file: a.groups[a.group].tabs[a.groups[a.group].at].file, high: if a.finder.replacing { 76.0 } else { 42.0 } })
+        _ => .None
+    }
+    if want == a.find_zone { return }
+    if a.find_zone is .Some(z) { a.shift_zone(z, 0.0 - z.high) }
+    if want is .Some(z) { a.shift_zone(z, z.high) }
+    a.find_zone = want
+    a.stale = true
+}
+
+priv fn App.shift_zone(mut a: App, z: FindZone, by: f64) {
+    if z.group >= a.groups.len() { return }
+    for n in 0..a.groups[z.group].tabs.len() {
+        if a.groups[z.group].tabs[n].file == z.file { a.groups[z.group].tabs[n].top = std.f64.max(a.groups[z.group].tabs[n].top + by, 0.0) }
+    }
+}
