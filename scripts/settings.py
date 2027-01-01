@@ -204,7 +204,6 @@ PARTLY = {
     'workbench.editor.titleScrollbarVisibility': 'In auto the tab and breadcrumb scroll bars show while the pointer is over them and do not fade.',
     'debug.toolBarLocation': '`commandCenter` shows the floating toolbar, not one beside the command center.',
     'debug.console.fontFamily': 'Rows with characters outside ASCII in a font of your own are wrapped by an estimate.',
-    'editor.snippets.codeActions.enabled': 'The light bulb does not show where snippets are all there is.',
     'editor.rename.enablePreview': 'The preview is a list to tick off, not the Refactor Preview view, and file operations cannot be left out of it.',
     'editor.inlayHints.enabled': 'Wrapping does not count the room hints take, and they cannot be clicked or hovered.',
     'editor.inlayHints.fontFamily': 'One family for the window, not one per language.',
