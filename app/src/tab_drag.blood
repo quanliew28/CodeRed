@@ -90,7 +90,7 @@ pub fn App.tab_drop_at(a: App, x: f32, y: f32, mods: ui.Mods) -> TabDrop {
     .Nothing
 }
 
-pub fn App.drop_tab_drag(mut a: App, x: f32, y: f32, mods: ui.Mods) {
+pub fn App.drop_tab_drag(mut a: App, x: f32, y: f32, mods: ui.Mods) needs { std.sys.Fs } {
     let held = std.mem.take(mut a.tab_drag)
     let .Some(d) = move held else { return }
     if !d.on { return }
@@ -275,31 +275,48 @@ priv fn App.put_tab(mut a: App, g: u64, place: u64, tab: Tab) {
 
 // --- into a window of its own ------------------------------------------------------------------------------------------
 
-/// Whether tab `k` of group `g` can be handed to another window: that reads the file from disk, so
-/// it has to be a file with nothing unsaved.
-priv fn App.leavable(mut a: App, g: u64, k: u64) -> Option<str> {
+/// Whether tab `k` of group `g` can go to another window. A saved file is read there from disk.
+/// One with unsaved text, or no file yet, is handed over (see handoff.blood), which only a move can
+/// do, and only when no other editor here shows it. The path, and the file to hand over.
+priv fn App.leavable(mut a: App, g: u64, k: u64, copy: bool) -> Option<(str, Option<u64>)> {
     let .Some(i) = a.index(a.groups[g].tabs[k].file) else { return .None }
-    if a.files[i].path.is_empty() || !a.files[i].view.is_empty() || a.remote.connected() { a.say("Only a file on this computer can go to another window."); return .None }
-    if a.files[i].doc.dirty() { let name = a.files[i].name.clone(); a.say("Save $name before moving it to another window."); return .None }
-    .Some(a.files[i].path.clone())
+    let unsaved = a.files[i].doc.dirty()
+    if (a.files[i].path.is_empty() && !unsaved) || !a.files[i].view.is_empty() || !a.files[i].page.is_empty() || a.remote.connected() { a.say("Only a file on this computer can go to another window."); return .None }
+    if !unsaved { return .Some((a.files[i].path.clone(), .None)) }
+    let id = a.files[i].id
+    let name = a.files[i].name.clone()
+    let shown: u64 = 0
+    for x in a.groups { for t in x.tabs { if t.file == id { shown += 1 } } }
+    if copy || shown > 1 || a.shared().is_empty() || a.handoffs.any({ (h: Handoff) -> bool => h.file == id }) { a.say("Save $name before moving it to another window."); return .None }
+    .Some((a.files[i].path.clone(), .Some(i)))
+}
+
+/// Asks for the window, and lets the tab go: at once for a saved file, and for one handed over
+/// only when the other window has it.
+priv fn App.leave_for_window(mut a: App, g: u64, k: u64, copy: bool, maximized: bool) needs { std.sys.Fs } {
+    let .Some((path, over)) = a.leavable(g, k, copy) else { return }
+    if over is .Some(i) {
+        let at = a.write_handoff(i)
+        if at.is_empty() { a.say_error("Couldn't write the unsaved text down, so the editor stays here."); return }
+        a.wants.push(.Window { path: "", maximized, handoff: at })
+        return
+    }
+    a.wants.push(.Window { path, maximized })
+    if !copy { a.drop_tab(g, k) }
 }
 
 /// `dragToOpenWindow`, which Alt turns the other way round.
-priv fn App.tab_to_window(mut a: App, g: u64, k: u64, alt: bool, copy: bool) {
+priv fn App.tab_to_window(mut a: App, g: u64, k: u64, alt: bool, copy: bool) needs { std.sys.Fs } {
     if a.settings.parts.drag_window == alt { return }
-    let .Some(path) = a.leavable(g, k) else { return }
-    a.wants.push(.Window { path })
-    if !copy { a.drop_tab(g, k) }
+    a.leave_for_window(g, k, copy, false)
 }
 
 /// Move (or Copy) Editor into New Window, sized by `newWindowDimensions`.
-pub fn App.editor_to_window(mut a: App, copy: bool) {
+pub fn App.editor_to_window(mut a: App, copy: bool) needs { std.sys.Fs } {
     let g = a.group
     if a.groups[g].tabs.is_empty() { return }
     let k = a.groups[g].at
-    let .Some(path) = a.leavable(g, k) else { return }
-    a.wants.push(.Window { path, maximized: a.settings.parts.window_maximized })
-    if !copy { a.drop_tab(g, k) }
+    a.leave_for_window(g, k, copy, a.settings.parts.window_maximized)
 }
 
 // --- what is seen while dragging ----------------------------------------------------------------------------------------
