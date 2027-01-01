@@ -31,6 +31,7 @@ Blood 0.0.28, pinned in `workspace.blood`. `scripts/dev` lists every command; it
 - `app/src/ruler.blood` marks for the whole file beside the scroll bar, and the waves under problems.
 - `app/src/minimap.blood` the file in small: laid out as upstream's `MinimapLayout`, coloured between frames by the window's loop.
 - `app/src/breadcrumbs.blood` the folders, file and symbols above each editor and the lists beside them; `App.crumbs_h(g)` is the room they take, below the tabs.
+- `app/src/format_as.blood` formatting what was just pasted or typed.
 - `app/src/sticky.blood` the lines kept above the text, from a server's symbols or the folds; `App.show_at` keeps the cursor clear of them.
 - `app/src/grid.blood` editors beside and below each other: `App.grid` is the tree, `App.groups` its leaves in order. Each tab has its own cursors, which wait in `Doc.asides`: whatever brings another tab or group to the front calls `App.to_group` or `App.take_view`.
 - `app/src/peek.blood` references and definitions among the lines: empty rows (`Rows.pad`) under a line, painted over. Its line is an aside of the document under the number `PEEK`.

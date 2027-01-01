@@ -1,0 +1,124 @@
+/// `editor.formatOnPaste` and `editor.formatOnType`: when a server is asked, and what its answer does.
+namespace codered
+
+priv fn where_in(line: u64, from: u64, to: u64) -> codered.lsp.Range { codered.lsp.Range { start: codered.lsp.Pos { line, ch: from }, end: codered.lsp.Pos { line, ch: to } } }
+
+/// A server for `path`'s language that can do both, and has said it's ready.
+priv fn App.with_server(mut a: App) {
+    a.talk()
+    a.talks[0].session.phase = .Ready
+    a.talks[0].session.can.push("documentRangeFormattingProvider")
+    a.talks[0].session.can.push("documentOnTypeFormattingProvider")
+    a.talks[0].session.type_marks = [";", "\n"]
+    a.talks[0].session.out.clear()
+}
+priv fn App.out_now(mut a: App) -> str { let s = std.text.from_utf8_lossy(a.talks[0].session.out); a.talks[0].session.out.clear(); s }
+
+test "typing a character the server names has the line put right, as an undo step of its own" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.cpp", "")).is_ok()
+            a.settings = Settings.parse("{ \"editor.formatOnType\": true, \"codered.languageServers\": { \"cpp\": \"x\" } }")
+            assert a.open("$dir/a.cpp")
+            a.with_server()
+            a.types("int  x=1")
+            assert !a.out_now().contains("onTypeFormatting") && a.format_ask is .None
+            a.types(";")
+            let out = a.out_now()
+            // The server hears of the text before it's asked about it.
+            assert (try out.find("didChange")).ok() is .Some(told) && (try out.find("onTypeFormatting")).ok() is .Some(asked) && told < asked
+            let w = match a.format_ask { .Some(w) => w.id, .None => 0 }
+            assert w > 0
+            assert !a.take_format("cpp", w + 1, [])
+            assert a.take_format("cpp", w, [("", [(where_in(0, 3, 5), " "), (where_in(0, 6, 6), " "), (where_in(0, 7, 7), " ")])])
+            assert a.text() == "int x = 1;"
+            assert a.files[0].doc.cursor().head == 10
+            a.keys("cmd+z")
+            assert a.text() == "int  x=1;"
+
+            // Enter counts as well; an answer that comes after more was typed is dropped.
+            a.keys("cmd+right")
+            a.keys("enter")
+            let w = match a.format_ask { .Some(w) => w.id, .None => 0 }
+            assert w > 0 && a.out_now().contains("\"ch\":\"\\n\"")
+            a.types("y")
+            assert a.take_format("cpp", w, [("", [(where_in(0, 0, 3), "long")])])
+            assert a.text() == "int  x=1;\ny"
+
+            // Nothing is asked with several cursors, or with the setting off.
+            a.keys("cmd+alt+up")
+            a.types(";")
+            assert a.format_ask is .None
+            a.keys("escape")
+            a.settings = Settings.parse("{ \"codered.languageServers\": { \"cpp\": \"x\" } }")
+            a.types(";")
+            assert a.format_ask is .None && !a.out_now().contains("onTypeFormatting")
+        }?
+    }
+}
+
+test "what's pasted is put right by range, and undone apart from the paste" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.cpp", "{\n\n}\n")).is_ok()
+            a.settings = Settings.parse("{ \"[cpp]\": { \"editor.formatOnPaste\": true }, \"codered.languageServers\": { \"cpp\": \"x\" } }")
+            assert a.open("$dir/a.cpp")
+            a.with_server()
+            a.go_to(1, 1)
+            a.pasted("a( );\nb( );")
+            let out = a.out_now()
+            assert out.contains("textDocument/rangeFormatting") && out.contains("\"start\":{\"line\":1,\"character\":0},\"end\":{\"line\":2,\"character\":5}")
+            let w = match a.format_ask { .Some(w) => w.id, .None => 0 }
+            assert a.take_format("cpp", w, [("", [(where_in(1, 0, 0), "    "), (where_in(2, 0, 0), "    ")])])
+            assert a.text() == "{\n    a( );\n    b( );\n}\n"
+            a.keys("cmd+z")
+            assert a.text() == "{\na( );\nb( );\n}\n"
+            a.keys("cmd+z")
+            assert a.text() == "{\n\n}\n"
+            // A cursor that has moved on drops the answer.
+            a.pasted("c;")
+            let w = match a.format_ask { .Some(w) => w.id, .None => 0 }
+            a.keys("up")
+            assert a.take_format("cpp", w, [("", [(where_in(1, 0, 0), "    ")])])
+            assert a.text() == "{\nc;\n}\n"
+        }?
+    }
+}
+
+test "the two are read from the settings, by language too" {
+    let s = Settings.parse("{ \"editor.formatOnType\": true, \"[c]\": { \"editor.formatOnPaste\": true } }")
+    assert s.of("c").format_type && s.of("c").format_paste && !s.of("python").format_paste
+    assert unused_settings("{ \"editor.formatOnType\": true, \"editor.formatOnPaste\": true }", false).is_empty()
+}
+
+/// Turns the loop as the window does until `done`, for ten seconds at most.
+priv fn App.spin(mut a: App, mut live: Vec<Live>, done: App -> bool) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let end = std.sys.Clock.now() + 10_000 * MS
+    while !done(a) && std.sys.Clock.now() < end { a.tick(std.sys.Clock.now()); a.pump(mut live); std.sys.Clock.sleep(std.time.millis(3)) }
+}
+
+test "clangd puts typed and pasted lines right, and gives the breadcrumbs their symbols" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        if (try std.sys.Fs.stat("/usr/bin/clangd")).is_err() { let _ = try std.sys.Stdio.write_out("skipped: no clangd\n"); return }
+        at_work { mut a, dir =>
+            assert (try write("$dir/.clang-format", "BasedOnStyle: LLVM\nAllowShortFunctionsOnASingleLine: None\n")).is_ok()
+            assert (try write("$dir/a.c", "int main(void) {\n\n}\n")).is_ok()
+            a.settings = Settings.parse("{ \"editor.formatOnType\": true, \"editor.formatOnPaste\": true, \"codered.languageServers\": { \"c\": [\"/usr/bin/clangd\"] } }")
+            let live: Vec<Live> = []
+            assert a.open("$dir/a.c")
+            a.spin(mut live) { a => !a.files[0].symbols.is_empty() }
+            a.keys("down")
+            assert [c.label.clone() for c in a.crumbs_of(0)] == ["a.c", "main"]
+            a.pasted("int   x  =  1;")
+            a.spin(mut live) { a => a.format_ask is .None }
+            assert a.text() == "int main(void) {\n  int x = 1;\n}\n"
+            a.keys("cmd+z")
+            assert a.text() == "int main(void) {\nint   x  =  1;\n}\n"
+            a.keys("cmd+right")
+            a.keys("enter")
+            a.spin(mut live) { a => a.format_ask is .None }
+            assert a.text() == "int main(void) {\n  int x = 1;\n  \n}\n"
+            end_all(move live)
+        }?
+    }
+}

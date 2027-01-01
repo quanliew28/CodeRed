@@ -1,0 +1,69 @@
+/// `editor.formatOnPaste` and `editor.formatOnType`: the language server puts right what was just
+/// pasted or typed. As upstream's formatActions.ts, the changes are an undo step of their own.
+namespace codered
+
+/// A question still open, and the text and cursor it was about. `paste` for what was pasted.
+pub struct FormatAsk { pub id: u64, pub language: str, pub file: u64, pub version: u64, pub head: u64, pub paste: bool }
+
+/// The talk for file `i` if its server is ready and can do `what`. Nothing is said when not.
+priv fn App.quietly(a: App, i: u64, what: str) -> Option<u64> {
+    if a.files[i].doc.read_only || a.files[i].doc.sels.len() != 1 { return .None }
+    let .Some(t) = a.talk_of(i) else { return .None }
+    if !(a.talks[t].session.phase is .Ready) || !a.talks[t].session.can.contains(what) { return .None }
+    .Some(t)
+}
+
+priv fn App.asked_format(mut a: App, i: u64, t: u64, id: u64, paste: bool) {
+    a.format_ask = .Some(FormatAsk { id, language: a.talks[t].language.clone(), file: a.files[i].id, version: a.files[i].doc.version, head: a.files[i].doc.cursor().head, paste })
+    a.asked_at = a.now
+}
+
+/// After a paste that began at `from` and ends at the cursor.
+pub fn App.format_pasted(mut a: App, i: u64, from: u64) {
+    if !a.format_of(i).format_paste { return }
+    let .Some(t) = a.quietly(i, "documentRangeFormattingProvider") else { return }
+    let head = a.files[i].doc.cursor().head
+    let range = codered.lsp.Range { start: a.files[i].place_of(std.num.min(from, head)), end: a.files[i].place_of(std.num.max(from, head)) }
+    a.send_now()
+    let path = a.files[i].path.clone()
+    let ind = a.files[i].doc.indent
+    let id = a.talks[t].session.format(path, .Some(range), ind.size, !ind.tabs)
+    a.asked_format(i, t, id, true)
+}
+
+/// After `text` was typed: asks when it ends in a character the server wants to hear of.
+pub fn App.format_typed(mut a: App, text: str) {
+    if !(a.focus is .Editor) || text.is_empty() { return }
+    let .Some(i) = a.here() else { return }
+    if !a.format_of(i).format_type || !a.files[i].doc.cursor().is_empty() { return }
+    let .Some(t) = a.quietly(i, "documentOnTypeFormattingProvider") else { return }
+    let at = text.len() - 1
+    while at > 0 && text.byte(at) >= 0x80 && text.byte(at) < 0xC0 { at -= 1 }
+    let ch = text[at..].clone()
+    if !a.talks[t].session.type_marks.contains(ch) { return }
+    a.send_now()
+    let path = a.files[i].path.clone()
+    let place = a.files[i].place()
+    let ind = a.files[i].doc.indent
+    let id = a.talks[t].session.on_type(path, place, ch, ind.size, !ind.tabs)
+    a.asked_format(i, t, id, false)
+}
+
+/// Takes the answer. False when it's to another question. One that comes after more was done is
+/// dropped.
+pub fn App.take_format(mut a: App, language: str, id: u64, files: Vec<(str, Vec<(codered.lsp.Range, str)>)>) -> bool {
+    if !(a.format_ask is .Some(w) && w.id == id && w.language == language) { return false }
+    let held = std.mem.take(mut a.format_ask)
+    let .Some(w) = move held else { return true }
+    let .Some(i) = a.index(w.file) else { return true }
+    if a.files[i].doc.version != w.version || (w.paste && a.files[i].doc.cursor().head != w.head) { return true }
+    if files.is_empty() || files[0].1.is_empty() { return true }
+    let changes = a.files[i].changes(files[0].1)
+    for k in 1..changes.len() { if changes[k].from < changes[k - 1].to { return true } }
+    a.files[i].doc.seal()
+    if a.files[i].doc.apply_keeping(changes.clone(), .Other) { a.edited(i) }
+    a.files[i].doc.seal()
+    if a.here() is .Some(now) && now == i && a.focus is .Editor { a.reveal() }
+    a.stale = true
+    true
+}
