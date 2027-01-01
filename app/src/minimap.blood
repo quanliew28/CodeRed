@@ -1,5 +1,6 @@
 /// The whole file in small beside the text. Where it starts and how the slider moves follow upstream's
-/// minimap.ts; words are bars here instead of tiny letters.
+/// minimap.ts. Letters are drawn in the code's own font, small enough that each is a column wide;
+/// with `editor.minimap.renderCharacters` off, words are bars.
 namespace codered
 
 /// Upstream's `MINIMAP_GUTTER_WIDTH`.
@@ -9,16 +10,16 @@ pub const BAR_ROOM: f32 = 14.0
 /// More selections than this aren't drawn in it.
 priv const MAP_SELS: u64 = 500
 
-/// A word: its first column, how many, and its colour.
+/// A word: its first column, how many, where its letters are in the line, and its colour.
 @derive(Copy)
-pub struct MapWord { pub col: u32, len: u32, tone: syntax.Tone }
+pub struct MapWord { pub col: u32, len: u32, at: u32, bytes: u32, tone: syntax.Tone }
 
 /// A line's words, where it wraps, and whether its colours are still to be worked out.
-priv struct MapLine { line: u64, words: Vec<MapWord>, cut: Vec<(u32, u32)> = [], indent: u32 = 0, stale: bool = true }
+priv struct MapLine { line: u64, words: Vec<MapWord>, text: str = "", cut: Vec<(u32, u32)> = [], indent: u32 = 0, stale: bool = true }
 
 /// The lines it showed last. What an edit moves goes along; colours are worked out between frames.
 @derive(std.Default)
-pub struct Mini { version: u64 = 0, most: u64 = 0, count: u64 = 0, stage: u64 = 0, shape: codered.core.Shape = codered.core.Shape {}, injected: u64 = 0, lines: Vec<MapLine> = [], pub due: bool = false }
+pub struct Mini { version: u64 = 0, most: u64 = 0, count: u64 = 0, stage: u64 = 0, shape: codered.core.Shape = codered.core.Shape {}, injected: u64 = 0, letters: bool = false, lines: Vec<MapLine> = [], pub due: bool = false }
 
 priv const MAP_SLICE: u64 = 3 * MS
 /// Lines coloured in one go.
@@ -91,6 +92,7 @@ priv fn map_words(text: str, spans: Vec<syntax.Span>, size: u64, most: u64) -> V
         while k < spans.len() && spans[k].end <= at { k += 1 }
         let (tone, stop) = if k < spans.len() { if spans[k].start <= at { (spans[k].tone, spans[k].end) } else { (syntax.Tone.Plain, spans[k].start) } } else { (syntax.Tone.Plain, text.len()) }
         let from = col
+        let first = at
         while at < stop {
             let c = text.byte(at)
             if c == ' ' || c == '\t' { break }
@@ -98,12 +100,31 @@ priv fn map_words(text: str, spans: Vec<syntax.Span>, size: u64, most: u64) -> V
             if c & 0xC0 != 0x80 { col += 1 }
             at += 1
         }
-        out.push(MapWord { col: from.to_u32(), len: (col - from).to_u32(), tone })
+        out.push(MapWord { col: from.to_u32(), len: (col - from).to_u32(), at: first.to_u32(), bytes: (at - first).to_u32(), tone })
     }
     out
 }
 
 priv fn File.glance(mut f: File, from: u64, to: u64) -> Vec<Vec<syntax.Span>> { f.paint.glance(f.doc.buf, from, to).0 }
+
+/// What of a line has to be kept to draw its letters: up to the end of its last word.
+priv fn map_kept(text: str, words: Vec<MapWord>, letters: bool) -> str {
+    if !letters || words.is_empty() { return "" }
+    let last = words[words.len() - 1]
+    text[..last.at.to_u64() + last.bytes.to_u64()].clone()
+}
+
+/// `take` characters of `s` after the first `skip`.
+priv fn map_part(s: str, skip: u64, take: u64) -> str {
+    let (from, to, n): (u64, u64, u64) = (s.len(), s.len(), 0)
+    for at in 0..s.len() {
+        if s.byte(at) & 0xC0 == 0x80 { continue }
+        if n == skip { from = at }
+        if n == skip + take { to = at; break }
+        n += 1
+    }
+    if from >= to { "" } else { s[from..to].clone() }
+}
 
 /// Where a line wraps, as columns and bytes.
 priv fn MapLine.wrap(mut m: MapLine, c: codered.core.Cuts, shape: codered.core.Shape) {
@@ -123,9 +144,10 @@ priv fn App.map_lines(mut a: App, g: u64, i: u64, k: u64, lines: Vec<u64>, most:
     let shape = a.groups[g].laid[k].rows.shape
     let size = a.files[i].doc.indent.size
     let injected = a.groups[g].laid[k].rows.inject_count()
-    let new = Mini { version, most, count, stage, shape, injected }
+    let letters = a.format_of(i).map_letters
+    let new = Mini { version, most, count, stage, shape, injected, letters }
     // The first line that may read differently, the first below what was edited, and how far that moved.
-    let (from, below): (u64, u64) = if was.most != most { (0, 0) } else if was.version == version { (count, count) } else if was.version + 1 == version { let (x, y) = a.files[i].doc.edited_lines(); (x, y + 1) } else { (0, 0) }
+    let (from, below): (u64, u64) = if was.most != most || was.letters != letters { (0, 0) } else if was.version == version { (count, count) } else if was.version + 1 == version { let (x, y) = a.files[i].doc.edited_lines(); (x, y + 1) } else { (0, 0) }
     let shift = count.to_i64() - was.count.to_i64()
     let j: u64 = 0
     for n in lines {
@@ -133,14 +155,15 @@ priv fn App.map_lines(mut a: App, g: u64, i: u64, k: u64, lines: Vec<u64>, most:
         let old = if n < from { n.to_i64() } else if n >= below && below > 0 { n.to_i64() - shift } else { -1 }
         while j < was.lines.len() && was.lines[j].line.to_i64() < old { j += 1 }
         if old >= 0 && j < was.lines.len() && was.lines[j].line.to_i64() == old {
-            let m = MapLine { line: n, words: std.mem.take(mut was.lines[j].words), cut: std.mem.take(mut was.lines[j].cut), indent: was.lines[j].indent, stale: was.lines[j].stale || n >= from || was.stage != stage }
+            let m = MapLine { line: n, words: std.mem.take(mut was.lines[j].words), text: std.mem.take(mut was.lines[j].text), cut: std.mem.take(mut was.lines[j].cut), indent: was.lines[j].indent, stale: was.lines[j].stale || n >= from || was.stage != stage }
             if was.shape != shape || was.injected != injected { m.wrap(a.groups[g].laid[k].rows.cuts_of(a.files[i].doc, n), shape) }
             if m.stale { new.due = true }
             new.lines.push(move m)
             continue
         }
         let text = a.line_text(i, n)
-        let m = MapLine { line: n, words: map_words(text, [], size, most) }
+        let words = map_words(text, [], size, most)
+        let m = MapLine { line: n, text: map_kept(text, words, letters), words }
         m.wrap(a.groups[g].laid[k].rows.cuts_of(a.files[i].doc, n), shape)
         new.lines.push(move m)
         new.due = true
@@ -194,6 +217,7 @@ pub fn App.colour_map(mut a: App, g: u64, i: u64, k: u64) {
         for x in n..z {
             let text = a.line_text(i, m.lines[x].line)
             m.lines[x].words = map_words(text, if x - n < spans.len() { spans[x - n].clone() } else { [] }, size, most)
+            m.lines[x].text = map_kept(text, m.lines[x].words, m.letters)
             m.lines[x].stale = m.lines[x].line >= upto
         }
         n = z
@@ -230,6 +254,8 @@ pub fn App.paint_map(mut a: App, g: u64) {
     a.map_lines(g, i, k, lines, if wide { fmt.map_columns } else { codered.core.LINE_MAX }, v.step == 1)
 
     let size = a.files[i].doc.indent.size
+    // The size at which a letter of the code's font is a column wide.
+    let letter = Type { face: a.code_face(), pt: v.col * a.settings.font_size / std.f32.max(a.cell, 1.0) }
     let x0 = v.at.x + MAP_EDGE
     let tall = std.f32.max(v.row * 0.5, 0.5)
     let inks: Vec<(syntax.Tone, ui.Color)> = []
@@ -278,6 +304,13 @@ pub fn App.paint_map(mut a: App, g: u64) {
             let b = a.files[i].base.marks[m]
             a.canvas.fill(rect(v.at.x + 2.0, y, 2.0, std.f32.max(v.row, 1.0)), if b.from == b.to { t.accent } else if b.new { t.string } else { t.type_ })
         }
+        // Where the rows are too low for letters, `size` fit or fill, they're bars all the same.
+        let write = fmt.map_letters && v.row >= 1.5
+        // Words of one colour that follow each other are written in one go.
+        let run = ""
+        let run_at: u64 = 0
+        let run_end: u64 = 0
+        let run_tone: syntax.Tone = .Plain
         for b in a.groups[g].laid[k].mini.lines[j].words {
             let c0 = std.num.max(b.col.to_u64(), from)
             let c1 = std.num.min(b.col.to_u64() + b.len.to_u64(), to)
@@ -285,16 +318,28 @@ pub fn App.paint_map(mut a: App, g: u64) {
             let at = c0 - from + indent
             if at >= fmt.map_columns { break }
             let w = std.num.min(c1 - c0, fmt.map_columns - at)
+            if write {
+                if !run.is_empty() && (run_tone != b.tone || at > run_end + 16) { a.map_write(x0 + run_at.to_f32() * v.col, y, std.mem.take(mut run), letter, t.tone(run_tone)) }
+                if run.is_empty() { run_at = at; run_tone = b.tone } else { for _ in run_end..at { run.push(" ") } }
+                let text = a.groups[g].laid[k].mini.lines[j].text
+                let end = std.num.min(b.at.to_u64() + b.bytes.to_u64(), text.len())
+                run.push(map_part(text[std.num.min(b.at.to_u64(), end)..end], c0 - b.col.to_u64(), w))
+                run_end = at + w
+                continue
+            }
             let ink: Option<ui.Color> = .None
             for x in inks { if x.0 == b.tone { ink = .Some(x.1) } }
             let color = ink ?? t.tone(b.tone).with_alpha(0.6)
             if ink is .None { inks.push((b.tone, color)) }
             a.canvas.fill(rect(x0 + at.to_f32() * v.col, y + v.row * 0.25, w.to_f32() * v.col, tall), color)
         }
+        if !run.is_empty() { a.map_write(x0 + run_at.to_f32() * v.col, y, run, letter, t.tone(run_tone)) }
     }
     a.paint_sections(g, i, k, v)
     if over || held || fmt.map_slider { a.canvas.fill(rect(v.at.x, v.at.y + v.slider, v.at.w, v.slider_h), t.dim.with_alpha(if held { 0.3 } else if over { 0.22 } else { 0.14 })) }
 }
+
+priv fn App.map_write(mut a: App, x: f32, y: f32, words: str, ty: Type, color: ui.Color) { a.canvas.text(x, y, words, ty, color) }
 
 priv fn most_col() -> u64 { 1 << 40 }
 
