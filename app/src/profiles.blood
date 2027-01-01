@@ -1,0 +1,271 @@
+/// Profiles: each has its own settings, shortcuts, tasks, snippets, themes and extensions. Windows,
+/// unsaved text, trust and the folders opened lately belong to all of them, in `App.shared()`.
+/// Which one a folder gets follows upstream's windowsMainService.ts and userDataProfile.ts.
+///
+/// A profile is a folder in `profiles/` whose name spells the profile's own, byte by byte.
+/// `profiles.json` there says which profile each folder was last opened with.
+namespace codered
+
+/// What upstream calls the one that's always there. For us it has no name.
+pub const PLAIN_PROFILE: str = "Default"
+/// What a profile is made of, for a copy of it.
+priv const PROFILE_PARTS: [str; 6] = ["settings.json", "keybindings.json", "tasks.json", "snippets", "themes", "extensions"]
+
+/// Where everything is that no single profile owns.
+pub fn App.shared(a: App) -> str { if a.base.is_empty() { a.home.clone() } else { a.base.clone() } }
+
+/// Encode every byte so names cannot escape profiles or collide on case-insensitive disks.
+pub fn profile_home(base: str, profile: str) -> Option<str> {
+    if profile.is_empty() || profile == PLAIN_PROFILE { return .Some(base.clone()) }
+    if base.is_empty() || profile.trim().is_empty() || profile.len() > 60 || profile.starts_with("--") { return .None }
+    let leaf = "p"
+    for b in std.bytes.of_str(profile) { leaf.push("-${b.to_u64()}") }
+    .Some(join(join(base, "profiles"), leaf))
+}
+
+/// The name a folder in `profiles/` spells, if it's one of ours.
+pub fn profile_of(leaf: str) -> Option<str> {
+    if !leaf.starts_with("p-") { return .None }
+    let bytes: Vec<u8> = []
+    let parts = leaf.split("-")
+    for part in parts[1..] {
+        let .Some(n) = (try std.num.parse_u64(part)).ok() else { return .None }
+        if n > 255 { return .None }
+        bytes.push(n.to_u8())
+    }
+    let name = std.text.from_utf8_lossy(bytes)
+    // Only what we'd write ourselves, or two folders could go by one name.
+    if profile_home("/", name) == .Some(join("/profiles", leaf)) { .Some(name) } else { .None }
+}
+
+/// The named profiles there are, by name.
+pub fn profile_names(base: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if base.is_empty() { return out }
+    for e in (try std.sys.Fs.list(join(base, "profiles"))).ok() ?? Vec.new<std.sys.DirEntry>() {
+        if e.kind is .Dir && profile_of(e.name) is .Some(n) { out.push(n) }
+    }
+    out.sort_by_key({ (n: str) -> str => std.text.ascii_lower_str(n) })
+    out
+}
+
+// --- which folder has which ------------------------------------------------------------------------------
+
+priv fn ties(base: str) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let out: Vec<(str, str)> = []
+    let .Some(v) = read(small_text(join(base, "profiles/profiles.json"))) else { return out }
+    let .Some(all) = v.get_view("folders") else { return out }
+    for k in 0..all.len() { if all.at_view(k) is .Some(x) && !json_s(x, "path").is_empty() { out.push((json_s(x, "path"), json_s(x, "profile"))) } }
+    out
+}
+
+priv fn write_ties(base: str, all: Vec<(str, str)>) -> bool needs { std.sys.Fs } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("folders")
+    w.begin_array()
+    for (path, profile) in all {
+        w.begin_object()
+        w.key("path")
+        w.str(path)
+        w.key("profile")
+        w.str(profile)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    (try std.sys.Fs.write_atomic(join(base, "profiles/profiles.json"), std.bytes.of_str(std.json.Writer.finish(move w)))).is_ok()
+}
+
+/// The profile a folder or workspace was last opened with. One that's gone since doesn't count.
+pub fn profile_for(base: str, place: str) -> Option<str> needs { std.sys.Fs } {
+    if base.is_empty() || place.is_empty() { return .None }
+    for (path, profile) in ties(base) { if path == place && (profile.is_empty() || profile_names(base).contains(profile)) { return .Some(profile.clone()) } }
+    .None
+}
+
+/// The profile of a new window: the folder's, the one the settings name, or that of the window last used.
+pub fn profile_to_use(base: str, place: str, named: str, all: Vec<Other>) -> str needs { std.sys.Fs } {
+    if profile_for(base, place) is .Some(p) { return p }
+    let there = profile_names(base)
+    if named == PLAIN_PROFILE { return "" }
+    if there.contains(named) { return named.clone() }
+    let best: Option<u64> = .None
+    for i in 0..all.len() { if best is .Some(b) { if all[i].used > all[b].used { best = .Some(i) } } else { best = .Some(i) } }
+    match best { .Some(b) => if there.contains(all[b].profile) { all[b].profile.clone() } else { "" }, .None => "" }
+}
+
+/// Writes down that what's open here goes with this window's profile.
+pub fn App.tie_profile(a: App) needs { std.sys.Fs } {
+    let place = a.place_key()
+    // A run that leaves no traces has no owner, and without profiles there's nothing to remember.
+    if !a.kept.owner.is_empty() { a.tie_to(place) }
+}
+
+/// The same for a folder that's still to be opened, when the command line names the profile.
+pub fn App.tie_to(a: App, place: str) needs { std.sys.Fs } {
+    if place.is_empty() || profile_names(a.shared()).is_empty() { return }
+    let all = ties(a.shared())
+    if all.any({ (x: (str, str)) -> bool => x.0 == place && x.1 == a.profile }) { return }
+    let now = [(p.clone(), n.clone()) for (p, n) in all if p != place]
+    now.push((place.clone(), a.profile.clone()))
+    let _ = write_ties(a.shared(), now)
+}
+
+/// Goes over to the profile that what's open here was last opened with.
+pub fn App.heed_tie(mut a: App) needs { std.sys.Fs } {
+    if profile_for(a.shared(), a.place_key()) is .Some(p) && p != a.profile { let _ = a.wear_profile(p) }
+}
+
+/// Only says where things are; whoever calls this reads the settings again.
+pub fn App.wear_profile(mut a: App, name: str) -> bool needs { std.sys.Fs } {
+    let base = a.shared()
+    let plain = if name == PLAIN_PROFILE { "" } else { name.clone() }
+    let .Some(home) = profile_home(base, plain) else { return false }
+    a.base = base
+    a.home = home
+    a.profile = plain
+    true
+}
+
+pub fn App.switch_profile(mut a: App, name: str) needs { std.sys.Fs } {
+    let to = if name == PLAIN_PROFILE { "" } else { name.clone() }
+    if to == a.profile { return }
+    if !to.is_empty() && !profile_names(a.shared()).contains(to) { a.say("There's no profile $to any more."); return }
+    if !a.wear_profile(to) { return }
+    a.load_config()
+    a.tie_profile()
+    a.show_self()
+    a.stale = true
+}
+
+// --- the commands ------------------------------------------------------------------------------------------
+
+priv fn label_of(name: str) -> str { if name.is_empty() { PLAIN_PROFILE } else { name.clone() } }
+
+pub fn App.profile_do(mut a: App, cmd: Cmd) needs { std.sys.Fs } {
+    if a.shared().is_empty() { a.say("There's no settings folder to keep profiles in."); return }
+    let names = profile_names(a.shared())
+    match cmd {
+        .ProfileNew => { a.ask_profile("profile", "", "Name of the new profile"); return }
+        .ProfileCopy => { a.ask_profile("profile-copy", "", "Name for the copy of ${label_of(a.profile)}"); return }
+        .ProfileName => {
+            if a.profile.is_empty() { a.say("The default profile can't be renamed.") } else { let was = a.profile.clone(); a.ask_profile("profile-name", was, "New name for $was") }
+            return
+        }
+        _ => ()
+    }
+    let what = match cmd { .ProfileDrop => "drop", .ProfileWindow => "window", _ => "switch" }
+    if what == "drop" && names.is_empty() { a.say("There are no profiles but the default one."); return }
+    if what != "drop" { names.push("") ; names.sort_by_key({ (n: str) -> str => std.text.ascii_lower_str(label_of(n)) }) }
+    let picks = [Pick { label: label_of(n), detail: if n == a.profile { "Current" } else { "" }, choice: .Profile { what: what.clone(), name: n.clone() } } for n in names]
+    let at: u64 = 0
+    for i in 0..names.len() { if names[i] == a.profile { at = i } }
+    a.picker = .Some(Picker { field: field(""), given: move picks, fixed: true, hint: if what == "drop" { "Select Profile to Delete" } else { "Select Profile" } })
+    a.focus = .In { field: .Palette }
+    a.refill()
+    a.point_pick(at)
+    a.stale = true
+}
+
+priv fn App.ask_profile(mut a: App, what: str, was: str, hint: str) {
+    a.picker = .Some(Picker { field: field(was), fixed: true, asking: what.clone(), hint: hint.clone() })
+    a.focus = .In { field: .Palette }
+    a.refill()
+    a.stale = true
+}
+
+pub fn App.take_profile(mut a: App, what: str, name: str) needs { std.sys.Fs } {
+    a.focus = .Editor
+    match what {
+        "switch" => a.switch_profile(name)
+        "window" => a.wants.push(.Window { path: "", profile: .Some(name.clone()) })
+        _ => {
+            if a.profile_busy(name) { return }
+            a.profile_going = name.clone()
+            a.question = .Some(Question { file: 0, title: "Delete the profile $name?", detail: "Its settings, shortcuts, snippets, themes and extensions go to the Trash. Files that are open stay open.", answers: [("Delete", .ProfileDrop), ("Cancel", .Cancel)] })
+            a.stale = true
+        }
+    }
+}
+
+/// Whether another window has the profile, which would be left without its settings. Says so.
+priv fn App.profile_busy(mut a: App, name: str) -> bool needs { std.sys.Fs } {
+    for o in other_windows(a.shared()) { if o.profile == name && o.owner != a.kept.owner { a.say("Another window uses the profile $name. Close it or switch it to another profile first."); return true } }
+    false
+}
+
+/// Once it's been said that it may go.
+pub fn App.drop_profile(mut a: App) needs { std.sys.Fs } {
+    let name = std.mem.take(mut a.profile_going)
+    if name.is_empty() || a.profile_busy(name) { return }
+    let .Some(home) = profile_home(a.shared(), name) else { return }
+    if old_unsaved(home) { a.say("The profile $name still keeps unsaved text from an earlier version. Open its folders with it first."); return }
+    for f in a.files { if within(f.path, real_path(home)) && f.doc.dirty() { a.say("Save or close ${f.name} first. It belongs to the profile $name."); return } }
+    if a.profile == name { a.switch_profile("") }
+    let left = [(p.clone(), n.clone()) for (p, n) in ties(a.shared()) if n != name]
+    let _ = write_ties(a.shared(), left)
+    a.wants.push(.Trash { path: home })
+}
+
+/// What was typed for a new profile, a copy, or another name.
+pub fn App.name_profile(mut a: App, what: str, given: str) needs { std.sys.Fs } {
+    a.focus = .Editor
+    let name = given.trim()
+    if name.is_empty() || (what == "profile-name" && name == a.profile) { return }
+    let base = a.shared()
+    let home = profile_home(base, name) ?? ""
+    if home.is_empty() { a.say("A profile's name can have up to 60 bytes, and doesn't start with \"--\"."); return }
+    if home == base || (try std.sys.Fs.stat(home)).is_ok() { a.say("There's a profile $name already."); return }
+    if what == "profile-name" {
+        if a.profile_busy(a.profile) { return }
+        let was = a.profile.clone()
+        let from = real_path(a.home)
+        if (try std.sys.Fs.rename(a.home, home)) is .Err(e) { a.say("Couldn't rename the profile. ${explain(e)}"); return }
+        let now = [(p.clone(), if n == was { name.clone() } else { n.clone() }) for (p, n) in ties(base)]
+        let _ = write_ties(base, now)
+        let _ = a.wear_profile(name)
+        a.moved(from, real_path(home))
+        a.load_config()
+        a.show_self()
+        return
+    }
+    if (try std.sys.Fs.make_dir_all(home)) is .Err(e) { a.say("Couldn't create the profile. ${explain(e)}"); return }
+    if what == "profile-copy" {
+        for part in PROFILE_PARTS {
+            let from = join(a.home, part)
+            if (try std.sys.Fs.stat(from)).is_err() { continue }
+            let problem = copy_whole(from, join(home, part))
+            if !problem.is_empty() { a.say("Couldn't copy all of the profile: $part. $problem") }
+        }
+    }
+    a.switch_profile(name)
+}
+
+/// Copies a file or a folder with all that's in it. What went wrong first, or nothing.
+priv fn copy_whole(from: str, to: str) -> str needs { std.sys.Fs } {
+    let todo: Vec<(str, str)> = [(from.clone(), to.clone())]
+    let problem = ""
+    while true {
+        let .Ok((x, y)) = try todo.pop() else { break }
+        let done = try {
+            match std.sys.Fs.lstat(x)?.kind {
+                .Dir => { std.sys.Fs.create_dir(y)?; for e in std.sys.Fs.list(x)? { todo.push((join(x, e.name), join(y, e.name))) } }
+                .Symlink => std.sys.Fs.symlink(std.sys.Fs.read_link(x)?, y)?
+                .File => { let _ = std.sys.Fs.copy_file_with(x, y, std.sys.CopyOptions { overwrite: .FailIfExists })? }
+                _ => ()
+            }
+        }
+        if move done is .Err(e) { if problem.is_empty() { problem = explain(e) } }
+    }
+    problem
+}
+
+/// Unsaved text that earlier versions kept inside a profile.
+priv fn old_unsaved(home: str) -> bool needs { std.sys.Fs } {
+    for d in (try std.sys.Fs.list(join(home, "sessions"))).ok() ?? Vec.new<std.sys.DirEntry>() {
+        if !(d.kind is .Dir) { continue }
+        for e in (try std.sys.Fs.list(join(join(home, "sessions"), d.name))).ok() ?? Vec.new<std.sys.DirEntry>() { if e.name.starts_with("b") { return true } }
+    }
+    false
+}

@@ -103,15 +103,6 @@ priv fn read_args(given: Vec<str>) -> Args {
     out
 }
 
-/// Encode every byte so names cannot escape profiles or collide on case-insensitive disks.
-priv fn profile_home(home: str, profile: Option<str>) -> Option<str> {
-    let .Some(name) = profile else { return .Some(home.clone()) }
-    if home.is_empty() || name.trim().is_empty() || name.len() > 60 || name.starts_with("--") { return .None }
-    let leaf = "p"
-    for b in std.bytes.of_str(name) { leaf.push("-${b.to_u64()}") }
-    .Some(join(join(home, "profiles"), leaf))
-}
-
 /// Where settings live.
 priv fn config_home() -> str needs { std.sys.Env } {
     if std.sys.Env.var("CODERED_HOME") is .Some(h) && !h.is_empty() { return h.clone() }
@@ -142,11 +133,13 @@ pub fn main() -> u8 {
         let args = read_args(std.os.args())
         if !args.tell.is_empty() { let _ = try std.sys.Stdio.write_out(args.tell); return 0 }
         if !args.cant.is_empty() { let _ = try std.sys.Stdio.write_err_bytes("CodeRed can't do ${args.cant} from the command line yet.\n"); return 2 }
-        let .Some(home) = profile_home(config_home(), args.profile) else {
+        let base = config_home()
+        let asked = args.profile ?? ""
+        let .Some(_) = (if args.profile is .Some(p) && p.trim().is_empty() { Option<str>.None } else { profile_home(base, asked) }) else {
             let _ = try std.sys.Stdio.write_out("Use --profile NAME with a nonblank name of up to 60 UTF-8 bytes and an available configuration directory.\n")
             return 2
         }
-        let a = App.new(home)
+        let a = App.new(base)
         a.w = args.w / a.scale
         a.h = args.h / a.scale
         a.now = std.sys.Clock.now()
@@ -160,8 +153,6 @@ pub fn main() -> u8 {
         a.user_home = clean(std.sys.Env.var(if std.os.target() is .Windows { "USERPROFILE" } else { "HOME" }) ?? "")
         a.shell = clean(std.sys.Env.var("SHELL") ?? match std.os.target() { .MacOs => "/bin/zsh", .Windows => "powershell.exe", _ => "/bin/sh" })
         a.environ = [(k.clone(), v.clone()) for (k, v) in std.sys.Env.vars()]
-        a.load_config()
-        if args.profile is .Some(p) { a.profile = p.clone() }
         let dirs: Vec<str> = []
         for p in args.paths {
             let t = if args.goto { goto_of(p) } else { Target { path: p.clone() } }
@@ -172,12 +163,20 @@ pub fn main() -> u8 {
         if args.add || args.remove { if args.remove { args.call.gone = move dirs } else { args.call.more = move dirs } }
         else if dirs.len() == 1 { args.call.folder = dirs[0].clone() }
         else if dirs.len() > 1 { args.call.folder = a.make_space(dirs) }
+        let all: Vec<Other> = if args.shot.is_empty() && !base.is_empty() { other_windows(base) } else { [] }
+        let own = Settings.parse((try std.sys.Fs.read_text(join(base, "settings.json"))).ok() ?? "")
+        let _ = a.wear_profile(if args.profile is .Some(_) { asked } else { profile_to_use(base, args.call.folder, own.new_profile, all) })
+        a.load_config()
+        if args.profile is .Some(_) && args.shot.is_empty() && !a.home.is_empty() {
+            let _ = try std.sys.Fs.make_dir_all(a.home)
+            a.tie_to(args.call.folder)
+            all = [o.clone() for o in all if o.profile == a.profile]
+        }
         if args.shot.is_empty() && !a.home.is_empty() {
-            let all = other_windows(a.home)
             if window_for(args.call, all, a.settings, std.os.target() is .MacOs) is .Some(k) {
                 let name = "${std.os.current_pid()}x${a.now}"
-                if args.call.wait { args.call.marker = join(a.home, "windows/$name.wait"); if (try std.sys.Fs.write_atomic(args.call.marker, [])).is_err() { args.call.marker = "" } }
-                if hand_over(a.home, all[k], args.call, name) { if !args.call.marker.is_empty() { wait_for(a.home, all[k].owner, args.call.marker) }; return 0 }
+                if args.call.wait { args.call.marker = join(base, "windows/$name.wait"); if (try std.sys.Fs.write_atomic(args.call.marker, [])).is_err() { args.call.marker = "" } }
+                if hand_over(base, all[k], args.call, name) { if !args.call.marker.is_empty() { wait_for(base, all[k].owner, args.call.marker) }; return 0 }
                 if !args.call.marker.is_empty() { let _ = try std.sys.Fs.remove(args.call.marker); args.call.marker = "" }
             }
             // A terminal gets its prompt back, as with upstream's.
@@ -187,10 +186,10 @@ pub fn main() -> u8 {
         a.wants.push(.Font)
         // A picture for the documentation leaves no traces and shows none.
         if args.shot.is_empty() && !a.home.is_empty() { a.kept.owner = "${std.os.current_pid()}x${a.now}" }
-        let lock = claim(a.home, a.kept.owner)
+        let lock = claim(base, a.kept.owner)
         // Without the lock another CodeRed could take our things away while we run.
         if lock is .None { a.kept.owner = "" }
-        if args.paths.is_empty() && !args.call.fresh && !a.kept.owner.is_empty() { let last = a.last_root(); if !last.is_empty() && (a.settings.restore || a.has_unsaved(last)) { a.set_root(last) } }
+        if args.paths.is_empty() && !args.call.fresh && !a.kept.owner.is_empty() { let last = a.last_root(); if !last.is_empty() && (a.settings.restore || a.has_unsaved(last)) { if args.profile is .Some(_) { a.tie_to(last) }; a.set_root(last) } }
         let folder = args.call.folder.clone()
         if !folder.is_empty() { a.set_root(folder) }
         a.take_up(a.settings.restore && !args.call.fresh && (args.call.files.is_empty() || !folder.is_empty()))
@@ -367,6 +366,7 @@ pub fn App.pump(mut a: App, mut live: Vec<Live>) needs { std.sys.Process } {
 
 pub fn App.title(a: App) -> str {
     let folder = if a.bare() { "CodeRed" } else { a.place_label() }
+    if !a.profile.is_empty() { folder = "$folder — ${a.profile}" }
     match a.here() { .Some(i) => "${if a.files[i].doc.dirty() { "● " } else { "" }}${a.files[i].name} — $folder", .None => folder }
 }
 
@@ -427,9 +427,9 @@ priv fn App.serve(mut a: App, mut r: ui.app.Runner<ui.app.Main, Msg>) needs { st
                     .Err(_) => a.browse(.SaveSpace)
                 }
             }
-            .Window { path } => {
+            .Window { path, profile } => {
                 let argv: Vec<str> = ["--new-window"]
-                if !a.profile.is_empty() { argv.push("--profile"); argv.push(a.profile.clone()) }
+                if profile is .Some(p) { argv.push("--profile"); argv.push(if p.is_empty() { PLAIN_PROFILE.clone() } else { p.clone() }) }
                 if !path.is_empty() { argv.push("--"); argv.push(path.clone()) }
                 if !start_apart(argv) { a.say("Couldn't open another window.") }
             }

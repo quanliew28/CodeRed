@@ -1,21 +1,155 @@
 namespace codered
 
-test "profiles: exact names, safe paths and independent settings" {
+test "profiles: exact names, safe paths and names read back" {
+    let args = read_args(["--profile", "Work", "main.c"])
+    assert args.paths == ["main.c"] && args.profile == .Some("Work") && read_args(["--profile=Work"]).profile == .Some("Work")
+    let home = profile_home("/h", "Work") ?? ""
+    assert home.starts_with("/h/profiles/p-") && home != (profile_home("/h", "work") ?? "")
+    assert profile_home("/h", "") == .Some("/h") && profile_home("/h", "Default") == .Some("/h")
+    assert profile_home("/h", "--x") is .None && profile_home("/h", " ") is .None && profile_home("", "Work") is .None
+    assert parent_of(profile_home("/h", "../bad/name") ?? "") == "/h/profiles"
+    for n in ["Work", "../bad/name", "日本", "a b"] { assert profile_of(base_name(profile_home("/h", n) ?? "")) == .Some(n.clone()) }
+    for n in ["p", "p-", "p-999", "p-087", "p-x", "other", "p-68-101-102-97-117-108-116"] { assert profile_of(n) is .None }
+}
+
+/// A window that keeps things, with a file and settings of its own.
+priv fn with_profiles(mut a: App, dir: str) needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
+    a.kept.owner = "me"
+    assert (try std.sys.Fs.make_dir_all("${a.home}/snippets")).is_ok()
+    assert (try write("${a.home}/settings.json", "{\"editor.fontSize\":21}")).is_ok()
+    assert (try write("${a.home}/snippets/c.json", "{}")).is_ok()
+    assert (try write("$dir/a.txt", "one\n")).is_ok()
+    a.load_config()
+}
+
+priv fn name_it(mut a: App, cmd: Cmd, name: str) needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
+    a.run(cmd)
+    a.keys("cmd+a")
+    a.types(name)
+    a.keys("enter")
+}
+
+test "profiles: made, copied, switched and renamed in the window, with unsaved text staying" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
         at_work { mut a, dir =>
-            let args = read_args(["--profile", "Work", "main.c"])
-            assert args.paths == ["main.c"]
-            let home = profile_home(dir, args.profile) ?? ""
-            assert !home.is_empty() && home == (profile_home(dir, read_args(["--profile=Work"]).profile) ?? "")
-            assert home != (profile_home(dir, .Some("work")) ?? "")
-            assert profile_home(dir, .None) == .Some(dir.clone())
-            assert profile_home(dir, read_args(["--profile"]).profile) is .None
-            assert parent_of(profile_home(dir, .Some("../bad/name")) ?? "") == join(dir, "profiles")
-            assert (try std.sys.Fs.make_dir_all(home)).is_ok()
-            assert (try write("$home/settings.json", "{\"editor.fontSize\":21}")).is_ok()
-            let work = App.new(home)
-            work.load_config()
-            assert work.settings.font_size == 21.0 && a.settings.font_size != 21.0
+            with_profiles(mut a, dir)
+            let base = a.home.clone()
+            assert a.open("$dir/a.txt")
+            a.types("new ")
+            name_it(mut a, .ProfileNew, "Bare")
+            assert a.profile == "Bare" && a.home != base && a.shared() == base
+            assert a.settings.font_size != 21.0 && a.text() == "new one\n" && a.files[0].doc.dirty()
+            assert a.keep(true) && (try std.sys.Fs.stat("$base/sessions")).is_ok() && (try std.sys.Fs.stat("${a.home}/sessions")).is_err()
+            assert a.title().ends_with("— Bare")
+
+            a.switch_profile("Default")
+            assert a.profile.is_empty() && a.home == base && a.settings.font_size == 21.0
+            name_it(mut a, .ProfileCopy, "Work")
+            assert a.profile == "Work" && a.settings.font_size == 21.0 && (try std.sys.Fs.stat("${a.home}/snippets/c.json")).is_ok()
+            assert (try std.sys.Fs.stat("${a.home}/sessions")).is_err()
+
+            // A taken name changes nothing.
+            name_it(mut a, .ProfileName, "Bare")
+            assert a.profile == "Work" && profile_names(base) == ["Bare", "Work"]
+            assert a.open("${a.home}/settings.json")
+            name_it(mut a, .ProfileName, "Job")
+            assert a.profile == "Job" && profile_names(base) == ["Bare", "Job"]
+            assert a.settings.font_size == 21.0 && a.files.any({ (f: File) -> bool => f.path == real_path("${a.home}/settings.json") })
+            assert profile_for(base, a.root) == .Some("Job")
+        }?
+    }
+}
+
+test "profiles: a folder comes back with its own, and a new window takes the right one" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            with_profiles(mut a, dir)
+            let base = a.home.clone()
+            name_it(mut a, .ProfileNew, "Work")
+            // One without a profile of its own goes on with the window's.
+            a.set_root("$dir/sub")
+            assert a.profile == "Work" && profile_for(base, "$dir/sub") == .Some("Work")
+            a.switch_profile("")
+            a.set_root(dir)
+            assert a.profile == "Work"
+            a.set_root("$dir/sub")
+            assert a.profile.is_empty() && a.home == base
+
+            let all: Vec<Other> = [Other { owner: "x", used: 5, profile: "Work" }, Other { owner: "y", used: 3 }]
+            assert profile_to_use(base, "$dir/sub", "Work", all).is_empty()
+            assert profile_to_use(base, "/new", "", all) == "Work" && profile_to_use(base, "/new", "", []).is_empty()
+            assert profile_to_use(base, "/new", "Default", all).is_empty() && profile_to_use(base, "/new", "Gone", all) == "Work"
+            assert Settings.parse("{\"window.newWindowProfile\":\"Work\"}").new_profile == "Work"
+            // The command line counts more than what's remembered.
+            assert a.wear_profile("Work")
+            a.tie_to("$dir/sub")
+            a.set_root("$dir/sub")
+            assert a.profile == "Work"
+        }?
+    }
+}
+
+test "profiles: deleting asks first, and keeps what another window or unsaved text needs" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            with_profiles(mut a, dir)
+            let base = a.home.clone()
+            a.run(.ProfileDrop)
+            assert a.picker is .None
+            name_it(mut a, .ProfileNew, "Work")
+            let home = a.home.clone()
+            a.wants = []
+            a.run(.ProfileDrop)
+            a.keys("enter")
+            assert a.question is .Some(_) && a.wants.is_empty()
+            a.answer(1)
+            assert a.wants.is_empty() && a.profile == "Work"
+
+            // Text that an earlier version kept in there.
+            assert (try std.sys.Fs.make_dir_all("$home/sessions/f1-old")).is_ok()
+            assert (try write("$home/sessions/f1-old/b1", "unsaved")).is_ok()
+            a.take_profile("drop", "Work")
+            a.answer(0)
+            assert a.wants.is_empty() && a.profile == "Work"
+            assert (try std.sys.Fs.remove_tree("$home/sessions")).is_ok()
+
+            // Another window.
+            let lock = claim(base, "them")
+            assert (try std.sys.Fs.make_dir_all("$base/windows/them")).is_ok()
+            assert (try write("$base/windows/them/about", "1\0/else")).is_ok() && (try write("$base/windows/them/profile", "Work")).is_ok()
+            a.take_profile("drop", "Work")
+            assert a.question is .None
+            if move lock is .Some(l) { std.sys.Fs.Lock.release(move l) }
+
+            a.take_profile("drop", "Work")
+            a.answer(0)
+            assert a.profile.is_empty() && a.home == base && profile_for(base, a.root) is .Some(p) && p.is_empty()
+            assert a.wants.any({ (w: Want) -> bool => w is .Trash { path } && path == home })
+        }?
+    }
+}
+
+test "profiles: unsaved text kept by an earlier version comes back" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            with_profiles(mut a, dir)
+            let base = a.home.clone()
+            name_it(mut a, .ProfileNew, "Work")
+            let home = a.home.clone()
+            // As it was before: everything inside the profile.
+            let old = App.new(home)
+            old.trust.all = true
+            old.now = a.now
+            old.kept.owner = "old"
+            old.set_root(dir)
+            assert old.open("$dir/a.txt")
+            old.types("kept ")
+            assert old.keep(true) && (try std.sys.Fs.stat("$home/sessions")).is_ok()
+
+            a.take_up(true)
+            assert a.text() == "kept one\n" && a.files[0].doc.dirty()
+            let here = [e.name.clone() for e in (try std.sys.Fs.list("$base/sessions")).ok() ?? Vec.new<std.sys.DirEntry>() if e.name.ends_with("-me")]
+            assert here.len() == 1
         }?
     }
 }

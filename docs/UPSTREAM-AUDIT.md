@@ -44,7 +44,7 @@ Positions in VS Code are 1-based `(lineNumber, column)` where column counts **UT
 
 ## Named profiles
 
-`platform/windows/electron-main/windowsMainService.ts` resolves `forceProfile` by exact name and creates a named profile on a miss. CodeRed follows that lookup for `--profile` and uses separate configuration directories. It does not yet remember a workspace's profile when started without the flag.
+`platform/windows/electron-main/windowsMainService.ts` (`openInBrowserWindow`, `resolveProfileForBrowserWindow`) takes `forceProfile` by exact name and creates it on a miss, else the profile the workspace is tied to, else `window.newWindowProfile`, else that of the window last active, else the default. The result is tied to the workspace. `platform/userDataProfile/common/userDataProfile.ts` keeps those ties, and the command ids are in `workbench/contrib/userDataProfile/browser/userDataProfile.ts`. CodeRed does the same in `app/src/profiles.blood`. It differs in three ways: deleting takes one profile at a time, asks first and uses the Trash; a profile in use by another window can't be deleted or renamed; and `--profile` only looks at windows with that profile.
 
 ## 1. Piece tree and text loading
 

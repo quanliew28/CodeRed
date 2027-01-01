@@ -7,7 +7,7 @@
 **Written in Blood. Built for Code.**
 
 A native, cross-platform code editor that works the way VS Code does, written in [Blood](https://github.com/anomalyco/blood).<br>
-No Electron, no browser engine, no JavaScript. For macOS and Linux, with Windows on the way. The Mac program is 3.7 MB.
+No Electron, no browser engine, no JavaScript. For macOS and Linux, with Windows on the way. The Mac program is 5.3 MB.
 
 [![Stars](https://img.shields.io/github/stars/quanliew28/CodeRed?style=flat-square&color=FF3347&labelColor=16181D)](https://github.com/quanliew28/CodeRed/stargazers)
 [![License: MIT](https://img.shields.io/github/license/quanliew28/CodeRed?style=flat-square&color=FF3347&labelColor=16181D)](LICENSE)
@@ -17,6 +17,7 @@ No Electron, no browser engine, no JavaScript. For macOS and Linux, with Windows
 [![Linux: early](https://img.shields.io/badge/Linux-early-9198A6?style=flat-square&labelColor=16181D)](#platforms)
 [![Windows: in progress](https://img.shields.io/badge/Windows-in_progress-9198A6?style=flat-square&labelColor=16181D)](#platforms)
 
+[![Website](https://img.shields.io/badge/Website-16181D?style=for-the-badge)](https://quanliew28.github.io/CodeRed/)
 [![Build it](https://img.shields.io/badge/Build_it-FF3347?style=for-the-badge)](#build-and-run)
 [![What works](https://img.shields.io/badge/What_works-16181D?style=for-the-badge)](docs/COMPATIBILITY-MATRIX.md)
 [![Roadmap](https://img.shields.io/badge/Roadmap-16181D?style=for-the-badge)](docs/ROADMAP.md)
@@ -41,7 +42,7 @@ One codebase, with VS Code's own default keys for each system.
 
 ## What works
 
-Use `build/codered --profile "Work" PATH` to create or reopen a named profile. Each profile keeps its own settings, shortcuts, folder trust, recent files and recovery data. Names are case-sensitive and limited to 60 UTF-8 bytes. Omit the option to use your original profile.
+**Profiles** each have their own settings, shortcuts, tasks, snippets, themes and extensions. The command palette can switch, create, copy, rename and delete them, and open a window with one. A folder comes back with the profile it was last opened with. From a terminal, `codered --profile "Work" PATH` uses a profile and creates it if needed. `window.newWindowProfile` names the one for new windows. Folder trust, recent files and unsaved text belong to all profiles.
 
 - Tabs, up to four editors side by side, a file explorer that creates, renames, copies, moves and deletes to the Trash and can undo it, Quick Open (`name:12` goes to a line) and a command palette
 - Several folders in one window, from VS Code's `.code-workspace` files or by adding them

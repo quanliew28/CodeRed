@@ -1,6 +1,6 @@
 # Next steps
 
-For 0.5, expand profile management beyond the command line, support SVG and font assets for file icons and close the remaining settings gaps. TextMate grammars need injections, and text needs more than its eight kinds of colour.
+For 0.5, support SVG and font assets for file icons and close the remaining settings gaps. TextMate grammars need injections, and text needs more than its eight kinds of colour.
 
 1. **By hand, in the window:** Cmd+O, Cmd+K Cmd+O and Cmd+Shift+S panels, a Japanese or Chinese input method, selecting by dragging, trackpad scrolling, full screen, rust-analyzer, copying files between the explorer and Finder.
 2. **Accessibility.** Use it with VoiceOver on. What it's told is in `app/src/speech.blood`; look there first if something is silent or said twice.
@@ -15,6 +15,7 @@ Known problems:
 - Tasks: no `${input:...}`, `${config:...}` or `${command:...}`, nothing runs by itself when a folder opens, task types that come from extensions are refused. Test PowerShell and cmd quoting in real Windows shells.
 - What a task found stays on its line while the text around it changes, until the task runs again.
 - Discarding many new files moves them to the Trash one at a time and holds up the window meanwhile.
+- Switching profiles doesn't restart language servers that run already, and a window without a folder forgets its profile. A profile's folder can't be shared with the default one, as VS Code allows part by part.
 - One language server per language; changing the setting needs a restart.
 - Underlines stay where they were until the server answers an edit.
 - Words such as `all` are coloured as keywords in Blood even when they're names.

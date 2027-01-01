@@ -35,7 +35,7 @@ PY
 |---|---|---|---|
 | core | 61 | 58 | 95% |
 | ui | 22 | 18 | 81% |
-| workbench | 53 | 48 | 90% |
+| workbench | 54 | 49 | 90% |
 | extensions | 6 | 0 | 0% |
 | platform | 12 | 3 | 25% |
 | performance | 11 | 11 | 100% |
@@ -157,7 +157,8 @@ PY
 | `workbench.command.user-keybindings` | P2 | TESTED | User keybindings.json with removals | Bindings for commands CodeRed doesn't have are ignored |
 | `workbench.command.context-keys` | P1 | TESTED | When-clause context keys | Names for features CodeRed doesn't have, such as notebooks and chat, are never set; config. knows the defaults of 44 common settings; for the rest, only what's written in a settings file; 'in' doesn't see the names in a setting's defaults, such as those of files.exclude |
 | `workbench.command.menus` | P1 | TESTED | Menu bar and context menus | No menus from settings or extensions; Off the Mac, pressing Alt alone doesn't go to the menu bar; Alt with a menu's letter and Alt+F10 do; window.menuBarVisibility: compact shows the bar as classic does |
-| `workbench.config.layers` | P1 | PARTIAL | Default, user, workspace, folder settings | Named profiles via --profile only; User, workspace, folder and language layers with a subset of settings |
+| `workbench.config.layers` | P1 | PARTIAL | Default, user, workspace, folder settings | User, workspace, folder and language layers with a subset of settings |
+| `workbench.config.profiles` | P2 | TESTED | Profiles: switch, create, copy, rename, delete, remembered by folder | No Profiles editor, icons, templates, export or import; No temporary profiles, and no parts shared with the default profile; Language servers that run already keep their settings; A window without a folder forgets its profile |
 | `workbench.config.language-overrides` | P2 | TESTED | Per-language settings | Only the nine settings that may differ by language |
 | `workbench.config.settings-ui` | P3 | NOT STARTED | Settings editor |  |
 | `workbench.config.editorconfig` | P3 | NOT STARTED | EditorConfig files |  |

@@ -33,6 +33,7 @@ Blood 0.0.28, pinned in `workspace.blood`. `scripts/dev` lists every command; it
 - `app/src/zen.blood` zen mode, the centred layout, which parts of the window show (`a.activity_w()`, `a.tabs_h()`), the marks for problems in the explorer, and control characters.
 - `app/src/meaning.blood` colours by what a server says names mean: `Meant` of each file moves along with edits, `App.meanings` is what the theme and settings say of them, and `App.dyed` puts them under the brackets' colours.
 - `app/src/skins.blood` the palette of each part of the window, from the theme's names for it: a painter starts with `a.skin(.Side)`, not `a.theme`. `palette.blood` reads themes and those they include.
+- `app/src/profiles.blood` profiles: `App.home` is the profile's folder, for settings and what goes with them; windows, sessions, trust and recent folders go in `App.shared()`.
 - `app/src/themes.blood` choosing colours and icons; `App.try_look` puts on what the list has lit.
 - `app/src/zoom.blood` the window's zoom: `App.w` and every place are in our own points, and only `main.blood` multiplies by `a.scale`. Also `App.set_setting`, which changes settings.json and keeps its comments.
 - `app/src/tint.blood` bracket colours, worked out with the text's own in `highlight.blood`.
