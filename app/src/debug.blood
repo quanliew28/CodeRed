@@ -61,6 +61,10 @@ pub struct BugSession {
 pub struct Compound { pub name: str, pub configurations: Vec<str> = [], pub stop_all: bool = false }
 
 pub struct Debug {
+    pub disasm: Disasm = Disasm {}
+    pub source_asks: Vec<SourceAsk> = []
+    /// Instruction breakpoints, by session.
+    pub ibreaks: Vec<(u64, str)> = []
     pub halts: Vec<Halt> = []
     /// The active conversations, in the order they started.
     pub sessions: Vec<BugSession> = []
@@ -626,6 +630,7 @@ pub fn App.step_debug(mut a: App) needs { std.sys.Fs, std.os.Libc, std.sys.Proce
     a.load_halt_lines()
     a.ask_candidates()
     a.inline_check()
+    a.disasm_tick()
     let waiting: Vec<u64> = []
     for s in a.debug.sessions { if !s.first.is_empty() { waiting.push(s.id) } }
     for id in waiting {
@@ -785,6 +790,8 @@ priv fn App.bug_event(mut a: App, k: u64, e: codered.dap.Event) -> bool needs { 
             a.debug_terminal(shown, if dir.is_empty() { a.root.clone() } else { dir.clone() }, argv, env)
             a.debug.sessions[k].talk.started(id, "")
         }
+        .Source { id, content } => a.take_source(k, id, content)
+        .Instructions { id, items } => a.take_instructions(k, id, items)
         .Child { id, how, config } => a.start_child(k, id, how, config)
         .Down { why } => { a.end_bug(k, why.clone()); return true }
     }
@@ -878,7 +885,10 @@ priv fn App.step_bug(mut a: App, next: bool) {
 }
 
 priv fn App.end_bug(mut a: App, k: u64, why: str) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let ended = a.debug.sessions[k].id
+    let restart = a.debug.sessions[k].again
     let gone = a.remove_bug(k)
+    a.close_debug_views(ended, restart)
     if a.debug.sessions.is_empty() && !gone.again { a.debug_over() }
     if !why.is_empty() { a.print("stderr", "$why\n"); a.say(why) }
     if gone.stop_all && gone.compound != 0 {
@@ -919,6 +929,9 @@ priv fn App.load_frame(mut a: App, k: u64, at: u64, focus: bool, keys: bool) nee
     let is_active = a.debug.active == a.debug.sessions[k].id
     if is_active { a.ask_watches() }
     if !focus || !is_active { return }
+    // While the disassembly is in front, it follows and no source is opened over it.
+    if a.in_disasm() { a.disasm_follow(k); return }
+    if f.source_ref > 0 { a.show_source(k, f, keys); return }
     if f.path.is_empty() || (try std.sys.Fs.stat(f.path)).is_err() { return }
     let was = a.focus
     if !a.peek(f.path) { return }
@@ -1050,6 +1063,7 @@ pub fn App.debug_do(mut a: App, cmd: Cmd) needs { std.sys.Fs, std.os.Libc, std.s
         .DebugRun => a.start_debug("", true)
         .DebugPick => if a.trusted() { a.pick_launch(false) } else { a.ask_trust(true) }
         .DebugSetup => a.edit_launch()
+        .Disassembly => a.open_disasm()
         .Console => { a.open_dock(.Console) }
         .DebugStop => {
             let .Some(k) = a.bug_active() else { return }
@@ -1079,7 +1093,8 @@ pub fn App.debug_do(mut a: App, cmd: Cmd) needs { std.sys.Fs, std.os.Libc, std.s
             let .Some(k) = a.bug_active() else { return }
             if a.debug.sessions[k].stopped {
                 let t = a.debug.sessions[k].thread
-                a.debug.sessions[k].talk.step(match cmd { .DebugOn => "continue", .StepOver => "next", .StepInto => "stepIn", _ => "stepOut" }, t)
+                let how = match cmd { .DebugOn => "continue", .StepOver => "next", .StepInto => "stepIn", _ => "stepOut" }
+                if !(cmd is .DebugOn) && a.in_disasm() && a.debug.sessions[k].talk.able("supportsSteppingGranularity") { a.debug.sessions[k].talk.step_instruction(how, t) } else { a.debug.sessions[k].talk.step(how, t) }
                 a.now_runs(k)
             }
         }
@@ -1094,7 +1109,7 @@ pub fn App.debug_do(mut a: App, cmd: Cmd) needs { std.sys.Fs, std.os.Libc, std.s
         }
         .FrameUp => { let .Some(k) = a.bug_active() else { return }; a.take_frame(a.debug.sessions[k].frame + 1) }
         .FrameDown => { let .Some(k) = a.bug_active() else { return }; if a.debug.sessions[k].frame > 0 { a.take_frame(a.debug.sessions[k].frame - 1) } }
-        .Halt => if a.focus is .Debug { let _ = a.debug_key("space") } else if a.here() is .Some(i) { let l = a.files[i].doc.buf.line_of(a.files[i].doc.cursor().head); a.flip_halt(i, l) }
+        .Halt => if a.focus is .Debug { let _ = a.debug_key("space") } else if a.in_disasm() && a.here() is .Some(i) { let l = a.files[i].doc.buf.line_of(a.files[i].doc.cursor().head); a.flip_ibreak(l) } else if a.here() is .Some(i) { let l = a.files[i].doc.buf.line_of(a.files[i].doc.cursor().head); a.flip_halt(i, l) }
         .HaltWhen => a.ask_halt("when")
         .HaltLog => a.ask_halt("log")
         .HaltsOn | .HaltsOff | .HaltsClear => {
@@ -1181,7 +1196,7 @@ pub fn App.bug_text(a: App, r: BugRow) -> (str, str) {
         .Node { at } => match a.bug_active() { .Some(k) => (a.typed_name(a.debug.sessions[k].nodes[at].name, a.debug.sessions[k].nodes[at].kind), a.debug.sessions[k].nodes[at].value.replace("\n", " ")), .None => ("", "") }
         .Watch { at } => (a.typed_name(a.debug.watches[at].text, if a.debug.watches[at].bad { "" } else { a.debug.watches[at].kind }), a.debug.watches[at].value.replace("\n", " "))
         .Thread { at } => match a.bug_active() { .Some(k) => if at < a.debug.sessions[k].threads.len() { (a.debug.sessions[k].threads[at].1.clone(), if a.debug.sessions[k].stopped && a.debug.sessions[k].threads[at].0 == a.debug.sessions[k].thread { "paused" } else if a.debug.sessions[k].stopped { "" } else { "running" }) } else { ("", "") }, .None => ("", "") }
-        .Frame { at } => match a.bug_active() { .Some(k) => if at < a.debug.sessions[k].frames.len() { let f = a.debug.sessions[k].frames[at]; (f.name.clone(), if f.path.is_empty() { "" } else { "${base_name(f.path)}:${f.line}" }) } else { ("", "") }, .None => ("", "") }
+        .Frame { at } => match a.bug_active() { .Some(k) => if at < a.debug.sessions[k].frames.len() { let f = a.debug.sessions[k].frames[at]; (f.name.clone(), if !f.path.is_empty() { "${base_name(f.path)}:${f.line}" } else if !f.source_name.is_empty() { "${f.source_name}:${f.line}" } else { "" }) } else { ("", "") }, .None => ("", "") }
         .HaltFile { at } => a.halt_file_text(at)
         .Halt { at } => {
             let h = a.debug.halts[at]
@@ -1377,7 +1392,9 @@ pub fn App.paused_at(a: App, path: str) -> Option<(u64, bool)> {
     let .Some(k) = a.bug_active() else { return .None }
     if !a.debug.sessions[k].stopped || a.debug.sessions[k].frame >= a.debug.sessions[k].frames.len() { return .None }
     let f = a.debug.sessions[k].frames[a.debug.sessions[k].frame]
-    if f.path != path || f.line == 0 { .None } else { .Some((f.line - 1, a.debug.sessions[k].frame == 0)) }
+    if path.starts_with("disasm ") { return a.disasm_paused() }
+    let here = if f.source_ref > 0 { source_key(a.debug.sessions[k].id, f.source_ref) } else { f.path.clone() }
+    if here != path || f.line == 0 { .None } else { .Some((f.line - 1, a.debug.sessions[k].frame == 0)) }
 }
 
 /// The buttons over the text while something is being debugged, and a chip for every session.
