@@ -159,6 +159,12 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # Read, but not all of it does what upstream does.
 PARTLY = {
+    'git.inputValidation': 'Warns in one line under the commit message, about the line with the cursor; no underlines in the box and no quick fix to wrap lines.',
+    'git.inputValidationLength': 'As git.inputValidation: only the line with the cursor is reported.',
+    'git.inputValidationSubjectLength': 'As git.inputValidation: only the line with the cursor is reported.',
+    'git.path': 'Relative paths are always ignored, and a file is not asked for its version before it is used.',
+    'git.branchProtection': 'Patterns are matched by the CodeRed glob matcher, which has no extglobs, and no extension can add protected branches.',
+    'git.checkoutType': 'Remote branches with a local branch of the same name are left out, and the list has no commands of its own.',
     'explorer.autoRevealExclude': 'Uses the CodeRed glob matcher, which supports a subset of VS Code patterns.',
     'zenMode.silentNotifications': 'Hides non-prompt messages including errors because notifications lack severity.',
     'breadcrumbs.showEditorType': 'The picker covers built-in editors only and lacks default and open-to-side choices.',

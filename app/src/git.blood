@@ -1,12 +1,9 @@
 /// Git, by asking the `git` program: what has changed, and the commands on it. Nothing runs until
-/// the folder is trusted, and nothing reaches a network unless its command is given.
+/// the folder is trusted, and nothing reaches a network unless its command is given or `git.autofetch` is on.
 namespace codered
 
-/// Upstream's `git.statusLimit`.
-priv const CHANGES_MAX: u64 = 10_000
-
 @derive(Copy, Eq, Show)
-pub enum Part { Merge, Staged, Changes }
+pub enum Part { Merge, Staged, Changes, Untracked }
 
 /// A changed file. `letter` is as upstream shows it: M A D R C U T, and ! for a conflict.
 /// `object` is what Git has of it on the stage.
@@ -23,8 +20,30 @@ pub struct Status {
     pub cut: bool = false
 }
 
+/// A `Try` may fail without a word. A `Pull` may fail over tags that would be overwritten.
 @derive(Copy, Eq)
-pub enum GitJob { Root, Status, Remotes, Branches, Command, Push, Commit, Original { file: u64 }, Was, Now }
+pub enum GitJob { Root, Status, Remotes, Branches, Command, Push, Commit, Pull { rebase: bool, sync: bool }, Try, Resume, AutoFetch, Original { file: u64 }, Was, Now }
+
+/// Whether it changes the repository, so that others wait for it.
+fn GitJob.changes(j: GitJob) -> bool { j is .Command | .Push | .Commit | .Pull { .. } | .Try | .Resume }
+
+/// What's been said about the commit that's being asked about.
+@derive(std.Default)
+pub struct CommitAsk {
+    pub all: bool = false
+    pub empty: bool = false
+    pub no_verify: bool = false
+    /// Going on without saving, and without being asked again about `--no-verify` and protection.
+    pub unsaved_ok: bool = false
+    pub verified: bool = false
+    pub protected_ok: bool = false
+    /// The branch to make and commit to, if any.
+    pub branch: str = ""
+}
+
+/// The answers to Git's own questions.
+@derive(Copy, Eq)
+pub enum GitPick { SaveAll, CommitUnsaved, SmartYes, SmartAlways, SmartNever, CreateEmpty, EmptyYes, EmptyAlways, NoVerify, NoVerifyAlways, NewBranch, CommitAnyway, ForcePush, ForceAlways, ReplaceTags, ReplaceAlways }
 
 pub struct Git {
     /// The repository's top folder; empty when there's none or it isn't known.
@@ -45,6 +64,16 @@ pub struct Git {
     /// The letter of every changed file, and of folders with changes in them, where it's "•".
     pub marks: Map<str, str>
     priv jobs: Vec<(u64, GitJob)> = []
+    pub commit_ask: CommitAsk = CommitAsk {}
+    /// Each local branch with the remote and the branch there that it follows.
+    pub upstreams: Vec<(str, str, str)> = []
+    /// The tags a pull wouldn't overwrite, and what was being done.
+    pub clobbered: Vec<str> = []
+    pub retry_rebase: bool = false
+    pub retry_sync: bool = false
+    /// When `git.autofetch` fetches next, and whether a refused password has ended it.
+    pub next_fetch: u64 = 0
+    pub fetch_off: bool = false
     /// When to ask for the status again; 0 when nothing is due.
     pub due: u64 = 0
     priv asked: u64 = 0
@@ -53,8 +82,10 @@ pub struct Git {
 
 pub fn Git.new() -> Git { Git { message: field(""), marks: Map.new() } }
 
-/// Reads `git status --porcelain=v2 --branch -z`.
-pub fn read_status(d: [u8]) -> Status {
+/// Reads `git status --porcelain=v2 --branch -z`. `limit` is `git.statusLimit`, 0 for none;
+/// `apart` keeps new files in a part of their own.
+pub fn read_status(d: [u8], limit: u64 = 10_000, apart: bool = false) -> Status {
+    let entries: u64 = 0
     let s = Status {}
     let parts: Vec<str> = []
     let from: u64 = 0
@@ -73,8 +104,10 @@ pub fn read_status(d: [u8]) -> Status {
         }
         if p.len() < 3 || p.starts_with("#") { continue }
         let kind = p.byte(0)
-        if s.changes.len() >= CHANGES_MAX { s.cut = true; if kind == '2' { k += 1 }; continue }
-        if kind == '?' { s.changes.push(Change { path: p[2..].clone(), part: .Changes, letter: "U" }); continue }
+        if kind != '?' && kind != '1' && kind != '2' && kind != 'u' { continue }
+        if limit > 0 && entries >= limit { s.cut = true; if kind == '2' { k += 1 }; continue }
+        entries += 1
+        if kind == '?' { s.changes.push(Change { path: p[2..].clone(), part: if apart { .Untracked } else { .Changes }, letter: "U" }); continue }
         // How many words come before the path.
         let words: u64 = match kind { '1' => 8, '2' => 9, 'u' => 10, _ => 0 }
         if words == 0 || p.len() < 4 { continue }
@@ -100,18 +133,19 @@ pub fn Status.count(s: Status, part: Part) -> u64 { let n: u64 = 0; for c in s.c
 /// The branch as the status bar shows it: "main*+".
 pub fn Status.head(s: Status) -> str {
     let name = if s.branch.is_empty() { s.commit[..std.num.min(s.commit.len(), 8)].clone() } else { s.branch.clone() }
-    "$name${if s.count(.Changes) > 0 { "*" } else { "" }}${if s.count(.Staged) > 0 { "+" } else { "" }}${if s.count(.Merge) > 0 { "!" } else { "" }}"
+    "$name${if s.count(.Changes) + s.count(.Untracked) > 0 { "*" } else { "" }}${if s.count(.Staged) > 0 { "+" } else { "" }}${if s.count(.Merge) > 0 { "!" } else { "" }}"
 }
 
 // --- asking ------------------------------------------------------------------------------------------
 
 pub fn App.git(mut a: App, job: GitJob, args: Vec<str>, move input: Vec<u8> = [], lane: str = "git") -> u64 {
     a.errand_ids += 1
-    let argv: Vec<str> = ["git"]
+    let argv: Vec<str> = [if a.git_program.is_empty() { "git" } else { a.git_program.clone() }]
     for w in args { argv.push(w.clone()) }
     let env: Vec<(str, str)> = [("GIT_INDEX_FILE", ""), ("LANGUAGE", "en"), ("LC_ALL", "en_US.UTF-8"), ("LANG", "en_US.UTF-8"), ("GIT_PAGER", "cat"), ("GIT_TERMINAL_PROMPT", "0"), ("GIT_EDITOR", "true"), ("GIT_MERGE_AUTOEDIT", "no")]
     // Looking mustn't get in the way of a command given elsewhere.
-    if !(job is .Command | .Push | .Commit) { env.push(("GIT_OPTIONAL_LOCKS", "0")) }
+    if !job.changes() { env.push(("GIT_OPTIONAL_LOCKS", "0")) }
+    for (k, v) in a.git_env { env.push((k.clone(), v.clone())) }
     let dir = if a.git.root.is_empty() { a.git.from.clone() } else { a.git.root.clone() }
     a.log("Git", "> git ${std.text.join(args, " ").replace("\n", " ")}\n")
     a.errands.push(Errand { id: a.errand_ids, lane: lane.clone(), argv: move argv, dir, env: move env, input: move input })
@@ -137,7 +171,7 @@ pub fn App.stop_git(mut a: App) {
 }
 
 /// Asks for the status soon; several calls make one question.
-pub fn App.git_soon(mut a: App) { if !a.git.root.is_empty() && a.git.due == 0 { a.git.due = a.now + 100 * MS } }
+pub fn App.git_soon(mut a: App) { if !a.git.root.is_empty() && a.git.due == 0 && a.settings.git_opts.autorefresh { a.git.due = a.now + 100 * MS } }
 
 /// With several folders, Git follows the file that's being edited or the row that's chosen. What was
 /// typed for one repository waits until it's that one's turn again.
@@ -145,7 +179,7 @@ pub fn App.follow_git(mut a: App) {
     if a.folders.len() < 2 || !a.git.busy.is_empty() { return }
     let to = a.base_root()
     if to == a.git.from { return }
-    for (_, j) in a.git.jobs { if j is .Commit | .Command { return } }
+    for (_, j) in a.git.jobs { if j.changes() { return } }
     if !a.git.root.is_empty() && (to == a.git.root || within(to, a.git.root)) { a.git.from = to; return }
     let text = a.git.message.buf.all()
     let from = a.git.from.clone()
@@ -160,16 +194,39 @@ pub fn App.follow_git(mut a: App) {
 pub fn App.git_tick(mut a: App) {
     a.follow_git()
     if a.git.root.is_empty() { return }
+    a.autofetch()
     // Other programs commit too. Asking costs time, so a slow repository is asked less often.
-    if a.focused && a.git.due == 0 && a.now > a.git.asked + std.num.max(5_000 * MS, a.git.took * 20) { a.git.due = a.now }
+    if a.settings.git_opts.autorefresh && a.focused && a.git.due == 0 && a.now > a.git.asked + std.num.max(5_000 * MS, a.git.took * 20) { a.git.due = a.now }
     if a.git.due == 0 || a.now < a.git.due { return }
     for (_, j) in a.git.jobs { if j is .Status { return } }
     let asking_remotes = false
     for (_, j) in a.git.jobs { if j is .Remotes { asking_remotes = true } }
     a.git.due = 0
     a.git.asked = a.now
-    let _ = a.git(.Status, ["status", "--porcelain=v2", "--branch", "-z", "-uall"])
+    let _ = a.git(.Status, a.status_args())
     if !asking_remotes { let _ = a.git(.Remotes, ["remote"]) }
+}
+
+/// `git.untrackedChanges`, `ignoreSubmodules` and `similarityThreshold`.
+fn App.status_args(a: App) -> Vec<str> {
+    let g = a.settings.git_opts
+    let args: Vec<str> = ["status", "--porcelain=v2", "--branch", "-z", if g.untracked == "hidden" { "-uno" } else { "-uall" }]
+    if g.ignore_submodules { args.push("--ignore-submodules") }
+    // Git's own is 50.
+    if g.similarity != 0 && g.similarity != 50 { args.push("--find-renames=${g.similarity}%") }
+    args
+}
+
+/// `git.autofetch`: at once, and then every `git.autofetchPeriod`, while the window has the focus.
+priv fn App.autofetch(mut a: App) {
+    let which = a.settings.git_opts.autofetch.clone()
+    if which == "false" || a.git.fetch_off || !a.focused || !a.git.has_remotes || !a.git.busy.is_empty() || a.now < a.git.next_fetch || !a.trusted() { return }
+    for (_, j) in a.git.jobs { if j is .AutoFetch { return } }
+    a.git.next_fetch = a.now + a.settings.git_opts.autofetch_period * 1_000 * MS
+    let args: Vec<str> = ["fetch"]
+    if which == "all" { args.push("--all") }
+    if a.settings.git_opts.prune { args.push("--prune") }
+    let _ = a.git(.AutoFetch, args, [], "fetch")
 }
 
 /// The first line of what Git complained, without its own prefix.
@@ -214,7 +271,7 @@ pub fn App.errand_done(mut a: App, d: Done) needs { std.sys.Fs, std.os.Libc, std
             a.git.took = a.now - std.num.min(a.git.asked, a.now)
             if d.code != 0 { let why = complaint(d.err); if a.git.problem != why { a.git.problem = why; a.stale = true }; return }
             a.git.problem = ""
-            let s = read_status(d.out)
+            let s = read_status(d.out, a.settings.git_opts.status_limit, a.settings.git_opts.untracked == "separate")
             a.take_status(move s)
         }
         .Remotes => {
@@ -225,14 +282,32 @@ pub fn App.errand_done(mut a: App, d: Done) needs { std.sys.Fs, std.os.Libc, std
             }
         }
         .Branches => if d.code == 0 { a.pick_branch(std.text.from_utf8_lossy(d.out)) } else { a.say(complaint(d.err)) }
-        .Command | .Push | .Commit => {
+        .Resume => {
+            a.git.busy = ""
+            if d.code != 0 { a.say("Git: ${complaint(d.err)}"); return }
+            a.take_status(read_status(d.out, a.settings.git_opts.status_limit, a.settings.git_opts.untracked == "separate"))
+            a.commit_step()
+        }
+        .AutoFetch => {
+            // Upstream gives up when the server won't take the password.
+            if d.code != 0 && (d.err.contains("Authentication failed") || d.err.contains("could not read Username") || d.err.contains("Permission denied (publickey")) { a.git.fetch_off = true }
+            if !a.git.root.is_empty() { a.git.due = a.now }
+        }
+        .Command | .Push | .Commit | .Pull { .. } | .Try => {
+            let failed = d.code != 0 && !(j is .Try)
             // What was to follow a step that failed mustn't happen.
-            if d.code != 0 { let off = [e.id for e in a.errands if e.lane == "git"]; a.errands = [e.clone() for e in a.errands if e.lane != "git"]; a.git.jobs = [(id, k) for (id, k) in a.git.jobs if !off.contains(id)] }
+            if failed { let off = [e.id for e in a.errands if e.lane == "git"]; a.errands = [e.clone() for e in a.errands if e.lane != "git"]; a.git.jobs = [(id, k) for (id, k) in a.git.jobs if !off.contains(id)] }
             let more = false
-            for (_, k) in a.git.jobs { if k is .Command | .Push | .Commit { more = true } }
+            for (_, k) in a.git.jobs { if k.changes() { more = true } }
             if !more { a.git.busy = "" }
             a.stale = true
-            if d.code != 0 { let said = std.text.from_utf8_lossy(d.out); a.say("Git: ${complaint(if d.err.trim().is_empty() { said } else { d.err })}") } else if j is .Commit { a.git.message = field("") } else if j is .Push && a.settings.git_push_notice { a.say("Successfully pushed.") }
+            if failed {
+                let tags = if j is .Pull { .. } { clobbered_tags(d.err) } else { [] }
+                if !tags.is_empty() && j is .Pull { rebase, sync } { a.tags_clash(move tags, rebase, sync) } else {
+                    let said = std.text.from_utf8_lossy(d.out)
+                    a.say("Git: ${complaint(if d.err.trim().is_empty() { said } else { d.err })}")
+                }
+            } else if j is .Commit { a.git.message = field(""); a.after_commit() } else if j is .Push && a.settings.git_push_notice { a.say("Successfully pushed.") }
             if !a.git.root.is_empty() { a.git.due = a.now }
             a.check_disk()
             a.load_tree()
@@ -243,6 +318,7 @@ pub fn App.errand_done(mut a: App, d: Done) needs { std.sys.Fs, std.os.Libc, std
 }
 
 priv fn App.take_status(mut a: App, move s: Status) {
+    sort_changes(mut s.changes, a.settings.git_opts.sort_key)
     let marks: Map<str, str> = Map.new()
     for c in s.changes {
         let path = join(a.git.root, c.path)
@@ -259,6 +335,73 @@ priv fn App.take_status(mut a: App, move s: Status) {
     let n = a.git_rows().len()
     if a.git.at is .Some(k) && k >= n { a.git.at = if n > 0 { .Some(n - 1) } else { .None } }
     a.stale = true
+}
+
+/// What upstream's tooltip calls a change; `scm.defaultViewSortKey` "status" orders by it.
+priv fn status_name(c: Change) -> str {
+    let staged = c.part is .Staged
+    match c.letter { "M" => if staged { "Index Modified" } else { "Modified" }, "A" => if staged { "Index Added" } else { "Intent to Add" }, "D" => if staged { "Index Deleted" } else { "Deleted" }, "R" => if staged { "Index Renamed" } else { "Intent to Rename" }, "C" => "Index Copied", "T" => "Type Changed", "U" => "Untracked", _ => "Conflict" }
+}
+
+/// Upstream's `comparePaths`: folder by folder, a file before what's in folders beside it.
+priv fn path_order(x: str, y: str) -> Ordering {
+    let a = [p.clone() for p in x.split("/")]
+    let b = [p.clone() for p in y.split("/")]
+    let i: u64 = 0
+    loop {
+        let (last_a, last_b) = (i + 1 == a.len(), i + 1 == b.len())
+        if last_a && !last_b { return .Less }
+        if last_b && !last_a { return .Greater }
+        let o = codered.core.name_order(a[i], b[i], .Mixed)
+        if !(o is .Equal) || last_a { return o }
+        i += 1
+    }
+}
+
+/// `scm.defaultViewSortKey`. Parts are shown one by one, so their order here doesn't matter.
+priv fn sort_changes(mut all: Vec<Change>, key: str) {
+    all.sort_by({ (x: Change, y: Change) -> Ordering => {
+        let first: Ordering = if key == "name" { codered.core.name_order(base_name(x.path), base_name(y.path), .Mixed) } else if key == "status" { status_name(x).cmp(status_name(y)) } else { .Equal }
+        if first is .Equal { path_order(x.path, y.path) } else { first }
+    } })
+}
+
+/// The tags a pull refused to move.
+priv fn clobbered_tags(err: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in err.lines() {
+        if !l.starts_with(" ! [rejected]") || !l.ends_with("(would clobber existing tag)") { continue }
+        let rest = l[14..].clone()
+        let words = [w.clone() for w in rest.split(" ") if !w.is_empty()]
+        if words.len() > 0 && !words[0].starts_with("-") { out.push(words[0].clone()) }
+    }
+    out
+}
+
+/// `git.replaceTagsWhenPull`: replaces them, or asks first.
+priv fn App.tags_clash(mut a: App, move tags: Vec<str>, rebase: bool, sync: bool) {
+    let n = tags.len()
+    let named = std.text.join([tags[i].clone() for i in 0..std.num.min(n, 5)], ", ")
+    let said = if n <= 5 { named } else { "$named and ${n - 5} more" }
+    a.git.clobbered = move tags
+    a.git.retry_rebase = rebase
+    a.git.retry_sync = sync
+    if a.settings.git_opts.replace_tags { a.replace_tags(); return }
+    a.question = .Some(Question { file: 0, title: "Unable to pull from remote repository due to conflicting tag(s): $said. Would you like to resolve the conflict by replacing the local tag(s)?", detail: "", answers: [("Replace Local Tag(s)", .Git { pick: .ReplaceTags }), ("Always Replace Local Tag(s)", .Git { pick: .ReplaceAlways }), ("Cancel", .Cancel)] })
+    a.stale = true
+}
+
+priv fn App.replace_tags(mut a: App) {
+    let tags = std.mem.take(mut a.git.clobbered)
+    let upstream = a.git.now.upstream.clone()
+    let remote = if (try upstream.find("/")) is .Ok(k) { upstream[..k].clone() } else { "" }
+    if remote.is_empty() || remote.starts_with("-") || tags.is_empty() { a.say("Unable to resolve tag conflict due to missing remote."); return }
+    if !a.git_ready() { return }
+    let args: Vec<str> = ["fetch", "--force", remote]
+    for t in tags { args.push("refs/tags/$t:refs/tags/$t") }
+    a.git.busy = if a.git.retry_sync { "syncing" } else { "pulling" }
+    let _ = a.git(.Command, args)
+    a.pull_then(a.git.retry_rebase, a.git.retry_sync)
 }
 
 // --- commands ----------------------------------------------------------------------------------------
@@ -297,6 +440,14 @@ priv fn App.git_paths(a: App, part: Part, one: Option<u64>) -> Vec<str> {
     out
 }
 
+/// Everything that isn't staged, new files in a part of their own too.
+pub fn App.stage_all(mut a: App) {
+    let paths = a.git_paths(.Changes, .None)
+    paths.append_move(a.git_paths(.Untracked, .None))
+    if paths.is_empty() { return }
+    a.git_do("staging", with_list(["add", "-A"]), listed(paths))
+}
+
 pub fn App.stage(mut a: App, part: Part, one: Option<u64>) {
     let paths = a.git_paths(part, one)
     if paths.is_empty() { return }
@@ -309,14 +460,14 @@ pub fn App.unstage(mut a: App, one: Option<u64>) {
     if a.git.now.commit.is_empty() { a.git_do("unstaging", with_list(["rm", "--cached", "-r", "-f", "-q"]), listed(paths)) } else { a.git_do("unstaging", with_list(["reset", "-q", "HEAD"]), listed(paths)) }
 }
 
-/// Asks before throwing changes away.
-pub fn App.ask_discard(mut a: App, one: Option<u64>) {
+/// Asks before throwing changes away. Without `one`, all of `part`.
+pub fn App.ask_discard(mut a: App, one: Option<u64>, part: Part = .Changes) {
     if !a.git_ready() { return }
     let kept: Vec<str> = []
     let new: Vec<str> = []
     for k in 0..a.git.now.changes.len() {
         let c = a.git.now.changes[k]
-        if !(c.part is .Changes) || (one is .Some(n) && n != k) { continue }
+        if !(c.part is .Changes | .Untracked) || (one is .Some(n) && n != k) || (one is .None && c.part != part) { continue }
         if c.letter == "U" { new.push(c.path.clone()) } else { kept.push(c.path.clone()) }
     }
     let n = kept.len() + new.len()
@@ -325,52 +476,171 @@ pub fn App.ask_discard(mut a: App, one: Option<u64>) {
     a.discard_kept = kept.clone()
     a.discard_new = new.clone()
     let title = if n == 1 { if new.is_empty() { "Discard the changes in $name?" } else { "Delete $name?" } } else { "Discard the changes in $n files?" }
-    let detail = if kept.is_empty() { "Git doesn't know ${if n == 1 { "this file" } else { "these files" }} yet. ${if n == 1 { "It goes" } else { "They go" }} to the Trash." } else if new.is_empty() { "This can't be undone. What isn't staged or committed is lost." } else { "This can't be undone. ${new.len()} new ${if new.len() == 1 { "file goes" } else { "files go" }} to the Trash." }
-    a.question = .Some(Question { file: 0, title, detail, answers: [(if n == 1 && !new.is_empty() { "Move to Trash" } else { "Discard" }, .GitDiscard), ("Cancel", .Cancel)] })
+    let trash = a.settings.git_opts.trash
+    let goes = if n == 1 { "It goes" } else { "They go" }
+    let detail = if kept.is_empty() { "Git doesn't know ${if n == 1 { "this file" } else { "these files" }} yet. ${if trash { "$goes to the Trash." } else { "This is IRREVERSIBLE! ${if n == 1 { "It is" } else { "They are" }} deleted for good." }}" } else if new.is_empty() { "This can't be undone. What isn't staged or committed is lost." } else { "This can't be undone. ${new.len()} new ${if new.len() == 1 { "file" } else { "files" }} ${if trash { "${if new.len() == 1 { "goes" } else { "go" }} to the Trash." } else { "${if new.len() == 1 { "is" } else { "are" }} deleted for good." }}" }
+    let yes = if !(n == 1 && !new.is_empty()) { "Discard" } else if trash { "Move to Trash" } else { "Delete File" }
+    a.question = .Some(Question { file: 0, title, detail, answers: [(yes, .GitDiscard), ("Cancel", .Cancel)] })
     a.stale = true
 }
 
 pub fn App.discard_now(mut a: App) {
     let kept = std.mem.take(mut a.discard_kept)
     let new = std.mem.take(mut a.discard_new)
-    for p in new { a.wants.push(.Trash { path: join(a.git.root, p) }) }
-    if !kept.is_empty() { a.git_do("discarding", with_list(["checkout", "-q"]), listed(kept)) } else { a.git_soon() }
+    // `git.discardUntrackedChangesToTrash`: otherwise Git deletes them.
+    if a.settings.git_opts.trash { for p in new { a.wants.push(.Trash { path: join(a.git.root, p) }) } }
+    let clean = !a.settings.git_opts.trash && !new.is_empty()
+    if !kept.is_empty() { a.git_do("discarding", with_list(["checkout", "-q"]), listed(kept)) } else if !clean { a.git_soon(); return }
+    if !clean || (kept.is_empty() && !a.git_ready()) || (!kept.is_empty() && a.git.busy != "discarding") { return }
+    a.git.busy = "discarding"
+    // A few at a time: Git reads no list of paths for this.
+    let k: u64 = 0
+    while k < new.len() {
+        let args: Vec<str> = ["--literal-pathspecs", "clean", "-f", "-q", "--"]
+        for i in k..std.num.min(k + 100, new.len()) { args.push(new[i].clone()) }
+        let _ = a.git(.Command, args)
+        k += 100
+    }
 }
 
-/// Commits what's staged. Upstream asks when nothing is, or when something isn't saved.
-pub fn App.commit(mut a: App, all: bool, unsaved_ok: bool) needs { std.sys.Fs, std.os.Libc } {
+/// Commits what's staged; `all` for Commit All.
+pub fn App.commit(mut a: App, all: bool, unsaved_ok: bool) needs { std.sys.Fs, std.os.Libc } { a.commit_with(CommitAsk { all, unsaved_ok }) }
+
+pub fn App.commit_with(mut a: App, move ask: CommitAsk) needs { std.sys.Fs, std.os.Libc } {
+    a.git.commit_ask = move ask
+    a.commit_step()
+}
+
+/// `git.commitEmpty`, which asks first by `git.confirmEmptyCommits`.
+pub fn App.commit_empty(mut a: App) needs { std.sys.Fs, std.os.Libc } {
     if !a.git_ready() { return }
+    if !a.settings.git_opts.confirm_empty { a.commit_with(CommitAsk { empty: true }); return }
+    a.ask_git("Are you sure you want to create an empty commit?", "", [("Yes", .Git { pick: .EmptyYes }), ("Yes, Don't Show Again", .Git { pick: .EmptyAlways }), ("Cancel", .Cancel)])
+}
+
+priv fn App.ask_git(mut a: App, title: str, detail: str, move answers: Vec<(str, Answer)>) {
+    a.question = .Some(Question { file: 0, title: title.clone(), detail: detail.clone(), answers: move answers })
+    a.stale = true
+}
+
+/// The files of the repository that aren't saved. With `staged`, only those that are on the stage.
+priv fn App.unsaved(a: App, staged: bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..a.files.len() {
+        if !a.files[i].doc.dirty() || !within(a.files[i].path, a.git.root) { continue }
+        if staged && !a.git.now.changes.any({ (c: Change) -> bool => c.part is .Staged && join(a.git.root, c.path) == a.files[i].path }) { continue }
+        out.push(i)
+    }
+    out
+}
+
+/// As upstream's smartCommit, which asks about one thing after another.
+priv fn App.commit_step(mut a: App) needs { std.sys.Fs, std.os.Libc } {
+    if !a.git_ready() { return }
+    let g = a.settings.git_opts.clone()
     let words = a.git.message.buf.all()
     if a.git.now.count(.Merge) > 0 { a.say("There are conflicts left. Put them right and stage the files first."); return }
     if words.trim().is_empty() { a.open_scm(); if a.settings.git_commit_input { a.focus = .In { field: .Message } }; a.say("Write what the commit is about first."); return }
     let staged = a.git.now.count(.Staged)
-    if staged == 0 && a.git.now.count(.Changes) == 0 { a.say("There's nothing to commit."); return }
-    if !unsaved_ok {
-        let n: u64 = 0
-        for f in a.files { if f.doc.dirty() && within(f.path, a.git.root) { n += 1 } }
-        if n > 0 {
-            a.question = .Some(Question { file: 0, title: if n == 1 { "One file isn't saved. Save it before committing?" } else { "$n files aren't saved. Save them before committing?" }, detail: "A commit only takes what's on disk.", answers: [("Save and Commit", .GitSaveAll), ("Commit Without", if all { .GitCommitAll } else { .GitCommit }), ("Cancel", .Cancel)] })
-            a.stale = true
+    let changed = a.git.now.count(.Changes)
+    let empty = a.git.commit_ask.empty
+    if !empty {
+        if !a.git.commit_ask.unsaved_ok && g.save_first != "never" {
+            let n = a.unsaved(g.save_first == "staged" || staged > 0).len()
+            if n > 0 {
+                a.ask_git(if n == 1 { "One file isn't saved. Save it before committing?" } else { "$n files aren't saved. Save them before committing?" }, "A commit only takes what's on disk.", [("Save and Commit", .Git { pick: .SaveAll }), ("Commit Without", .Git { pick: .CommitUnsaved }), ("Cancel", .Cancel)])
+                return
+            }
+        }
+        // `git.suggestSmartCommit`: whether to offer to take everything when nothing is staged.
+        if staged == 0 && changed > 0 && !a.settings.smart_commit && !a.git.commit_ask.all {
+            if !g.suggest_smart { return }
+            a.ask_git("Nothing is staged. Commit all changes?", "All changed files are staged and committed.", [("Yes", .Git { pick: .SmartYes }), ("Always", .Git { pick: .SmartAlways }), ("Never", .Git { pick: .SmartNever }), ("Cancel", .Cancel)])
             return
         }
     }
     // `git.enableSmartCommit`: with nothing staged, everything goes without asking.
-    let all = all || (staged == 0 && a.settings.smart_commit)
-    if staged == 0 && !all {
-        a.question = .Some(Question { file: 0, title: "Nothing is staged. Commit all changes?", detail: "All changed and new files are staged and committed.", answers: [("Commit All", .GitCommitAll), ("Cancel", .Cancel)] })
-        a.stale = true
+    let all = !empty && (a.git.commit_ask.all || (staged == 0 && a.settings.smart_commit))
+    let tracked = a.settings.smart_changes == "tracked" || g.untracked != "mixed"
+    if !empty {
+        let only_new = !a.git.now.changes.any({ (c: Change) -> bool => c.part is .Changes && c.letter != "U" })
+        if staged == 0 && (changed == 0 || !all || (a.settings.smart_changes == "tracked" && only_new)) {
+            a.ask_git("There are no changes to commit.", "", [("Create Empty Commit", .Git { pick: .CreateEmpty }), ("Cancel", .Cancel)])
+            return
+        }
+    }
+    if a.git.commit_ask.no_verify {
+        if !g.allow_no_verify { a.say("Commits without verification are not allowed, please enable them with the \"git.allowNoVerifyCommit\" setting."); return }
+        if g.confirm_no_verify && !a.git.commit_ask.verified {
+            a.ask_git("You are about to commit your changes without verification, this skips pre-commit hooks and can be undesirable. Are you sure to continue?", "", [("OK", .Git { pick: .NoVerify }), ("OK, Don't Ask Again", .Git { pick: .NoVerifyAlways }), ("Cancel", .Cancel)])
+            return
+        }
+    }
+    if !a.git.commit_ask.protected_ok && g.protected_prompt != "alwaysCommit" && a.branch_protected() {
+        if g.protected_prompt == "alwaysPrompt" {
+            a.ask_git("You are trying to commit to a protected branch. How would you like to proceed?", "", [("Commit to a New Branch", .Git { pick: .NewBranch }), ("Commit Anyway", .Git { pick: .CommitAnyway }), ("Cancel", .Cancel)])
+        } else { a.ask_branch("git:protected") }
         return
     }
     a.git.busy = "committing"
     a.stale = true
-    // `git.smartCommitChanges` may leave new files out.
-    if all { let _ = a.git(.Command, ["add", if staged == 0 && a.settings.smart_changes == "tracked" { "-u" } else { "-A" }]) }
-    let _ = a.git(.Commit, ["commit", "--quiet", "--file", "-"], std.bytes.of_str(words))
+    let branch = a.git.commit_ask.branch.clone()
+    if !branch.is_empty() { let _ = a.git(.Command, ["checkout", "-q", "-b", branch, "--no-track"]) }
+    // `git.smartCommitChanges` and `git.untrackedChanges` may leave new files out.
+    if all { let _ = a.git(.Command, ["add", if tracked { "-u" } else { "-A" }]) }
+    // `git.requireGitUserConfig` stops Git from guessing a name and address.
+    let args: Vec<str> = if g.require_user { ["-c", "user.useConfigOnly=true"] } else { [] }
+    for w in ["commit", "--quiet", "--file", "-"] { args.push(w.clone()) }
+    if g.sign_off { args.push("--signoff") }
+    // Otherwise Git's own configuration says.
+    if g.sign { args.push("-S") }
+    if empty { args.push("--allow-empty") }
+    if a.git.commit_ask.no_verify { args.push("--no-verify") }
+    let _ = a.git(.Commit, args, std.bytes.of_str(words))
 }
 
-/// Push, pull and fetch, which are the only ways Git gets to a network from here.
+/// `git.branchProtection`: patterns for names of branches.
+priv fn App.branch_protected(a: App) -> bool {
+    let name = a.git.now.branch.clone()
+    !name.is_empty() && a.settings.git_opts.protected.any({ (p: str) -> bool => hidden(rules(p, ""), name, []) })
+}
+
+/// `git.postCommitCommand`.
+priv fn App.after_commit(mut a: App) needs { std.sys.Fs, std.os.Libc } {
+    let then = a.settings.git_opts.after_commit.clone()
+    if then == "none" || a.git.now.branch.is_empty() || !a.git.busy.is_empty() { return }
+    // The status hasn't caught up with the commit yet.
+    a.git.now.ahead += 1
+    a.git_net(if then == "push" { Cmd.GitPush } else { Cmd.GitSync })
+}
+
+pub fn App.git_answer(mut a: App, pick: GitPick) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let ask = std.mem.take(mut a.git.commit_ask)
+    match pick {
+        .SaveAll => a.save_and_commit(move ask)
+        .CommitUnsaved => { ask.unsaved_ok = true; a.commit_with(move ask) }
+        .SmartYes => { ask.all = true; ask.unsaved_ok = true; a.commit_with(move ask) }
+        .SmartAlways => { let _ = a.set_setting("git.enableSmartCommit", "true"); a.settings.smart_commit = true; ask.all = true; ask.unsaved_ok = true; a.commit_with(move ask) }
+        .SmartNever => { let _ = a.set_setting("git.suggestSmartCommit", "false"); a.settings.git_opts.suggest_smart = false }
+        .CreateEmpty => { ask.empty = true; ask.unsaved_ok = true; a.commit_with(move ask) }
+        .EmptyYes => a.commit_with(CommitAsk { empty: true })
+        .EmptyAlways => { let _ = a.set_setting("git.confirmEmptyCommits", "false"); a.settings.git_opts.confirm_empty = false; a.commit_with(CommitAsk { empty: true }) }
+        .NoVerify => { ask.verified = true; ask.unsaved_ok = true; a.commit_with(move ask) }
+        .NoVerifyAlways => { let _ = a.set_setting("git.confirmNoVerifyCommit", "false"); a.settings.git_opts.confirm_no_verify = false; ask.unsaved_ok = true; a.commit_with(move ask) }
+        .NewBranch => { ask.unsaved_ok = true; a.git.commit_ask = move ask; a.ask_branch("git:protected") }
+        .CommitAnyway => { ask.protected_ok = true; ask.unsaved_ok = true; a.commit_with(move ask) }
+        .ForcePush => a.force_push()
+        .ForceAlways => { let _ = a.set_setting("git.confirmForcePush", "false"); a.settings.git_opts.confirm_force = false; a.force_push() }
+        .ReplaceTags => a.replace_tags()
+        .ReplaceAlways => { let _ = a.set_setting("git.replaceTagsWhenPull", "true"); a.settings.git_opts.replace_tags = true; a.replace_tags() }
+    }
+}
+
+/// Push, pull and fetch, which are the only ways Git gets to a network from here, with `autofetch`.
 pub fn App.git_net(mut a: App, cmd: Cmd) {
     if !a.git_ready() { return }
+    // `git.allowForcePush`.
+    if cmd is .GitPushForce && !a.settings.git_opts.allow_force { a.say("Force push is not allowed, please enable it with the \"git.allowForcePush\" setting."); return }
     let s = a.git.now
     if s.branch.is_empty() && !(cmd is .GitFetch) { a.say("Check out a branch first."); return }
     if s.upstream.is_empty() && !(cmd is .GitFetch) {
@@ -386,18 +656,50 @@ pub fn App.git_net(mut a: App, cmd: Cmd) {
     }
     match cmd {
         .GitPush => a.git_push("pushing", ["push"])
-        .GitPull => a.git_do("pulling", ["pull", "--tags"])
-        .GitFetch => a.git_do("fetching", ["fetch"])
+        .GitPushForce => if a.settings.git_opts.confirm_force {
+            a.ask_git("You are about to force push your changes, this can be destructive and could inadvertently overwrite changes made by others. Are you sure to continue?", "", [("OK", .Git { pick: .ForcePush }), ("OK, Don't Ask Again", .Git { pick: .ForceAlways }), ("Cancel", .Cancel)])
+        } else { a.force_push() }
+        .GitPull => { a.git.busy = "pulling"; a.stale = true; a.pull_then(false, false) }
+        .GitFetch => a.git_do("fetching", a.fetch_args(false))
         _ => a.git_sync()
     }
+}
+
+/// `git.useForcePushWithLease` and `useForcePushIfIncludes`.
+priv fn App.force_push(mut a: App) {
+    let g = a.settings.git_opts.clone()
+    let args: Vec<str> = ["push"]
+    if g.force_lease { args.push("--force-with-lease"); if g.force_includes { args.push("--force-if-includes") } } else { args.push("--force") }
+    a.git_push("pushing", args)
+}
+
+/// `git.pruneOnFetch`.
+priv fn App.fetch_args(a: App, all: bool) -> Vec<str> {
+    let args: Vec<str> = ["fetch"]
+    if all { args.push("--all") }
+    if a.settings.git_opts.prune { args.push("--prune") }
+    args
+}
+
+/// A pull, and for a sync the push after it. The lane is free or ends in what this follows.
+priv fn App.pull_then(mut a: App, rebase: bool, sync: bool) {
+    let g = a.settings.git_opts.clone()
+    let push = sync && a.git.now.ahead > 0
+    if g.fetch_on_pull { let _ = a.git(.Command, a.fetch_args(true)) }
+    let args: Vec<str> = ["pull"]
+    if g.pull_tags { args.push("--tags") }
+    if g.auto_stash { args.push("--autostash") }
+    if rebase { args.push("-r") }
+    let _ = a.git(.Pull { rebase, sync }, args)
+    if push { let _ = a.git(.Command, if g.follow_tags { ["push", "--follow-tags"] } else { ["push"] }) }
 }
 
 /// Pulls, then pushes what's ahead.
 pub fn App.git_sync(mut a: App) {
     if !a.git_ready() { return }
-    let ahead = a.git.now.ahead
-    a.git_do("syncing", ["pull", "--tags"])
-    if ahead > 0 { let _ = a.git(.Command, ["push"]); a.git.busy = "syncing" }
+    a.git.busy = "syncing"
+    a.stale = true
+    a.pull_then(a.settings.git_opts.rebase_sync, true)
 }
 
 /// A push is an operation of its own, as upstream's OperationKind.Push: its success can be told.
@@ -408,54 +710,145 @@ priv fn App.git_push(mut a: App, words: str, args: Vec<str>) {
     let _ = a.git(.Push, args)
 }
 
-pub fn App.git_publish(mut a: App) { let branch = a.git.now.branch.clone(); a.git_push("publishing", ["push", "-u", "origin", branch]) }
+pub fn App.git_publish(mut a: App) {
+    let branch = a.git.now.branch.clone()
+    if branch.starts_with("-") { a.say("A branch whose name begins with \"-\" can't be published here."); return }
+    a.git_push("publishing", ["push", "-u", "origin", branch])
+}
 
 pub fn App.git_init(mut a: App) {
     if a.root.is_empty() { a.say("Open a folder first."); return }
     if !a.trusted() { a.ask_trust(true); return }
     if !a.git.root.is_empty() { a.say("There's a repository already."); return }
-    let _ = a.git(.Command, ["init", "-q"])
+    // `git.defaultBranchName`.
+    let name = branch_name(a.settings.git_opts.first_branch, a.settings.git_opts.whitespace)
+    let args: Vec<str> = ["init", "-q"]
+    if !name.is_empty() { args.push("--initial-branch=$name") }
+    let _ = a.git(.Command, args)
     let _ = a.git(.Root, ["rev-parse", "--show-toplevel"])
 }
 
-pub fn App.git_branches(mut a: App) { if a.git_ready() { let _ = a.git(.Branches, ["for-each-ref", "--sort=-committerdate", "--format=%(refname)", "refs/heads", "refs/remotes"]) } }
+/// `git.branchSortOrder`.
+pub fn App.git_branches(mut a: App) {
+    if !a.git_ready() { return }
+    let args: Vec<str> = ["for-each-ref"]
+    if a.settings.git_opts.sort == "committerdate" { args.push("--sort=-committerdate") }
+    for w in ["--format=%(refname) %(upstream:remotename) %(upstream:remoteref)", "refs/heads", "refs/remotes", "refs/tags"] { args.push(w.clone()) }
+    let _ = a.git(.Branches, args)
+}
 
+/// `git.checkoutType`: what's listed, in the order named.
 priv fn App.pick_branch(mut a: App, text: str) {
     if a.question is .Some(_) { return }
     let picks: Vec<Pick> = []
     let own: Vec<str> = []
-    for l in text.lines() { if l.starts_with("refs/heads/") { let n = l[11..].clone(); own.push(n.clone()); picks.push(Pick { label: n.clone(), detail: if n == a.git.now.branch { "current" } else { "" }, choice: .Branch { name: n, remote: false } }) } }
+    let types = a.settings.git_opts.checkout_types.clone()
+    a.git.upstreams.clear()
+    let refs: Vec<str> = []
     for l in text.lines() {
-        if !l.starts_with("refs/remotes/") || l.ends_with("/HEAD") { continue }
-        let n = l[13..].clone()
-        let short = if (try n.find("/")) is .Ok(k) { n[k + 1..].clone() } else { n.clone() }
-        if !own.contains(short) { picks.push(Pick { label: n.clone(), detail: "on the server", choice: .Branch { name: n, remote: true } }) }
+        let words = [w.clone() for w in l.split(" ")]
+        refs.push(words[0].clone())
+        if words.len() == 3 && words[0].starts_with("refs/heads/") { a.git.upstreams.push((words[0][11..].clone(), words[1].clone(), words[2].clone())) }
     }
-    a.picker = .Some(Picker { field: field(""), given: move picks, fixed: true, new_branch: true, hint: "Choose a branch, or type a name for a new one" })
+    for kind in types {
+        if kind == "local" {
+            for l in refs { if l.starts_with("refs/heads/") { let n = l[11..].clone(); own.push(n.clone()); picks.push(Pick { label: n.clone(), detail: if n == a.git.now.branch { "current" } else { "" }, choice: .Branch { name: n, remote: false } }) } }
+        } else if kind == "remote" {
+            for l in refs {
+                if !l.starts_with("refs/remotes/") || l.ends_with("/HEAD") { continue }
+                let n = l[13..].clone()
+                let short = if (try n.find("/")) is .Ok(k) { n[k + 1..].clone() } else { n.clone() }
+                if !own.contains(short) { picks.push(Pick { label: n.clone(), detail: "on the server", choice: .Branch { name: n, remote: true } }) }
+            }
+        } else {
+            for l in refs { if l.starts_with("refs/tags/") { picks.push(Pick { label: l[10..].clone(), detail: "tag", choice: .Branch { name: l.clone(), remote: false } }) } }
+        }
+    }
+    a.picker = .Some(Picker { field: field(""), given: move picks, fixed: true, new_branch: true, hint: "Choose a branch or tag, or type a name for a new branch" })
     a.focus = .In { field: .Palette }
     a.refill()
 }
 
-pub fn App.new_branch(mut a: App) {
-    if !a.git_ready() { return }
-    a.picker = .Some(Picker { field: field(""), fixed: true, new_branch: true, hint: "Name of the new branch" })
+/// The box for a new branch's name, begun with `git.branchPrefix`.
+priv fn App.ask_branch(mut a: App, what: str) {
+    let begun = codered.core.Doc.from_str(a.settings.git_opts.prefix)
+    let end = begun.buf.len()
+    begun.set_cursor(end)
+    a.picker = .Some(Picker { field: move begun, fixed: true, asking: what.clone(), hint: "Please provide a new branch name" })
     a.focus = .In { field: .Palette }
     a.refill()
 }
 
-/// Upstream turns blanks and what Git refuses into dashes.
-pub fn branch_name(typed: str) -> str {
+pub fn App.new_branch(mut a: App) { if a.git_ready() { a.ask_branch("git:branch") } }
+
+/// `git.branchValidationRegex`: whether a name as it would be made is allowed.
+priv fn App.name_allowed(a: App, name: str) -> bool {
+    let rule = a.settings.git_opts.name_rule.clone()
+    if rule.is_empty() { return true }
+    let made = try regex.compile_pcre(rule)
+    match move made { .Ok(m) => m.is_match(std.bytes.of_str(name)), .Err(_) => false }
+}
+
+/// What the box for a new branch's name says under what's typed.
+pub fn App.branch_hint(a: App, typed: str) -> str {
+    let name = branch_name(typed, a.settings.git_opts.whitespace)
+    if name.is_empty() { "Type a name" } else if !a.name_allowed(name) { "Branch name needs to match regex: ${a.settings.git_opts.name_rule}" } else if name == typed { name } else { "The new branch will be \"$name\"" }
+}
+
+pub fn App.git_typed(mut a: App, what: str, text: str) needs { std.sys.Fs, std.os.Libc } {
+    a.focus = .Editor
+    let name = branch_name(text, a.settings.git_opts.whitespace)
+    if name.is_empty() { a.git.commit_ask = CommitAsk {}; return }
+    if !a.name_allowed(name) { a.say("Branch name needs to match regex: ${a.settings.git_opts.name_rule}"); a.ask_branch(what); return }
+    if what == "git:branch" { a.create_branch(name); return }
+    let ask = std.mem.take(mut a.git.commit_ask)
+    ask.branch = name
+    ask.protected_ok = true
+    ask.unsaved_ok = true
+    a.commit_with(move ask)
+}
+
+/// Upstream turns blanks and what Git refuses into `git.branchWhitespaceChar`.
+pub fn branch_name(typed: str, blank: str = "-") -> str {
     let out = ""
     for ch in typed.trim().chars() {
         let one = std.text.from_scalar(ch)
-        if ch <= 0x20 || ch == 0x7F || "~^:?*[\\".contains(one) { out.push("-") } else { out.push(one) }
+        if ch <= 0x20 || ch == 0x7F || "~^:?*[\\".contains(one) { out.push(blank) } else { out.push(one) }
     }
+    out = out.replace("..", blank)
+    // Also what keeps a name from being read as a flag.
     while out.starts_with("-") || out.starts_with("/") || out.starts_with(".") { out = out[1..].clone() }
     while out.ends_with("/") || out.ends_with(".") { out = out[..out.len() - 1].clone() }
-    out.replace("..", "-")
+    out
 }
 
 pub fn App.checkout(mut a: App, name: str, remote: bool) {
-    if remote { a.git_do("checking out", ["checkout", "-q", "--track", name.clone()]) } else { a.git_do("checking out", ["checkout", "-q", name.clone(), "--"]) }
+    // A ref made by other means can begin like a flag.
+    if name.starts_with("-") { a.say("A branch whose name begins with \"-\" can't be checked out here."); return }
+    if !a.git_ready() { return }
+    a.git.busy = "checking out"
+    a.stale = true
+    // `git.pullBeforeCheckout`: fast-forward it first when that's possible, and never mind if not.
+    if !remote && a.settings.git_opts.pull_first && name != a.git.now.branch {
+        for (n, from, there) in a.git.upstreams {
+            if n == name && !from.is_empty() && !from.starts_with("-") && !there.starts_with("-") { let _ = a.git(.Try, ["fetch", from.clone(), "$there:refs/heads/$n"]) }
+        }
+    }
+    let _ = a.git(.Command, if remote { ["checkout", "-q", "--track", name.clone()] } else { ["checkout", "-q", name.clone(), "--"] })
 }
 pub fn App.create_branch(mut a: App, name: str) { a.git_do("creating a branch", ["checkout", "-q", "-b", name.clone(), "--no-track"]) }
+
+/// The warning under the commit message: too many changes, or `git.inputValidation`.
+pub fn App.message_warning(a: App) -> str {
+    let g = a.settings.git_opts
+    if a.git.now.cut { return "Too many changes were detected. Only the first ${g.status_limit} changes will be shown below." }
+    if !g.validate || a.git.message.buf.len() == 0 { return "" }
+    if a.git.message.buf.all().trim().is_empty() { return "Current commit message only contains whitespace characters" }
+    let line = a.git.message.buf.line_of(a.git.message.cursor().head)
+    let most = if line == 0 { g.validate_subject ?? g.validate_length } else { g.validate_length }
+    // Upstream counts as JavaScript does.
+    let long: u64 = 0
+    for ch in a.git.message.buf.line(line).chars() { long += if ch > 0xFFFF { 2 } else { 1 } }
+    if long <= most { return "" }
+    "${long - most} ${if long - most == 1 { "character" } else { "characters" }} over $most in current line"
+}
