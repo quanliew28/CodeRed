@@ -7,12 +7,12 @@ priv const WORDS_NEAR: u64 = 100_000
 
 /// `from` is where the word being completed starts.
 pub struct Suggest {
+    /// Where in its line the word begins.
+    pub col: u64 = 0
     pub file: u64
     pub from: u64
     pub typed: str
     pub all: Vec<codered.lsp.Choice>
-    pub snippets_from: u64 = 0
-    pub has_snippets: bool = false
     /// These are the choices of a snippet's stop, which stays selected.
     pub choosing: bool = false
     /// Which of `all` fit, the best first.
@@ -86,15 +86,12 @@ pub fn App.offer(mut a: App, move items: Vec<codered.lsp.Choice>, partial: bool)
     if a.files[i].id != w.file || !(a.focus is .Editor) { a.list = .None; return }
     let all = if items.is_empty() && a.settings.word_suggestions { a.words_near(i, w.from) } else { move items }
     // The one being typed isn't news.
-    let snippets_from = all.len()
-    if a.files[i].doc.sels.len() == 1 {
-        let lang = language_id(a.files[i].paint.language)
-        for s in a.snippets {
-            if s.languages.is_empty() || s.languages.contains(lang) { all.push(codered.lsp.Choice { label: s.prefix.clone(), detail: s.name.clone(), insert: s.body.clone(), kind: 15 }) }
-        }
+    let lang = language_id(a.files[i].paint.language)
+    for s in a.snippets {
+        if s.prefix.is_empty() || !(s.languages.is_empty() || s.languages.contains(lang)) { continue }
+        all.push(codered.lsp.Choice { label: s.prefix.clone(), detail: s.name.clone(), insert: s.body.clone(), kind: 15, snippet: true })
     }
-    let has_snippets = all.len() > snippets_from
-    a.list = .Some(Suggest { file: w.file, from: w.from, typed: "\0", all: move all, partial, place: w.place, snippets_from, has_snippets })
+    a.list = .Some(Suggest { file: w.file, from: w.from, typed: "\0", all: move all, partial, place: w.place, col: w.from - a.files[i].doc.buf.line_start(a.files[i].doc.buf.line_of(w.from)) })
     a.follow_list()
     if a.list is .None && w.asked { a.say("No suggestions.") }
 }
@@ -121,9 +118,15 @@ priv fn App.words_near(a: App, i: u64, from: u64) -> Vec<codered.lsp.Choice> {
 /// Keeps the list in step with the cursor and the word, and closes it when they've parted.
 pub fn App.follow_list(mut a: App) {
     let held = std.mem.take(mut a.list)
-    let .Some(l) = move held else { return }
+    let .Some(kept) = move held else { return }
+    let l = move kept
     let .Some(i) = a.here() else { return }
     let c = a.files[i].doc.cursor()
+    // Typing at the cursors before this one moves its word, but not within its line.
+    if !l.choosing && a.files[i].doc.sels.len() > 1 && a.files[i].id == l.file {
+        let from = word_start(a.files[i].doc, c.head)
+        if from - a.files[i].doc.buf.line_start(a.files[i].doc.buf.line_of(from)) == l.col { l.from = from }
+    }
     if l.choosing {
         if a.focus is .Editor && a.files[i].id == l.file && c.from() == l.from && a.files[i].doc.buf.text(l.from, c.to()) == l.typed { a.list = .Some(move l) } else { a.stale = true }
         return
@@ -212,27 +215,28 @@ pub fn App.accept(mut a: App, n: u64) {
     let head = a.files[i].doc.cursor().head
     let line = a.files[i].doc.buf.line_of(head)
     let from = l.from
-    if l.has_snippets && l.shown[n] >= l.snippets_from { a.expand_snippet(i, from, head, c.insert); return }
     let end = head
     if c.range is .Some(r) && r.start.line == line && r.end.line == line {
         let start = a.files[i].offset(r.start)
         if start <= head { from = start }
         // The part behind the cursor that the server wants replaced as well.
-        if r.end.ch > l.place.ch { end = a.files[i].offset(codered.lsp.Pos { line, ch: a.files[i].place().ch + r.end.ch - l.place.ch }) }
+        if r.end.ch > l.place.ch { end = std.num.max(a.files[i].offset(codered.lsp.Pos { line, ch: a.files[i].place().ch + r.end.ch - l.place.ch }), head) }
     }
-    if end > head { a.files[i].doc.set_cursor(end) }
-    let before = a.files[i].doc.buf.read(from, end)
-    let text = a.files[i].doc.with_eol(c.insert)
-    let changes: Vec<codered.core.Change> = []
-    for s in a.files[i].doc.sels {
-        let at = if s.head >= before.len() && a.files[i].doc.buf.read(s.head - before.len(), s.head) == before { s.head - before.len() } else { s.head }
-        changes.push(codered.core.Change { from: at, to: s.head, text: text.clone() })
+    let before = a.files[i].doc.buf.read(from, head)
+    let after = a.files[i].doc.buf.read(head, end)
+    let spots: Vec<Slot> = []
+    for k in 0..a.files[i].doc.sels.len() {
+        // Another cursor takes along what the first one does, where the text there is the same.
+        let s = a.files[i].doc.sels[k]
+        let x = if s.head >= before.len() && a.files[i].doc.buf.read(s.head - before.len(), s.head) == before { s.head - before.len() } else { s.head }
+        let y = if s.head + after.len() <= a.files[i].doc.buf.len() && a.files[i].doc.buf.read(s.head, s.head + after.len()) == after { s.head + after.len() } else { s.head }
+        spots.push(Slot { from: x, to: y, chosen: if k < a.overtyped.len() { a.overtyped[k].clone() } else { "" } })
     }
     // Such as the import a name needs. Typing since then has only moved what's on this line.
-    for (r, t) in c.also { if r.end.line < line || r.start.line > line { let x = a.files[i].offset(r.start); let y = a.files[i].offset(r.end); if x <= y { changes.push(codered.core.Change { from: x, to: y, text: a.files[i].doc.with_eol(t) }) } } }
-    changes.sort_by({ (x: codered.core.Change, y: codered.core.Change) -> Ordering => x.from.cmp(y.from) })
-    for k in 1..changes.len() { if changes[k].from < changes[k - 1].to { a.say("The suggestion doesn't fit the text any more."); return } }
-    a.with_doc { mut d => { d.seal(); let _ = d.apply_keeping(changes.clone(), .Other) } }
+    let also: Vec<(u64, u64, str)> = []
+    for (r, t) in c.also { if r.end.line < line || r.start.line > line { let x = a.files[i].offset(r.start); let y = a.files[i].offset(r.end); if x <= y { also.push((x, y, t.clone())) } } }
+    a.overtyped.clear()
+    a.insert_snippet(i, spots, a.files[i].doc.main, if c.snippet { c.insert.clone() } else { snippet_plain(c.insert) }, also)
 }
 
 /// The byte a place from the server means.

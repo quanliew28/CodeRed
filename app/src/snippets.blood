@@ -3,12 +3,25 @@ namespace codered
 pub struct Snippet { pub name: str, pub prefix: str, pub body: str, pub languages: Vec<str> }
 /// A snippet being filled in. `orders` are the numbers of its stops as Tab goes through them, and
 /// every stop with the number at `at` is selected. `version` is the text's the stops are right for.
-pub struct Filling { pub file: u64, pub version: u64, pub stops: Vec<StopAt>, pub orders: Vec<u64>, pub at: u64 = 0 }
+pub struct Filling { pub file: u64, pub version: u64, pub stops: Vec<StopAt>, pub orders: Vec<u64>, pub at: u64 = 0
+    /// Where the stops of the main cursor's snippet begin.
+    pub first: u64 = 0 }
 
 priv fn snippet_strings(v: std.json.Value) -> Vec<str> {
     if v.as_str() is .Some(s) { return [s.clone()] }
     let out: Vec<str> = []
     if v.is_array() { for i in 0..v.len() { if v.at_view(i) is .Some(x) && x.as_str() is .Some(s) { out.push(s.clone()) } else { return [] } } }
+    out
+}
+
+/// The snippets a folder keeps for whoever works in it.
+pub fn App.folder_snippets(a: App) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for r in a.roots() {
+        let dir = join(r, ".vscode")
+        for e in (try std.sys.Fs.list(dir)).ok() ?? Vec.new<std.sys.DirEntry>() { if e.kind is .File && e.name.ends_with(".code-snippets") && out.len() < 100 { out.push(join(dir, e.name)) } }
+    }
+    out.sort()
     out
 }
 
@@ -22,12 +35,12 @@ pub fn App.read_snippets(mut a: App, extras: Contributions) needs { std.sys.Fs }
         if !(e.kind is .File) || !(e.name.ends_with(".json") || e.name.ends_with(".code-snippets")) { continue }
         files.push((join(dir, e.name), if e.name.ends_with(".json") { e.name[..e.name.len() - 5].clone() } else { "" }))
     }
+    for p in a.folder_snippets() { files.push((p.clone(), "")) }
     for pair in extras.snippets { files.push(pair.clone()) }
     for (path, lang) in files {
         let .Some(v) = read(small_text(path)) else { continue }
         for name in names(v) {
             let .Some(x) = v.get_view(name) else { continue }
-            let .Some(p) = x.get_view("prefix") else { continue }
             let .Some(b) = x.get_view("body") else { continue }
             let lines = snippet_strings(b.to_owned())
             if lines.is_empty() { continue }
@@ -35,8 +48,9 @@ pub fn App.read_snippets(mut a: App, extras: Contributions) needs { std.sys.Fs }
             let langs: Vec<str> = []
             if !lang.is_empty() { langs.push(lang.clone()) }
             else { for l in json_s(x, "scope").split(",") { if !l.trim().is_empty() { langs.push(l.trim().clone()) } } }
-            for prefix in snippet_strings(p.to_owned()) {
-                if prefix.is_empty() { continue }
+            // One without a prefix can still be chosen by its name.
+            let prefixes: Vec<str> = if x.get_view("prefix") is .Some(p) { snippet_strings(p.to_owned()) } else { [""] }
+            for prefix in prefixes {
                 bytes += prefix.len() + body.len() + name.len()
                 if bytes > 4_000_000 || a.snippets.len() >= 4096 { a.say("The profile has too many snippets to load them all."); return }
                 a.snippets.push(Snippet { name: name.clone(), prefix: prefix.clone(), body: body.clone(), languages: langs.clone() })
@@ -83,9 +97,10 @@ priv fn unless_empty(s: str) -> Option<str> { if s.is_empty() { .None } else { .
 
 priv fn is_variable(name: str) -> bool { for v in VARIABLES { if v == name { return true } }; false }
 
-/// What a variable says at `head` in file `i`; `.None` when it has nothing to say there.
-priv fn App.snippet_value(a: App, i: u64, head: u64, name: str) -> Option<str> {
+/// What a variable says at a place in file `i`, the `k`th of `count`; `.None` when it has nothing to say there.
+priv fn App.snippet_value(a: App, i: u64, spot: Slot, k: u64, count: u64, name: str) -> Option<str> {
     let path = if a.files[i].path.is_empty() { a.files[i].name.clone() } else { a.files[i].path.clone() }
+    let head = spot.to
     let line = a.files[i].doc.buf.line_of(head)
     if name.starts_with("CURRENT_") {
         let ms = std.num.max(a.wall.ns, 0i64).to_u64() / 1_000_000
@@ -117,8 +132,16 @@ priv fn App.snippet_value(a: App, i: u64, head: u64, name: str) -> Option<str> {
         "TM_CURRENT_WORD" => { let (from, to) = a.files[i].doc.word_at(head); let w = a.files[i].doc.buf.text(from, to); unless_empty(w.trim()) }
         "TM_LINE_INDEX" => .Some("$line")
         "TM_LINE_NUMBER" => .Some("${line + 1}")
-        "CURSOR_INDEX" => .Some("0")
-        "CURSOR_NUMBER" => .Some("1")
+        "CURSOR_INDEX" => .Some("$k")
+        "CURSOR_NUMBER" => .Some("${k + 1}")
+        "TM_SELECTED_TEXT" | "SELECTION" => unless_empty(spot.chosen)
+        // With as many lines as cursors, each has its own.
+        "CLIPBOARD" => {
+            let .Some(c) = a.clipped else { return .None }
+            let lines = [l.clone() for l in c.replace("\r\n", "\n").split("\n") if !l.trim().is_empty()]
+            unless_empty(if count > 1 && lines.len() == count { lines[k] } else { c })
+        }
+        "CURRENT_TIMEZONE_NAME" => unless_empty(a.zone_name)
         "TM_FILENAME" => .Some(base_name(path))
         "TM_FILENAME_BASE" => {
             let n = base_name(path)
@@ -146,27 +169,175 @@ priv fn App.snippet_value(a: App, i: u64, head: u64, name: str) -> Option<str> {
     }
 }
 
-pub fn App.expand_snippet(mut a: App, i: u64, from: u64, head: u64, body: str) {
-    if a.files[i].doc.sels.len() != 1 || from > head || a.files[i].doc.read_only { return }
-    let line = a.files[i].doc.buf.line_start(a.files[i].doc.buf.line_of(from))
-    let end = line
-    while end < from && (a.files[i].doc.buf.byte_at(end) is 32 | 9) { end += 1 }
-    if (end - line) * body.split("\n").len() > 4_000_000 { a.say("The indented snippet would be too large."); return }
-    let indent = a.files[i].doc.buf.text(line, end)
-    let raw = body.replace("\r\n", "\n").replace("\n", "\n$indent")
-    let ready = std.text.from_utf8_lossy(a.files[i].doc.with_eol(raw))
-    let made = snippet_text(ready, from, { n => is_variable(n) }, { n => a.snippet_value(i, head, n) })
-    let .Some((text, stops)) = move made else { a.say("The snippet would be too large."); return }
-    a.filling = .None
+/// Where a snippet goes in: what it replaces, and what was selected there.
+pub struct Slot { pub from: u64, pub to: u64, pub chosen: str = "" }
+
+/// One that waits for the clipboard, which only the window can read.
+pub struct Held { file: u64, version: u64, spots: Vec<Slot>, main: u64, body: str, also: Vec<(u64, u64, str)> }
+
+/// Blanks at the start of a line as this file has them, as upstream's normalizeIndentation does it.
+priv fn even_indent(d: codered.core.Doc, line: str) -> str {
+    let n: u64 = 0
+    let col: u64 = 0
+    while n < line.len() && (line.byte(n) == ' ' || line.byte(n) == '\t') { col += if line.byte(n) == '\t' { d.indent.size - col % d.indent.size } else { 1 }; n += 1 }
+    if n == 0 { return line.clone() }
+    let out = ""
+    if d.indent.tabs { for _ in 0..col / d.indent.size { out.push("\t") }; col %= d.indent.size }
+    for _ in 0..col { out.push(" ") }
+    "$out${line[n..]}"
+}
+
+/// Text that goes in as it is, for what reads snippets.
+pub fn snippet_plain(text: str) -> str { text.replace("\\", "\\\\").replace("$$", "\\$$").replace("}", "\\}") }
+
+/// Puts a snippet in at every place, each with its own indentation and variables, and edits elsewhere
+/// along with it. All of them are then filled in together.
+pub fn App.insert_snippet(mut a: App, i: u64, spots: Vec<Slot>, main: u64, body: str, also: Vec<(u64, u64, str)>) {
+    if spots.is_empty() || main >= spots.len() || a.files[i].doc.read_only { return }
+    if a.clipped is .None && body.contains("CLIPBOARD") {
+        a.held = .Some(Held { file: a.files[i].id, version: a.files[i].doc.version, spots: spots.clone(), main, body: body.clone(), also: also.clone() })
+        a.wants.push(.ClipSee)
+        return
+    }
+    let lines = body.replace("\r\n", "\n").split("\n")
+    // (from, to, text, the place in `spots`)
+    let edits: Vec<(u64, u64, Vec<u8>, Option<u64>)> = []
+    let filled: Vec<Vec<StopAt>> = [[] for _ in spots]
+    let room: u64 = 0
+    for k in 0..spots.len() {
+        let s = spots[k]
+        let line = a.files[i].doc.buf.line_start(a.files[i].doc.buf.line_of(s.from))
+        let end = line
+        while end < s.from && (a.files[i].doc.buf.byte_at(end) is 32 | 9) { end += 1 }
+        room += (end - line) * lines.len() + body.len()
+        if room > 4_000_000 { a.say("The indented snippet would be too large."); return }
+        let indent = a.files[i].doc.buf.text(line, end)
+        let all = [if n == 0 { even_indent(a.files[i].doc, lines[n]) } else { even_indent(a.files[i].doc, "$indent${lines[n]}") } for n in 0..lines.len()]
+        let ready = std.text.from_utf8_lossy(a.files[i].doc.with_eol(std.text.join(all, "\n")))
+        let made = snippet_text(ready, 0, { n => is_variable(n) }, { n => a.snippet_value(i, s, k, spots.len(), n) }, indent)
+        let .Some((text, stops)) = move made else { a.say("The snippet would be too large."); return }
+        filled[k] = move stops
+        edits.push((s.from, s.to, std.bytes.of_str(text), .Some(k)))
+    }
+    for (from, to, text) in also { edits.push((from, to, a.files[i].doc.with_eol(text), .None)) }
+    edits.sort_by({ (x: (u64, u64, Vec<u8>, Option<u64>), y: (u64, u64, Vec<u8>, Option<u64>)) -> Ordering => x.0.cmp(y.0) })
+    for k in 1..edits.len() { if edits[k].0 < edits[k - 1].1 { a.say("The suggestion doesn't fit the text any more."); return } }
+    // The stops, where they are once everything before them is in.
+    let stops: Vec<StopAt> = []
+    let come: u64 = 0
+    let gone: u64 = 0
+    let first: u64 = 0
+    for (from, to, text, k) in edits {
+        if k is .Some(n) {
+            let base = from + come - gone
+            let lead = stops.len()
+            if n == main { first = lead }
+            for s in filled[n] { let t = s.clone(); t.start += base; t.end += base; t.last += lead; stops.push(move t) }
+        }
+        come += text.len()
+        gone += to - from
+    }
+    let plain = filled[0].len() == 1 && filled[0][0].order == 0
+    // Inside another snippet, and with one for each of its stops that's being filled in, it becomes a part of that.
+    let outer = if a.filling is .Some(f) && a.files[i].id == f.file && f.version == a.files[i].doc.version && spots.all({ (s: Slot) -> bool => f.stops.any({ (t: StopAt) -> bool => t.order == f.orders[f.at] && s.from >= t.start && s.to <= t.end }) }) { true } else { false }
+    if !outer { a.filling = .None }
+    let changes = [codered.core.Change { from: e.0, to: e.1, text: e.2.clone() } for e in edits]
+    let sels = [codered.core.Sel.at(s.start) for s in stops if s.order == 0]
+    let lit = std.num.min(main, sels.len() - 1)
+    a.with_doc { mut d => {
+        d.seal()
+        let _ = d.apply(changes.clone(), sels.clone(), lit, .Other)
+    } }
     let orders: Vec<u64> = []
     for s in stops { if s.order > 0 && !orders.contains(s.order) { orders.push(s.order) } }
     orders.sort()
     orders.push(0)
-    a.with_doc { mut d => {
-        d.seal()
-        let _ = d.apply([codered.core.Change { from, to: head, text: std.bytes.of_str(text) }], [codered.core.Sel.at(from)], 0, .Other)
-    } }
-    a.go_stop(Filling { file: a.files[i].id, version: a.files[i].doc.version, stops, orders })
+    let inner = Filling { file: a.files[i].id, version: a.files[i].doc.version, stops, orders, first }
+    let held = std.mem.take(mut a.filling)
+    if move held is .Some(f) {
+        if plain { a.filling = .Some(move f); a.go_plain(inner); return }
+        if f.taken_in(inner) is .Some(both) { a.go_stop(both); return }
+    }
+    a.go_stop(inner)
+}
+
+/// Only text went in: the cursors go behind it, and the snippet around it stays.
+priv fn App.go_plain(mut a: App, f: Filling) {
+    let .Some(i) = a.index(f.file) else { return }
+    a.files[i].doc.seal()
+    a.files[i].doc.select([codered.core.Sel.at(s.start) for s in f.stops], 0)
+    a.list = .None
+    a.reveal()
+}
+
+/// This snippet with another in the stops that are being filled in. Those go, and the other's come
+/// before whatever was next. Nothing when there isn't one for each.
+priv fn Filling.taken_in(f: Filling, o: Filling) -> Option<Filling> {
+    let now = f.orders[f.at]
+    let spare: u64 = 1
+    for x in f.orders { spare = std.num.max(spare, x + 1) }
+    let mine = [k for k in 0..f.stops.len() if f.stops[k].order == now]
+    // Which of the others' stops belong to one place: each place has as many.
+    if mine.is_empty() || o.stops.len() % mine.len() != 0 { return .None }
+    let each = o.stops.len() / mine.len()
+    for n in 0..mine.len() { let t = f.stops[mine[n]]; for s in o.stops[n * each..(n + 1) * each] { if s.start < t.start || s.end > t.end { return .None } } }
+    // A stop that holds one of these stays, and holds the new ones too.
+    let to: Vec<u64> = []
+    let n: u64 = 0
+    for k in 0..f.stops.len() + 1 { to.push(n); if k < f.stops.len() { n += if f.stops[k].order == now { each } else { 1 } } }
+    let out: Vec<StopAt> = []
+    let seen: u64 = 0
+    for k in 0..f.stops.len() {
+        let s = f.stops[k].clone()
+        if s.order != now { s.last = to[s.last]; out.push(move s); continue }
+        for x in o.stops[seen * each..(seen + 1) * each] { let t = x.clone(); t.order += spare; t.last = out.len() + (x.last - seen * each); out.push(move t) }
+        // Each one's place in `out` moves on as they're added, so the end is counted from the first.
+        let base = out.len() - each
+        for j in 0..each { out[base + j].last = base + (o.stops[seen * each + j].last - seen * each) }
+        seen += 1
+    }
+    let orders = f.orders[..f.at].to_vec()
+    for x in o.orders { orders.push(x + spare) }
+    for x in f.orders[f.at + 1..] { orders.push(x) }
+    .Some(Filling { file: f.file, version: o.version, stops: move out, orders, at: f.at, first: 0 })
+}
+
+/// What the clipboard has, for a snippet that asked.
+pub fn App.clip_seen(mut a: App, text: str) {
+    let held = std.mem.take(mut a.held)
+    let .Some(h) = move held else { return }
+    let .Some(i) = a.index(h.file) else { return }
+    if a.files[i].doc.version != h.version || a.here() != Option<u64>.Some(i) { return }
+    a.clipped = .Some(text.clone())
+    a.insert_snippet(i, h.spots, h.main, h.body, h.also)
+    a.clipped = .None
+}
+
+/// The commands that put in a snippet from a list: any of them, or those that say what's selected.
+pub fn App.pick_snippet(mut a: App, around: bool) {
+    let .Some(i) = a.here() else { return }
+    if a.files[i].doc.read_only || (around && a.files[i].doc.cursor().anchor == a.files[i].doc.cursor().head) { return }
+    let lang = language_id(a.files[i].paint.language)
+    let picks: Vec<Pick> = []
+    for k in 0..a.snippets.len() {
+        let s = a.snippets[k]
+        if !(s.languages.is_empty() || s.languages.contains(lang)) { continue }
+        if around && !s.body.contains("TM_SELECTED_TEXT") && !s.body.contains("SELECTION") { continue }
+        picks.push(Pick { label: if s.prefix.is_empty() { s.name.clone() } else { s.prefix.clone() }, detail: s.name.clone(), choice: .Snip { at: k } })
+    }
+    if picks.is_empty() { a.say("There are no snippets for this."); return }
+    a.picker = .Some(Picker { field: field(""), given: move picks, fixed: true, hint: "Select a snippet" })
+    a.focus = .In { field: .Palette }
+    a.refill()
+}
+
+pub fn App.take_snippet(mut a: App, k: u64) {
+    let .Some(i) = a.here() else { return }
+    if k >= a.snippets.len() { return }
+    a.focus = .Editor
+    let body = a.snippets[k].body.clone()
+    let spots = [Slot { from: s.from(), to: s.to(), chosen: a.files[i].doc.buf.text(s.from(), s.to()) } for s in a.files[i].doc.sels]
+    a.insert_snippet(i, spots, a.files[i].doc.main, body, [])
 }
 
 /// Selects every stop that's next, and offers its choices.
@@ -174,11 +345,14 @@ priv fn App.go_stop(mut a: App, f: Filling) {
     let .Some(i) = a.index(f.file) else { return }
     let sels: Vec<codered.core.Sel> = []
     let choices: Vec<str> = []
-    for s in f.stops { if s.order == f.orders[f.at] { sels.push(codered.core.Sel { anchor: s.start, head: s.end }); if choices.is_empty() { choices = s.choices.clone() } } }
+    let main: u64 = 0
+    for k in 0..f.stops.len() { let s = f.stops[k]; if s.order == f.orders[f.at] { if k < f.first { main += 1 }; sels.push(codered.core.Sel { anchor: s.start, head: s.end }); if choices.is_empty() { choices = s.choices.clone() } } }
+    if sels.is_empty() { return }
+    main = std.num.min(main, sels.len() - 1)
     let from = sels[0].anchor
     let now = a.files[i].doc.buf.text(from, sels[0].head)
     a.files[i].doc.seal()
-    a.files[i].doc.select(move sels, 0)
+    a.files[i].doc.select(move sels, main)
     // At the last one the snippet is done.
     a.filling = if f.orders[f.at] == 0 { .None } else { .Some(f.clone()) }
     a.list = .None

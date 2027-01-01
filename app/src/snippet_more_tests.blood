@@ -1,0 +1,123 @@
+/// Snippets at several cursors, in each other, from servers, and around what's selected.
+namespace codered
+
+/// A C file with `text`, and these snippets in the folder.
+priv fn App.with_snippets(mut a: App, dir: str, text: str, all: str) needs { std.sys.Fs, std.os.Libc } {
+    assert (try std.sys.Fs.make_dir_all("$dir/.vscode")).is_ok()
+    assert (try write("$dir/.vscode/ours.code-snippets", all)).is_ok()
+    assert (try write("$dir/a.c", text)).is_ok()
+    a.load_config()
+    assert a.open("$dir/a.c")
+}
+priv fn App.whole(a: App) -> str { a.files[0].doc.buf.all() }
+
+test "a folder's snippet goes in at every cursor and is filled in at all of them" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.with_snippets(dir, "\n    \n", "{\"f\":{\"prefix\":\"fff\",\"body\":\"$${1:a}$$CURSOR_NUMBER(\\n\\t$${2:b}\\n)$$0\"}}")
+            a.files[0].doc.indent = codered.core.Indent { tabs: false, size: 4 }
+            a.files[0].doc.select([codered.core.Sel.at(0), codered.core.Sel.at(5)], 1)
+            a.keys("=fff tab")
+            // Tabs are as many spaces as the file has, and each has its own line's indentation.
+            assert a.whole() == "a1(\n    b\n)\n    a2(\n        b\n    )\n"
+            assert a.files[0].doc.sels.len() == 2 && a.files[0].doc.main == 1
+            a.keys("=xy tab =z tab")
+            assert a.whole() == "xy1(\n    z\n)\n    xy2(\n        z\n    )\n"
+            assert a.filling is .None && a.files[0].doc.sels.len() == 2
+            a.keys("cmd+z cmd+z cmd+z")
+            assert a.whole() == "fff\n    fff\n"
+            // Changed on disk, it's read again.
+            assert (try write("$dir/.vscode/more.code-snippets", "{\"g\":{\"prefix\":\"ggg\",\"body\":\"g\"}}")).is_ok()
+            a.check_config()
+            assert a.snippets.len() == 2
+        }?
+    }
+}
+
+test "a snippet inside another's stop becomes a part of it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.with_snippets(dir, "", "{\"o\":{\"prefix\":\"outer\",\"body\":\"[$${1:x}] $${2:y};$$0\"},\"i\":{\"prefix\":\"inner\",\"body\":\"($${1:p},$${2:q})\"},\"t\":{\"prefix\":\"text\",\"body\":\"T\"},\"w\":{\"prefix\":\"twice\",\"body\":\"$$1 $$1 $${2:end}$$0\"}}")
+            a.keys("=outer tab =inner tab")
+            assert a.whole() == "[(p,q)] y;" && sel_text(a) == "p"
+            a.keys("=long tab")
+            assert sel_text(a) == "q"
+            // Behind the inner one, and then on with the outer.
+            a.keys("tab")
+            assert a.filling is .Some(_) && a.files[0].doc.cursor().head == 9 && a.files[0].doc.cursor().anchor == 9
+            a.keys("tab")
+            assert sel_text(a) == "y"
+            a.keys("shift+tab shift+tab shift+tab")
+            assert sel_text(a) == "long"
+            a.keys("tab tab tab =end tab")
+            assert a.whole() == "[(long,q)] end;" && a.filling is .None && a.files[0].doc.cursor().head == a.files[0].doc.buf.len()
+            // One that's only text leaves the other as it was.
+            a.keys("cmd+a backspace =outer tab =text tab")
+            assert a.whole() == "[T] y;" && a.filling is .Some(_)
+            a.keys("tab")
+            assert sel_text(a) == "y"
+            // In a stop that's in two places, it goes into both.
+            a.keys("cmd+a backspace =twice tab =inner tab =1 tab =2 tab tab")
+            assert a.whole() == "(1,2) (1,2) end" && sel_text(a) == "end"
+        }?
+    }
+}
+
+test "what's selected and what's on the clipboard go into a snippet" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.with_snippets(dir, "  one;\n  two;\n", "{\"Loop\":{\"body\":\"while (1) {\\n\\t$$TM_SELECTED_TEXT\\n}$$0\"},\"c\":{\"prefix\":\"clip\",\"body\":\"<$$CLIPBOARD>\"},\"s\":{\"prefix\":\"sel\",\"body\":\"{$${TM_SELECTED_TEXT:none}}\"}}")
+            a.files[0].doc.indent = codered.core.Indent { tabs: false, size: 2 }
+            a.files[0].doc.set_sel(2, 13)
+            a.run(.SnippetAround)
+            assert a.picker is .Some(p) && p.picks.len() == 2 && p.picks[0].label == "Loop"
+            a.keys("enter")
+            assert a.whole() == "  while (1) {\n    one;\n    two;\n  }\n"
+            a.keys("cmd+a backspace =old cmd+a =sel tab")
+            assert a.whole() == "{old}"
+            a.keys("cmd+a right")
+            a.put(" ")
+            a.keys("=sel tab")
+            assert a.whole() == "{old} {none}"
+            // The clipboard is the window's, so it's asked for it first.
+            a.keys("cmd+a backspace =clip")
+            a.wants.clear()
+            a.keys("tab")
+            assert a.wants.len() == 1 && a.wants[0] is .ClipSee && a.whole() == "clip"
+            a.clip_seen("a$$1b")
+            assert a.whole() == "<a$$1b>"
+            // Too late, and it isn't put in any more.
+            a.keys("cmd+a backspace =clip tab")
+            a.put("x")
+            a.clip_seen("late")
+            assert a.whole() == "clipx"
+            a.run(.SnippetIn)
+            assert a.picker is .Some(p) && p.picks.len() == 3
+        }?
+    }
+}
+
+test "a server's snippet has stops, its text has none, and both take every cursor along" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.with_snippets(dir, "#x\nad\nad\n", "{}")
+            a.pretend("c", ["completionProvider"])
+            a.tick(a.now + 1000 * MS)
+            a.files[0].doc.select([codered.core.Sel.at(5), codered.core.Sel.at(8)], 0)
+            a.talks[0].session.out.clear()
+            a.suggest(true)
+            a.answers("[{\"label\":\"add(int a)\",\"filterText\":\"add\",\"insertTextFormat\":2,\"textEdit\":{\"range\":{\"start\":{\"line\":1,\"character\":0},\"end\":{\"line\":1,\"character\":2}},\"newText\":\"add($${1:int a})\"},\"additionalTextEdits\":[{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":0}},\"newText\":\"#i\\n\"}]}]")
+            a.keys("enter")
+            assert a.whole() == "#i\n#x\nadd(int a)\nadd(int a)\n" && a.files[0].doc.sels.len() == 2 && sel_text(a) == "int a"
+            a.keys("=7 tab")
+            assert a.whole() == "#i\n#x\nadd(7)\nadd(7)\n" && a.filling is .None
+            a.keys("escape cmd+a backspace =do")
+            a.tick(a.now + 1000 * MS)
+            a.talks[0].session.out.clear()
+            a.suggest(true)
+            a.answers("[{\"label\":\"dollar\",\"insertText\":\"$${1:x} $$y \\\\ }\"}]")
+            a.keys("enter")
+            assert a.whole() == "$${1:x} $$y \\ }" && a.filling is .None
+        }?
+    }
+}

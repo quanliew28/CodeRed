@@ -1,6 +1,6 @@
 # Next steps
 
-For 0.5, expand profile management beyond the command line, support SVG and font assets for file icons and close the remaining settings gaps. Snippets need several cursors, nesting one inside another, and those that language servers send. TextMate grammars need injections, and text needs more than its eight kinds of colour.
+For 0.5, expand profile management beyond the command line, support SVG and font assets for file icons and close the remaining settings gaps. TextMate grammars need injections, and text needs more than its eight kinds of colour.
 
 1. **By hand, in the window:** Cmd+O, Cmd+K Cmd+O and Cmd+Shift+S panels, a Japanese or Chinese input method, selecting by dragging, trackpad scrolling, full screen, rust-analyzer, copying files between the explorer and Finder.
 2. **Accessibility.** Use it with VoiceOver on. What it's told is in `app/src/speech.blood`; look there first if something is silent or said twice.

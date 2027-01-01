@@ -35,7 +35,7 @@ PY
 |---|---|---|---|
 | core | 61 | 57 | 93% |
 | ui | 22 | 17 | 77% |
-| workbench | 53 | 40 | 75% |
+| workbench | 53 | 41 | 77% |
 | extensions | 6 | 0 | 0% |
 | platform | 12 | 3 | 25% |
 | performance | 11 | 10 | 90% |
@@ -187,7 +187,7 @@ PY
 | `workbench.lang.navigation` | P2 | PARTIAL | Go to definition and references | References are listed in the panel, not shown in place |
 | `workbench.lang.rename-actions` | P2 | PARTIAL | Rename and code actions | Rename without preview or a server's own choice of name to start from; Code actions can't make, move or delete files, and a fix is only offered at the cursor, not from elsewhere on the line; No light bulb |
 | `workbench.lang.format` | P2 | TESTED | Format document and selection | One formatter per language, from its language server |
-| `workbench.lang.snippets` | P2 | PARTIAL | Snippets | Profile files and extensions only, not a folder's own .code-snippets; One cursor when expanding; A snippet inside another's stop ends the outer one; CLIPBOARD, selected text and the time zone's name are left empty; Snippets from language servers go in as plain text |
+| `workbench.lang.snippets` | P2 | TESTED | Snippets | editor.tabCompletion isn't read: a prefix is expanded from the list of suggestions; Folder snippets count for every file in the window; No CURRENT_TIMEZONE_NAME on Windows |
 | `workbench.output.notifications` | P2 | PARTIAL | Notifications and output channels | One short message at a time |
 | `workbench.window.multi` | P2 | TESTED | Multiple windows | Each window is a process of its own; Editors can't be moved into a window of their own; Quitting one window leaves the others, and only the last one's files come back |
 
