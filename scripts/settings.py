@@ -250,7 +250,6 @@ PARTLY = {
     'git.showActionButton': 'The button has no Continue form during a merge or rebase, and its menu has no Commit (Amend).',
     'git.closeDiffOnOperation': 'A comparison with the file itself on the right turns back into the file rather than closing.',
     'git.supportCancellation': 'Cancel is in the Source Control view and the command palette, not in a notification.',
-    'search.searchEditor.reusePriorSearchConfiguration': 'What the prior search editor had is remembered until the window closes, not across restarts.',
     'problems.defaultViewMode': 'The table has no quick-fix light bulb, code links or column resizing, and does not interleave two servers problems for one file by place.',
     'search.defaultViewMode': 'Folder rows of the tree cannot be replaced, and the tree does not follow search.sortOrder.',
     'workbench.list.defaultFindMode': 'Only the explorer has find in the list, and it looks at the rows that show, not inside closed folders.',
