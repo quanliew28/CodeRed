@@ -9,18 +9,18 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | Namespace | Supported | Partly | Not yet | Doesn't apply |
 |---|---|---|---|---|
 | `breadcrumbs` | 33 | 1 | 0 | 0 |
-| `debug` | 26 | 5 | 4 | 0 |
+| `debug` | 31 | 4 | 0 | 0 |
 | `editor` | 215 | 26 | 20 | 35 |
 | `explorer` | 24 | 2 | 1 | 0 |
-| `files` | 25 | 3 | 1 | 0 |
-| `git` | 87 | 12 | 6 | 0 |
+| `files` | 25 | 4 | 0 | 0 |
+| `git` | 87 | 13 | 5 | 0 |
 | `problems` | 5 | 1 | 0 | 0 |
-| `scm` | 23 | 7 | 2 | 0 |
+| `scm` | 25 | 5 | 2 | 0 |
 | `search` | 30 | 1 | 4 | 0 |
 | `window` | 17 | 7 | 5 | 4 |
 | `workbench` | 90 | 39 | 57 | 0 |
 | `zenMode` | 9 | 0 | 0 | 0 |
-| All | 584 | 104 | 100 | 39 |
+| All | 591 | 103 | 94 | 39 |
 
 ## Partly
 
@@ -30,8 +30,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `debug.allowBreakpointsEverywhere` | false | There are no debugger extensions to say which languages take breakpoints; a fixed list of programming languages does. |
 | `debug.autoExpandLazyVariables` | auto | `auto` never expands: CodeRed is not told whether a screen reader is on. |
 | `debug.console.fontFamily` | default | Rows with characters outside ASCII in a font of your own are wrapped by an estimate. |
-| `debug.inlineValues` | auto | Pointing at a value that was cut short does not show it whole. |
-| `debug.toolBarLocation` | floating | In the command center there is no list to choose the session from. |
+| `debug.disassemblyView.showSourceCode` | true | Source lines come only from files on disk, not from sources only the adapter has. |
 | `editor.accessibilityPageSize` | 500 | A page of more than 20,000 bytes is cut round the cursor. |
 | `editor.codeLens` | true | A lens takes a whole line of its own; only server commands and showing references can be run from one. |
 | `editor.codeLensFontFamily` | "" | One family for the window, not one per language. |
@@ -62,6 +61,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `explorer.compactFolders` | true | Folders merged into one row cannot be chosen one by one, and they stay merged when a screen reader is in use. |
 | `files.autoGuessEncoding` | false | CodeRed guesses with its own detector, not upstream's jschardet, so the two can differ on short or unusual text. |
 | `files.candidateGuessEncodings` | [] | CodeRed guesses with its own detector, not upstream's jschardet, so the two can differ on short or unusual text. |
+| `files.participants.timeout` | 60000 | Servers are asked first about what the explorer does, not about files made by saving an untitled one or by a server's own edit; no progress notification cancels the wait. |
 | `files.simpleDialog.selectInitialPath` | auto | `auto` never selects: CodeRed is not told whether a screen reader is on. |
 | `git.blame.editorDecoration.enabled` | false | Only the focused editor's working file; staged and compared texts have no blame, and the hover has no avatar, statistics actions or links. |
 | `git.blame.editorDecoration.template` | see source | Emoji shortcodes in a subject are left as written, and dates are written year-month-day rather than by locale. |
@@ -71,6 +71,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `git.branchRandomName.enable` | false | The word lists are CodeRed's own, and shorter; a new name is asked for with a row of the list. |
 | `git.defaultCloneDirectory` | null | Fills in the folder typed in a box; there is no folder dialog. |
 | `git.detectWorktrees` | false | A worktree outside the window's folders is listed only if its folder is trusted. |
+| `git.mergeEditor` | false | The result is the file with Git's conflict marks, not the base with the other changes applied; there is no base view, layout choice, per-side checkbox or Resolve in Merge Editor button. |
 | `git.openRepositoryInParentFolders` | prompt | A parent repository whose folder is not trusted is not offered; open and trust that folder instead. |
 | `git.supportCancellation` | false | Cancel is in the Source Control view and the command palette, not in a notification. |
 | `git.useEditorAsCommitInput` | true | Git fills the editor and CodeRed commits the file once it is closed, so a pre-commit hook runs then and prepare-commit-msg runs twice. |
@@ -81,8 +82,6 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `scm.graph.showOutgoingChanges` | true | Its row lists the changed files flat and opens one comparison at a time, not all of them together. |
 | `scm.repositories.explorer` | false | Lists branches, tags and the latest stash of the chosen repository; no worktrees or remote branches, and only checkout and pop act on them. |
 | `scm.repositories.selectionMode` | multiple | There is one message box and commit button, for the chosen repository; a line of another one switches to it. |
-| `scm.repositories.visible` | 10 | 0 shows every repository rather than letting the list be resized. |
-| `scm.workingSets.enabled` | false | A branch's set is its open files and the one in front, not the arrangement of editor groups. |
 | `search.useIgnoreFilesInFindFiles` | false | CodeRed has no extension host or `workspace.findFiles` API; the name is read and scoped and `App.find_files_heeds_ignores` mirrors the policy, but no API call uses it |
 | `window.autoDetectColorScheme` | false | A change of the system's colours is noticed when the window gets the keyboard or within 30 seconds, not at once. |
 | `window.autoDetectHighContrast` | true | A change is noticed when the window gets the keyboard or within 30 seconds; on Windows, light or dark goes by the apps' theme. |
@@ -220,6 +219,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | Setting | Default |
 |---|---|
 | `debug.breakpointsView.presentation` | list |
+| `debug.closeReadonlyTabsOnEnd` | false |
 | `debug.confirmOnExit` | never |
 | `debug.console.acceptSuggestionOnEnter` | off |
 | `debug.console.closeOnEnd` | false |
@@ -230,12 +230,14 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `debug.console.lineHeight` | 0 |
 | `debug.console.maximumLines` | 10000 |
 | `debug.console.wordWrap` | true |
+| `debug.disassemblyView.closeOnEnd` | true |
 | `debug.enableStatusBarColor` | true |
 | `debug.focusEditorOnBreak` | true |
 | `debug.focusWindowOnBreak` | true |
 | `debug.gutterMiddleClickAction` | logpoint |
 | `debug.hideLauncherWhileDebugging` | false |
 | `debug.hideSlowPreLaunchWarning` | false |
+| `debug.inlineValues` | auto |
 | `debug.onTaskErrors` | prompt |
 | `debug.openDebug` | openOnDebugBreak |
 | `debug.openExplorerOnEnd` | false |
@@ -243,8 +245,10 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `debug.showBreakpointsInOverviewRuler` | false |
 | `debug.showInStatusBar` | onFirstSessionStart |
 | `debug.showInlineBreakpointCandidates` | true |
+| `debug.showSubSessionsInToolBar` | false |
 | `debug.showVariableTypes` | false |
 | `debug.terminal.clearBeforeReusing` | false |
+| `debug.toolBarLocation` | floating |
 
 ### editor
 
@@ -652,8 +656,10 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `scm.inputMinLineCount` | 1 |
 | `scm.providerCountBadge` | hidden |
 | `scm.repositories.sortOrder` | discovery time |
+| `scm.repositories.visible` | 10 |
 | `scm.showActionButton` | true |
 | `scm.workingSets.default` | current |
+| `scm.workingSets.enabled` | false |
 
 ### search
 
@@ -823,15 +829,6 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 
 ## Not yet
 
-### debug
-
-| Setting | Default |
-|---|---|
-| `debug.closeReadonlyTabsOnEnd` | false |
-| `debug.disassemblyView.closeOnEnd` | true |
-| `debug.disassemblyView.showSourceCode` | true |
-| `debug.showSubSessionsInToolBar` | false |
-
 ### editor
 
 | Setting | Default |
@@ -863,12 +860,6 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 |---|---|
 | `explorer.autoOpenDroppedFile` | true |
 
-### files
-
-| Setting | Default |
-|---|---|
-| `files.participants.timeout` | 60000 |
-
 ### git
 
 | Setting | Default |
@@ -876,7 +867,6 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `git.addAICoAuthor` | off |
 | `git.confirmCommittedDelete` | true |
 | `git.githubAuthentication` | null |
-| `git.mergeEditor` | false |
 | `git.terminalAuthentication` | true |
 | `git.useIntegratedAskPass` | true |
 

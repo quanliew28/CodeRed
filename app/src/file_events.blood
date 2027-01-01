@@ -1,0 +1,177 @@
+/// Language servers' file operations: `workspace/willCreateFiles`, `willRenameFiles` and
+/// `willDeleteFiles` before the explorer does something, and the `did*` notices after it. A server
+/// is asked only about what it registered for. What's to be done waits for the answers, without
+/// holding up the window, for at most `files.participants.timeout`, and happens either way
+/// (upstream's mainThreadFileSystemEventService.ts and workingCopyFileOperationParticipant.ts).
+namespace codered
+
+@derive(Copy, Eq)
+pub enum FileOp { Create, Rename, Delete }
+
+/// Something the explorer has been asked to do, until the servers have had their say.
+pub enum HeldOp { Name { naming: NameField }, Delete { paths: Vec<str>, trash: bool }, Move { paths: Vec<str>, to: str }, MoveOver { paths: Vec<str>, to: str, merge: bool } }
+
+/// `asked` are the servers still to answer, by language, with the question's number.
+pub struct HeldFiles {
+    pub op: HeldOp
+    pub kind: FileOp
+    pub asked: Vec<(str, u64)>
+    pub until: u64
+    pub versions: Vec<(u64, u64)>
+    pub files: Vec<(str, Vec<(codered.lsp.Range, str)>)> = []
+    pub deeds: Vec<codered.lsp.FileDeed> = []
+    pub whole: bool = true
+    /// The question about their changes is up.
+    pub asking: bool = false
+}
+
+priv fn method_of(kind: FileOp, will: bool) -> str {
+    match kind {
+        .Create => if will { "willCreate" } else { "didCreate" }
+        .Rename => if will { "willRename" } else { "didRename" }
+        .Delete => if will { "willDelete" } else { "didDelete" }
+    }
+}
+
+/// Whether `path` is one a server registered for. `folder` says what it is.
+fn file_watched(w: codered.lsp.FileWatch, path: str, folder: bool) -> bool {
+    if w.folders is .Some(only) && only != folder { return false }
+    let full = path.replace("\\", "/")
+    let glob = w.glob.clone()
+    if w.ignore_case { full = std.text.ascii_lower_str(full); glob = std.text.ascii_lower_str(glob) }
+    hidden(rules(glob, ""), full, [])
+}
+
+/// Of `items` (the path, where it's to go, and whether it's a folder), those a server wants to hear of.
+priv fn files_wanted(s: codered.lsp.Session, method: str, items: Vec<(str, str, bool)>) -> Vec<(str, str)> {
+    [(path.clone(), to.clone()) for (path, to, folder) in items if s.file_watches.any({ (w: codered.lsp.FileWatch) -> bool => w.method == method && file_watched(w, path, folder) })]
+}
+
+/// Asks the servers about what's about to happen. True when it has to wait: `op` is then carried
+/// out later, and the caller does nothing more.
+pub fn App.hold_files(mut a: App, kind: FileOp, items: Vec<(str, str, bool)>, move op: HeldOp) -> Option<HeldOp> {
+    let wait = a.settings.file_wait
+    if a.files_through || wait == 0 { return .Some(move op) }
+    let asked: Vec<(str, u64)> = []
+    let method = method_of(kind, true)
+    for t in 0..a.talks.len() {
+        if a.talks[t].retire || !(a.talks[t].session.phase is .Ready) { continue }
+        let some = files_wanted(a.talks[t].session, method, items)
+        if some.is_empty() { continue }
+        // The server must have the text as it is now, for its changes to fit.
+        a.send_now()
+        let language = a.talks[t].language.clone()
+        asked.push((language, a.talks[t].session.will_files(method, some)))
+    }
+    if asked.is_empty() { return .Some(move op) }
+    a.asked_at = a.now
+    a.held_files.push(HeldFiles { op: move op, kind, asked: move asked, until: a.now + wait * MS, versions: [(f.id, f.doc.version) for f in a.files] })
+    a.stale = true
+    .None
+}
+
+/// Tells the servers of something that has happened.
+pub fn App.tell_files(mut a: App, kind: FileOp, items: Vec<(str, str, bool)>) {
+    let method = method_of(kind, false)
+    for t in 0..a.talks.len() {
+        if a.talks[t].retire || !(a.talks[t].session.phase is .Ready) { continue }
+        let some = files_wanted(a.talks[t].session, method, items)
+        if !some.is_empty() { a.talks[t].session.did_files(method, some) }
+    }
+}
+
+/// A server's changes for something that's waiting. False when the answer is for something else.
+pub fn App.take_file_edits(mut a: App, language: str, id: u64, files: Vec<(str, Vec<(codered.lsp.Range, str)>)>, whole: bool, deeds: Vec<codered.lsp.FileDeed>) -> bool needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    for h in 0..a.held_files.len() {
+        for k in 0..a.held_files[h].asked.len() {
+            if a.held_files[h].asked[k].0 != language || a.held_files[h].asked[k].1 != id { continue }
+            let _ = try a.held_files[h].asked.remove(k)
+            for (path, edits) in files {
+                let at: Option<u64> = .None
+                for n in 0..a.held_files[h].files.len() { if a.held_files[h].files[n].0 == path { at = .Some(n) } }
+                if at is .Some(n) { for e in edits { a.held_files[h].files[n].1.push(e.clone()) } } else { a.held_files[h].files.push((path.clone(), edits.clone())) }
+            }
+            for d in deeds { a.held_files[h].deeds.push(d.clone()) }
+            if !whole { a.held_files[h].whole = false }
+            a.step_files()
+            return true
+        }
+    }
+    false
+}
+
+/// Goes on with whatever has waited long enough: every answer in, the time up, or a server gone.
+pub fn App.step_files(mut a: App) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let h: u64 = 0
+    while h < a.held_files.len() {
+        if a.held_files[h].asking {
+            // Gone without an OK: "Skip Changes", Escape, or another question took its place.
+            if a.file_question_up() { h += 1 } else { a.go_ahead(h, false) }
+            continue
+        }
+        let gone = [pair.clone() for pair in a.held_files[h].asked if !a.talks.any({ (t: Talk) -> bool => t.language == pair.0 && !t.retire && t.session.phase is .Ready })]
+        let late = a.now >= a.held_files[h].until
+        if !late && a.held_files[h].asked.len() > gone.len() { h += 1; continue }
+        if late {
+            // As upstream's race: too slow, and none of the changes are taken.
+            for (language, id) in a.held_files[h].asked { for t in 0..a.talks.len() { if a.talks[t].language == language { a.talks[t].session.cancel(id) } } }
+            a.go_ahead(h, false)
+            continue
+        }
+        if a.held_files[h].files.all({ (f: (str, Vec<(codered.lsp.Range, str)>)) -> bool => f.1.is_empty() }) && a.held_files[h].deeds.is_empty() { a.go_ahead(h, false); continue }
+        if is_there("${a.home}/file-edits-unasked") { a.go_ahead(h, true); continue }
+        // One question at a time.
+        if a.question is .Some(_) { h += 1; continue }
+        let what = match a.held_files[h].kind { .Create => "creation", .Rename => "move", .Delete => "deletion" }
+        a.held_files[h].asking = true
+        a.question = .Some(Question { file: 0, title: "A language server wants to make refactoring changes with this file $what", detail: "", answers: [("OK", .FileEdits), ("Skip Changes", .Cancel)], check: "Do not ask me again" })
+        a.stale = true
+        h += 1
+    }
+}
+
+priv fn App.file_question_up(a: App) -> bool { match a.question { .Some(q) => q.answers.any({ (x: (str, Answer)) -> bool => x.1 is .FileEdits }), .None => false } }
+
+/// The answer OK.
+pub fn App.accept_file_edits(mut a: App, unasked: bool) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    if unasked { let _ = try std.sys.Fs.make_dir_all(a.home); let _ = try std.sys.Fs.write("${a.home}/file-edits-unasked", std.bytes.of_str("")) }
+    for h in 0..a.held_files.len() { if a.held_files[h].asking { a.go_ahead(h, true); return } }
+}
+
+/// `files.participants.resetChoice`.
+pub fn App.reset_file_choice(mut a: App) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove("${a.home}/file-edits-unasked") }
+
+/// Before the window goes: what was asked for is done, without waiting any longer.
+pub fn App.flush_files(mut a: App) needs { std.sys.Fs, std.os.Libc, std.sys.Process } { while !a.held_files.is_empty() { a.go_ahead(0, false) } }
+
+/// Takes in the changes if `with`, then does what was waiting.
+priv fn App.go_ahead(mut a: App, h: u64, with: bool) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let .Ok(held) = try a.held_files.remove(h) else { return }
+    let q = move held
+    a.stale = true
+    if with {
+        let w = Work { id: 0, language: "", job: .Fix, file: 0, versions: q.versions.clone() }
+        let wrong: Option<str> = if q.whole { a.put_edits(w, q.files.clone(), q.deeds.clone()) } else { .Some(ODD_EDIT) }
+        if wrong is .Some(why) { a.say(why) }
+    }
+    a.files_through = true
+    match move q.op {
+        .Name { naming } => {
+            // Whatever is being named by now stays.
+            let other = std.mem.take(mut a.naming)
+            let focus = a.focus
+            a.naming = .Some(move naming)
+            a.finish_name()
+            if other is .Some(_) { a.naming = move other; a.focus = focus }
+        }
+        .Delete { paths, trash } => {
+            let other = std.mem.take(mut a.doomed)
+            a.doomed = [p.clone() for p in paths if is_there(p)]
+            if trash { a.trash_now() } else { a.delete_now() }
+            a.doomed = move other
+        }
+        .Move { paths, to } => a.move_files([p.clone() for p in paths if is_there(p)], to)
+        .MoveOver { paths, to, merge } => a.move_over([p.clone() for p in paths if is_there(p)], to, merge)
+    }
+    a.files_through = false
+}

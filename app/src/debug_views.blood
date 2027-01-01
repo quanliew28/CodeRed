@@ -1,0 +1,255 @@
+/// What the debugger shows in tabs of its own: sources only the adapter has, read-only, and the
+/// disassembly (upstream's debugSource.ts and disassemblyView.ts).
+namespace codered
+
+/// Upstream's NUM_INSTRUCTIONS_TO_LOAD.
+priv const INS_CHUNK: u64 = 50
+/// This near an end of what's loaded, the next instructions are asked for.
+priv const INS_NEAR: f64 = 12.0
+
+/// The one disassembly view. `rows` says which instruction each line of its text is, if any.
+pub struct Disasm {
+    pub session: u64 = 0
+    pub file: u64 = 0
+    /// Where loading starts from.
+    pub at: str = ""
+    pub ins: Vec<codered.dap.Instruction> = []
+    pub rows: Vec<Option<u64>> = []
+    /// What's been asked for: the question, and whether it goes before (-1), after (1) or anew (0).
+    pub asked: u64 = 0
+    pub side: i8 = 0
+    pub start_done: bool = false
+    pub end_done: bool = false
+    /// Whether the text was written with source lines.
+    pub sourced: bool = true
+}
+
+/// The name a debugger's tab goes by where a path would: "debug 3 7" or "disasm 3".
+pub fn App.debug_tab_key(a: App, i: u64) -> str {
+    let f = a.files[i]
+    if f.view.starts_with("debug ") || f.view.starts_with("disasm ") { f.view.clone() } else { f.path.clone() }
+}
+pub fn source_key(session: u64, reference: u64) -> str { "debug $session $reference" }
+
+priv fn App.debug_tab_of(a: App, view: str) -> Option<u64> { for i in 0..a.files.len() { if a.files[i].view == view { return .Some(i) } }; .None }
+
+/// Shows the source of a frame that has no file. The text is asked for the first time.
+pub fn App.show_source(mut a: App, k: u64, f: codered.dap.Frame, keys: bool) {
+    let key = source_key(a.debug.sessions[k].id, f.source_ref)
+    if a.debug_tab_of(key) is .Some(i) {
+        let was = a.focus
+        let id = a.files[i].id
+        a.show(id)
+        if f.line > 0 { a.go_to(f.line - 1, std.num.max(f.col, 1)) }
+        if !keys { a.focus = was }
+        return
+    }
+    let q = a.debug.sessions[k].talk.source(f.source_ref, f.source_path)
+    a.debug.source_asks.push(SourceAsk { session: a.debug.sessions[k].id, id: q, name: if f.source_name.is_empty() { "source ${f.source_ref}" } else { f.source_name.clone() }, frame: f.clone(), keys })
+}
+
+pub struct SourceAsk { pub session: u64, pub id: u64, pub name: str, pub frame: codered.dap.Frame, pub keys: bool }
+
+pub fn App.take_source(mut a: App, k: u64, id: u64, content: str) {
+    let session = a.debug.sessions[k].id
+    for n in 0..a.debug.source_asks.len() {
+        if a.debug.source_asks[n].session != session || a.debug.source_asks[n].id != id { continue }
+        let .Ok(ask) = try a.debug.source_asks.remove(n) else { return }
+        let key = source_key(session, ask.frame.source_ref)
+        if a.debug_tab_of(key) is .Some(_) { return }
+        let doc = codered.core.Doc.from_str(content)
+        doc.read_only = true
+        let i = a.add("", ask.name.clone(), move doc)
+        a.files[i].view = key
+        let file = a.files[i].id
+        let was = a.focus
+        a.show(file)
+        if ask.frame.line > 0 { a.go_to(ask.frame.line - 1, std.num.max(ask.frame.col, 1)) }
+        if !ask.keys { a.focus = was }
+        return
+    }
+}
+
+/// A session is over: `debug.closeReadonlyTabsOnEnd` and `debug.disassemblyView.closeOnEnd`. A
+/// restart keeps the disassembly.
+pub fn App.close_debug_views(mut a: App, session: u64, restart: bool) {
+    a.debug.source_asks = [q.clone() for q in std.mem.take(mut a.debug.source_asks) if q.session != session]
+    a.debug.ibreaks = [b.clone() for b in a.debug.ibreaks if b.0 != session]
+    let gone: Vec<u64> = []
+    if a.settings.debugging.close_readonly { for f in a.files { if f.view.starts_with("debug $session ") { gone.push(f.id) } } }
+    if a.debug.disasm.session == session && a.debug.disasm.file != 0 && !restart && a.settings.debugging.disasm_close { gone.push(a.debug.disasm.file) }
+    for id in gone { a.forget(id) }
+}
+
+/// Whether the disassembly is the editor in front.
+pub fn App.in_disasm(a: App) -> bool { match a.here() { .Some(i) => a.files[i].view.starts_with("disasm "), .None => false } }
+
+/// "Debug: Open Disassembly View".
+pub fn App.open_disasm(mut a: App) needs { std.sys.Fs } {
+    let .Some(k) = a.bug_active() else { a.say("Nothing is being debugged."); return }
+    if !a.debug.sessions[k].talk.able("supportsDisassembleRequest") { a.say("This debugger can't disassemble."); return }
+    let s = a.debug.sessions[k].id
+    let key = "disasm $s"
+    let i = match a.debug_tab_of(key) {
+        .Some(i) => i
+        .None => {
+            // There's only one such view.
+            if a.debug.disasm.file != 0 { let old = a.debug.disasm.file; a.forget(old) }
+            let doc = codered.core.Doc.from_str("")
+            doc.read_only = true
+            let i = a.add("", "Disassembly", move doc)
+            a.files[i].view = key
+            i
+        }
+    }
+    let file = a.files[i].id
+    if a.debug.disasm.session != s || a.debug.disasm.file != file { a.debug.disasm = Disasm { session: s, file } }
+    a.show(file)
+    a.disasm_follow(k)
+}
+
+/// Where the chosen frame stands, if the adapter said.
+priv fn App.frame_ip(a: App, k: u64) -> str {
+    let s = a.debug.sessions[k]
+    if !s.stopped || s.frame >= s.frames.len() { "" } else { s.frames[s.frame].ip.clone() }
+}
+
+/// Shows the instruction the program stands on, loading around it if it isn't there.
+pub fn App.disasm_follow(mut a: App, k: u64) needs { std.sys.Fs } {
+    if a.debug.disasm.file == 0 { return }
+    // Left open by a session that's over, as a restart does, it goes on with this one.
+    if a.bug_index(a.debug.disasm.session) is .None { a.debug.disasm.session = a.debug.sessions[k].id; a.debug.disasm.ins = []; a.debug.disasm.rows = []; a.debug.disasm.asked = 0 }
+    if a.debug.disasm.session != a.debug.sessions[k].id { return }
+    let ip = a.frame_ip(k)
+    if ip.is_empty() { return }
+    for row in 0..a.debug.disasm.rows.len() {
+        if a.debug.disasm.rows[row] is .Some(n) && a.debug.disasm.ins[n].address == ip {
+            if a.in_disasm() { a.go_to(row, 1) }
+            return
+        }
+    }
+    a.debug.disasm.at = ip.clone()
+    a.debug.disasm.ins = []
+    a.debug.disasm.rows = []
+    a.debug.disasm.start_done = false
+    a.debug.disasm.end_done = false
+    a.debug.disasm.side = 0
+    a.debug.disasm.asked = a.debug.sessions[k].talk.disassemble(ip, 0 - INS_CHUNK.to_i64(), INS_CHUNK * 2)
+}
+
+/// Asks for more when the view has come near an end of what's loaded.
+pub fn App.disasm_tick(mut a: App) needs { std.sys.Fs } {
+    if !a.debug.disasm.ins.is_empty() && a.debug.disasm.sourced != a.settings.debugging.disasm_source { a.disasm_write() }
+    if a.debug.disasm.asked != 0 || a.debug.disasm.ins.is_empty() { return }
+    let .Some(k) = a.bug_index(a.debug.disasm.session) else { return }
+    if !a.debug.sessions[k].stopped { return }
+    let file = a.debug.disasm.file
+    let top: Option<f64> = .None
+    for g in a.groups { if !g.tabs.is_empty() && g.tabs[g.at].file == file { top = .Some(g.tabs[g.at].top) } }
+    let .Some(t) = top else { return }
+    let shown = std.f32.max(a.h / std.f32.max(a.line_h(), 1.0), 1.0).to_f64()
+    if t < INS_NEAR && !a.debug.disasm.start_done {
+        let first = a.debug.disasm.ins[0].address.clone()
+        a.debug.disasm.side = -1
+        a.debug.disasm.asked = a.debug.sessions[k].talk.disassemble(first, 0 - INS_CHUNK.to_i64(), INS_CHUNK)
+    } else if t + shown + INS_NEAR > a.debug.disasm.rows.len().to_f64() && !a.debug.disasm.end_done {
+        let last = a.debug.disasm.ins[a.debug.disasm.ins.len() - 1].address.clone()
+        a.debug.disasm.side = 1
+        a.debug.disasm.asked = a.debug.sessions[k].talk.disassemble(last, 1, INS_CHUNK)
+    }
+}
+
+pub fn App.take_instructions(mut a: App, k: u64, id: u64, items: Vec<codered.dap.Instruction>) needs { std.sys.Fs } {
+    if a.debug.disasm.asked != id || a.debug.disasm.session != a.debug.sessions[k].id { return }
+    a.debug.disasm.asked = 0
+    let side = a.debug.disasm.side
+    let known: Set<str> = Set.new()
+    for x in a.debug.disasm.ins { let _ = known.insert(x.address.clone()) }
+    let new = [x.clone() for x in items if !known.contains(x.address)]
+    if new.is_empty() {
+        if side < 0 { a.debug.disasm.start_done = true } else if side > 0 { a.debug.disasm.end_done = true }
+        return
+    }
+    let before = a.debug.disasm.rows.len()
+    if side == 0 { a.debug.disasm.ins = move new }
+    else if side > 0 { for x in new { a.debug.disasm.ins.push(x.clone()) } }
+    else {
+        let all = move new
+        for x in a.debug.disasm.ins { all.push(x.clone()) }
+        a.debug.disasm.ins = move all
+    }
+    a.disasm_write()
+    if side < 0 {
+        // What was in view stays there.
+        let added = (a.debug.disasm.rows.len() - std.num.min(before, a.debug.disasm.rows.len())).to_f64()
+        let file = a.debug.disasm.file
+        for g in 0..a.groups.len() { for t in 0..a.groups[g].tabs.len() { if a.groups[g].tabs[t].file == file { a.groups[g].tabs[t].top += added } } }
+    } else if side == 0 { a.disasm_follow(k) }
+}
+
+/// Puts the instructions into the view's text, with the source line above where one begins
+/// (`debug.disassemblyView.showSourceCode`).
+pub fn App.disasm_write(mut a: App) needs { std.sys.Fs } {
+    let .Some(i) = a.index(a.debug.disasm.file) else { return }
+    let lines: Vec<str> = []
+    let rows: Vec<Option<u64>> = []
+    let texts: Vec<(str, Vec<str>)> = []
+    let was = ""
+    for n in 0..a.debug.disasm.ins.len() {
+        let x = a.debug.disasm.ins[n]
+        if a.settings.debugging.disasm_source && !x.path.is_empty() && x.line > 0 {
+            let here = "${x.path}:${x.line}"
+            if here != was {
+                was = here
+                let at: Option<u64> = .None
+                for t in 0..texts.len() { if texts[t].0 == x.path { at = .Some(t) } }
+                if at is .None { texts.push((x.path.clone(), [l.clone() for l in small_text(x.path).split("\n")])); at = .Some(texts.len() - 1) }
+                let code = match at { .Some(t) => if x.line <= texts[t].1.len() { texts[t].1[x.line - 1].trim().clone() } else { "" }, .None => "" }
+                lines.push("; ${base_name(x.path)}:${x.line}  $code")
+                rows.push(.None)
+            }
+        }
+        lines.push("${x.address}  ${x.text}")
+        rows.push(.Some(n))
+    }
+    a.debug.disasm.rows = move rows
+    a.debug.disasm.sourced = a.settings.debugging.disasm_source
+    let doc = codered.core.Doc.from_str(std.text.join(lines, "\n"))
+    doc.read_only = true
+    doc.version = a.files[i].doc.version + 1
+    a.files[i].doc = move doc
+    a.stale = true
+}
+
+/// The line the program stands on in the disassembly.
+pub fn App.disasm_paused(a: App) -> Option<(u64, bool)> {
+    let .Some(k) = a.bug_index(a.debug.disasm.session) else { return .None }
+    let ip = a.frame_ip(k)
+    if ip.is_empty() { return .None }
+    for row in 0..a.debug.disasm.rows.len() { if a.debug.disasm.rows[row] is .Some(n) && a.debug.disasm.ins[n].address == ip { return .Some((row, a.debug.sessions[k].frame == 0)) } }
+    .None
+}
+
+priv fn App.address_on(a: App, line: u64) -> str {
+    if line >= a.debug.disasm.rows.len() { return "" }
+    match a.debug.disasm.rows[line] { .Some(n) => a.debug.disasm.ins[n].address.clone(), .None => "" }
+}
+
+/// Whether a line of the disassembly has an instruction breakpoint.
+pub fn App.ibreak_on(a: App, line: u64) -> bool {
+    let address = a.address_on(line)
+    !address.is_empty() && a.debug.ibreaks.any({ (b: (u64, str)) -> bool => b.0 == a.debug.disasm.session && b.1 == address })
+}
+
+/// A click beside an instruction, or F9 on its line.
+pub fn App.flip_ibreak(mut a: App, line: u64) {
+    let .Some(k) = a.bug_index(a.debug.disasm.session) else { return }
+    let address = a.address_on(line)
+    if address.is_empty() { return }
+    if !a.debug.sessions[k].talk.able("supportsInstructionBreakpoints") { a.say("This debugger has no instruction breakpoints."); return }
+    let s = a.debug.disasm.session
+    if a.ibreak_on(line) { a.debug.ibreaks = [b.clone() for b in a.debug.ibreaks if !(b.0 == s && b.1 == address)] } else { a.debug.ibreaks.push((s, address)) }
+    let all = [b.1.clone() for b in a.debug.ibreaks if b.0 == s]
+    a.debug.sessions[k].talk.instruction_points(all)
+    a.stale = true
+}

@@ -84,6 +84,10 @@ pub fn App.finish_name(mut a: App) needs { std.sys.Fs, std.os.Libc, std.sys.Proc
         a.focus = .In { field: .Name }
         return
     }
+    let folder = match n.what { .Folder { .. } => true, .File { .. } => false, .Rename { .. } => plain_folder(was) }
+    let item = if was.is_empty() { (path.clone(), "", folder) } else { (was.clone(), path.clone(), folder) }
+    let kind: FileOp = if was.is_empty() { .Create } else { .Rename }
+    let .Some(HeldOp.Name { naming: n }) = a.hold_files(kind, [item], .Name { naming: move n }) else { return }
     let done = try {
         match n.what {
             .File { .. } => { std.sys.Fs.make_dir_all(parent_of(path))?; new_file_at(path)? }
@@ -92,7 +96,7 @@ pub fn App.finish_name(mut a: App) needs { std.sys.Fs, std.os.Libc, std.sys.Proc
         }
     }
     if move done is .Err(e) { a.say_error("Couldn't do that. ${explain(e)}"); a.load_tree(); return }
-    if !was.is_empty() { a.moved(was, path) }
+    if !was.is_empty() { a.moved(was, path) } else { a.tell_files(.Create, [(path.clone(), "", folder)]) }
     if was.is_empty() { a.did(Deed { label: "Create $name", steps: [.Drop { path: path.clone() }], asks: true }) } else { a.did(Deed { label: "Rename ${base_name(was)} to $name", steps: [.Move { from: path.clone(), to: was.clone() }] }) }
     a.open_dir(parent_of(path))
     for i in 0..a.rows.len() { if a.rows[i].path == path { a.row = .Some(i) } }
@@ -125,6 +129,7 @@ pub fn App.is_other(a: App, path: str, was: str) -> bool needs { std.sys.Fs } {
 
 /// Files that are open follow their new path, unsaved text and all.
 pub fn App.moved(mut a: App, was: str, now: str) needs { std.sys.Fs } {
+    a.tell_files(.Rename, [(was.clone(), now.clone(), plain_folder(now))])
     a.move_past(was, now)
     for i in 0..a.files.len() {
         let p = a.files[i].path.clone()
@@ -206,6 +211,7 @@ pub fn App.confirm_delete(mut a: App) needs { std.sys.Fs, std.sys.Process } {
 /// `files.enableTrash` off: deletes `doomed` for good. What was a file can still be undone, as
 /// upstream has it; a folder can't.
 pub fn App.delete_now(mut a: App) needs { std.sys.Fs, std.sys.Process } {
+    if a.hold_delete(false) { return }
     let all = std.mem.take(mut a.doomed)
     a.did_delete([p.clone() for p in all if !plain_folder(p)])
     for path in all { a.delete_for_good(path) }
@@ -213,6 +219,7 @@ pub fn App.delete_now(mut a: App) needs { std.sys.Fs, std.sys.Process } {
 }
 
 pub fn App.delete_for_good(mut a: App, path: str) needs { std.sys.Fs, std.sys.Process } {
+    if plain_folder(path) { a.gone_folders.push(path.clone()) }
     // A link goes, never what it points at.
     let done = if plain_folder(path) { try std.sys.Fs.remove_tree(path) } else { try std.sys.Fs.remove(path) }
     let why = if done is .Err(e) { "${base_name(path)} couldn't be deleted. ${explain(e)}" } else { "" }
@@ -220,7 +227,21 @@ pub fn App.delete_for_good(mut a: App, path: str) needs { std.sys.Fs, std.sys.Pr
     a.trashed(path, "")
 }
 
-pub fn App.trash_now(mut a: App) needs { std.sys.Fs } { a.did_drop(a.doomed.clone()); for path in std.mem.take(mut a.doomed) { a.wants.push(.Trash { path: path.clone() }) }; a.pick_one() }
+pub fn App.trash_now(mut a: App) needs { std.sys.Fs } {
+    if a.hold_delete(true) { return }
+    a.did_drop(a.doomed.clone())
+    for path in std.mem.take(mut a.doomed) { if plain_folder(path) { a.gone_folders.push(path.clone()) }; a.wants.push(.Trash { path: path.clone() }) }
+    a.pick_one()
+}
+
+/// Whether what's in `doomed` has to wait for a language server first.
+priv fn App.hold_delete(mut a: App, trash: bool) -> bool needs { std.sys.Fs } {
+    let items = [(p.clone(), "", plain_folder(p)) for p in a.doomed]
+    if a.hold_files(.Delete, items, .Delete { paths: a.doomed.clone(), trash }) is .Some(_) { return false }
+    a.doomed = []
+    a.pick_one()
+    true
+}
 
 /// The system's own program that puts something in the Trash. On Windows it's named in full, since
 /// Windows would look in the current folder first, and the path goes as base64, so that nothing in
@@ -241,6 +262,10 @@ pub fn trash_command(path: str) -> Vec<str> needs { std.sys.Env } {
 pub fn App.trashed(mut a: App, path: str, problem: str) needs { std.sys.Fs, std.sys.Process } {
     a.stale = true
     if !problem.is_empty() { a.undid_drop(path); a.say_error("${base_name(path)} couldn't be moved to the Trash, so it's still there. $problem"); a.load_tree(); return }
+    let folder = a.gone_folders.contains(path)
+    let left = [p.clone() for p in a.gone_folders if p != path]
+    a.gone_folders = move left
+    a.tell_files(.Delete, [(path.clone(), "", folder)])
     let gone = [f.id for f in a.files if (f.path == path || within(f.path, path)) && !f.doc.dirty()]
     for id in gone { a.forget(id) }
     a.check_disk()

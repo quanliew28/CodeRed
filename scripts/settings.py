@@ -161,7 +161,6 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PARTLY = {
     'scm.graph.showIncomingChanges': 'Its row lists the changed files flat and opens one comparison at a time, not all of them together.',
     'scm.graph.showOutgoingChanges': 'Its row lists the changed files flat and opens one comparison at a time, not all of them together.',
-    'debug.toolBarLocation': 'In the command center there is no list to choose the session from.',
     'window.commandCenter': 'No hover; where Linux and Windows have no painted menu strip (a compact or hidden menu bar) there is no command center.',
     'window.newWindowDimensions': 'Only the Mac tells where a window is, so elsewhere "inherit" and "offset" give the size alone, and "maximized" sizes the window to the free screen rather than maximizing it.',
     'window.clickThroughInactive': 'The click is told apart by coming within 100 ms of the window getting the keyboard; not tried on a real window.',
@@ -203,14 +202,12 @@ PARTLY = {
     'editor.codeLensFontFamily': 'One family for the window, not one per language.',
     'editor.definitionLinkOpensInPeek': 'The word is not underlined while the key is held.',
     'editor.peekWidgetDefaultFocus': 'The code in a peek has no cursor of its own: with "editor" the arrows scroll it.',
-    'scm.workingSets.enabled': "A branch's set is its open files and the one in front, not the arrangement of editor groups.",
     'scm.graph.badges': 'The graph has no picker of refs and no base branch, so "filter" shows the checked out branch and the one it follows.',
     'git.blame.editorDecoration.enabled': "Only the focused editor's working file; staged and compared texts have no blame, and the hover has no avatar, statistics actions or links.",
     'git.blame.editorDecoration.template': 'Emoji shortcodes in a subject are left as written, and dates are written year-month-day rather than by locale.',
     'git.blame.statusBarItem.enabled': "Clicking the item doesn't open the commit.",
     'git.blame.statusBarItem.template': 'Emoji shortcodes in a subject are left as written, and dates are written year-month-day rather than by locale.',
     'scm.repositories.selectionMode': 'There is one message box and commit button, for the chosen repository; a line of another one switches to it.',
-    'scm.repositories.visible': '0 shows every repository rather than letting the list be resized.',
     'scm.repositories.explorer': 'Lists branches, tags and the latest stash of the chosen repository; no worktrees or remote branches, and only checkout and pop act on them.',
     'git.openRepositoryInParentFolders': 'A parent repository whose folder is not trusted is not offered; open and trust that folder instead.',
     'git.detectWorktrees': "A worktree outside the window's folders is listed only if its folder is trusted.",
@@ -245,7 +242,6 @@ PARTLY = {
     'files.autoGuessEncoding': "CodeRed guesses with its own detector, not upstream's jschardet, so the two can differ on short or unusual text.",
     'files.candidateGuessEncodings': "CodeRed guesses with its own detector, not upstream's jschardet, so the two can differ on short or unusual text.",
     'files.simpleDialog.selectInitialPath': '`auto` never selects: CodeRed is not told whether a screen reader is on.',
-    'debug.inlineValues': 'Pointing at a value that was cut short does not show it whole.',
     'debug.allowBreakpointsEverywhere': 'There are no debugger extensions to say which languages take breakpoints; a fixed list of programming languages does.',
     'debug.autoExpandLazyVariables': '`auto` never expands: CodeRed is not told whether a screen reader is on.',
     'workbench.editor.mouseBackForwardToNavigate': 'Mouse buttons 4 and 5 reach CodeRed on macOS only.',
@@ -263,6 +259,9 @@ PARTLY = {
     'workbench.editorLargeFileConfirmation': 'The question is a dialog, not a page in the editor, and comparisons and remote files do not ask.',
     'workbench.activityBar.location': '"top" and "bottom" show the bar at the side, as "default" does.',
     'workbench.navigationControl.enabled': 'Where Linux and Windows have no painted menu strip (a compact or hidden menu bar) there are no arrows.',
+    'git.mergeEditor': "The result is the file with Git's conflict marks, not the base with the other changes applied; there is no base view, layout choice, per-side checkbox or Resolve in Merge Editor button.",
+    'debug.disassemblyView.showSourceCode': 'Source lines come only from files on disk, not from sources only the adapter has.',
+    'files.participants.timeout': "Servers are asked first about what the explorer does, not about files made by saving an untitled one or by a server's own edit; no progress notification cancels the wait.",
 }
 # Where CodeRed has nothing for the setting to act on: a name or a prefix ending in a dot, and why.
 NA = [

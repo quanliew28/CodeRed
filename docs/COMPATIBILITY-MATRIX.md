@@ -40,7 +40,9 @@ PY
 | platform | 12 | 3 | 25% |
 | performance | 11 | 11 | 100% |
 | editor | 14 | 13 | 92% |
-| scm | 3 | 3 | 100% |
+| scm | 4 | 4 | 100% |
+| lsp | 1 | 1 | 100% |
+| debug | 2 | 2 | 100% |
 
 ## core
 
@@ -320,3 +322,17 @@ PY
 | `scm.change-box-actions` | P2 | TESTED | Stage or revert one change from its box and step between changes |  |
 | `scm.graph-row-files` | P2 | TESTED | A row of the graph opens to its changed files and their comparisons | Files are listed flat, one comparison at a time |
 | `scm.continue-amend` | P2 | TESTED | Continue for a merge or rebase, and Commit (Amend) |  |
+| `scm.merge-editor` | P1 | TESTED | Three sides for a conflict with git.mergeEditor: accept either or both, conflicts counted, completing stages the file | Result keeps Git conflict marks rather than starting from the base; No base view or per-side checkboxes |
+
+## lsp
+
+| id | P | Status | Description | Limitations |
+|---|---|---|---|---|
+| `lsp.file-operations` | P1 | TESTED | will and did Create, Rename and Delete files by registered filters, with files.participants.timeout | Not asked for files made by saving an untitled one or by a server edit; No preview and no progress notification |
+
+## debug
+
+| id | P | Status | Description | Limitations |
+|---|---|---|---|---|
+| `debug.child-sessions` | P1 | TESTED | startDebugging child sessions as a tree, and debug.showSubSessionsInToolBar | A child starts its own process of the parent adapter; adapters that share one server process are not served |
+| `debug.sources-disassembly` | P1 | TESTED | Adapter sources in read-only tabs and a disassembly view with instruction stepping and breakpoints | No opcode bytes or symbol names in the disassembly; No source breakpoints in adapter sources |

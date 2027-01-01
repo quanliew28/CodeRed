@@ -1,0 +1,123 @@
+/// The merge editor, on repositories made for the purpose.
+namespace codered
+
+priv fn me_git(dir: str, args: Vec<str>) -> str needs { std.sys.Process } {
+    let c = std.sys.command("env")
+    for w in ["GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1", "GIT_EDITOR=true", "GIT_MERGE_AUTOEDIT=no", "git", "-C", dir.clone(), "-c", "init.defaultBranch=main", "-c", "user.name=Other", "-c", "user.email=other@example.com"] { std.sys.arg(mut c, w.clone()) }
+    for x in args { std.sys.arg(mut c, x.clone()) }
+    match try std.sys.run_batch([c], 1) { .Ok(out) => "${out[0].stdout}${out[0].stderr}".trim().clone(), .Err(_) => "no git" }
+}
+priv fn me_read(path: str) -> str needs { std.sys.Fs } { std.text.from_utf8_lossy((try std.sys.Fs.read(path)).ok() ?? Vec.new<u8>()).replace("\r", "") }
+priv fn App.me_conflict(mut a: App, dir: str, on: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    a.gt_repo(dir)
+    let _ = me_git(dir, ["checkout", "-q", "-b", "other"])
+    assert (try write("$dir/a.txt", "theirs\ntwo\nthree\n")).is_ok()
+    let _ = me_git(dir, ["commit", "-q", "-am", "theirs"])
+    let _ = me_git(dir, ["checkout", "-q", "main"])
+    assert (try write("$dir/a.txt", "ours\ntwo\nthree\n")).is_ok()
+    let _ = me_git(dir, ["commit", "-q", "-am", "ours"])
+    let _ = me_git(dir, ["merge", "other"])
+    a.settings.git_opts.merge_editor = on
+    a.gt_refresh()
+    for k in 0..a.git.now.changes.len() { if a.git.now.changes[k].part is .Merge { a.open_changes(k); break } }
+    a.gt_calm()
+}
+priv fn App.me_result(a: App) -> str { match a.index(a.merge.result) { .Some(i) => a.files[i].doc.buf.all().replace("\r", ""), .None => "" } }
+priv fn App.me_side(a: App, id: u64) -> str { match a.index(id) { .Some(i) => "${a.files[i].name}|${a.files[i].doc.read_only}|${a.files[i].doc.buf.all()}", .None => "" } }
+priv fn me_staged(dir: str) -> bool needs { std.sys.Process } { me_git(dir, ["ls-files", "-u"]) == "" }
+
+test "git.mergeEditor opens a conflict in three sides, and is off unless set" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        assert !Settings.parse("").git_opts.merge_editor && !Settings.parse("{\"git.mergeEditor\":\"yes\"}").git_opts.merge_editor && Settings.parse("{\"git.mergeEditor\":true}").git_opts.merge_editor
+        at_work { mut a, dir =>
+            a.me_conflict(dir, false)
+            assert a.merge.result == 0 && a.groups.len() == 1
+        }?
+        at_work { mut a, dir =>
+            a.me_conflict(dir, true)
+            assert a.groups.len() == 3 && a.here() == a.index(a.merge.result)
+            assert a.me_side(a.merge.incoming) == "a.txt (Incoming)|true|theirs\ntwo\nthree\n"
+            assert a.me_side(a.merge.current) == "a.txt (Current)|true|ours\ntwo\nthree\n"
+            assert conflicts_left(a.merge_conflicts().len()) == "1 Conflict Remaining"
+            a.paint()
+            assert a.canvas.words().contains("Complete Merge") && a.canvas.words().contains("1 Conflict Remaining")
+        }?
+    }
+}
+
+test "merge editor: accepting either or both, and undo" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.me_conflict(dir, true)
+            let marked = a.me_result()
+            for (cmd, want) in [(Cmd.MergeIncoming, "theirs\ntwo\nthree\n"), (Cmd.MergeCurrent, "ours\ntwo\nthree\n"), (Cmd.MergeBoth, "ours\ntheirs\ntwo\nthree\n")] {
+                a.run(cmd)
+                assert a.me_result() == want && a.merge_conflicts().is_empty()
+                a.keys("cmd+z")
+                assert a.me_result() == marked
+            }
+            assert !me_staged(dir)
+        }?
+    }
+}
+
+test "merge editor: completing saves and stages, and asks first while conflicts are left" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.me_conflict(dir, true)
+            a.run(.MergeComplete)
+            assert a.question is .Some(_) && !me_staged(dir)
+            a.answer(1)
+            a.gt_calm()
+            assert !me_staged(dir) && a.merge.result != 0
+            a.run(.MergeIncoming)
+            assert !me_staged(dir)
+            a.run(.MergeComplete)
+            a.gt_calm()
+            assert me_staged(dir) && a.question is .None
+            assert me_read("$dir/a.txt") == "theirs\ntwo\nthree\n"
+            assert a.files.all({ (f: File) -> bool => !f.view.starts_with("merge ") })
+        }?
+        at_work { mut a, dir =>
+            a.me_conflict(dir, true)
+            a.run(.MergeComplete)
+            a.answer(0)
+            a.gt_calm()
+            assert me_staged(dir) && me_read("$dir/a.txt").contains("<<<<<<<")
+        }?
+    }
+}
+
+test "merge editor: a result changed on disk meanwhile is neither overwritten nor staged unasked" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.me_conflict(dir, true)
+            a.run(.MergeIncoming)
+            assert (try write("$dir/a.txt", "someone else wrote this, at some length\n")).is_ok()
+            a.run(.MergeComplete)
+            assert a.question is .Some(_)
+            a.gt_calm()
+            assert !me_staged(dir)
+            assert me_read("$dir/a.txt") == "someone else wrote this, at some length\n"
+            assert a.me_result() == "theirs\ntwo\nthree\n"
+        }?
+    }
+}
+
+test "merge editor: nothing is staged in a repository chosen meanwhile" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.me_conflict(dir, true)
+            a.run(.MergeIncoming)
+            let root = a.git.root.clone()
+            a.git.root = join(dir, "elsewhere")
+            a.run(.MergeComplete)
+            a.git.root = root
+            a.gt_calm()
+            assert !me_staged(dir) && a.merge.result != 0
+            a.run(.MergeComplete)
+            a.gt_calm()
+            assert me_staged(dir)
+        }?
+    }
+}

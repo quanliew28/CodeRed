@@ -6,7 +6,11 @@ namespace codered.dap
 @derive(Eq, Show)
 pub struct Point { pub line: u64, pub column: u64 = 0, pub condition: str = "", pub hits: str = "", pub log: str = "" }
 @derive(Eq, Show)
-pub struct Frame { pub id: u64, pub name: str, pub path: str = "", pub line: u64 = 0, pub col: u64 = 0 }
+pub struct Frame { pub id: u64, pub name: str, pub path: str = "", pub line: u64 = 0, pub col: u64 = 0
+    /// A source only the adapter has, what it's called, and where the frame's code stands.
+    pub source_ref: u64 = 0, pub source_name: str = "", pub source_path: str = "", pub ip: str = "" }
+@derive(Eq, Show)
+pub struct Instruction { pub address: str, pub text: str, pub path: str = "", pub line: u64 = 0 }
 /// `inside` asks for what a scope or variable holds; 0 when that's nothing.
 @derive(Eq, Show)
 /// `line` to `end_line`, from 1, is the code the scope covers, where the adapter says.
@@ -42,6 +46,11 @@ pub enum Event {
     Output { kind: str, text: str }
     /// The adapter wants a program started in a terminal; `Session.started` answers.
     Terminal { id: u64, title: str, dir: str, argv: Vec<str>, env: Vec<(str, str)> }
+    /// The adapter wants another session started, for a child of the program; `Session.child` answers.
+    Child { id: u64, how: str, config: str }
+    /// The text of a source, and instructions; `id` says which asking.
+    Source { id: u64, content: str }
+    Instructions { id: u64, items: Vec<Instruction> }
     Refused { id: u64, why: str }
     /// The conversation is over; nothing more will come.
     Down { why: str }
@@ -51,7 +60,7 @@ pub enum Event {
 pub enum Phase { Starting, Running, Closing, Down }
 
 @derive(Eq)
-priv enum Ask { Start, Launch, Points { path: str }, Go, Threads, Frames { thread: u64 }, Scopes { frame: u64 }, Variables { of: u64 }, Locations, Completions, Value, Move, Stop, Leave, Other }
+priv enum Ask { Start, Launch, Points { path: str }, Go, Threads, Frames { thread: u64 }, Scopes { frame: u64 }, Variables { of: u64 }, Locations, Completions, Value, Source, Disassemble, Move, Stop, Leave, Other }
 
 /// Larger messages than this end the conversation, since the length can't be trusted.
 priv const MESSAGE_MAX: u64 = 64_000_000
@@ -83,7 +92,7 @@ priv fn quote(s: str) -> str { let w = std.json.Writer.new(); w.str(s); std.json
 /// Begins by introducing the editor. `config` is the launch configuration, everything in it filled in.
 pub fn Session.new(kind: str, how: str, config: str) -> Session {
     let s = Session { how: how.clone(), config: config.clone() }
-    let _ = s.ask(.Start, "initialize", "{\"clientID\":\"codered\",\"clientName\":\"CodeRed\",\"adapterID\":${quote(kind)},\"pathFormat\":\"path\",\"linesStartAt1\":true,\"columnsStartAt1\":true,\"supportsVariableType\":true,\"supportsRunInTerminalRequest\":true,\"locale\":\"en\"}")
+    let _ = s.ask(.Start, "initialize", "{\"clientID\":\"codered\",\"clientName\":\"CodeRed\",\"adapterID\":${quote(kind)},\"pathFormat\":\"path\",\"linesStartAt1\":true,\"columnsStartAt1\":true,\"supportsVariableType\":true,\"supportsRunInTerminalRequest\":true,\"supportsStartDebuggingRequest\":true,\"locale\":\"en\"}")
     s
 }
 
@@ -140,6 +149,17 @@ pub fn Session.evaluate(mut s: Session, text: str, frame: Option<u64>, context: 
     s.ask(.Value, "evaluate", "{\"expression\":${quote(text)},\"context\":\"$context\"$at}")
 }
 
+pub fn Session.source(mut s: Session, reference: u64, path: str) -> u64 { s.ask(.Source, "source", "{\"source\":{\"path\":${quote(path)},\"sourceReference\":$reference},\"sourceReference\":$reference}") }
+/// `count` instructions, starting `from` instructions away from `at`.
+pub fn Session.disassemble(mut s: Session, at: str, from: i64, count: u64) -> u64 { s.ask(.Disassemble, "disassemble", "{\"memoryReference\":${quote(at)},\"offset\":0,\"instructionOffset\":$from,\"instructionCount\":$count,\"resolveSymbols\":true}") }
+/// All the instruction breakpoints; replaces those given before.
+pub fn Session.instruction_points(mut s: Session, all: Vec<str>) {
+    let list = [ "{\"instructionReference\":${quote(x)}}" for x in all ]
+    let _ = s.ask(.Other, "setInstructionBreakpoints", "{\"breakpoints\":[${std.text.join(list, ",")}]}")
+}
+/// A step of one instruction.
+pub fn Session.step_instruction(mut s: Session, how: str, thread: u64) { let _ = s.ask(.Move, how, "{\"threadId\":$thread,\"granularity\":\"instruction\"}") }
+
 /// `how` is "continue", "next", "stepIn", "stepOut" or "pause".
 pub fn Session.step(mut s: Session, how: str, thread: u64) { let _ = s.ask(.Move, how, "{\"threadId\":$thread}") }
 
@@ -161,6 +181,12 @@ priv fn Session.leave(mut s: Session, end: bool) {
 pub fn Session.started(mut s: Session, id: u64, why: str) {
     s.ids += 1
     s.send(if why.is_empty() { "{\"seq\":${s.ids},\"type\":\"response\",\"request_seq\":$id,\"command\":\"runInTerminal\",\"success\":true,\"body\":{}}" } else { "{\"seq\":${s.ids},\"type\":\"response\",\"request_seq\":$id,\"command\":\"runInTerminal\",\"success\":false,\"message\":${quote(why)}}" })
+}
+
+/// Answers a wish for a child session.
+pub fn Session.child(mut s: Session, id: u64, why: str) {
+    s.ids += 1
+    s.send(if why.is_empty() { "{\"seq\":${s.ids},\"type\":\"response\",\"request_seq\":$id,\"command\":\"startDebugging\",\"success\":true,\"body\":{}}" } else { "{\"seq\":${s.ids},\"type\":\"response\",\"request_seq\":$id,\"command\":\"startDebugging\",\"success\":false,\"message\":${quote(why)}}" })
 }
 
 pub fn Session.fail(mut s: Session, why: str) {
@@ -258,6 +284,10 @@ priv fn Session.wished(mut s: Session, command: str, id: u64, v: std.json.Value)
         if whole.get_view("env") is .Some(e) { for k in names_of(e) { env.push((k.clone(), text_of(e, k))) } }
         if !argv.is_empty() { s.events.push(.Terminal { id, title: text_of(whole, "title"), dir: text_of(whole, "cwd"), argv, env: move env }); return }
     }
+    if command == "startDebugging" && v.get_view("arguments") is .Some(a) && a.get_view("configuration") is .Some(c) && c.is_object() {
+        s.events.push(.Child { id, how: if text_of(a, "request") == "attach" { "attach" } else { "launch" }, config: c.encode() })
+        return
+    }
     s.ids += 1
     s.send("{\"seq\":${s.ids},\"type\":\"response\",\"request_seq\":$id,\"command\":${quote(command)},\"success\":false,\"message\":\"Not supported\"}")
 }
@@ -293,6 +323,8 @@ priv fn Session.answered(mut s: Session, n: u64, v: std.json.Value, b: std.json.
             .Threads | .Other => ()
             // The lists asked for may be out of date by the time they're answered.
             .Frames { .. } | .Scopes { .. } | .Variables { .. } | .Points { .. } | .Locations | .Completions => ()
+            .Source => s.events.push(.Refused { id: n, why })
+            .Disassemble => { s.events.push(.Instructions { id: n, items: [] }) }
             .Go | .Move | .Value => s.events.push(.Refused { id: n, why })
         }
         return
@@ -308,7 +340,7 @@ priv fn Session.answered(mut s: Session, n: u64, v: std.json.Value, b: std.json.
         }
         .Points { path } => s.events.push(.Points { path, points: [(yes_of(x, "verified"), num_of(x, "line")) for x in list_of(b, "breakpoints")] })
         .Threads => s.events.push(.Threads { threads: [(num_of(x, "id"), text_of(x, "name")) for x in list_of(b, "threads")] })
-        .Frames { thread } => s.events.push(.Frames { thread, frames: [Frame { id: num_of(x, "id"), name: text_of(x, "name"), path: match x.get_view("source") { .Some(q) => if num_of(q, "sourceReference") > 0 { "" } else { text_of(q, "path") }, .None => "" }, line: num_of(x, "line"), col: num_of(x, "column") } for x in list_of(b, "stackFrames")] })
+        .Frames { thread } => s.events.push(.Frames { thread, frames: [Frame { id: num_of(x, "id"), name: text_of(x, "name"), path: match x.get_view("source") { .Some(q) => if num_of(q, "sourceReference") > 0 { "" } else { text_of(q, "path") }, .None => "" }, line: num_of(x, "line"), col: num_of(x, "column"), source_ref: match x.get_view("source") { .Some(q) => num_of(q, "sourceReference"), .None => 0 }, source_name: match x.get_view("source") { .Some(q) => text_of(q, "name"), .None => "" }, source_path: match x.get_view("source") { .Some(q) => text_of(q, "path"), .None => "" }, ip: text_of(x, "instructionPointerReference") } for x in list_of(b, "stackFrames")] })
         .Scopes { frame } => s.events.push(.Scopes { frame, scopes: [Scope { name: text_of(x, "name"), inside: num_of(x, "variablesReference"), costly: yes_of(x, "expensive"), line: num_of(x, "line"), column: num_of(x, "column"), end_line: num_of(x, "endLine"), end_column: num_of(x, "endColumn") } for x in list_of(b, "scopes")] })
         .Variables { of } => s.events.push(.Variables { of, variables: [Variable { name: text_of(x, "name"), value: text_of(x, "value"), kind: text_of(x, "type"), inside: num_of(x, "variablesReference"), lazy: match x.get_view("presentationHint") { .Some(h) => yes_of(h, "lazy"), .None => false } } for x in list_of(b, "variables")] })
         .Completions => s.events.push(.Completions { id: n, targets: [Completion { label: text_of(x, "label"), text: text_of(x, "text"), detail: text_of(x, "detail"), sort: text_of(x, "sortText"), start: if x.get_view("start") is .Some(_) { .Some(num_of(x, "start")) } else { .None }, length: num_of(x, "length"), select: if x.get_view("selectionStart") is .Some(_) { .Some(num_of(x, "selectionStart")) } else { .None }, select_length: num_of(x, "selectionLength") } for x in list_of(b, "targets")] })
@@ -318,6 +350,8 @@ priv fn Session.answered(mut s: Session, n: u64, v: std.json.Value, b: std.json.
             s.events.push(.Locations { id: n, cols })
         }
         .Value => { if !text_of(b, "type").is_empty() { s.kinds.push((n, text_of(b, "type"))) }; s.events.push(.Value { id: n, text: text_of(b, "result"), inside: num_of(b, "variablesReference") }) }
+        .Source => s.events.push(.Source { id: n, content: text_of(b, "content") })
+        .Disassemble => s.events.push(.Instructions { id: n, items: [Instruction { address: text_of(x, "address"), text: text_of(x, "instruction"), path: match x.get_view("location") { .Some(q) => text_of(q, "path"), .None => "" }, line: num_of(x, "line") } for x in list_of(b, "instructions")] })
         .Leave => { s.phase = .Closing; s.fail("") }
         .Launch | .Go | .Move | .Stop | .Other => ()
     }

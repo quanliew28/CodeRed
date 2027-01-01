@@ -1,0 +1,213 @@
+/// A merge editor of three sides for `git.mergeEditor`: incoming and current above, both read-only,
+/// and below them the file itself, which is the result. It's an ordinary document, so unsaved work in
+/// it is asked about as anywhere (upstream's mergeEditor and `git.acceptMerge`).
+namespace codered
+
+/// `path` is from the repository's root. The ids are 0 for what isn't there.
+pub struct MergeEdit {
+    pub path: str = ""
+    pub result: u64 = 0
+    pub incoming: u64 = 0
+    pub current: u64 = 0
+    /// The two texts asked of Git.
+    pub ask_incoming: u64 = 0
+    pub ask_current: u64 = 0
+    pub got_incoming: Option<str> = .None
+    pub got_current: Option<str> = .None
+    /// The result is to be staged once it's saved.
+    pub completing: bool = false
+    /// The conflicts left, and the version of the result they were counted in.
+    pub counted: Option<(u64, u64)> = .None
+}
+
+/// A conflict as Git marks it: the lines of its `<<<<<<<`, its `|||||||` if it has one, `=======`
+/// and `>>>>>>>`.
+pub struct Conflict { pub from: u64, pub base: Option<u64> = .None, pub mid: u64, pub to: u64 }
+
+pub fn conflicts_in(text: str) -> Vec<Conflict> {
+    let out: Vec<Conflict> = []
+    let from: Option<u64> = .None
+    let base: Option<u64> = .None
+    let mid: Option<u64> = .None
+    let n: u64 = 0
+    for line in text.split("\n") {
+        let l = line.trim_end().clone()
+        if l == "<<<<<<<" || l.starts_with("<<<<<<< ") { from = .Some(n); base = .None; mid = .None }
+        else if from is .Some(_) && mid is .None && (l == "|||||||" || l.starts_with("||||||| ")) { base = .Some(n) }
+        else if from is .Some(_) && mid is .None && l == "=======" { mid = .Some(n) }
+        else if from is .Some(f) && mid is .Some(m) && (l == ">>>>>>>" || l.starts_with(">>>>>>> ")) { out.push(Conflict { from: f, base, mid: m, to: n }); from = .None; base = .None; mid = .None }
+        n += 1
+    }
+    out
+}
+
+/// "2 Conflicts Remaining", as upstream counts them.
+pub fn conflicts_left(n: u64) -> str { if n == 1 { "1 Conflict Remaining" } else { "$n Conflicts Remaining" } }
+
+pub fn App.open_merge(mut a: App, path: str) needs { std.sys.Fs, std.sys.Process } {
+    let full = join(a.git.root, path)
+    if !a.open(full) { return }
+    let .Some(i) = a.here() else { return }
+    let result = a.files[i].id
+    a.close_merge_sides()
+    a.merge = MergeEdit { path: path.clone(), result }
+    a.merge.ask_current = a.git(.MergeSide, ["cat-file", "blob", ":2:$path"], [], "show")
+    a.merge.ask_incoming = a.git(.MergeSide, ["cat-file", "blob", ":3:$path"], [], "show")
+}
+
+/// One side is here. A file that only one side has is no conflict of texts: the file alone is shown.
+pub fn App.take_merge_side(mut a: App, id: u64, ok: bool, text: Vec<u8>) {
+    let shown = std.text.from_utf8_lossy(without_cr(a.readable(join(a.git.root, a.merge.path), text.clone())))
+    if id == a.merge.ask_current { a.merge.ask_current = 0; if ok { a.merge.got_current = .Some(shown) } }
+    else if id == a.merge.ask_incoming { a.merge.ask_incoming = 0; if ok { a.merge.got_incoming = .Some(shown) } }
+    else { return }
+    if a.merge.ask_current != 0 || a.merge.ask_incoming != 0 { return }
+    let .Some(ours) = a.merge.got_current else { a.merge = MergeEdit {}; return }
+    let .Some(theirs) = a.merge.got_incoming else { a.merge = MergeEdit {}; return }
+    let .Some(_) = a.index(a.merge.result) else { a.merge = MergeEdit {}; return }
+    let name = base_name(a.merge.path)
+    a.merge.current = a.merge_side("merge current ${a.merge.path}", "$name (Current)", ours)
+    a.merge.incoming = a.merge_side("merge incoming ${a.merge.path}", "$name (Incoming)", theirs)
+    // The incoming side is on the left, except in a rebase, where "ours" is what's come in.
+    let (left, right) = if a.git.rebasing { (a.merge.current, a.merge.incoming) } else { (a.merge.incoming, a.merge.current) }
+    if a.merge_place(a.merge.result) is .Some(g) { a.to_group(g) }
+    let result = a.merge.result
+    if a.merge_group(.Up, left) && a.merge_group(.Right, right) {
+        if a.merge_place(result) is .Some(g) { a.to_group(g) }
+    } else { a.show(left); a.show(right); a.show(result) }
+    a.stale = true
+}
+
+priv fn App.merge_side(mut a: App, view: str, name: str, text: str) -> u64 {
+    let doc = codered.core.Doc.from_str(text)
+    doc.read_only = true
+    let i = a.add("", name, move doc)
+    a.files[i].view = view.clone()
+    a.files[i].paint = a.paint_for(i)
+    a.files[i].id
+}
+
+/// A new group on that side of the one in front, holding `file`. False when there's no room.
+priv fn App.merge_group(mut a: App, way: Way, file: u64) -> bool {
+    let g = a.group
+    let all = a.frame().groups[g].all
+    let down = way is .Up | .Down
+    if a.groups.len() >= GROUPS_MOST || (if down { all.h < GROUP_H * 2.0 } else { all.w < GROUP_W * 2.0 }) { return false }
+    if a.grid.count() != a.groups.len() { a.grid = even_row(a.groups.len()) }
+    let before = way is .Left | .Up
+    let sizing = a.settings.tabbing.split_sizing.clone()
+    a.grid = a.grid.split(g, down, before, sizing)
+    let to = if before { g } else { g + 1 }
+    let _ = try a.groups.insert(to, Group { tabs: [Tab { file }] })
+    a.to_group(to)
+    a.crowded = true
+    true
+}
+
+/// Closes the two read-only sides.
+pub fn App.close_merge_sides(mut a: App) {
+    let gone = [f.id for f in a.files if f.view.starts_with("merge ")]
+    for id in gone { a.forget(id) }
+}
+
+pub fn App.merge_conflicts(a: App) -> Vec<Conflict> {
+    match a.index(a.merge.result) { .Some(i) => conflicts_in(a.files[i].doc.buf.all()), .None => [] }
+}
+
+/// Accept Incoming, Current or Both, for the conflict the cursor is in or the next one after it.
+pub fn App.merge_accept(mut a: App, current: bool, incoming: bool) {
+    let .Some(i) = a.index(a.merge.result) else { return }
+    if a.files[i].doc.read_only { return }
+    let all = a.merge_conflicts()
+    if all.is_empty() { a.say("There are no conflicts left."); return }
+    let at = if a.here() == Option<u64>.Some(i) { a.files[i].doc.buf.line_of(a.files[i].doc.cursor().head) } else { 0 }
+    let k: u64 = 0
+    for n in 0..all.len() { if all[n].to >= at { k = n; break } }
+    let c = all[k]
+    let start = a.files[i].doc.buf.line_start(c.from)
+    let count = a.files[i].doc.buf.line_count()
+    let end = if c.to + 1 < count { a.files[i].doc.buf.line_start(c.to + 1) } else { a.files[i].doc.buf.len() }
+    let text: Vec<u8> = []
+    if current { let to = c.base ?? c.mid; text.push_bytes(a.files[i].doc.buf.read(a.files[i].doc.buf.line_start(c.from + 1), a.files[i].doc.buf.line_start(to))) }
+    if incoming { text.push_bytes(a.files[i].doc.buf.read(a.files[i].doc.buf.line_start(c.mid + 1), a.files[i].doc.buf.line_start(c.to))) }
+    a.files[i].doc.seal()
+    if a.files[i].doc.apply_keeping([codered.core.Change { from: start, to: end, text: move text }], .Other) { a.edited(i) }
+    a.files[i].doc.seal()
+    a.stale = true
+}
+
+/// "Complete Merge": with conflicts left it asks first.
+pub fn App.merge_complete(mut a: App) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    if a.index(a.merge.result) is .None { a.say("No merge editor is open."); return }
+    if !a.merge_conflicts().is_empty() {
+        a.question = .Some(Question { file: a.merge.result, title: "Do you want to complete the merge of ${base_name(a.merge.path)}?", detail: "The file contains unhandled conflicts.", answers: [("Complete with Conflicts", .CompleteMerge), ("Cancel", .Cancel)] })
+        a.stale = true
+        return
+    }
+    a.merge_accepted()
+}
+
+/// Saves the result; it's staged once it's on the disk, and not before.
+pub fn App.merge_accepted(mut a: App) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let .Some(i) = a.index(a.merge.result) else { return }
+    a.merge.completing = true
+    if a.files[i].doc.dirty() { let _ = a.save(i, false) }
+    a.merge_tick()
+}
+
+pub fn App.merge_tick(mut a: App) needs { std.sys.Fs } {
+    if !a.merge.completing { return }
+    let .Some(i) = a.index(a.merge.result) else { a.merge = MergeEdit {}; return }
+    if a.files[i].doc.dirty() {
+        // Still being saved, or being asked about. Given up on once neither is so.
+        if a.question is .None && a.work is .None { a.merge.completing = false; a.say_error("The merge wasn't completed: ${a.files[i].name} isn't saved.") }
+        return
+    }
+    if !a.git_ready() { return }
+    let path = a.merge.path.clone()
+    // Another repository may have been chosen meanwhile, and its file of that name isn't this one.
+    if real_path(join(a.git.root, path)) != real_path(a.files[i].path) {
+        a.merge.completing = false
+        a.say_error("The merge wasn't completed: ${a.files[i].name} is in another repository than the one chosen in Source Control.")
+        return
+    }
+    a.merge = MergeEdit {}
+    a.close_merge_sides()
+    a.stage_paths([path])
+}
+
+/// How many are left, and what can be done about them, over the result.
+pub fn App.paint_merge_bar(mut a: App) {
+    if a.merge.result == 0 || a.merge.incoming == 0 { return }
+    let .Some(g) = a.merge_place(a.merge.result) else { return }
+    if a.groups[g].tabs.is_empty() || a.groups[g].tabs[a.groups[g].at].file != a.merge.result { return }
+    let over = a.frame().groups[g].text
+    let t = a.theme
+    let .Some(i) = a.index(a.merge.result) else { return }
+    let version = a.files[i].doc.version
+    let left: u64 = match a.merge.counted { .Some(c) => if c.0 == version { c.1 } else { a.merge_conflicts().len() }, .None => a.merge_conflicts().len() }
+    a.merge.counted = .Some((version, left))
+    let words = conflicts_left(left)
+    let all = [("Accept Incoming", Cmd.MergeIncoming), ("Accept Current", Cmd.MergeCurrent), ("Accept Both", Cmd.MergeBoth), ("Complete Merge", Cmd.MergeComplete)]
+    let w = a.canvas.width(words, T_SMALL) + 24.0
+    for (label, _) in all { w += a.canvas.width(label, T_SMALL) + 22.0 }
+    let box = rect(over.x + std.f32.max(over.w - w - 16.0, 0.0), over.y + over.h - 36.0, std.f32.min(w, over.w), 28.0)
+    a.canvas.sheet(box, .None)
+    a.canvas.outline(box, t.panel, t.line, 6.0)
+    let x = box.x + 10.0
+    let _ = a.canvas.label(rect(x, box.y, a.canvas.width(words, T_SMALL) + 2.0, box.h), words, T_SMALL, t.dim)
+    x += a.canvas.width(words, T_SMALL) + 12.0
+    for (label, cmd) in all {
+        let lw = a.canvas.width(label, T_SMALL) + 16.0
+        let r = rect(x, box.y + 3.0, lw, 22.0)
+        if a.canvas.spot(r, .Run { cmd }, .Hand) { a.canvas.fill(r, t.active, 4.0) }
+        let _ = a.canvas.label(rect(r.x + 8.0, r.y, lw - 10.0, r.h), label, T_SMALL, t.text)
+        x += lw + 6.0
+    }
+}
+
+/// The group with `file` in it, whatever `workbench.editor.revealIfOpen` says.
+priv fn App.merge_place(a: App, file: u64) -> Option<u64> {
+    for g in 0..a.groups.len() { if a.groups[g].tabs.any({ (t: Tab) -> bool => t.file == file }) { return .Some(g) } }
+    .None
+}

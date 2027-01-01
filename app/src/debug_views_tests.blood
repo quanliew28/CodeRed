@@ -1,0 +1,130 @@
+/// Adapter sources and the disassembly, with no adapter running.
+namespace codered
+
+priv fn App.view_said(mut a: App, body: str) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    if a.debug.sessions.is_empty() { return }
+    a.debug.sessions[0].talk.receive(std.bytes.of_str("Content-Length: ${body.len()}\r\n\r\n$body"))
+    a.step_debug()
+}
+/// Answers the newest question of that command.
+priv fn App.view_answers(mut a: App, command: str, body: str) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let all = std.text.from_utf8_lossy(a.debug.sessions[0].talk.out)
+    let seq = ""
+    for part in all.split("{\"seq\":") {
+        if !part.contains("\"command\":\"$command\"") { continue }
+        match try part.find(",") { .Ok(k) => seq = part[..k].clone(), .Err(_) => () }
+    }
+    a.view_said("{\"type\":\"response\",\"request_seq\":$seq,\"command\":\"$command\",\"success\":true,\"body\":$body}")
+}
+priv fn App.view_asked(a: App) -> str { std.text.from_utf8_lossy(a.debug.sessions[0].talk.out) }
+priv fn App.view_forget(mut a: App) { a.debug.sessions[0].talk.out.clear() }
+priv fn App.view_stops(mut a: App, ip: str, source: str) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    a.view_said("{\"type\":\"event\",\"event\":\"stopped\",\"body\":{\"reason\":\"breakpoint\",\"threadId\":1}}")
+    a.view_answers("stackTrace", "{\"stackFrames\":[{\"id\":1,\"name\":\"main\",\"line\":2,\"column\":1,\"instructionPointerReference\":\"$ip\",\"source\":$source}]}")
+}
+priv fn App.view_ends(mut a: App) needs { std.sys.Fs, std.os.Libc, std.sys.Process } { a.debug.sessions[0].talk.fail(""); a.step_debug() }
+priv fn App.view_of_name(a: App, start: str) -> Option<u64> { for i in 0..a.files.len() { if a.files[i].view.starts_with(start) { return .Some(i) } }; .None }
+priv fn at_views(settings: str, f: (mut App, str) -> ()) needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Process } fails { std.sys.IoError } {
+    let td = std.r#test.TempDir.with_prefix("codered-bugview")?
+    defer std.r#test.TempDir.close_quiet(move td)
+    let root = clean(std.sys.Fs.resolve(std.r#test.TempDir.path(td))?)
+    std.sys.Fs.make_dir_all("$root/work/.vscode")?
+    std.sys.Fs.write("$root/work/m.c", std.bytes.of_str("int a;\nint main(void) {\n}\n"))?
+    std.sys.Fs.write("$root/work/.vscode/launch.json", std.bytes.of_str("{\"configurations\":[{\"name\":\"top\",\"type\":\"pretend\",\"request\":\"launch\"}]}"))?
+    let a = App.new("$root/home")
+    a.trust.all = true
+    a.now = 1000 * MS
+    a.set_root("$root/work")
+    a.settings = Settings.parse(settings)
+    a.settings.debuggers = [("pretend", ["no-such-adapter"])]
+    a.start_debug("top", false)
+    let seq = "{\"type\":\"response\",\"request_seq\":1,\"command\":\"initialize\",\"success\":true,\"body\":{\"supportsDisassembleRequest\":true,\"supportsSteppingGranularity\":true,\"supportsInstructionBreakpoints\":true}}"
+    a.view_said(seq)
+    f(mut a, "$root/work")
+}
+
+test "debug: a source only the adapter has opens read-only, and debug.closeReadonlyTabsOnEnd closes it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        for (settings, closes) in [("", false), ("{\"debug.closeReadonlyTabsOnEnd\":true}", true), ("{\"debug.closeReadonlyTabsOnEnd\":\"yes\"}", false)] {
+            at_views(settings) { mut a, dir =>
+                a.view_stops("", "{\"name\":\"eval.js\",\"sourceReference\":7}")
+                assert a.view_asked().contains("\"command\":\"source\"") && a.view_asked().contains("\"sourceReference\":7")
+                a.view_answers("source", "{\"content\":\"one\\ntwo\\n\"}")
+                let i = a.view_of_name("debug ") ?? 99
+                assert i != 99 && a.here() == Option<u64>.Some(i)
+                assert a.files[i].name == "eval.js" && a.files[i].doc.read_only && a.files[i].doc.buf.all() == "one\ntwo\n"
+                assert a.paused_at(a.debug_tab_key(i)) is .Some(p) && p.0 == 1
+                a.keys("=x")
+                assert a.files[i].doc.buf.all() == "one\ntwo\n"
+                a.view_ends()
+                assert (a.view_of_name("debug ") is .None) == closes
+            }?
+        }
+    }
+}
+
+test "debug: the disassembly asks for what's in view, steps by instruction and sets instruction breakpoints" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        for (settings, source, closes) in [("", true, true), ("{\"debug.disassemblyView.showSourceCode\":false,\"debug.disassemblyView.closeOnEnd\":false}", false, false), ("{\"debug.disassemblyView.showSourceCode\":1,\"debug.disassemblyView.closeOnEnd\":\"no\"}", true, true)] {
+            at_views(settings) { mut a, dir =>
+                let from = "{\"path\":\"$dir/m.c\"}"
+                a.view_stops("0x100", from)
+                a.run(.Disassembly)
+                assert a.in_disasm() && a.view_asked().contains("\"instructionOffset\":-50") && a.view_asked().contains("\"instructionCount\":100")
+                let all = ["{\"address\":\"0x${100 + k}\",\"instruction\":\"nop $k\",\"line\":2,\"location\":{\"path\":\"$dir/m.c\"}}" for k in 0..100]
+                a.view_answers("disassemble", "{\"instructions\":[${std.text.join(all, ",")}]}")
+                let i = a.here() ?? 99
+                let text = a.files[i].doc.buf.all()
+                assert text.contains("0x100  nop 0") && text.contains("; m.c:2  int main(void) {") == source
+                let row = (a.disasm_paused() ?? (999u64, false)).0
+                assert a.files[i].doc.buf.line(row).starts_with("0x100 ")
+                // Steps are by instruction while it's in front, and it follows.
+                a.view_forget()
+                a.debug_do(.StepOver)
+                assert a.view_asked().contains("\"granularity\":\"instruction\"")
+                a.view_stops("0x101", from)
+                assert a.in_disasm() && a.files[i].doc.buf.line((a.disasm_paused() ?? (999u64, false)).0).starts_with("0x101 ")
+                // Near the start of what's loaded, the instructions before it are asked for.
+                a.groups[a.group].tabs[a.groups[a.group].at].top = 0.0
+                a.step_debug()
+                assert a.view_asked().contains("\"instructionOffset\":-50") && a.view_asked().contains("\"instructionCount\":50")
+                let lines = a.files[i].doc.buf.line_count()
+                a.view_answers("disassemble", "{\"instructions\":[{\"address\":\"0x99\",\"instruction\":\"ret\"},{\"address\":\"0x100\",\"instruction\":\"nop 0\"}]}")
+                assert a.files[i].doc.buf.line_count() == lines + 1 && a.files[i].doc.buf.line(0).starts_with("0x99 ")
+                // A click beside an instruction, and again to take it away.
+                a.view_forget()
+                a.click_dot(i, 0)
+                assert a.view_asked().contains("setInstructionBreakpoints") && a.view_asked().contains("\"instructionReference\":\"0x99\"") && a.ibreak_on(0)
+                a.view_forget()
+                a.click_dot(i, 0)
+                assert a.view_asked().contains("\"breakpoints\":[]") && !a.ibreak_on(0)
+                a.view_ends()
+                assert (a.view_of_name("disasm ") is .None) == closes
+            }?
+        }
+    }
+}
+
+test "debug: pointing at an inline value that was cut short shows it whole" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_views("") { mut a, dir =>
+            assert a.open("$dir/m.c")
+            let long = "v = ${std.text.join(["word" for _ in 0..200], " ")} end"
+            a.debug.inline = .Some(InlineValues { session: 0, frame: 0, path: a.files[a.here() ?? 0].path.clone(), line: 2, col: 0, by_server: true, found: [InlineFound { line: 0, col: 0, text: long.clone() }] })
+            a.paint()
+            let cut: Option<(f32, f32)> = .None
+            for s in a.canvas.spots { if s.act is .CutValue { cut = .Some((s.at.x + 2.0, s.at.y + 2.0)) } }
+            let at = cut ?? (0.0f32, 0.0f32)
+            assert cut is .Some(_) && a.debug.value_tip is .None
+            a.canvas.mouse_x = at.0
+            a.canvas.mouse_y = at.1
+            a.paint()
+            assert a.debug.value_tip is .Some(t) && t.0 == long
+            assert a.canvas.words().contains("end")
+            // Nothing to point at where nothing was cut.
+            a.debug.inline = .Some(InlineValues { session: 0, frame: 0, path: a.files[a.here() ?? 0].path.clone(), line: 2, col: 0, by_server: true, found: [InlineFound { line: 0, col: 0, text: "v = 1" }] })
+            a.paint()
+            assert !a.canvas.spots.any({ (s: Spot) -> bool => s.act is .CutValue })
+        }?
+    }
+}
