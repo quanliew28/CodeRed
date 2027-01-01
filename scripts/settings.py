@@ -289,7 +289,6 @@ PARTLY = {
     'debug.inlineValues': 'Pointing at a value that was cut short does not show it whole.',
     'debug.allowBreakpointsEverywhere': 'There are no debugger extensions to say which languages take breakpoints; a fixed list of programming languages does.',
     'debug.autoExpandLazyVariables': '`auto` never expands: CodeRed is not told whether a screen reader is on.',
-    'workbench.editor.navigationScope': 'Places in notebooks are remembered by file, not by cell and line.',
     'workbench.editor.mouseBackForwardToNavigate': 'Mouse buttons 4 and 5 reach CodeRed on macOS only.',
     'workbench.editor.autoLockGroups': 'Only the text editor (`default`) and the notebook editor exist to be listed.',
     'workbench.editor.editorActionsLocation': 'The actions are Split, Unlock and a More Actions menu (Close All, Close Saved, Lock Group), and in the title bar they are missing where no title bar shows.',
