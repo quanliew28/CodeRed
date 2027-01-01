@@ -1,0 +1,276 @@
+/// Links in what a terminal printed: web addresses, and files with a line and column. What counts
+/// as a path and its place follows VS Code's terminalLinkParsing.ts and its detectors (MIT,
+/// Microsoft). A path is only a link when there's something at it.
+namespace codered
+
+/// A place in a line that may be a link, from byte to byte. `line` and `col` are from 1; 0 when
+/// it names none.
+@derive(Eq, Show)
+pub struct Mention { pub from: u64, pub to: u64, pub path: str, pub line: u64 = 0, pub col: u64 = 0, pub web: bool = false }
+
+@derive(Eq, Show)
+pub enum LinkTo { Web { url: str }, File { path: str, line: u64, col: u64 }, Folder { path: str } }
+
+/// The link under the pointer, and the screen it was found on.
+pub struct TermLink { pub term: u64, pub screen: u64, pub hit: TermHit, pub target: LinkTo }
+
+/// Upstream's longest line worth looking through, and the longest path worth asking after.
+priv const LINE_MAX: u64 = 2000
+priv const PATH_MAX: u64 = 1024
+
+priv struct Rules { suffix: regex.PcreMatcher, before: regex.PcreMatcher, path: regex.PcreMatcher, web: regex.PcreMatcher, fallbacks: Vec<regex.PcreMatcher> }
+
+priv fn compiled(p: str) -> Option<regex.PcreMatcher> {
+    let made = try regex.compile_pcre(p)
+    match move made { .Ok(m) => .Some(move m), .Err(_) => .None }
+}
+
+priv fn link_rules() -> Option<Rules> {
+    // `:12`, `:12:5`, `", line 12, col 5` and `(12,5)`, with their ranges.
+    let suffix = compiled("(?:(?::|#| |['\"],|, )(\\d+)(?:[:.](\\d+)(?:-(?:(\\d+)\\.)?(\\d+))?)?|['\"]?(?:,? |: ?| on )lines? (\\d+)(?:-(\\d+))?(?:,? (?:col(?:umn)?|characters?) (\\d+)(?:-(\\d+))?)?|:? ?[\\[\\(](\\d+)(?:(?:, ?|:)(\\d+))?[\\]\\)])")?
+    let before = compiled("(?:file:///)?[^\\s|<>\\[({][^\\s|<>]*$$")?
+    let path = compiled(if std.os.target() is .Windows {
+        "(?:(?:(?:(?:\\\\\\\\\\?\\\\|file:///)?[a-zA-Z]:|\\.\\.?|~)|[^\\x00<>?|/\\s!`&*()\\[\\]'\":;][^\\x00<>?|/\\s!`&*()'\":;]*)?(?:[\\\\/][^\\x00<>?|/\\s!`&*()'\":;]+)+)"
+    } else {
+        "(?:(?:(?:\\.\\.?|~|file://)|[^\\x00<>?\\s!`&*()\\[\\]'\":;\\\\][^\\x00<>?\\s!`&*()'\":;\\\\]*)?(?:/[^\\x00<>?\\s!`&*()'\":;\\\\]+)+)"
+    })?
+    let web = compiled("https?://[^\\s<>\"'`|\\\\^{}]+")?
+    let fallbacks: Vec<regex.PcreMatcher> = []
+    // Python, an unnamed tool, C++ compilers, PowerShell and cmd, and a line that's only a path.
+    // The groups are the link, the path, the line and the column.
+    for p in ["^ *File (\"(.+)\"(?:, line (\\d+))?)", "^ +FILE +((.+?)(?::(\\d+)(?::(\\d+))?)?)$$", "^((.+)\\((\\d+)(?:, ?(\\d+))?\\)) ?:", "^((.+):(\\d+)(?::(\\d+))?) ?:", "^(?:PS\\s+)?(([^>]+))>", "^ *((.+))"] { fallbacks.push(compiled(p)?) }
+    .Some(Rules { suffix: move suffix, before: move before, path: move path, web: move web, fallbacks: move fallbacks })
+}
+
+priv fn number_at(text: str, got: Vec<Option<regex.Span>>, k: u64) -> u64 {
+    if k < got.len() && got[k] is .Some(s) { (try std.num.parse_u64(text[s.lo..s.hi].clone())).ok() ?? 0 } else { 0 }
+}
+
+/// Sentences end after an address, and brackets around one aren't its own.
+priv fn trim_web(s: str) -> str {
+    let n = s.len()
+    while n > 0 {
+        let b = s.byte(n - 1)
+        if b == '.' || b == ',' || b == ';' || b == ':' || b == '!' || b == '?' { n -= 1; continue }
+        let open: u8 = match b { ')' => '(', ']' => '[', _ => 0 }
+        if open != 0 {
+            let depth: i64 = 0
+            for k in 0..n { if s.byte(k) == open { depth += 1 } else if s.byte(k) == b { depth -= 1 } }
+            if depth < 0 { n -= 1; continue }
+        }
+        break
+    }
+    s[..n].clone()
+}
+
+priv fn overlaps(all: Vec<Mention>, from: u64, to: u64) -> bool { for f in all { if from < f.to && to > f.from { return true } }; false }
+
+/// Every place in a line that could be a link: addresses, paths with a place behind them, then
+/// paths by themselves.
+pub fn links_in(text: str) -> Vec<Mention> {
+    let out: Vec<Mention> = []
+    if text.is_empty() || text.len() > LINE_MAX { return out }
+    let .Some(r) = link_rules() else { return out }
+    let d = std.bytes.of_str(text)
+    let at: u64 = 0
+    while at < d.len() && r.web.find_at(d, at) is .Some(s) {
+        let url = trim_web(text[s.lo..s.hi].clone())
+        if url.len() > 8 && url.len() <= 2048 { out.push(Mention { from: s.lo, to: s.lo + url.len(), path: url.clone(), web: true }) }
+        at = std.num.max(s.hi, at + 1)
+    }
+    at = 0
+    while at < d.len() && r.suffix.captures_at(d, at) is .Some(got) {
+        let .Some(s) = got[0] else { break }
+        at = std.num.max(s.hi, at + 1)
+        // A number followed by `/` is the start of a path, as in git's `1/`.
+        if s.hi < d.len() && d[s.hi] == '/' { continue }
+        let head = text[..s.lo].clone()
+        let .Some(p) = r.before.find(std.bytes.of_str(head)) else { continue }
+        let from = p.lo
+        while from < p.hi && (d[from] == '\'' || d[from] == '"') { from += 1 }
+        if from >= p.hi || text[from..s.lo].trim().is_empty() || overlaps(out, from, s.lo) { continue }
+        let row = std.num.max(std.num.max(number_at(text, got, 1), number_at(text, got, 5)), number_at(text, got, 9))
+        let col = std.num.max(std.num.max(number_at(text, got, 2), number_at(text, got, 7)), number_at(text, got, 10))
+        out.push(Mention { from, to: s.hi, path: text[from..s.lo].clone(), line: row, col })
+        // What follows a bracket inside may be the path.
+        for k in from..s.lo { if (d[k] == '(' || d[k] == '[') && k + 1 < s.lo && d[k + 1] != ']' && d[k + 1] != ')' { out.push(Mention { from: k + 1, to: s.hi, path: text[k + 1..s.lo].clone(), line: row, col }) } }
+    }
+    let suffixed = [f.clone() for f in out]
+    let diff = text.starts_with("diff --git")
+    at = 0
+    while at < d.len() && r.path.find_at(d, at) is .Some(s) {
+        at = std.num.max(s.hi, at + 1)
+        let from = s.lo
+        // `--- a/file` and `+++ b/file` name `file`.
+        let named = from + 2 < s.hi && d[from + 1] == '/' && (d[from] == 'a' || d[from] == 'b' || d[from] == 'c' || d[from] == 'i' || d[from] == 'o' || d[from] == 'w' || d[from] == '1' || d[from] == '2')
+        if named && (diff || (from == 4 && (text.starts_with("--- ") || text.starts_with("+++ ")))) { from += 2 }
+        if !overlaps(suffixed, from, s.hi) { out.push(Mention { from, to: s.hi, path: text[from..s.hi].clone() }) }
+    }
+    out
+}
+
+/// For a line in which nothing else was found: paths with spaces in them.
+pub fn links_in_whole(text: str) -> Vec<Mention> {
+    let out: Vec<Mention> = []
+    if text.is_empty() || text.len() > LINE_MAX { return out }
+    let .Some(r) = link_rules() else { return out }
+    let d = std.bytes.of_str(text)
+    for k in 0..r.fallbacks.len() {
+        let .Some(got) = r.fallbacks[k].captures_at(d, 0) else { continue }
+        if got.len() < 3 || got[1] is .None || got[2] is .None { continue }
+        let .Some(link) = got[1] else { continue }
+        let .Some(path) = got[2] else { continue }
+        out.push(Mention { from: link.lo, to: link.hi, path: text[path.lo..path.hi].trim().clone(), line: number_at(text, got, 3), col: number_at(text, got, 4) })
+    }
+    out
+}
+
+/// What's at a path a terminal printed, looked for from where it started and then from the
+/// workspace. What was cut off its end is given back too.
+priv fn App.resolve_link(a: App, f: Mention, dir: str) -> Option<(LinkTo, u64)> needs { std.sys.Fs } {
+    let path = f.path.clone()
+    let trimmed: u64 = 0
+    while !path.is_empty() && path.len() <= PATH_MAX {
+        let p = if path.starts_with("file://") { codered.lsp.from_uri(path) ?? "" } else { path.clone() }
+        let tries: Vec<str> = []
+        if p.starts_with("~/") { tries.push(join(a.user_home, p[2..].clone())) } else if task_absolute(p) { tries.push(p.clone()) } else if !p.is_empty() {
+            let bases = [dir.clone(), a.base_root()]
+            for base in bases {
+                if base.is_empty() { continue }
+                tries.push(join(base, p))
+                let up = p.clone()
+                while up.starts_with("../") { up = up[3..].clone() }
+                if up != p { tries.push(join(base, up)) }
+            }
+        }
+        for t in tries {
+            // Asking after a share on another machine would sign in to it.
+            if std.os.target() is .Windows && (t.starts_with("\\\\") || t.starts_with("//")) { continue }
+            let at = flat_path(t)
+            if (try std.sys.Fs.stat(at)) is .Ok(st) {
+                return .Some((if st.kind is .Dir { .Folder { path: at } } else { .File { path: at, line: f.line, col: f.col } }, trimmed))
+            }
+        }
+        // A full stop or a bracket after a path is rarely part of it.
+        let last = path.byte(path.len() - 1)
+        if !(last == '.' || last == '[' || last == ']' || last == '"' || last == '\'') { break }
+        path = path[..path.len() - 1].clone()
+        if f.line == 0 { trimmed += 1 }
+    }
+    .None
+}
+
+/// The byte of a line that's in column `col` of row `row`.
+priv fn byte_at(l: TermLine, row: u64, col: u64) -> Option<u64> {
+    let k = row - l.row
+    if k >= l.starts.len() { return .None }
+    let at = l.starts[k]
+    let end = if k + 1 < l.starts.len() { l.starts[k + 1] } else { l.text.len() }
+    let seen: u64 = 0
+    while at < end {
+        let next = std.text.next_grapheme(l.text, at)
+        seen += std.num.max(std.text.grapheme_width(l.text[at..next]), 1)
+        if col < seen { return .Some(at) }
+        at = next
+    }
+    .None
+}
+
+/// What there is to follow in row `row`, counted from the oldest kept, at column `col`.
+pub fn App.link_in_term(mut a: App, i: u64, row: u64, col: u64) -> Option<TermLink> needs { std.sys.Fs } {
+    let id = a.terms[i].id
+    let top = a.terms[i].screen.total_rows() - a.terms[i].screen.rows() - a.terms[i].screen.viewport_offset()
+    // A program can say itself that something is a link.
+    if row >= top && row < top + a.terms[i].screen.rows() && a.terms[i].screen.hyperlink_at(row - top, col) is .Some(h) {
+        let (from, to) = (col, col + 1)
+        while from > 0 && a.terms[i].screen.hyperlink_at(row - top, from - 1) is .Some(x) && x.uri == h.uri { from -= 1 }
+        while to < a.terms[i].screen.cols() && a.terms[i].screen.hyperlink_at(row - top, to) is .Some(x) && x.uri == h.uri { to += 1 }
+        let low = std.text.ascii_lower_str(h.uri)
+        let target: Option<LinkTo> = if low.starts_with("http://") || low.starts_with("https://") { .Some(.Web { url: h.uri.clone() }) }
+            else if low.starts_with("file://") { match a.resolve_link(Mention { from: 0, to: 0, path: h.uri.clone() }, "") { .Some(x) => .Some(x.0.clone()), .None => .None } }
+            else { .None }
+        let .Some(t) = target else { return .None }
+        return .Some(TermLink { term: id, screen: a.terms[i].screen.generation(), hit: TermHit { row, col: from, end_row: row, end_col: to }, target: t.clone() })
+    }
+    let lines = a.terms[i].lines(row - std.num.min(row, 20), row + 21)
+    let dir = a.terms[i].dir.clone()
+    for l in lines {
+        if row < l.row || row >= l.row + l.starts.len() { continue }
+        let .Some(byte) = byte_at(l, row, col) else { return .None }
+        let all = links_in(l.text)
+        // The whole line is only tried when nothing smaller in it leads anywhere.
+        let any = false
+        for f in all {
+            if f.web { any = true; if byte >= f.from && byte < f.to { return .Some(a.link_over(i, l, f.from, f.to, .Web { url: f.path.clone() })) }; continue }
+            let .Some(x) = a.resolve_link(f, dir) else { continue }
+            any = true
+            let to = f.to - x.1
+            if byte >= f.from && byte < to { return .Some(a.link_over(i, l, f.from, to, x.0.clone())) }
+        }
+        if any { return .None }
+        for f in links_in_whole(l.text) {
+            if byte < f.from || byte >= f.to { continue }
+            if a.resolve_link(f, dir) is .Some(x) { return .Some(a.link_over(i, l, f.from, f.to - x.1, x.0.clone())) }
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn App.link_over(a: App, i: u64, l: TermLine, from: u64, to: u64, move target: LinkTo) -> TermLink {
+    let (row, col) = l.place(from, false)
+    let (end_row, end_col) = l.place(to, true)
+    TermLink { term: a.terms[i].id, screen: a.terms[i].screen.generation(), hit: TermHit { row, col, end_row, end_col }, target: move target }
+}
+
+/// Finds the link under the pointer, to light it.
+pub fn App.point_term(mut a: App, x: f32, y: f32) needs { std.sys.Fs } {
+    let over = a.dock.open && a.dock.tab is .Terminal && a.canvas.hit(x, y) is .Some(s) && s.act is .TermText
+    let found: Option<TermLink> = .None
+    if over && a.pane_at(x) is .Some(i) {
+        let (row, col) = a.term_place(i, x, y)
+        // Still on the one that's lit.
+        if a.term_link is .Some(l) && l.term == a.terms[i].id && l.screen == a.terms[i].screen.generation() && row == l.hit.row && l.hit.end_row == row && col >= l.hit.col && col < l.hit.end_col { return }
+        found = a.link_in_term(i, row, col)
+    }
+    if found is .Some(_) || a.term_link is .Some(_) { a.term_link = move found; a.stale = true }
+}
+
+/// Goes where a link leads: a file in the editor, a folder in the explorer, and an address, once
+/// that's agreed to, in the system's browser.
+pub fn App.follow_term(mut a: App, t: LinkTo) needs { std.sys.Fs } {
+    a.term_link = .None
+    a.stale = true
+    match t {
+        .Web { url } => {
+            a.link = url.clone()
+            a.question = .Some(Question { file: 0, title: "Do you want CodeRed to open the external website?", detail: url.clone(), answers: [("Open", .LinkOpen), ("Copy", .LinkCopy), ("Cancel", .Cancel)] })
+        }
+        .File { path, line, col } => if a.open(path) { a.focus = .Editor; if line > 0 { a.go_to(line - 1, std.num.max(col, 1)) } }
+        .Folder { path } => {
+            if a.inside_workspace(path) {
+                a.side_open = true
+                a.panel = .Files
+                a.open_dir(path)
+                a.focus = .Tree
+                for k in 0..a.rows.len() { if a.rows[k].path == path { a.row = .Some(k) } }
+            } else { a.wants.push(.Window { path: path.clone() }) }
+        }
+    }
+}
+
+priv fn App.inside_workspace(a: App, path: str) -> bool { for r in a.roots() { if path == r || within(path, r) { return true } }; false }
+
+/// Underlines the link under the pointer, if it's on the rows in view of terminal `i`.
+pub fn App.paint_term_link(mut a: App, i: u64, f: ui.Rect, top: u64, rows: u64, cols: u64) {
+    let .Some(l) = a.term_link else { return }
+    if l.term != a.terms[i].id || l.screen != a.terms[i].screen.generation() { return }
+    let t = a.skin(.Term)
+    let (lh, cw) = (a.term_line(), a.term_cell_w())
+    let h = l.hit
+    for row in std.num.max(h.row, top)..std.num.min(h.end_row + 1, top + rows) {
+        let from = if row == h.row { h.col } else { 0 }
+        let to = std.num.min(if row == h.end_row { h.end_col } else { cols }, cols)
+        if to > from { a.canvas.fill(rect(f.x + from.to_f32() * cw, f.y + (row - top).to_f32() * lh + lh - 2.0, (to - from).to_f32() * cw, 1.0), t.text) }
+    }
+}

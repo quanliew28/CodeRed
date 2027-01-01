@@ -145,3 +145,67 @@ test "terminal: find looks through all that was printed, and goes between the ma
         }?
     }
 }
+
+/// What's found in a line: "path:line:column" for each place.
+priv fn mentioned(text: str) -> str { std.text.join(["${x.path}:${x.line}:${x.col}" for x in links_in(text)], " | ") }
+
+test "terminal: paths with their places and web addresses are found in a line" {
+    assert mentioned("src/a.c:3:5: error: no x") == "src/a.c:3:5"
+    assert mentioned("  at ./b.js:12") == "./b.js:12:0"
+    assert mentioned("a.ts(4,7): error") == "a.ts:4:7"
+    assert mentioned("\"x.py\", line 9, column 2") == "x.py:9:2"
+    assert mentioned("see (../up/c.rs#7.3) and /abs/d") == "../up/c.rs:7:3 | /abs/d:0:0"
+    assert mentioned("--- a/src/e.c") == "src/e.c:0:0"
+    assert mentioned("go to (https://example.com/a_(b)). Or http://x.io/y?q=1, now") == "https://example.com/a_(b):0:0 | http://x.io/y?q=1:0:0"
+    assert mentioned("plain words 12 and no paths").len() == 0 || !mentioned("plain words 12 and no paths").contains("/")
+    assert links_in("ftp://x.io/y file.txt")[0..0].len() == 0 && !links_in("ssh://host/x").any({ (m: Mention) -> bool => m.web })
+    let whole = links_in_whole("  File \"/tmp/a b.py\", line 3")
+    assert whole.len() > 0 && whole[0].path == "/tmp/a b.py" && whole[0].line == 3
+}
+
+test "terminal: a link is followed only with the modifier, and only to what's there" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try std.sys.Fs.make_dir_all("$dir/src")).is_ok()
+            assert (try write("$dir/src/a.c", "one\ntwo\nthree\n")).is_ok()
+            a.run(.Terminal)
+            a.paint()
+            a.terms[0].screen.feed_str("src/a.c:3:2: error\r\nsrc/none.c:1\r\nsee https://example.com/x.\r\nin src now\r\n./src here\r\n")
+            a.paint()
+            let f = a.term_area()
+            let (cw, lh) = (a.term_cell_w(), a.term_line())
+            let main = std.os.target() is .MacOs
+            let mods = ui.Mods { cmd: main, ctrl: !main }
+            // Pointing lights it.
+            a.input(ui.InputEvent { kind: .Move, x: f.x + cw * 2.5, y: f.y + lh * 0.5, rect: f, mods: ui.Mods {}, time_ns: 0 })
+            assert a.term_link is .Some(l) && l.hit.col == 0 && l.hit.end_col == 11 && a.pointer() is .Hand
+            a.input(ui.InputEvent { kind: .Move, x: f.x + cw * 2.5, y: f.y + lh * 1.5, rect: f, mods: ui.Mods {}, time_ns: 0 })
+            assert a.term_link is .None
+            // A plain click only selects.
+            a.input(ui.InputEvent { kind: .Down { button: .Left, clicks: 1 }, x: f.x + cw * 2.5, y: f.y + lh * 0.5, rect: f, mods: ui.Mods {}, time_ns: 0 })
+            a.input(ui.InputEvent { kind: .Up { button: .Left }, x: f.x + cw * 2.5, y: f.y + lh * 0.5, rect: f, mods: ui.Mods {}, time_ns: 0 })
+            assert a.files.is_empty() && a.question is .None
+            a.input(ui.InputEvent { kind: .Down { button: .Left, clicks: 1 }, x: f.x + cw * 2.5, y: f.y + lh * 0.5, rect: f, mods, time_ns: 0 })
+            assert a.files.len() == 1 && a.files[0].name == "a.c" && a.focus is .Editor
+            assert a.files[0].doc.buf.line_of(a.files[0].doc.cursor().head) == 2 && a.files[0].place().ch == 1
+            // An address is asked about before the browser gets it.
+            a.focus = .Term
+            a.paint()
+            let g = a.term_area()
+            a.input(ui.InputEvent { kind: .Down { button: .Left, clicks: 1 }, x: g.x + cw * 8.5, y: g.y + lh * 2.5, rect: g, mods, time_ns: 0 })
+            assert a.question is .Some(q) && q.detail == "https://example.com/x"
+            a.wants.clear()
+            a.answer(0)
+            assert a.wants.len() == 1 && a.wants[0] is .Link { url } && url == "https://example.com/x"
+            // A folder is shown in the explorer.
+            let (row, col) = (4u64, 1u64)
+            let found = a.link_in_term(0, row, col)
+            assert found is .Some(_)
+            if found is .Some(l) {
+                assert l.target is .Folder { .. }
+                a.follow_term(l.target.clone())
+            }
+            assert a.focus is .Tree && a.row is .Some(k) && a.rows[k].name == "src"
+        }?
+    }
+}
