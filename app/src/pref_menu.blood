@@ -1,0 +1,130 @@
+/// The menu of a row in the settings editor: Reset Setting, Copy Setting ID, Copy Setting as JSON and
+/// Apply Setting to all Profiles. As upstream's settingsTree.ts. Also its Commonly Used list.
+namespace codered
+
+/// The group at the top of the table of contents.
+pub const PREF_COMMON: str = "Commonly Used"
+
+/// `COMMONLY_USED_SETTINGS` of upstream's settingsLayout.ts, in its order.
+pub fn common_settings() -> Vec<str> {
+    ["editor.fontSize", "editor.formatOnSave", "files.autoSave", "editor.defaultFormatter", "editor.fontFamily", "editor.wordWrap", "files.exclude", "workbench.colorTheme", "editor.tabSize", "editor.mouseWheelZoom", "editor.formatOnPaste"]
+}
+
+/// A settings file's text without `name`, and with no stray comma. Nothing when it isn't there.
+pub fn without_setting(text: str, name: str) -> Option<str> {
+    let .Some((from, to)) = value_place(text, name) else { return .None }
+    let d = std.bytes.of_str(text)
+    // Back over the colon to the key's opening quote.
+    let start = from
+    while start > 0 && (d[start - 1] == ' ' || d[start - 1] == '\t' || d[start - 1] == '\r' || d[start - 1] == '\n' || d[start - 1] == ':') { start -= 1 }
+    if start == 0 || d[start - 1] != '"' { return .None }
+    start -= 1
+    while start > 0 && d[start - 1] != '"' { start -= 1 }
+    if start == 0 { return .None }
+    start -= 1
+    let end = to
+    while end < d.len() && (d[end] == ' ' || d[end] == '\t') { end += 1 }
+    if end < d.len() && d[end] == ',' { end += 1 } else {
+        // The last one takes the comma before it along.
+        let j = start
+        while j > 0 && (d[j - 1] == ' ' || d[j - 1] == '\t' || d[j - 1] == '\r' || d[j - 1] == '\n') { j -= 1 }
+        if j > 0 && d[j - 1] == ',' { start = j - 1 }
+    }
+    // A line with nothing left on it goes.
+    let b = start
+    while b > 0 && (d[b - 1] == ' ' || d[b - 1] == '\t') { b -= 1 }
+    let e = end
+    while e < d.len() && (d[e] == ' ' || d[e] == '\t' || d[e] == '\r') { e += 1 }
+    if b > 0 && d[b - 1] == '\n' && e < d.len() && d[e] == '\n' { start = b; end = e + 1 }
+    .Some("${text[..start]}${text[end..]}")
+}
+
+/// The name of the marked row.
+priv fn App.pref_marked(a: App) -> Option<str> {
+    let .Some(p) = a.prefs else { return .None }
+    if p.at >= p.shown.len() { return .None }
+    .Some(p.rows[p.shown[p.at]].name.clone())
+}
+
+/// The menu for row `at`, at (`x`, `y`).
+pub fn App.open_pref_menu(mut a: App, x: f32, y: f32, at: u64) needs { std.sys.Fs } {
+    let held = std.mem.take(mut a.prefs)
+    let .Some(old) = move held else { return }
+    let p = move old
+    if at < p.shown.len() { p.at = at }
+    let folder = p.folder
+    a.prefs = .Some(move p)
+    let .Some(name) = a.pref_marked() else { return }
+    let items: Vec<(str, Cmd)> = [("Reset Setting", .PrefReset), ("Copy Setting ID", .PrefCopyId), ("Copy Setting as JSON", .PrefCopyJson)]
+    let ticks: Vec<u64> = []
+    // Only one's own settings can be everywhere.
+    if !folder {
+        if apply_names((try std.sys.Fs.read_text(a.profile_plain_file())).ok() ?? "").any({ (n: str) -> bool => n == name }) { ticks.push(items.len()) }
+        items.push(("Apply Setting to all Profiles", .PrefAll))
+    }
+    a.menu = .Some(Menu { x, y, items: move items, ticks: move ticks })
+    a.stale = true
+}
+
+priv fn App.profile_plain_file(a: App) -> str { if a.base.is_empty() { a.config("settings.json") } else { join(a.base, "settings.json") } }
+
+/// Writes `value`, or with nothing takes `name` out, in the settings file at `path`.
+priv fn App.put_in(mut a: App, path: str, name: str, value: Option<str>) -> bool needs { std.sys.Fs, std.sys.Process } {
+    for f in a.files { if real_path(f.path) == real_path(path) && f.doc.dirty() { a.say("Save settings.json first, so that nothing in it is lost."); return false } }
+    let had = match try std.sys.Fs.read(path) {
+        .Ok(t) => std.text.from_utf8_lossy(t)
+        .Err(e) => if (try std.sys.Fs.stat(path)).is_ok() { a.say("Couldn't read settings.json. ${explain(e)}"); return false } else { "" }
+    }
+    let text = match value {
+        .Some(v) => with_setting(had, name, v)
+        // Not there: nothing to take out.
+        .None => if value_place(had, name) is .None { return true } else { without_setting(had, name) }
+    }
+    let .Some(text) = text else { a.say("settings.json has errors. Put them right, and then try again."); return false }
+    let _ = try std.sys.Fs.make_dir_all(parent_of(path))
+    if (try std.sys.Fs.write_atomic(path, std.bytes.of_str(text))) is .Err(e) { a.say("Couldn't write settings.json. ${explain(e)}"); return false }
+    true
+}
+
+priv fn App.pref_done(mut a: App) needs { std.sys.Fs, std.sys.Process } {
+    a.check_disk()
+    a.load_config()
+    a.prefs_read()
+    a.prefs_filter()
+}
+
+/// One of that menu's commands.
+pub fn App.pref_do(mut a: App, cmd: Cmd) needs { std.sys.Fs, std.sys.Process } {
+    let .Some(name) = a.pref_marked() else { return }
+    let .Some(p) = a.prefs else { return }
+    let folder = p.folder
+    let (value, _) = p.value_of(p.shown[p.at])
+    match cmd {
+        .PrefCopyId => a.wants.push(.ClipSet { text: name.clone() })
+        .PrefCopyJson => a.wants.push(.ClipSet { text: "\"$name\": ${if value.is_empty() { "null" } else { value.clone() }}" })
+        .PrefReset => {
+            let path = if folder { join(a.root, ".vscode/settings.json") } else { a.settings_file_for(name) }
+            if a.put_in(path, name, .None) { a.pref_done() }
+        }
+        .PrefAll => if !folder { a.apply_everywhere(name) }
+        _ => ()
+    }
+}
+
+/// Ticked: the value here becomes everybody's. Unticked: it stays here, and in the default profile.
+priv fn App.apply_everywhere(mut a: App, name: str) needs { std.sys.Fs, std.sys.Process } {
+    let plain = a.profile_plain_file()
+    let own = a.config("settings.json")
+    let text = (try std.sys.Fs.read_text(plain)).ok() ?? ""
+    let names = apply_names(text)
+    let on = names.any({ (n: str) -> bool => n == name })
+    let from = if on { plain.clone() } else { own.clone() }
+    let had = (try std.sys.Fs.read_text(from)).ok() ?? ""
+    let value: Option<str> = match value_place(had, name) { .Some((f, t)) => .Some(had[f..t].clone()), .None => .None }
+    let next = [n.clone() for n in names if n != name]
+    if !on { next.push(name.clone()) }
+    let list = std.text.join(["\"$n\"" for n in next], ", ")
+    if !a.put_in(plain, "workbench.settings.applyToAllProfiles", if next.is_empty() { Option<str>.None } else { .Some("[$list]") }) { return }
+    if !a.put_in(if on { own } else { plain }, name, value) { return }
+    a.pref_done()
+}
