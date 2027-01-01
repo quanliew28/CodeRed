@@ -8,7 +8,9 @@ pub const DOCK_HEAD: f32 = 30.0
 pub enum DockTab { Problems, Places, Output, Console, Terminal }
 
 /// What one server says is wrong with one file, hints left out.
-pub struct Trouble { pub path: str, pub language: str, pub items: Vec<codered.lsp.Problem>, pub open: bool = true }
+pub struct Trouble { pub path: str, pub language: str, pub items: Vec<codered.lsp.Problem>, pub open: bool = true
+    /// Where a task's problems are in the open file, as offsets, and the version they fit plus one.
+    pub pins: Vec<(u64, u64)> = [], pub pinned: u64 = 0 }
 
 /// Where the panel is.
 @derive(Copy, Eq, Show)
@@ -73,6 +75,55 @@ pub fn App.note_problems(mut a: App, language: str, path: str, items: Vec<codere
     for k in 0..a.troubles.len() { if a.troubles[k].path > path { at = k; break } }
     let _ = try a.troubles.insert(at, Trouble { path: path.clone(), language: language.clone(), items: move kept, open })
     a.dock_fit()
+}
+
+priv fn offset_of(d: codered.core.Doc, p: codered.lsp.Pos) -> u64 {
+    let line = std.num.min(p.line, d.buf.line_count() - 1)
+    d.buf.line_start(line) + codered.core.utf16_to_byte(std.bytes.of_str(d.buf.line(line)), p.ch)
+}
+
+priv fn pos_of(d: codered.core.Doc, at: u64) -> codered.lsp.Pos {
+    let line = d.buf.line_of(at)
+    codered.lsp.Pos { line, ch: codered.core.utf16_len(d.buf.text(d.buf.line_start(line), at)) }
+}
+
+/// Notes where the problems tasks found in file `i` are, before it changes.
+pub fn App.pin_troubles(mut a: App, i: u64) {
+    for t in 0..a.troubles.len() {
+        if !a.troubles[t].language.starts_with("task:") || a.troubles[t].path != a.files[i].path { continue }
+        let pins: Vec<(u64, u64)> = []
+        for p in a.troubles[t].items { pins.push((offset_of(a.files[i].doc, p.range.start), offset_of(a.files[i].doc, p.range.end))) }
+        a.troubles[t].pins = move pins
+        a.troubles[t].pinned = a.files[i].doc.version + 1
+    }
+}
+
+/// Moves them along with the text, as VS Code's markers move. A server says anew where its own are.
+pub fn App.move_troubles(mut a: App, i: u64) {
+    let version = a.files[i].doc.version
+    for t in 0..a.troubles.len() {
+        if !a.troubles[t].language.starts_with("task:") || a.troubles[t].path != a.files[i].path || a.troubles[t].pinned == version + 1 { continue }
+        if a.troubles[t].pinned != version || a.troubles[t].pins.len() != a.troubles[t].items.len() { a.pin_troubles(i); return }
+        for k in 0..a.troubles[t].items.len() {
+            let (from, to) = a.troubles[t].pins[k]
+            for m in a.files[i].doc.moved {
+                let end = m.at + m.gone
+                // Typed in front of a problem pushes it along; typed behind it leaves it.
+                from = if from < m.at || (from == m.at && m.gone > 0) { from } else if from >= end { from + m.come - m.gone } else { m.at }
+                to = if to <= m.at { to } else if to >= end { to + m.come - m.gone } else { m.at + m.come }
+            }
+            to = std.num.max(from, to)
+            let old = a.troubles[t].items[k].clone()
+            let new = old.clone()
+            new.range = codered.lsp.Range { start: pos_of(a.files[i].doc, from), end: pos_of(a.files[i].doc, to) }
+            a.troubles[t].pins[k] = (from, to)
+            if new.range == old.range { continue }
+            // What a running task holds moves too, or its next report would put this one back.
+            for s in 0..a.steps.len() { for f in 0..a.steps[s].found.len() { if a.steps[s].found[f].1 == a.files[i].path && a.steps[s].found[f].2 == old { a.steps[s].found[f].2 = new.clone() } } }
+            a.troubles[t].items[k] = move new
+        }
+        a.troubles[t].pinned = version + 1
+    }
 }
 
 priv fn weight(s: codered.lsp.Severity) -> u64 { match s { .Error => 0, .Warning => 1, .Info => 2, .Hint => 3 } }

@@ -204,3 +204,173 @@ test "tasks: none runs in a folder that isn't trusted" {
         }?
     }
 }
+
+test "tasks: inputs are asked for one at a time, and settings are filled in" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc, pty.PtySys } {
+        at_work { mut a, dir =>
+            let live: Vec<Shell> = []
+            a.shell = if std.os.target() is .Windows { "pwsh.exe" } else { "/bin/sh" }
+            let _ = try std.sys.Fs.make_dir_all("$dir/.vscode")
+            let _ = try write("$dir/.vscode/tasks.json", """
+                { "version": "2.0.0", "tasks": [
+                  { "label": "ask", "type": "shell", "command": "echo $${input:who} $${input:how} $${input:key} $${config:my.word} $${input:who} > out" },
+                  { "label": "gone", "type": "shell", "command": "echo $${input:nobody} > out" },
+                  { "label": "run", "type": "shell", "command": "echo $${input:cmd} > out" },
+                  { "label": "list", "type": "shell", "command": "echo $${config:my.list} > out" },
+                  { "label": "none", "type": "shell", "command": "echo $${config:my.none} > out" },
+                  { "label": "other", "type": "shell", "command": "echo $${command:extension.pick} > out" },
+                  { "label": "ours", "type": "shell", "command": "echo $${command:workbench.action.files.save} > out" }
+                ], "inputs": [
+                  { "id": "who", "type": "promptString", "description": "Who?", "default": "nobody" },
+                  { "id": "how", "type": "pickString", "description": "How?", "options": ["slow", { "label": "Quickly", "value": "fast" }], "default": "fast" },
+                  { "id": "key", "type": "promptString", "description": "Key", "password": true },
+                  { "id": "cmd", "type": "command", "command": "extension.pick" }
+                ] }
+                """)
+            a.settings = Settings.parse("{\"my.word\":\"said\",\"my.list\":[1]}")
+            a.run_task("ask")
+            assert a.picker is .Some(p) && p.hint == "Who?" && p.field.buf.all() == "nobody" && a.terms.is_empty()
+            a.types("ann")
+            a.keys("enter")
+            // The default comes first in a list.
+            assert a.picker is .Some(q) && q.hint == "How?" && q.picks.len() == 2 && q.picks[0].label == "Quickly: fast" && q.picks[0].detail == "(Default)"
+            a.keys("down enter")
+            assert a.picker is .Some(r) && r.asking == "task:password"
+            a.types("pw")
+            let (shown, _) = a.field_text(.Palette)
+            assert shown == "**" && a.picker is .Some(s) && s.picks[0].label == "**"
+            a.keys("enter")
+            assert a.work_on(mut live, "")
+            assert ((try got("$dir/out")).ok() ?? "").trim() == "ann slow pw said ann"
+            // What was said is offered again, but never a password.
+            a.run_task("ask")
+            assert a.picker is .Some(t) && t.field.buf.all() == "ann"
+            a.keys("enter")
+            assert a.picker is .Some(u) && u.picks[0].label == "Quickly: fast" && u.picks[1].label == "slow"
+            a.keys("enter enter")
+            assert a.work_on(mut live, "")
+            assert ((try got("$dir/out")).ok() ?? "").trim() == "ann fast said ann"
+            // Escape calls it off.
+            let _ = try std.sys.Fs.remove("$dir/out")
+            a.run_task("ask")
+            a.keys("escape")
+            assert a.work_on(mut live, "") && (try got("$dir/out")).is_err()
+            for (label, why) in [("gone", "Undefined input variable 'nobody'"), ("run", "runs a command"), ("list", "structured value"), ("none", "setting 'my.none' not found"), ("other", "no command \"extension.pick\""), ("ours", "did not return a result")] {
+                a.run_task(label)
+                assert a.work_on(mut live, "")
+                assert a.toast.contains(why)
+                assert (try got("$dir/out")).is_err() && a.picker is .None
+            }
+            end_shells(move live)
+        }?
+    }
+}
+
+test "tasks: one that runs on opening waits for trust and for the user's leave" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc, pty.PtySys } {
+        at_work { mut a, dir =>
+            let live: Vec<Shell> = []
+            a.shell = "/bin/sh"
+            let _ = try std.sys.Fs.make_dir_all("$dir/.vscode")
+            let _ = try write("$dir/.vscode/tasks.json", """
+                { "tasks": [ { "label": "greet", "type": "shell", "command": "echo hi >> proof", "runOptions": { "runOn": "folderOpen" } },
+                             { "label": "other", "type": "shell", "command": "echo no >> proof" } ] }
+                """)
+            // The workspace can't allow itself.
+            let _ = try write("$dir/.vscode/settings.json", "{\"task.allowAutomaticTasks\":\"on\"}")
+            a.trust.all = false
+            a.set_root(dir)
+            a.question = .None
+            a.run_on_open()
+            assert a.question is .None && a.steps.is_empty() && a.terms.is_empty()
+            a.trust.all = true
+            a.run_on_open()
+            assert a.question is .Some(q) && q.detail.contains("Tasks (greet)") && q.detail.contains("tasks.json")
+            assert a.steps.is_empty()
+            // Neither Escape nor Enter allows.
+            a.keys("escape")
+            assert a.question is .None && a.steps.is_empty() && a.settings.auto_tasks == ""
+            let _ = try std.sys.Fs.remove("${a.shared()}/automatic-tasks-asked")
+            a.auto_due = true
+            a.run_on_open()
+            a.keys("enter")
+            assert a.files.len() == 1 && a.files[0].name == "tasks.json" && a.steps.is_empty() && a.settings.auto_tasks == ""
+            let _ = try std.sys.Fs.remove("${a.shared()}/automatic-tasks-asked")
+            a.auto_due = true
+            a.run_on_open()
+            a.answer(1)
+            assert a.work_on(mut live, "")
+            assert ((try got("$dir/proof")).ok() ?? "").trim() == "hi"
+            assert a.settings.auto_tasks == "on" && ((try got("${a.home}/settings.json")).ok() ?? "").contains("task.allowAutomaticTasks")
+            // Allowed once, they run without asking.
+            a.set_root(dir)
+            a.run_on_open()
+            assert a.question is .None && a.work_on(mut live, "")
+            assert ((try got("$dir/proof")).ok() ?? "").replace("\n", " ").trim() == "hi hi"
+            // Off means not even to ask.
+            a.settings.auto_tasks = "off"
+            a.auto_due = true
+            a.run_on_open()
+            assert a.question is .None && a.work_on(mut live, "")
+            // Asked once for a folder: no answer isn't asked again.
+            a.settings.auto_tasks = ""
+            a.auto_due = true
+            a.run_on_open()
+            assert a.question is .None
+            end_shells(move live)
+        }?
+    }
+}
+
+priv fn first_trouble(a: App) -> (u64, u64) { (a.troubles[0].items[0].range.start.line, a.troubles[0].items[0].range.start.ch) }
+
+test "tasks: problems move along with the text around them" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc, pty.PtySys } {
+        at_work { mut a, dir =>
+            let live: Vec<Shell> = []
+            a.shell = "/bin/sh"
+            let _ = try std.sys.Fs.make_dir_all("$dir/.vscode")
+            let _ = try write("$dir/bad.c", "one\ntwo\n")
+            let _ = try write("$dir/.vscode/tasks.json", """
+                { "tasks": [ { "label": "build", "type": "shell", "command": "echo 'bad.c:2:2: error: wrong'", "problemMatcher": "$$gcc" } ] }
+                """)
+            a.run_task("build")
+            assert a.work_on(mut live, "")
+            // Found before the file is opened, and pinned when it is.
+            assert a.open("$dir/bad.c")
+            assert first_trouble(a) == (1, 1)
+            a.keys("enter enter")
+            assert first_trouble(a) == (3, 1)
+            a.keys("down home =x")
+            assert first_trouble(a) == (3, 2)
+            a.keys("cmd+z")
+            assert first_trouble(a) == (3, 1)
+            a.keys("cmd+z")
+            let up = first_trouble(a)
+            assert up.0 < 3 && a.text().split("\n")[up.0] == "two" && up.1 == 1
+            let marks = a.marked(a.here() ?? 0)
+            assert marks.len() == 1 && marks[0].range.start.line == up.0
+            end_shells(move live)
+        }?
+    }
+}
+
+test "tasks: the automation profile's shell, arguments and env are the ones a task gets" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc, pty.PtySys } {
+        at_work { mut a, dir =>
+            let live: Vec<Shell> = []
+            a.shell = "/bin/false"
+            let _ = try std.sys.Fs.make_dir_all("$dir/.vscode")
+            let _ = try write("$dir/.vscode/tasks.json", """
+                { "tasks": [ { "label": "env", "type": "shell", "command": "echo $$A$$B$$0 > out", "options": { "env": { "B": "task" } } } ] }
+                """)
+            let os = match std.os.target() { .MacOs => "osx", .Windows => "windows", _ => "linux" }
+            a.settings = Settings.parse("{\"terminal.integrated.automationProfile.$os\":{\"path\":\"/bin/sh\",\"args\":[\"-e\"],\"env\":{\"A\":\"auto\",\"B\":\"auto\"}}}")
+            a.run_task("env")
+            assert a.work_on(mut live, "")
+            assert ((try got("$dir/out")).ok() ?? "").trim() == "autotask/bin/sh"
+            assert a.terms[0].argv.len() == 4 && a.terms[0].argv[1] == "-e" && a.terms[0].argv[2] == "-c"
+            end_shells(move live)
+        }?
+    }
+}
