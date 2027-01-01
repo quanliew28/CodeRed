@@ -18,6 +18,20 @@ Positions in VS Code are 1-based `(lineNumber, column)` where column counts **UT
 
 `workbench/contrib/tasks/browser/abstractTaskService.ts` asks whether to save dirty editors in prompt mode. Declining still executes the task. CodeRed prompts for dirty named files and leaves untitled documents alone.
 
+## Terminal
+
+`workbench/contrib/terminal/browser/terminalGroup.ts` and `terminalActions.ts` give splits: a new pane beside its parent, focus moving among the panes of a group, and Next and Previous Terminal moving between groups. `workbench/contrib/terminal/common/terminalConfiguration.ts` and `platform/terminal/common/terminalPlatformConfiguration.ts` give the settings and their defaults, `platform/terminal/node/terminalProfiles.ts` and `terminalProfileResolverService.ts` the built-in profiles and which one is taken. CodeRed reads shell, arguments, environment and folder from a workspace only when it is trusted.
+
+`workbench/contrib/terminalContrib/find` gives the find keys, Enter going up and the newest match being shown first. `terminalContrib/links/browser/terminalLinkParsing.ts` gives the forms of a line and column and what a path may be made of, and `terminalLocalLinkDetector.ts` the order of tries and the lines with spaces in their paths. CodeRed follows a link on Cmd+click (Ctrl elsewhere), asks before a web address is opened and takes only `http` and `https`.
+
+## Tasks
+
+`workbench/services/configurationResolver/browser/baseConfigurationResolverService.ts` gives how `${input:...}` is asked: the boxes, the default first in a list with `(Default)`, the last answer offered again, passwords not kept, and the errors. `common/variableResolver.ts` gives `${config:...}` and its errors.
+
+`workbench/contrib/tasks/browser/runAutomaticTasks.ts` gives `runOn: folderOpen`: only a trusted workspace, not when the user's own `task.allowAutomaticTasks` is `off`, without asking when it's `on`, else asked once for a workspace, with the answer going to the user's settings. The user's own tasks aren't among them. Escape and Enter never allow in CodeRed, whose question is a box and not a notification.
+
+Problems move with edits as the editor's markers do (`markerDecorationsService.ts`). Upstream moves the underlines and leaves the list; CodeRed moves both.
+
 ## Declarative extensions
 
 `workbench/services/themes/browser/fileIconThemeData.ts` maps named icon definitions to files, extensions, folders and expanded folders. CodeRed handles glyphs and colours in the current UI font, with exact names before suffixes and light overrides after defaults.
