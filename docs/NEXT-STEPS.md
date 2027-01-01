@@ -16,7 +16,6 @@ Known problems:
 - Debugging supports several sessions at once and `compounds` from `launch.json`, tried with fake adapters; it requires a standard I/O adapter and shows the active session's call stack. Test live adapters on Linux and Windows.
 
 - Once, in a scripted run of the real window, nothing after the first save arrived. Six repeats of the same steps passed. The cause isn't known; if keys or saves ever go missing, start here.
-- A shortcut on a shifted symbol, such as `shift+/`, isn't found when typed without Cmd, Option or Control.
 - The terminal starts afresh with CodeRed; shells don't come back after a restart. Splits follow the shell's folder only when it reports it with OSC 7, and the profile list has the system's built-in shells plus those in settings.
 - Tasks: `${command:...}` and `command` inputs are refused, and so are task types that come from extensions. Test PowerShell and cmd quoting in real Windows shells.
 - Discarding many new files moves them to the Trash one at a time and holds up the window meanwhile.
