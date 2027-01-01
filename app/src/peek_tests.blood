@@ -1,0 +1,139 @@
+/// References and definitions shown among the lines.
+namespace codered
+
+priv fn spot_json(path: str, l: u64, from: u64, to: u64) -> str { "{\"uri\":\"${codered.lsp.to_uri(path)}\",\"range\":{\"start\":{\"line\":$l,\"character\":$from},\"end\":{\"line\":$l,\"character\":$to}}}" }
+priv fn App.peek_says(a: App) -> str { match a.peeked { .Some(p) => a.say_peek(p.at), .None => "closed" } }
+priv fn App.front_name(a: App) -> str { match a.here() { .Some(i) => a.files[i].name.clone(), .None => "" } }
+priv fn App.at_line(a: App) -> u64 { match a.here() { .Some(i) => a.files[i].doc.buf.line_of(a.files[i].doc.cursor().head), .None => 0 } }
+
+test "references open among the lines, and lead to their places" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, given =>
+            let dir = real_path(given)
+            let long = "\n".repeat(200)
+            assert (try write("$dir/a.c", "int one;\nint two;\nint use(void) { return one; }\n$long")).is_ok()
+            assert (try write("$dir/b.c", "$long\tint far = one + one;\n")).is_ok()
+            a.settings.base.bulb = "off"
+            a.pretend("c", ["referencesProvider", "definitionProvider"])
+            assert a.open("$dir/a.c")
+            a.tick(a.now + 1000 * MS)
+            let all = "[${spot_json("$dir/b.c", 200, 11, 14)},${spot_json("$dir/b.c", 200, 17, 20)},${spot_json("$dir/a.c", 0, 4, 7)},${spot_json("$dir/a.c", 2, 23, 26)}]"
+            a.files[0].doc.set_cursor(5)
+            a.keys("shift+f12")
+            a.answers(all)
+            assert a.focus is .Peek && !a.dock.open && a.peek_says() == "int one;, line 1, a.c"
+            a.paint()
+            assert a.canvas.words().contains("References to one (4)")
+            // The lines after it moved down; the text is as it was.
+            let .Some((_, k)) = a.lay(0) else { assert false; return }
+            assert a.groups[0].laid[k].rows.of_line(1) >= 13 && a.groups[0].laid[k].rows.of_line(0) == 0
+            // Down the list, into the other file, whose code comes up.
+            a.keys("down")
+            assert a.peek_says() == "int use(void) { return one; }, line 3, a.c"
+            a.keys("down down")
+            assert a.peek_says().contains("line 201, b.c")
+            a.paint()
+            assert a.peeked is .Some(p) && p.code is .Some(f) && f.name == "b.c" && p.code_top > 1000.0
+            assert a.canvas.words().contains("201")
+            // Enter goes there and closes it.
+            a.keys("enter")
+            assert a.peeked is .None && a.front_name() == "b.c" && a.at_line() == 200 && a.focus is .Editor
+            for f in a.files { assert f.doc.asides.is_empty() }
+        }?
+    }
+}
+
+test "a peek follows its line, steps through places, and goes with its editor" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, given =>
+            let dir = real_path(given)
+            assert (try write("$dir/a.c", "int one;\nint two;\nint use(void) { return one; }\n")).is_ok()
+            assert (try write("$dir/b.c", "int far = one;\n")).is_ok()
+            a.settings.base.bulb = "off"
+            a.pretend("c", ["referencesProvider", "definitionProvider"])
+            assert a.open("$dir/a.c")
+            a.pin()
+            a.tick(a.now + 1000 * MS)
+            let all = "[${spot_json("$dir/a.c", 0, 4, 7)},${spot_json("$dir/a.c", 2, 23, 26)},${spot_json("$dir/b.c", 0, 10, 13)}]"
+            a.files[0].doc.set_cursor(5)
+            a.run(.PeekReferences)
+            a.answers(all)
+            assert a.peeked is .Some(_)
+            // Typing above it moves it down with its line, and the code follows after a moment.
+            a.keys("cmd+k f2")
+            assert a.focus is .Editor
+            a.keys("cmd+up =x enter")
+            a.paint()
+            assert a.peeked is .Some(_) && a.peek_gap(0)[0].0 == 2
+            a.tick(a.now + 1000 * MS)
+            assert a.peeked is .Some(p) && p.code is .Some(f) && f.doc.buf.all().starts_with("x\n")
+            a.keys("cmd+z cmd+z")
+            // F4 goes round all of them and keeps it open.
+            a.keys("f4")
+            assert a.peeked is .Some(_) && a.at_line() == 2 && a.front_name() == "a.c"
+            a.keys("f4")
+            assert a.peeked is .Some(_) && a.front_name() == "b.c"
+            a.keys("shift+f4")
+            assert a.front_name() == "a.c" && a.at_line() == 2
+            // Another file in front closes it. So does Escape, from the text as well.
+            assert a.open("$dir/b.c")
+            a.paint()
+            assert a.peeked is .None && a.focus is .Editor
+            a.tick(a.now + 1000 * MS)
+            a.run(.PeekReferences)
+            a.answers(all)
+            assert a.focus is .Peek && a.peek_says().contains("b.c")
+            a.keys("cmd+k f2")
+            assert a.focus is .Editor
+            a.keys("escape")
+            assert a.peeked is .None
+            // A click on its button, too.
+            a.run(.PeekReferences)
+            a.answers(all)
+            assert a.peeked is .Some(_)
+            assert a.press_on(.PeekClose) && a.peeked is .None
+        }?
+    }
+}
+
+test "one definition is gone to, several are shown, and being there already finds the references" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, given =>
+            let dir = real_path(given)
+            assert (try write("$dir/a.c", "int one;\nint two;\nint use(void) { return one; }\n")).is_ok()
+            a.settings.base.bulb = "off"
+            a.pretend("c", ["referencesProvider", "definitionProvider"])
+            assert a.open("$dir/a.c")
+            a.tick(a.now + 1000 * MS)
+            a.files[0].doc.set_cursor(42)
+            a.keys("f12")
+            a.answers("[${spot_json("$dir/a.c", 0, 4, 7)}]")
+            assert a.peeked is .None && a.at_line() == 0
+            a.keys("f12")
+            a.answers("[${spot_json("$dir/a.c", 0, 4, 7)}]")
+            assert a.question_id != 0 && a.question_for.starts_with("References to")
+            a.answers("[${spot_json("$dir/a.c", 2, 23, 26)}]")
+            assert a.peeked is .None && a.at_line() == 2
+            // Peeking shows even one.
+            a.run(.PeekDefinition)
+            a.answers("[${spot_json("$dir/a.c", 0, 4, 7)}]")
+            assert a.peeked is .Some(_) && a.at_line() == 2
+            a.keys("escape")
+            let two = "[${spot_json("$dir/a.c", 0, 4, 7)},${spot_json("$dir/a.c", 1, 4, 7)}]"
+            a.settings.base.many_definitions = "goto"
+            a.keys("f12")
+            a.answers(two)
+            assert a.peeked is .None && a.at_line() == 0
+            a.settings.base.many_definitions = "gotoAndPeek"
+            a.files[0].doc.set_cursor(42)
+            a.keys("f12")
+            a.answers(two)
+            assert a.peeked is .Some(_) && a.at_line() == 0
+            // All of them in the panel.
+            a.keys("escape")
+            a.run(.FindReferences)
+            a.answers(two)
+            assert a.peeked is .None && a.dock.open && a.dock.tab is .Places && a.dock_lines() == 3
+        }?
+    }
+}

@@ -35,7 +35,7 @@ PY
 |---|---|---|---|
 | core | 61 | 57 | 93% |
 | ui | 22 | 17 | 77% |
-| workbench | 53 | 45 | 84% |
+| workbench | 53 | 46 | 86% |
 | extensions | 6 | 0 | 0% |
 | platform | 12 | 3 | 25% |
 | performance | 11 | 11 | 100% |
@@ -184,7 +184,7 @@ PY
 | `workbench.lang.diagnostics` | P1 | TESTED | Diagnostics and Problems view | No filter in the list; underlines don't move while you type |
 | `workbench.lang.completion` | P1 | TESTED | Completion | No snippets, no documentation beside the list; without a server, words from the open file only |
 | `workbench.lang.hover-signature` | P2 | TESTED | Hover and signature help | No italics, pictures or links to commands in Markdown; The text in the box can't be selected or the box resized; While a program is stopped, hovering doesn't show a variable's value; No Configure Trusted Domains: a website is asked about every time; Accepting a completion doesn't bring hints by itself |
-| `workbench.lang.navigation` | P2 | PARTIAL | Go to definition and references | References are listed in the panel, not shown in place |
+| `workbench.lang.navigation` | P2 | TESTED | Go to definition and references | The code in a peek can be read, scrolled and gone to, but not edited there; A peek's size is fixed, and there's one at a time; In a comparison the places are listed in the panel; Editing a file while its places are listed doesn't move the others in the list |
 | `workbench.lang.rename-actions` | P2 | TESTED | Rename and code actions | No preview of a rename; A fix is only offered at the cursor, not from elsewhere on the line; Undoing a refactoring takes two steps: each file's text, and the files themselves in the explorer; A server can't replace a file that's there, even when it says so; Files of a refactoring are only tried with made-up answers, not a real server |
 | `workbench.lang.format` | P2 | TESTED | Format document and selection | One formatter per language, from its language server |
 | `workbench.lang.snippets` | P2 | TESTED | Snippets | editor.tabCompletion isn't read: a prefix is expanded from the list of suggestions; Folder snippets count for every file in the window; No CURRENT_TIMEZONE_NAME on Windows |

@@ -29,6 +29,7 @@ Blood 0.0.28, pinned in `workspace.blood`. `scripts/dev` lists every command; it
 - `app/src/minimap.blood` the file in small: laid out as upstream's `MinimapLayout`, coloured between frames by the window's loop.
 - `app/src/sticky.blood` the lines kept above the text, from a server's symbols or the folds; `App.show_at` keeps the cursor clear of them.
 - `app/src/grid.blood` editors beside and below each other: `App.grid` is the tree, `App.groups` its leaves in order. Each tab has its own cursors, which wait in `Doc.asides`: whatever brings another tab or group to the front calls `App.to_group` or `App.take_view`.
+- `app/src/peek.blood` references and definitions among the lines: empty rows (`Rows.pad`) under a line, painted over. Its line is an aside of the document under the number `PEEK`.
 - `app/src/skins.blood` the palette of each part of the window, from the theme's names for it: a painter starts with `a.skin(.Side)`, not `a.theme`. `palette.blood` reads themes and those they include.
 - `app/src/themes.blood` choosing colours and icons; `App.try_look` puts on what the list has lit.
 - `app/src/zoom.blood` the window's zoom: `App.w` and every place are in our own points, and only `main.blood` multiplies by `a.scale`. Also `App.set_setting`, which changes settings.json and keeps its comments.

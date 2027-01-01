@@ -1,0 +1,497 @@
+/// References, definitions and the like shown in place: some rows opened up under a line, with the
+/// code on the left and the list of places on the right. As upstream's referencesController.ts.
+namespace codered
+
+/// The number its line is kept under among the cursors put aside, which no editor has.
+pub const PEEK: u64 = 18_446_744_073_709_551_615
+/// Upstream's `LayoutData`: how high, and the code's part of the width.
+priv const PEEK_LINES: u64 = 18
+priv const PEEK_PART: f32 = 0.7
+
+pub struct Peeked {
+    /// The editor it's in, by its number, and the file.
+    pub view: u64
+    pub file: u64
+    pub title: str
+    /// Opened by a command that only looks: going to a place then keeps it open.
+    pub only: bool
+    pub places: Vec<LookFile>
+    pub at: u64 = 0
+    pub top: f32 = 0.0
+    /// The code shown, and which version of an open file it's from.
+    pub code: Option<File> = .None
+    pub version: u64 = 0
+    pub code_top: f64 = 0.0
+    pub code_left: f32 = 0.0
+    /// The chosen place is to be brought into the middle.
+    pub centre: bool = false
+}
+
+priv fn Peeked.lines(p: Peeked) -> u64 { let n: u64 = 0; for f in p.places { n += 1 + if f.open { f.hits.len() } else { 0 } }; n }
+/// What's on a line of the list: a file, and one of its places unless it's the file's own line.
+priv fn Peeked.line(p: Peeked, n: u64) -> Option<(u64, Option<u64>)> {
+    let left = n
+    for k in 0..p.places.len() {
+        if left == 0 { return .Some((k, .None)) }
+        left -= 1
+        let m = if p.places[k].open { p.places[k].hits.len() } else { 0 }
+        if left < m { return .Some((k, .Some(left))) }
+        left -= m
+    }
+    .None
+}
+priv fn Peeked.line_for(p: Peeked, k: u64, j: u64) -> u64 { let n: u64 = 0; for i in 0..k { n += 1 + if p.places[i].open { p.places[i].hits.len() } else { 0 } }; n + 1 + j }
+priv fn Peeked.total(p: Peeked) -> u64 { let n: u64 = 0; for f in p.places { n += f.hits.len() }; n }
+
+/// The place nearest to a line, in the file most like `path`. As `ReferencesModel.nearestReference`.
+priv fn Peeked.nearest(p: Peeked, path: str, line: u64, col: u64) -> (u64, u64) {
+    let best: (u64, u64, u64, u64) = (0, std.u64.MAX, 0, 0)
+    for k in 0..p.places.len() {
+        let same: u64 = 0
+        let q = p.places[k].path.clone()
+        while same < q.len() && same < path.len() && q.byte(same) == path.byte(same) { same += 1 }
+        for j in 0..p.places[k].hits.len() {
+            let h = p.places[k].hits[j]
+            let off = apart(h.line, line) * 100 + apart(h.col, col)
+            if same > best.0 || (same == best.0 && off < best.1) { best = (same, off, k, j) }
+        }
+    }
+    (best.2, best.3)
+}
+priv fn apart(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }
+
+/// The next place, or the one before. Goes round, and through the files when there are several.
+priv fn Peeked.next_of(p: Peeked, k: u64, j: u64, back: bool) -> (u64, u64) {
+    let n = p.places[k].hits.len()
+    let files = p.places.len()
+    if files == 1 || (!back && j + 1 < n) || (back && j > 0) { return (k, (j + if back { n - 1 } else { 1 }) % n) }
+    if back { let to = (k + files - 1) % files; (to, p.places[to].hits.len() - 1) } else { ((k + 1) % files, 0) }
+}
+
+/// The cells before byte `at` of a line.
+priv fn cells_before(text: str, at: u64, tab: u64) -> u64 {
+    let col: u64 = 0
+    let k: u64 = 0
+    while k < at && k < text.len() {
+        let next = std.text.next_grapheme(text, k)
+        col += if text.byte(k) == '\t' { tab - col % tab } else { std.text.grapheme_width(text[k..next]) }
+        k = next
+    }
+    col
+}
+
+// --- opening and closing ---------------------------------------------------------------------------------
+
+/// Opens it under the cursor's line.
+pub fn App.open_peek(mut a: App, title: str, places: Vec<LookFile>, only: bool) needs { std.sys.Fs } {
+    a.close_peek(false)
+    a.take_view()
+    let .Some(i) = a.here() else { return }
+    let .Some(t) = a.tab() else { return }
+    if places.is_empty() { return }
+    a.uncover(i)
+    let head = a.files[i].doc.cursor().head
+    a.files[i].doc.asides.push(codered.core.Aside { id: PEEK, sels: [codered.core.Sel.at(head)], main: 0 })
+    let p = Peeked { view: t.view, file: t.file, title: title.clone(), only, places: places.clone() }
+    let line = a.files[i].doc.buf.line_of(head)
+    let (k, j) = p.nearest(a.files[i].path, line, head - a.files[i].doc.buf.line_start(line))
+    p.at = p.line_for(k, j)
+    a.peeked = .Some(move p)
+    a.focus = .Peek
+    a.choose_peek()
+    a.show_peek()
+}
+
+pub fn App.close_peek(mut a: App, focus: bool) {
+    let held = std.mem.take(mut a.peeked)
+    let .Some(p) = move held else { return }
+    if a.index(p.file) is .Some(i) { a.files[i].doc.asides.retain({ (x: codered.core.Aside) -> bool => x.id != PEEK }) }
+    if focus || a.focus is .Peek { a.focus = .Editor }
+    a.stale = true
+}
+
+/// The line it's under, while its editor is the one in front of group `g`.
+priv fn App.peek_line(a: App, g: u64) -> Option<u64> {
+    let .Some(p) = a.peeked else { return .None }
+    if a.groups[g].tabs.is_empty() || a.groups[g].tabs[a.groups[g].at].view != p.view || a.in_diff(g) { return .None }
+    let .Some(i) = a.index(p.file) else { return .None }
+    for x in a.files[i].doc.asides { if x.id == PEEK { return .Some(a.files[i].doc.buf.line_of(std.num.min(x.sels[0].head, a.files[i].doc.buf.len()))) } }
+    .None
+}
+
+/// Another file in front closes it, and so does its text being replaced.
+pub fn App.check_peek(mut a: App) {
+    if a.peeked is .None { if a.focus is .Peek { a.focus = .Editor }; return }
+    for g in 0..a.groups.len() { if a.peek_line(g) is .Some(_) { return } }
+    a.close_peek(false)
+}
+
+/// Its height in lines. As `ZoneWidget.show`: at most four fifths of the editor, but twelve lines.
+priv fn App.peek_rows(a: App, h: f32) -> u64 { std.num.min(PEEK_LINES, std.num.max((h / a.line_h() * 0.8).to_u64(), 12)) }
+
+/// The empty rows that group `g` needs for it.
+pub fn App.peek_gap(a: App, g: u64) -> Vec<(u64, u64)> {
+    match a.peek_line(g) { .Some(l) => [(l + 1, a.peek_rows(a.frame().groups[g].text.h))], .None => [] }
+}
+
+/// Scrolls so that all of it is in view, and its line too when there's room.
+priv fn App.show_peek(mut a: App) {
+    a.reveal()
+    let g = a.group
+    let .Some(line) = a.peek_line(g) else { return }
+    let .Some((_, k)) = a.lay(g) else { return }
+    let h = a.frame().groups[g].text.h
+    let lh = a.line_h().to_f64()
+    let end = a.groups[g].laid[k].rows.of_line(line + 1).to_f64() * lh
+    let start = end - (a.peek_rows(h) + 1).to_f64() * lh
+    let n = a.groups[g].at
+    let top = a.groups[g].tabs[n].top
+    if end > top + h.to_f64() { top = std.f64.min(end - h.to_f64(), start) }
+    if start < top { top = start }
+    a.groups[g].tabs[n].top = std.f64.max(top, 0.0)
+    a.clamp(g)
+    a.stale = true
+}
+
+// --- the code and the list -------------------------------------------------------------------------------
+
+/// Shows the code for what's chosen in the list.
+priv fn App.choose_peek(mut a: App) needs { std.sys.Fs } {
+    let held = std.mem.take(mut a.peeked)
+    let .Some(was) = move held else { return }
+    let p = move was
+    if p.line(p.at) is .Some((k, j)) && j is .Some(_) {
+        let path = p.places[k].path.clone()
+        let known = match p.code { .Some(f) => f.path == path, .None => false }
+        if !known {
+            p.code = .None
+            p.version = 0
+            let open: Option<u64> = .None
+            for i in 0..a.files.len() { if a.files[i].path == path { open = .Some(i) } }
+            if open is .Some(i) { p.version = a.files[i].doc.version; p.code = .Some(a.code_of(path, a.files[i].doc.buf.read(0, a.files[i].doc.buf.len()))) }
+            else if (try { load(path, "", a.format_at(path, language_id(a.highlighter(base_name(path), path, "").language)).encoding)? }) is .Ok(l) { p.code = .Some(a.code_of(path, l.text)) }
+        }
+        p.centre = true
+    }
+    a.peeked = .Some(move p)
+    a.stale = true
+}
+
+priv fn App.code_of(a: App, path: str, text: Vec<u8>) -> File {
+    let doc = codered.core.Doc.new(text.clone())
+    let paint = a.highlighter(base_name(path), path, first_line(doc.buf))
+    File { id: 0, path: path.clone(), name: base_name(path), doc: move doc, paint: move paint }
+}
+
+/// The code follows an open file once typing has paused.
+pub fn App.peek_tick(mut a: App) {
+    if a.peeked is .None || a.now < a.typed_at + 200 * MS { return }
+    let held = std.mem.take(mut a.peeked)
+    let .Some(was) = move held else { return }
+    let p = move was
+    if p.code is .Some(f) && p.version > 0 {
+        let path = f.path.clone()
+        for i in 0..a.files.len() {
+            if a.files[i].path != path || a.files[i].doc.version == p.version { continue }
+            p.version = a.files[i].doc.version
+            p.code = .Some(a.code_of(path, a.files[i].doc.buf.read(0, a.files[i].doc.buf.len())))
+            a.stale = true
+            break
+        }
+    }
+    a.peeked = .Some(move p)
+}
+
+/// Colours some more of it, for a file that's long.
+pub fn App.peek_colours(mut a: App) -> bool {
+    let held = std.mem.take(mut a.peeked)
+    let .Some(was) = move held else { return false }
+    let p = move was
+    let code = std.mem.take(mut p.code)
+    let did = false
+    if move code is .Some(c) { let f = move c; if f.paint.behind() { did = f.catch_up() }; p.code = .Some(move f) }
+    a.peeked = .Some(move p)
+    did
+}
+
+/// Opens the chosen place. `side` puts it in the next group and leaves this open.
+priv fn App.enter_peek(mut a: App, side: bool, keep: bool) needs { std.sys.Fs } {
+    let .Some(p) = a.peeked else { return }
+    let .Some((k, m)) = p.line(p.at) else { return }
+    let .Some(j) = m else { return }
+    a.land_peek(k, j, side, keep)
+}
+
+/// `keep` opens it again where it went.
+priv fn App.land_peek(mut a: App, k: u64, j: u64, side: bool, keep: bool) needs { std.sys.Fs } {
+    let .Some(p) = a.peeked else { return }
+    let path = p.places[k].path.clone()
+    let h = p.places[k].hits[j].clone()
+    let (title, places, only) = (p.title.clone(), p.places.clone(), p.only)
+    for g in 0..a.groups.len() { if a.peek_line(g) is .Some(_) { a.group = g } }
+    a.take_view()
+    if side { a.focus = .Editor; if a.group + 1 < a.groups.len() { let g = a.group + 1; a.to_group(g) } else { a.split_to(.Right) } } else { a.close_peek(true) }
+    if !a.follow(path) { return }
+    let .Some(i) = a.here() else { return }
+    let buf = a.files[i].doc.buf
+    let line = std.num.min(h.line, buf.line_count() - 1)
+    let to = std.num.min(buf.line_start(line) + h.col, buf.line_end(line))
+    a.files[i].doc.set_cursor(to)
+    a.center()
+    if keep { a.open_peek(title, places, only) }
+}
+
+/// To the next place from where it's open, and it comes along.
+pub fn App.step_peek(mut a: App, back: bool) needs { std.sys.Fs } {
+    let .Some(p) = a.peeked else { return }
+    let .Some(i) = a.index(p.file) else { return }
+    let was = a.focus
+    for x in a.files[i].doc.asides {
+        if x.id != PEEK { continue }
+        let line = a.files[i].doc.buf.line_of(x.sels[0].head)
+        let (k, j) = p.nearest(a.files[i].path, line, x.sels[0].head - a.files[i].doc.buf.line_start(line))
+        let (k2, j2) = p.next_of(k, j, back)
+        a.land_peek(k2, j2, false, true)
+        if was is .Editor { a.focus = .Editor }
+        return
+    }
+}
+
+/// A click on line `n` of the list; twice goes there.
+pub fn App.press_peek(mut a: App, n: u64, clicks: u64) needs { std.sys.Fs } {
+    let held = std.mem.take(mut a.peeked)
+    let .Some(was) = move held else { return }
+    let p = move was
+    let only = p.only
+    let leaf = false
+    if p.line(n) is .Some((k, m)) { p.at = n; if m is .Some(_) { leaf = true } else { p.places[k].open = !p.places[k].open } }
+    a.peeked = .Some(move p)
+    a.focus = .Peek
+    a.stale = true
+    if leaf { if clicks > 1 { a.enter_peek(false, only); if !only { a.pin() } } else { a.choose_peek() } }
+}
+
+/// The title, or twice on the code, goes to the chosen place.
+pub fn App.leave_peek_for(mut a: App) needs { std.sys.Fs } { a.enter_peek(false, false) }
+
+pub fn App.peek_key(mut a: App, c: str) -> bool needs { std.sys.Fs } {
+    let .Some(p) = a.peeked else { return false }
+    let n = p.lines()
+    let at = p.at
+    let (k, m) = p.line(at) ?? (0u64, Option<u64>.None)
+    let page = std.num.max((std.f32.max(a.peek_list_h(), ROW_H) / ROW_H).to_u64(), 2) - 1
+    let to = match c {
+        "escape" => { a.close_peek(true); return true }
+        "down" => std.num.min(at + 1, n - 1)
+        "up" => at - std.num.min(at, 1)
+        "pagedown" => std.num.min(at + page, n - 1)
+        "pageup" => at - std.num.min(at, page)
+        "home" => 0
+        "end" => n - 1
+        "enter" => { if m is .Some(_) { let only = p.only; a.enter_peek(false, only); if !only { a.pin() } } else { a.press_peek(at, 1) }; return true }
+        "space" => { a.press_peek(at, 1); return true }
+        "right" => { if m is .None && !p.places[k].open { a.press_peek(at, 1); return true }; std.num.min(at + 1, n - 1) }
+        "left" => { if m is .None { if p.places[k].open { a.press_peek(at, 1) }; return true }; p.line_for(k, 0) - 1 }
+        "ctrl+enter" => { a.enter_peek(true, false); return true }
+        _ => return false
+    }
+    let h = std.f32.max(a.peek_list_h(), ROW_H)
+    let held = std.mem.take(mut a.peeked)
+    if move held is .Some(was) {
+        let q = move was
+        q.at = to
+        let y = to.to_f32() * ROW_H
+        if y < q.top { q.top = y } else if y + ROW_H > q.top + h { q.top = y + ROW_H - h }
+        a.peeked = .Some(move q)
+    }
+    a.choose_peek()
+    true
+}
+
+pub fn App.wheel_peek(mut a: App, act: Act, dx: f32, dy: f32) {
+    let held = std.mem.take(mut a.peeked)
+    let .Some(was) = move held else { return }
+    let p = move was
+    if act is .PeekLine { .. } | .PeekList { p.top = std.f32.max(p.top + dy, 0.0) } else if std.f32.abs(dx) > std.f32.abs(dy) { p.code_left = std.f32.max(p.code_left + dx, 0.0) } else { p.code_top = std.f64.max(p.code_top + dy.to_f64(), 0.0) }
+    a.peeked = .Some(move p)
+    a.stale = true
+}
+
+pub fn App.say_peek(a: App, n: u64) -> str {
+    let .Some(p) = a.peeked else { return "" }
+    match p.line(n) {
+        .Some((k, .None)) => "${base_name(p.places[k].path)}, ${p.places[k].hits.len()}"
+        .Some((k, .Some(j))) => "${p.places[k].hits[j].shown}, line ${p.places[k].hits[j].line + 1}, ${base_name(p.places[k].path)}"
+        .None => ""
+    }
+}
+
+// --- painting --------------------------------------------------------------------------------------------
+
+/// Where it is, below its line, whether or not that's in view.
+priv fn App.peek_rect(a: App, g: u64) -> Option<ui.Rect> {
+    let .Some(line) = a.peek_line(g) else { return .None }
+    let f = a.frame().groups[g]
+    let .Some(p) = a.peeked else { return .None }
+    for l in a.groups[g].laid {
+        if l.file != p.file { continue }
+        let n = a.peek_rows(f.text.h)
+        let end = l.rows.of_line(line + 1)
+        if end < n { return .None }
+        let y = f.text.y + ((end - n).to_f64() * a.line_h().to_f64() - a.groups[g].tabs[a.groups[g].at].top).to_f32()
+        return .Some(rect(f.gutter.x, y, f.gutter.w + f.text.w, n.to_f32() * a.line_h()))
+    }
+    .None
+}
+priv fn App.peek_head(a: App) -> f32 { std.f32.ceil(a.line_h() * 1.2) }
+priv fn App.peek_list_h(a: App) -> f32 {
+    for g in 0..a.groups.len() { if a.peek_line(g) is .Some(_) { return a.peek_rows(a.frame().groups[g].text.h).to_f32() * a.line_h() - a.peek_head() - 2.0 } }
+    0.0
+}
+
+/// The part of `r` inside `area`.
+priv fn seen_part(r: ui.Rect, area: ui.Rect) -> ui.Rect {
+    let (x, y) = (std.f32.max(r.x, area.x), std.f32.max(r.y, area.y))
+    rect(x, y, std.f32.max(std.f32.min(r.x + r.w, area.x + area.w) - x, 0.0), std.f32.max(std.f32.min(r.y + r.h, area.y + area.h) - y, 0.0))
+}
+
+pub fn App.paint_peek(mut a: App, g: u64) {
+    let .Some(all) = a.peek_rect(g) else { return }
+    let f = a.frame().groups[g]
+    let area = rect(f.gutter.x, f.text.y, f.gutter.w + f.text.w, f.text.h)
+    let seen = seen_part(all, area)
+    if seen.h <= 0.0 { return }
+    let held = std.mem.take(mut a.peeked)
+    let .Some(was) = move held else { return }
+    let p = move was
+    let t = a.skin(.Peek)
+    let head = a.peek_head()
+    a.canvas.sheet(seen, .Some(t.panel))
+    let _ = a.canvas.spot(seen, .PeekBody, .Arrow)
+    // The title: the file shown, where it is, and how many places there are.
+    let bar = rect(all.x, all.y + 1.0, all.w, head - 1.0)
+    let _ = a.canvas.spot(seen_part(bar, area), .PeekTitle, .Hand)
+    let x = all.x + 20.0
+    let close = rect(all.x + all.w - 30.0, bar.y + (bar.h - 20.0) / 2.0, 20.0, 20.0)
+    let room = close.x - x - 8.0
+    if p.code is .Some(c) {
+        let used = a.canvas.label(rect(x, bar.y, room, bar.h), c.name, T_UI, t.text)
+        let more = "${a.dir_label(parent_of(c.path))}  \u{2013}  ${p.title} (${p.total()})"
+        let _ = a.canvas.label(rect(x + used + 8.0, bar.y, std.f32.max(room - used - 8.0, 0.0), bar.h), more, T_SMALL, t.dim)
+    } else { let _ = a.canvas.label(rect(x, bar.y, room, bar.h), "${p.title} (${p.total()})", T_UI, t.text) }
+    if a.canvas.spot(seen_part(close, area), .PeekClose, .Hand) { a.canvas.fill(close, t.hover, 4.0) }
+    a.canvas.icon(close, "xmark", 9.0, t.dim)
+    let body = rect(all.x, all.y + head, all.w, all.h - head - 1.0)
+    let code = rect(body.x, body.y, std.f32.round(body.w * PEEK_PART), body.h)
+    let list = rect(code.x + code.w, body.y, body.w - code.w, body.h)
+    a.paint_peek_code(mut p, code, area, t)
+    // The list.
+    let shown = seen_part(list, area)
+    a.canvas.sheet(shown, .Some(t.side))
+    let _ = a.canvas.spot(shown, .PeekList, .Arrow)
+    let n = p.lines()
+    p.top = std.f32.clamp(p.top, 0.0, std.f32.max(n.to_f32() * ROW_H - list.h, 0.0))
+    let first = (p.top / ROW_H).to_u64()
+    for i in first..std.num.min(n, first + (list.h / ROW_H).to_u64() + 2) {
+        let .Some((k, m)) = p.line(i) else { break }
+        let r = rect(list.x, list.y + i.to_f32() * ROW_H - p.top, list.w, ROW_H)
+        let hot = a.canvas.spot(seen_part(r, shown), .PeekLine { at: i }, .Hand)
+        if p.at == i { a.canvas.fill(r, if a.focus is .Peek { t.select } else { t.active }) } else if hot { a.canvas.fill(r, t.hover) }
+        match m { .None => a.paint_found_file(r, p.places[k].path, p.places[k].hits.len(), p.places[k].open), .Some(j) => a.paint_hit(r, p.places[k].hits[j]) }
+    }
+    a.canvas.sheet(seen, .None)
+    a.canvas.fill(rect(all.x, all.y, all.w, 1.0), t.accent)
+    a.canvas.fill(rect(all.x, all.y + all.h - 1.0, all.w, 1.0), t.accent)
+    a.peeked = .Some(move p)
+}
+
+priv fn App.paint_peek_code(mut a: App, mut p: Peeked, at: ui.Rect, area: ui.Rect, t: Theme) {
+    let shown = seen_part(at, area)
+    a.canvas.sheet(shown, .Some(t.bg))
+    let _ = a.canvas.spot(shown, .PeekCode, .Beam)
+    let code = std.mem.take(mut p.code)
+    let .Some(c) = move code else { let _ = a.canvas.label(rect(at.x + 20.0, at.y, at.w - 30.0, ROW_H), "This file can't be read.", T_UI, t.dim); return }
+    let f = move c
+    let lh = a.line_h()
+    let count = f.doc.buf.line_count()
+    let size = f.doc.indent.size
+    let ty = Type { face: a.code_face(), pt: a.settings.font_size }
+    let drop = (lh - line_box(ty)) / 2.0
+    let hits: Vec<LookHit> = []
+    for x in p.places { if x.path == f.path { hits = x.hits.clone() } }
+    let digits = std.num.max("$count".len(), 3).to_f32()
+    let x0 = at.x + (digits + 3.0) * a.cell
+    let text = rect(x0, at.y, std.f32.max(at.x + at.w - x0, 0.0), at.h)
+    if p.centre {
+        p.centre = false
+        if p.line(p.at) is .Some((k, .Some(j))) {
+            let h = p.places[k].hits[j].clone()
+            p.code_top = h.line.to_f64() * lh.to_f64() - ((at.h - lh) / 2.0).to_f64()
+            let end = cells_before(f.doc.row_text(std.num.min(h.line, count - 1)), h.col + h.text.len(), size).to_f32() * a.cell
+            p.code_left = if end + a.cell * 4.0 > text.w { end + a.cell * 4.0 - text.w } else { 0.0 }
+        }
+    }
+    p.code_top = std.f64.clamp(p.code_top, 0.0, std.f64.max(count.to_f64() * lh.to_f64() - at.h.to_f64(), 0.0))
+    let first = (p.code_top / lh.to_f64()).to_u64()
+    let last = std.num.min(count, first + (at.h / lh).to_u64() + 2)
+    if first < last {
+        let spans = f.colours(first, last)
+        let fmt = a.format_at(f.path, language_id(f.paint.language))
+        let tints = if fmt.tints { std.mem.take(mut f.paint.tints) } else { [] }
+        let from_col = (p.code_left / a.cell).to_u64()
+        let to_col = from_col + (text.w / a.cell).to_u64() + 2
+        for l in first..last {
+            let n = "${l + 1}"
+            a.canvas.text(x0 - (n.len().to_f32() + 2.0) * a.cell, at.y + (l.to_f64() * lh.to_f64() - p.code_top).to_f32() + drop, n, ty, t.faint)
+        }
+        a.canvas.sheet(seen_part(text, area), .None)
+        for l in first..last {
+            let y = at.y + (l.to_f64() * lh.to_f64() - p.code_top).to_f32()
+            let line = f.doc.row_text(l)
+            for h in hits {
+                if h.line != l { continue }
+                let (lo, hi) = (cells_before(line, h.col, size), cells_before(line, h.col + h.text.len(), size))
+                a.canvas.fill(rect(x0 - p.code_left + lo.to_f32() * a.cell, y, (hi - lo).to_f32() * a.cell, lh), t.match_bg, 2.0)
+            }
+            let r = Strip { line: l, y, start: 0, lo: 0, hi: line.len(), col: 0, indent: 0, first: true, last: true }
+            a.paint_line(line, if l - first < spans.len() { spans[l - first] } else { [] }, if l - first < tints.len() { a.inks(tints[l - first], fmt.apart) } else { [] }, r, x0 - p.code_left, y + drop, from_col, to_col, size, ty)
+        }
+    }
+    p.code = .Some(move f)
+}
+
+// --- what a server found --------------------------------------------------------------------------------------
+
+/// What to do with the places a server gave for `App.question_cmd`. As `SymbolNavigationAction`.
+pub fn App.take_places(mut a: App, title: str, places: Vec<codered.lsp.Place>) needs { std.sys.Fs } {
+    let cmd = a.question_cmd
+    if places.is_empty() {
+        a.say(match title.split(" ")[0] { "References" => "No references were found.", "Declarations" => "No declaration was found.", "Type" => "No type definition was found.", "Implementations" => "No implementation was found.", _ => "No definition was found." })
+        return
+    }
+    if cmd is .FindReferences { a.show_places(title, places); return }
+    let .Some(i) = a.here() else { return }
+    let here = a.files[i].path.clone()
+    let at = a.files[i].place()
+    // Already at the only one: what uses it is of more use.
+    if places.len() == 1 && !(cmd is .References | .PeekReferences | .Implementation | .PeekImplementation) {
+        let r = places[0].range
+        let after = at.line > r.start.line || (at.line == r.start.line && at.ch >= r.start.ch)
+        let before = at.line < r.end.line || (at.line == r.end.line && at.ch <= r.end.ch)
+        if after && before && real_path(places[0].path) == here { a.ask_server(.References); return }
+    }
+    let only = cmd is .PeekDefinition | .PeekDeclaration | .PeekTypeDefinition | .PeekImplementation | .PeekReferences
+    let f = a.format_of(i)
+    let many = match cmd { .Declaration => f.many_declarations.clone(), .TypeDefinition => f.many_types.clone(), .Implementation => f.many_implementations.clone(), .References => f.many_references.clone(), _ => f.many_definitions.clone() }
+    let several = places.len() > 1
+    if !only && (!several || many != "peek") {
+        let p = places[0].range.start
+        if !a.follow(places[0].path) { return }
+        a.go_to(p.line, p.ch + 1)
+        if !several || many != "gotoAndPeek" { return }
+    }
+    // A comparison has no room for it between its two texts.
+    if a.in_diff(a.group) { a.show_places(title, places); return }
+    let found = a.found_places(places)
+    a.open_peek(title, found, only)
+}

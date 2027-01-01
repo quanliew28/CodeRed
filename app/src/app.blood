@@ -51,7 +51,7 @@ pub struct Group { pub tabs: Vec<Tab> = [], pub at: u64 = 0, pub laid: Vec<Laid>
 @derive(Copy, Eq, Show)
 pub enum Field { Palette, Find, Replace, Name, Look, LookWith, LookOnly, LookBut, Symbol, Message, Console }
 @derive(Copy, Eq)
-pub enum Focus { Editor, Tree, Dock, Scm, Debug, Term, In { field: Field } }
+pub enum Focus { Editor, Peek, Tree, Dock, Scm, Debug, Term, In { field: Field } }
 
 pub struct Row { pub path: str, pub name: str, pub depth: u64, pub dir: bool, pub open: bool, pub ignored: bool = false }
 
@@ -171,6 +171,9 @@ pub struct App {
     /// Whose it is, and what the places it brings are called.
     pub question_to: str = ""
     pub question_for: str = ""
+    pub question_cmd: Cmd = .Definition
+    /// Places shown among the lines; see peek.blood.
+    pub peeked: Option<Peeked> = .None
     pub asked_at: u64 = 0
     /// What a server said about the thing at the cursor, shown until the next key or click.
     pub tip: str = ""
@@ -1054,7 +1057,7 @@ pub fn App.context(a: App) -> Context {
     on(mut facts, "scmInputIsInDefaultState", a.git.message.buf.len() == 0)
     on(mut facts, "hasSearchResult", a.look.total > 0)
     on(mut facts, "explorerViewletFocus", a.focus is .Tree)
-    on(mut facts, "listFocus", a.focus is .Tree)
+    on(mut facts, "listFocus", a.focus is .Tree | .Peek)
     on(mut facts, "panelVisible", a.dock.open)
     on(mut facts, "panelMaximized", a.dock_full())
     facts.push(("panelPosition", a.dock_at().name()))
@@ -1105,6 +1108,7 @@ priv fn App.more_facts(a: App, mut facts: Vec<(str, str)>) {
     on(mut facts, "titleBarVisible", a.title_h() > 0.0)
     on(mut facts, "isComposing", !a.preedit.is_empty())
     on(mut facts, "editorHoverVisible", !a.tip.is_empty())
+    on(mut facts, "referenceSearchVisible", a.peeked is .Some(_))
     on(mut facts, "inSnippetMode", a.filling is .Some(_))
     if a.filling is .Some(f) { on(mut facts, "hasNextTabstop", f.at + 1 < f.orders.len()); on(mut facts, "hasPrevTabstop", f.at > 0) }
     if a.list is .Some(l) { on(mut facts, "suggestWidgetHasFocusedSuggestion", l.at < l.shown.len()); on(mut facts, "suggestWidgetMultipleSuggestions", l.shown.len() > 1) }
@@ -1200,7 +1204,7 @@ pub fn App.with_doc(mut a: App, f: (mut codered.core.Doc) -> ()) {
             a.typed_at = a.now
             a.stale = true
         }
-        .Tree | .Dock | .Scm | .Debug | .Term => ()
+        .Tree | .Dock | .Scm | .Debug | .Term | .Peek => ()
         .Editor => {
             let .Some(i) = a.here() else { return }
             let v = a.files[i].doc.version
@@ -1451,7 +1455,11 @@ pub fn App.run(mut a: App, cmd: Cmd) needs { std.sys.Fs, std.os.Libc } {
         .Format => a.format(false)
         .FormatPart => a.format(true)
         .Hover => a.hover_here()
-        .Definition | .Declaration | .TypeDefinition | .Implementation | .References => a.ask_server(cmd)
+        .Definition | .Declaration | .TypeDefinition | .Implementation | .References | .PeekDefinition | .PeekDeclaration | .PeekTypeDefinition | .PeekImplementation | .PeekReferences | .FindReferences => a.ask_server(cmd)
+        .NextPlace => a.step_peek(false)
+        .PrevPlace => a.step_peek(true)
+        .PeekFocus => if a.peeked is .Some(_) { a.focus = if a.focus is .Peek { .Editor } else { .Peek }; a.stale = true }
+        .PeekShut => a.close_peek(true)
         .Symbol => a.open_picker("@")
         .AllSymbols => a.open_picker("#")
         .Scm => a.open_scm()
@@ -1533,6 +1541,7 @@ pub fn App.tick(mut a: App, now: u64) needs { std.sys.Fs, std.os.Libc } {
     a.hint_tick()
     a.hover_tick()
     a.bulb_tick()
+    a.peek_tick()
     a.try_look()
     a.step_carry()
     a.drag_opens()
@@ -1549,7 +1558,7 @@ pub fn App.tick(mut a: App, now: u64) needs { std.sys.Fs, std.os.Libc } {
     if now >= a.check_at { a.check_at = now + 2000 * MS; if a.focused { a.check_disk(); a.check_config() } }
 }
 
-priv fn File.catch_up(mut f: File) -> bool { f.paint.catch_up(f.doc.buf) }
+pub fn File.catch_up(mut f: File) -> bool { f.paint.catch_up(f.doc.buf) }
 
 /// A slice of colouring for a view that jumped ahead of it.
 priv fn App.catch_up(mut a: App) {
@@ -1558,12 +1567,13 @@ priv fn App.catch_up(mut a: App) {
         if a.index(a.groups[g].tabs[a.groups[g].at].file) is .Some(i) && a.files[i].paint.behind() && a.files[i].catch_up() { a.stale = true }
     }
     for k in 0..a.olds.len() { if a.olds[k].file.paint.behind() && a.olds[k].file.catch_up() { a.stale = true } }
+    if a.peek_colours() { a.stale = true }
 }
 
 priv fn App.behind(a: App) -> bool {
     for g in a.groups { if !g.tabs.is_empty() && a.index(g.tabs[g.at].file) is .Some(i) && a.files[i].paint.behind() { return true } }
     for o in a.olds { if o.file.paint.behind() { return true } }
-    false
+    a.peeked is .Some(p) && p.code is .Some(f) && f.paint.behind()
 }
 
 /// Blinks while there's typing going on, and rests lit when there hasn't been for a while.
