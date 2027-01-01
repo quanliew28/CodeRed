@@ -120,7 +120,8 @@ test "scrolling goes by the settings: how far, how fast, which way, and the whee
             assert a.groups[0].tabs[0].top == 100.0 * lh
             a.settings = Settings.parse("{ \"editor.scrollBeyondLastLine\": false }")
             a.paint()
-            assert a.groups[0].tabs[0].top == 101.0 * lh - tall
+            // A line wider than the view has a bar along the bottom, which counts, as upstream.
+            assert a.groups[0].tabs[0].top == 101.0 * lh + 12.0 - tall
             a.wheels(0.0, -100_000.0)
             assert a.groups[0].tabs[0].top == 0.0
             // Sideways: the longest line, what's set beyond it and one for the cursor.
@@ -1267,4 +1268,309 @@ test "search ignore files and quick-access settings parse with their defaults an
     assert old.use_ignore_in_find_files && old.preserve_quick_input && unused_settings(legacy, false).is_empty()
     let newer = Settings.parse("{ \"search.experimental.useIgnoreFilesInFindFiles\": true, \"search.useIgnoreFilesInFindFiles\": false, \"search.experimental.quickAccess.preserveInput\": true, \"search.quickAccess.preserveInput\": false }")
     assert !newer.use_ignore_in_find_files && !newer.preserve_quick_input
+}
+
+/// Where the first text drawn as `s` is.
+priv fn App.drawn(a: App, s: str) -> Option<(f32, f32, ui.Color)> {
+    for l in a.canvas.layers { for t in l.texts { if t.text == s { return .Some((t.x, t.y, t.color)) } } }
+    .None
+}
+
+priv fn App.bar_spot(a: App, want: (Act) -> bool) -> Option<ui.Rect> {
+    for s in a.canvas.spots { if want(s.act) { return .Some(s.at) } }
+    .None
+}
+
+priv fn App.press_at(mut a: App, x: f32, y: f32) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    a.input(ui.InputEvent { kind: .Down { button: .Left, clicks: 1 }, x, y, rect: rect(0.0, 0.0, 0.0, 0.0), mods: ui.Mods {}, time_ns: 0 })
+    a.input(ui.InputEvent { kind: .Up { button: .Left }, x, y, rect: rect(0.0, 0.0, 0.0, 0.0), mods: ui.Mods {}, time_ns: 0 })
+}
+
+priv fn thumbs(x: Act) -> bool { x is .Thumb { .. } }
+priv fn acrosses(x: Act) -> bool { x is .Across { .. } }
+priv fn App.row_count(a: App) -> u64 { a.groups[0].laid[0].rows.count(a.files[0].doc) }
+
+priv fn App.head(a: App) -> u64 { a.files[a.here() ?? 0].doc.cursor().head }
+
+test "padding is room above the first line and below the last, for painting, pointing and scrolling" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.txt", "row\n".repeat(100))).is_ok() && a.open("$dir/a.txt")
+            a.paint()
+            let lh = a.line_h()
+            let at = a.frame().groups[0].text
+            let (_, before, _) = a.drawn("1") ?? (0.0, 0.0, a.theme.bg)
+            let s = Settings.parse("{ \"editor.padding.top\": 5000, \"editor.padding.bottom\": -1 }").of("c")
+            assert s.pad_top == 1000 && s.pad_bottom == 0 && Settings.parse("{ \"editor.padding.top\": \"12.7\" }").of("c").pad_top == 12
+            a.settings = Settings.parse("{ \"editor.padding.top\": 30, \"editor.padding.bottom\": 50 }")
+            a.paint()
+            let (_, after, _) = a.drawn("1") ?? (0.0, 0.0, a.theme.bg)
+            assert after == before + 30.0
+            // A press goes to the line under it, and one in the padding to the first.
+            a.press_at(at.x + 2.0, at.y + 30.0 + lh * 2.5)
+            assert a.head() == 8
+            a.now += 2000 * MS
+            a.press_at(at.x + 2.0, at.y + 5.0)
+            assert a.head() == 0
+            // The cursor's line stays wholly in view.
+            a.keys("cmd+down")
+            let end = 100.0 * lh.to_f64() + 30.0
+            assert a.groups[0].tabs[0].top + at.h.to_f64() >= end + lh.to_f64()
+            // Scrolling past the end goes on to the last line; without that, to the padding below it.
+            a.wheels(0.0, 100_000.0)
+            assert a.groups[0].tabs[0].top == end
+            a.settings = Settings.parse("{ \"editor.padding.top\": 30, \"editor.padding.bottom\": 50, \"editor.scrollBeyondLastLine\": false }")
+            a.paint()
+            a.wheels(0.0, 100_000.0)
+            assert a.groups[0].tabs[0].top == end + lh.to_f64() + 50.0 - at.h.to_f64()
+        }?
+    }
+}
+
+test "the cursor's height and the overtype cursor, mode, key and status go by the settings" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.txt", "abcd\n")).is_ok() && a.open("$dir/a.txt")
+            a.theme.caret = ui.Color.from_rgb(0x123457, 1.0)
+            let lh = a.line_h()
+            a.settings = Settings.parse("{ \"editor.cursorBlinking\": \"solid\", \"editor.cursorHeight\": 8 }")
+            a.paint()
+            let got = a.inked(a.theme.caret)
+            let short = got[0]
+            assert got.len() == 1 && short.h == 8.0
+            a.settings = Settings.parse("{ \"editor.cursorBlinking\": \"solid\", \"editor.cursorHeight\": 400 }")
+            a.paint()
+            let tall = a.inked(a.theme.caret)[0]
+            assert tall.h == lh && short.y == tall.y + (lh - 8.0) / 2.0
+            // Typing pushes along until overtype is on; then the block cursor shows it, and OVR.
+            a.types("X")
+            assert a.text() == "Xabcd\n" && !a.canvas.words().contains("OVR")
+            a.keys("cmd+alt+o")
+            a.paint()
+            let block = a.inked(a.theme.caret)[0]
+            assert a.overtype && block.w == a.cell && block.h == lh && a.canvas.words().contains("OVR")
+            a.types("Y")
+            assert a.text() == "XYbcd\n"
+            a.settings = Settings.parse("{ \"editor.cursorBlinking\": \"solid\", \"editor.overtypeCursorStyle\": \"underline\", \"editor.overtypeOnPaste\": false }")
+            a.paint()
+            assert a.inked(a.theme.caret)[0].h == 2.0
+            a.pasted("Z")
+            assert a.text() == "XYZbcd\n"
+            a.settings = Settings.parse("")
+            a.pasted("W")
+            assert a.text() == "XYZWcd\n"
+            a.keys("cmd+alt+o")
+            assert !a.overtype
+        }?
+    }
+}
+
+test "the number of the line after the last ending, and the margin for breakpoints, go by the settings" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.txt", "a\nb\n")).is_ok() && a.open("$dir/a.txt")
+            a.paint()
+            let usual = if std.os.target() is .Linux { a.theme.faint.with_alpha(0.4) } else { a.theme.faint }
+            assert a.drawn("3") is .Some((_, _, ink)) && ink == usual
+            let ways: Vec<(str, f32)> = [("\"on\"", 1.0), ("\"dimmed\"", 0.4), ("true", 1.0)]
+            for (way, much) in ways {
+                a.settings = Settings.parse("{ \"editor.renderFinalNewline\": $way }")
+                a.paint()
+                let want = if much == 1.0 { a.theme.faint } else { a.theme.faint.with_alpha(much) }
+                assert a.drawn("3") is .Some((_, _, c)) && c == want
+            }
+            for way in ["\"off\"", "false"] {
+                a.settings = Settings.parse("{ \"editor.renderFinalNewline\": $way }")
+                a.paint()
+                assert a.drawn("3") is .None && a.drawn("2") is .Some(_)
+            }
+            a.settings = Settings.parse("")
+            a.paint()
+            let with = a.frame().groups[0].gutter.w
+            assert a.bar_spot({ (x: Act) -> bool => x is .Dots { .. } }) is .Some(_)
+            a.settings = Settings.parse("{ \"editor.glyphMargin\": false }")
+            a.paint()
+            assert a.bar_spot({ (x: Act) -> bool => x is .Dots { .. } }) is .None && std.f32.abs(with - a.frame().groups[0].gutter.w - 2.0 * a.cell) <= 1.0
+        }?
+    }
+}
+
+test "indentSize is the level of indentation, and tabSize how wide a tab is" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert Settings.parse("{ \"editor.indentSize\": 500 }").of("c").indent_size == 100
+            assert Settings.parse("{ \"editor.indentSize\": \"tabSize\" }").of("c").indent_size == 0
+            assert (try write("$dir/a.txt", "a\n")).is_ok() && (try write("$dir/b.txt", "x\n  y\n    z\n")).is_ok()
+            a.settings = Settings.parse("{ \"editor.indentSize\": 2, \"editor.tabSize\": 8, \"editor.detectIndentation\": false }")
+            assert a.open("$dir/a.txt")
+            a.keys("tab")
+            a.paint()
+            assert a.text() == "  a\n" && a.canvas.words().contains("Spaces: 2 (Tab Size: 8)")
+            a.keys("cmd+] cmd+]")
+            assert a.text() == "      a\n"
+            // With detection, what the file does wins, as upstream has it.
+            a.settings = Settings.parse("{ \"editor.indentSize\": 7 }")
+            assert a.open("$dir/b.txt")
+            assert a.files[1].doc.indent.one() == 2
+            a.paint()
+            assert a.canvas.words().contains("Spaces: 2\n")
+        }?
+    }
+}
+
+test "the typing settings of cursors, tab stops and Delete are read and used" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            let d = Settings.parse("").of("c").manner
+            assert d.tab_stops && !d.sticky_stops && !d.trim_on_delete && d.cursor_limit == 10000 && d.overtype_paste
+            assert Settings.parse("{ \"editor.multiCursorLimit\": 0 }").of("c").manner.cursor_limit == 1
+            assert (try write("$dir/a.txt", "        x\n    y\nz\nw\n")).is_ok() && a.open("$dir/a.txt")
+            a.paint()
+            let at = a.frame().groups[0].text
+            let y = at.y + a.line_h() * 0.5
+            // A press in the indentation lands where pressed, or on the nearest stop.
+            a.press_at(at.x + a.cell * 3.0, y)
+            assert a.head() == 3
+            a.settings = Settings.parse("{ \"editor.stickyTabStops\": true }")
+            a.now += 2000 * MS
+            a.press_at(at.x + a.cell * 3.0, y)
+            assert a.head() == 4
+            a.keys("left")
+            assert a.head() == 0
+            a.keys("right")
+            assert a.head() == 4
+            // Backspace by stops, and without them by one.
+            a.keys("backspace")
+            assert a.text() == "    x\n    y\nz\nw\n"
+            a.keys("right")
+            a.settings = Settings.parse("{ \"editor.useTabStops\": false, \"editor.trimWhitespaceOnDelete\": true, \"editor.multiCursorLimit\": 2 }")
+            a.keys("backspace")
+            assert a.text() == "   x\n    y\nz\nw\n"
+            a.keys("end delete")
+            assert a.text() == "   xy\nz\nw\n"
+            a.keys("cmd+alt+down cmd+alt+down")
+            a.paint()
+            assert a.files[0].doc.sels.len() == 2 && a.canvas.words().contains("The number of cursors has been limited to 2.")
+        }?
+    }
+}
+
+test "folded lines are marked, limited and opened by the settings" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert Settings.parse("{ \"editor.foldingMaximumRegions\": 3 }").of("c").fold_most == 10
+            assert Settings.parse("{ \"editor.foldingMaximumRegions\": 100000 }").of("c").fold_most == 65000
+            assert (try write("$dir/a.txt", "a\n    b\n".repeat(12))).is_ok() && a.open("$dir/a.txt")
+            a.paint()
+            a.find_folds()
+            assert a.files[0].folds.all.len() == 12
+            a.settings = Settings.parse("{ \"editor.foldingMaximumRegions\": 10 }")
+            a.find_folds()
+            assert a.files[0].folds.all.len() == 10
+            a.settings = Settings.parse("")
+            a.keys("cmd+alt+[")
+            a.paint()
+            let mark = a.theme.select.with_alpha(0.25)
+            assert a.files[0].folds.is_shut(0) && a.inked(mark).len() == 1
+            let at = a.frame().groups[0].text
+            let (x, y) = (at.x + at.w - 100.0, at.y + a.line_h() * 0.5)
+            a.press_at(x, y)
+            assert a.files[0].folds.is_shut(0)
+            a.settings = Settings.parse("{ \"editor.foldingHighlight\": false }")
+            a.paint()
+            assert a.inked(mark).is_empty()
+            a.settings = Settings.parse("{ \"editor.unfoldOnClickAfterEndOfLine\": true }")
+            a.now += 2000 * MS
+            a.press_at(x, y)
+            assert !a.files[0].folds.is_shut(0)
+        }?
+    }
+}
+
+test "what's marked as the same as the selection or the cursor's word goes by length and delay" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            let long = "y".repeat(201)
+            assert Settings.parse("{ \"editor.occurrencesHighlightDelay\": 9000 }").of("c").word_delay == 2000
+            assert (try write("$dir/a.txt", "abc abc\n$long $long\n")).is_ok() && a.open("$dir/a.txt")
+            a.with_doc { mut d => d.set_sel(8, 209) }
+            a.paint()
+            assert a.inked(a.theme.same).len() == 0
+            for (most, want) in [(0u64, 1u64), (201, 1), (200, 0)] {
+                a.settings = Settings.parse("{ \"editor.selectionHighlightMaxLength\": $most }")
+                a.paint()
+                assert a.inked(a.theme.same).len() == want
+            }
+            a.settings = Settings.parse("")
+            a.with_doc { mut d => d.set_cursor(1) }
+            a.paint()
+            assert a.inked(a.theme.word).len() == 2
+            a.settings = Settings.parse("{ \"editor.occurrencesHighlightDelay\": 500 }")
+            a.tick(a.now)
+            a.paint()
+            assert a.inked(a.theme.word).len() == 0 && a.nap() <= 501
+            a.tick(a.now + 400 * MS)
+            a.paint()
+            assert a.inked(a.theme.word).len() == 0
+            a.tick(a.now + 100 * MS)
+            a.paint()
+            assert a.inked(a.theme.word).len() == 2
+        }?
+    }
+}
+
+test "the scroll bars' sizes, what a press on their strips does and what they add go by the settings" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.txt", "${"x".repeat(400)}\n${"line\n".repeat(199)}")).is_ok() && a.open("$dir/a.txt")
+            a.paint()
+            let lh = a.line_h().to_f64()
+            let at = a.frame().groups[0].text
+            let down = a.bar_spot(thumbs) ?? rect(0.0, 0.0, 0.0, 0.0)
+            assert down.w == 13.0 && (a.bar_spot(acrosses) ?? rect(0.0, 0.0, 0.0, 0.0)).h == 13.0
+            a.settings = Settings.parse("{ \"editor.scrollbar.verticalScrollbarSize\": 30, \"editor.scrollbar.horizontalScrollbarSize\": 20 }")
+            a.paint()
+            assert (a.bar_spot(thumbs) ?? down).w == 29.0 && (a.bar_spot(acrosses) ?? down).h == 21.0
+            a.settings = Settings.parse("{ \"editor.scrollbar.verticalScrollbarSize\": 0, \"editor.scrollbar.horizontalScrollbarSize\": 0 }")
+            a.paint()
+            assert a.bar_spot(thumbs) is .None && a.bar_spot(acrosses) is .None
+            // A press below the slider: the slider's middle goes to it, or the view goes by a page.
+            a.settings = Settings.parse("")
+            a.paint()
+            let bar = a.frame().groups[0].bar
+            let (x, y) = (bar.x + bar.w - 7.0, bar.y + bar.h * 0.75)
+            a.press_at(x, y)
+            a.paint()
+            let now = a.bar_spot(thumbs) ?? down
+            assert a.groups[0].tabs[0].top > at.h.to_f64() * 2.0 && std.f32.abs(now.y + now.h / 2.0 - y) < 2.0
+            a.groups[0].tabs[0].top = 0.0
+            a.settings = Settings.parse("{ \"editor.scrollbar.scrollByPage\": true }")
+            a.now += 2000 * MS
+            a.paint()
+            a.press_at(x, y)
+            assert a.groups[0].tabs[0].top == at.h.to_f64()
+            // The bar along the bottom adds to what's scrolled through only when it isn't ignored.
+            for (more, extra) in [("", 12.0f64), (", \"editor.scrollbar.ignoreHorizontalScrollbarInContentHeight\": true", 0.0f64)] {
+                a.settings = Settings.parse("{ \"editor.scrollBeyondLastLine\": false$more }")
+                a.paint()
+                a.wheels(0.0, 100_000.0)
+                assert a.groups[0].tabs[0].top == 201.0 * lh + extra - at.h.to_f64()
+            }
+        }?
+    }
+}
+
+test "lines wrap with wordBreak and at written line feeds" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.txt", "aa 漢字漢字\n\"a\\nb\"\n")).is_ok() && a.open("$dir/a.txt")
+            let wrap = "\"editor.wordWrap\": \"wordWrapColumn\", \"editor.wordWrapColumn\": 9"
+            a.settings = Settings.parse("{ $wrap }")
+            a.paint()
+            assert a.row_count() == 4 && a.drawn("漢") is .Some((_, y, _)) && a.drawn("aa") is .Some((_, first, _)) && y == first
+            a.settings = Settings.parse("{ $wrap, \"editor.wordBreak\": \"keepAll\", \"editor.wrapOnEscapedLineFeeds\": true }")
+            a.paint()
+            assert a.row_count() == 5 && a.drawn("漢") is .Some((_, kept, _)) && a.drawn("aa") is .Some((_, top, _)) && kept == top + a.line_h()
+        }?
+    }
 }

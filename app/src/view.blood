@@ -28,9 +28,9 @@ pub fn App.shape(a: App, g: u64, i: u64) -> codered.core.Shape {
     if how == "off" || a.files[i].big() { return codered.core.Shape { tab } }
     // The scrollbar's strip stays free.
     let area = a.frame().groups[g]
-    let room = std.f32.max((if area.map.w > 0.0 { area.text.w } else { area.text.w - BAR_ROOM }) / a.cell, 2.0).to_u64()
+    let room = std.f32.max((if area.map.w > 0.0 { area.text.w } else { area.text.w - f.bar_wide.to_f32() }) / a.cell, 2.0).to_u64()
     let wrap = match how { "wordWrapColumn" => f.wrap_column, "bounded" => std.num.min(f.wrap_column, room), _ => room }
-    codered.core.Shape { wrap, tab, indent: match f.wrap_indent { "none" => .None, "indent" => .Indent, "deepIndent" => .Deep, _ => .Same } }
+    codered.core.Shape { wrap, tab, indent: match f.wrap_indent { "none" => .None, "indent" => .Indent, "deepIndent" => .Deep, _ => .Same }, keep_all: f.keep_all, escaped: f.wrap_escaped }
 }
 
 /// Brings the rows of what group `g` shows up to date. Gives the file and where its rows are kept.
@@ -41,6 +41,7 @@ pub fn App.lay(mut a: App, g: u64) -> Option<(u64, u64)> {
     let shape = a.shape(g, i)
     // Cursors move by what's on screen, so the words they go by are settled here.
     a.files[i].doc.marks = a.format_of(i).marks.clone()
+    a.files[i].doc.manner = a.format_of(i).manner
     let open = [t.file for t in a.groups[g].tabs]
     a.groups[g].laid.retain({ (l: Laid) -> bool => open.contains(l.file) })
     let k: u64 = 0
@@ -56,8 +57,9 @@ pub fn App.lay(mut a: App, g: u64) -> Option<(u64, u64)> {
 priv fn File.follow_folds(mut f: File) { let folds = std.mem.take(mut f.folds); folds.follow(f.doc); f.folds = move folds; let o = std.mem.take(mut f.outline); o.follow(f.doc); f.outline = move o; let m = std.mem.take(mut f.meant); m.follow(f.doc); f.meant = move m }
 
 /// Works out what can be folded.
-pub fn File.find_folds(mut f: File) {
+pub fn File.find_folds(mut f: File, most: u64 = 5000) {
     let style = f.fold_style()
+    style.most = most
     let folds = std.mem.take(mut f.folds)
     folds.refresh(f.doc, style)
     f.folds = move folds
@@ -74,15 +76,16 @@ pub fn App.find_folds(mut a: App) {
     for g in 0..a.groups.len() {
         if a.groups[g].tabs.is_empty() { continue }
         let .Some(i) = a.index(a.groups[g].tabs[a.groups[g].at].file) else { continue }
-        if a.files[i].folds.version == a.files[i].doc.version || !(a.folds(i) || a.sticks(i)) { continue }
+        let most = a.format_of(i).fold_most
+        if (a.files[i].folds.version == a.files[i].doc.version && a.files[i].folds.most == most) || !(a.folds(i) || a.sticks(i)) { continue }
         if a.files[i].folds.version > 0 && a.now < a.typed_at + FOLD_WAIT * MS { continue }
-        a.files[i].find_folds()
+        a.files[i].find_folds(most)
         a.stale = true
     }
 }
 
 pub fn App.folds_due(a: App) -> bool {
-    for g in a.groups { if !g.tabs.is_empty() && a.index(g.tabs[g.at].file) is .Some(i) && a.files[i].folds.version != a.files[i].doc.version && (a.folds(i) || a.sticks(i)) { return true } }
+    for g in a.groups { if !g.tabs.is_empty() && a.index(g.tabs[g.at].file) is .Some(i) && (a.files[i].folds.version != a.files[i].doc.version || a.files[i].folds.most != a.format_of(i).fold_most) && (a.folds(i) || a.sticks(i)) { return true } }
     false
 }
 
@@ -93,15 +96,17 @@ pub fn App.move_view(mut a: App, m: codered.core.Motion, extend: bool) {
     let rows = std.mem.take(mut a.groups[g].laid[k].rows)
     a.files[i].doc.move_rows(rows, m, extend)
     a.groups[g].laid[k].rows = move rows
+    a.tell_limit(i)
     a.typed_at = a.now
     a.reveal()
 }
 
 /// How far down `count` rows scroll in `h` of height: until the last is at the top, or with
 /// `editor.scrollBeyondLastLine` off until it's at the bottom.
-pub fn scroll_most(count: u64, lh: f32, h: f32, past: bool) -> f64 {
-    let all = (count - 1).to_f64() * lh.to_f64()
-    if past { all } else { std.f64.max(all + lh.to_f64() - h.to_f64(), 0.0) }
+/// `above` and `below` are the room around the rows: `editor.padding`, and below a bar that counts.
+pub fn scroll_most(count: u64, lh: f32, h: f32, past: bool, above: f64 = 0.0, below: f64 = 0.0) -> f64 {
+    let all = (count - 1).to_f64() * lh.to_f64() + above
+    if past { all } else { std.f64.max(all + lh.to_f64() + below - h.to_f64(), 0.0) }
 }
 
 /// How many rows a page is.
@@ -137,6 +142,7 @@ pub fn App.cursor_row(mut a: App, below: bool) {
     let rows = std.mem.take(mut a.groups[g].laid[k].rows)
     a.files[i].doc.add_cursor_row(rows, below)
     a.groups[g].laid[k].rows = move rows
+    a.tell_limit(i)
     a.typed_at = a.now
     a.reveal()
 }
@@ -173,7 +179,7 @@ priv fn App.set_folds(mut a: App, i: u64, which: Vec<codered.core.Fold>, close: 
 pub fn App.fold_cmd(mut a: App, cmd: Cmd) {
     let .Some(i) = a.here() else { return }
     if !a.folds(i) { return }
-    a.files[i].find_folds()
+    a.files[i].find_folds(a.format_of(i).fold_most)
     let lines = [a.files[i].doc.buf.line_of(s.head) for s in a.files[i].doc.sels]
     let all = a.files[i].folds.all.clone()
     let shut = a.files[i].folds.shut.clone()

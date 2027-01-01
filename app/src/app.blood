@@ -243,6 +243,10 @@ pub struct App {
     pub name_ask: Option<NameAsk> = .None
     pub clipped: Option<str> = .None
     pub overtyped: Vec<str> = []
+    /// Overtype mode, for every editor: Insert, or Option+Cmd+O on a Mac.
+    pub overtype: bool = false
+    /// The cursor whose word's matches wait for `editor.occurrencesHighlightDelay`.
+    pub word_rest: WordRest = WordRest {}
     /// The time zone's name, such as Europe/Paris.
     pub zone_name: str = ""
     /// The theme's rules for the scopes of grammars, and a count that goes up when they change.
@@ -424,7 +428,7 @@ pub fn App.add(mut a: App, path: str, name: str, move doc: codered.core.Doc) -> 
     a.files.len() - 1
 }
 
-pub fn Format.indent(f: Format) -> codered.core.Indent { codered.core.Indent { tabs: !f.insert_spaces, size: f.tab_size } }
+pub fn Format.indent(f: Format) -> codered.core.Indent { codered.core.Indent { tabs: !f.insert_spaces, size: f.tab_size, step: f.indent_size } }
 
 /// Sets up a document with nothing in it yet.
 pub fn Format.start(f: Format, mut d: codered.core.Doc) {
@@ -1204,7 +1208,7 @@ pub fn App.show_at(mut a: App, head: u64, middle: bool) {
     a.uncover(i)
     let .Some((_, k)) = a.lay(a.group) else { return }
     let (row, col) = a.files[i].doc.place(a.groups[a.group].laid[k].rows, head)
-    let y = row.to_f64() * a.line_h().to_f64()
+    let y = row.to_f64() * a.line_h().to_f64() + a.pads(a.group).0
     let x = col.to_f32() * a.cell
     let g = a.group
     let n = a.groups[g].at
@@ -1238,7 +1242,7 @@ pub fn App.clamp(mut a: App, g: u64) {
     let n = a.groups[g].at
     let t = a.groups[g].tabs[n]
     let .Some((i, k)) = a.lay(g) else { return }
-    let most = scroll_most(a.groups[g].laid[k].rows.count(a.files[i].doc), a.line_h(), a.frame().groups[g].text.h, a.format_of(i).past_end)
+    let most = a.most_down(g, i, k).0
     t.top = std.f64.clamp(t.top, 0.0, most)
     t.left = if a.groups[g].laid[k].rows.shape.wrap > 0 { 0.0 } else { std.f32.clamp(t.left, 0.0, std.f32.max(a.breadth(g, k) - a.frame().groups[g].text.w, 0.0)) }
     a.groups[g].tabs[n] = t
@@ -1449,12 +1453,79 @@ pub fn App.with_doc(mut a: App, f: (mut codered.core.Doc) -> ()) {
             let fmt = a.format_at(a.files[i].path, a.files[i].doc.language)
             a.files[i].doc.manner = fmt.manner
             a.files[i].doc.marks = fmt.marks.clone()
+            a.files[i].doc.replacing = a.overtype
             f(mut a.files[i].doc)
+            a.tell_limit(i)
             if a.files[i].doc.version != v { a.edited(i) }
             a.typed_at = a.now
             a.reveal()
         }
     }
+}
+
+/// Where a cursor rests, since when, and whether the delay has passed.
+pub struct WordRest { pub file: u64 = 0, pub version: u64 = 0, pub head: u64 = 0, pub since: u64 = 0, pub done: bool = false }
+
+/// Says so once `editor.multiCursorLimit` has dropped cursors.
+pub fn App.tell_limit(mut a: App, i: u64) {
+    if !a.files[i].doc.limited { return }
+    a.files[i].doc.limited = false
+    let most = a.files[i].doc.manner.cursor_limit
+    a.say_brief("The number of cursors has been limited to $most.")
+}
+
+/// `editor.padding.top` and `bottom` of what group `g` shows.
+pub fn App.pads(a: App, g: u64) -> (f64, f64) {
+    if g >= a.groups.len() || a.groups[g].tabs.is_empty() { return (0.0, 0.0) }
+    let .Some(i) = a.index(a.groups[g].tabs[a.groups[g].at].file) else { return (0.0, 0.0) }
+    let f = a.format_of(i)
+    (f.pad_top.to_f64(), f.pad_bottom.to_f64())
+}
+
+/// How far the rows of group `g` are scrolled past the top of the view: the scroll position less the
+/// padding above the first line, so negative while that padding shows.
+pub fn App.past_rows(a: App, g: u64) -> f64 { a.groups[g].tabs[a.groups[g].at].top - a.pads(g).0 }
+
+/// The height of the bar along the bottom where it adds to what's scrolled through: only with
+/// `editor.scrollBeyondLastLine` off, a line wider than the view, and
+/// `ignoreHorizontalScrollbarInContentHeight` off.
+priv fn App.bar_room(a: App, g: u64, i: u64, k: u64) -> f64 {
+    let f = a.format_of(i)
+    if f.past_end || f.bar_over || !f.bar_across || a.groups[g].laid[k].rows.shape.wrap > 0 || a.groups[g].laid[k].wide <= a.frame().groups[g].text.w { 0.0 } else { f.bar_high.to_f64() }
+}
+
+/// How far group `g` scrolls down, and what's below its last row that counts in that.
+pub fn App.most_down(a: App, g: u64, i: u64, k: u64) -> (f64, f64) {
+    let (above, below) = a.pads(g)
+    below += a.bar_room(g, i, k)
+    (scroll_most(a.groups[g].laid[k].rows.count(a.files[i].doc), a.line_h(), a.frame().groups[g].text.h, a.format_of(i).past_end, above, below), below)
+}
+
+/// Keeps time for `editor.occurrencesHighlightDelay`.
+priv fn App.word_tick(mut a: App) {
+    let .Some(i) = a.here() else { return }
+    let wait = a.format_of(i).word_delay
+    if wait == 0 { return }
+    if !a.word_is(i) { a.word_rest = WordRest { file: a.files[i].id, version: a.files[i].doc.version, head: a.files[i].doc.cursor().head, since: a.now }; a.stale = true }
+    else if !a.word_rest.done && a.now >= a.word_rest.since + wait * MS { a.word_rest.done = true; a.stale = true }
+}
+
+/// Whether the cursor of file `i` is the one whose time is being kept.
+priv fn App.word_is(a: App, i: u64) -> bool { a.word_rest.file == a.files[i].id && a.word_rest.version == a.files[i].doc.version && a.word_rest.head == a.files[i].doc.cursor().head }
+
+/// Whether the word at the cursor of file `i` has rested long enough for its matches to show.
+pub fn App.word_rested(a: App, i: u64) -> bool {
+    let wait = a.format_of(i).word_delay
+    wait == 0 || (a.word_is(i) && a.now >= a.word_rest.since + wait * MS)
+}
+
+/// How many milliseconds until it will have.
+priv fn App.word_nap(a: App) -> Option<u64> {
+    let .Some(i) = a.here() else { return .None }
+    let wait = a.format_of(i).word_delay
+    if wait == 0 || a.word_rest.done || !a.word_is(i) { return .None }
+    let due = a.word_rest.since + wait * MS
+    .Some((due - std.num.min(due, a.now)) / MS + 1)
 }
 
 pub fn App.pasted(mut a: App, text: str) {
@@ -1753,6 +1824,7 @@ pub fn App.run(mut a: App, cmd: Cmd) needs { std.sys.Fs, std.os.Libc, std.sys.Pr
         .GitDiscardAll => a.ask_discard(.None)
         .NextChange | .PrevChange => a.go_change(cmd is .PrevChange)
         .IndentTabs => a.edit { mut d => d.indent.tabs = true }
+        .Overtype => { a.overtype = !a.overtype; a.stale = true }
         // Taken by nb_run / test_run_cmd, above.
         .Nb { .. } | .Test { .. } | .Remote { .. } => ()
     }
@@ -1817,6 +1889,7 @@ pub fn App.tick(mut a: App, now: u64) needs { std.sys.Fs, std.os.Libc, std.sys.P
     if a.caret_on() != was { a.stale = true }
     a.catch_up()
     a.find_folds()
+    a.word_tick()
     a.ask_outlines()
     a.ask_meant()
     a.browse_now()
@@ -1889,6 +1962,7 @@ pub fn App.nap(a: App) -> u64 {
     for i in 0..a.files.len() { wait = std.num.min(wait, (a.rest(i) ?? 2000) + 1) }
     wait = std.num.min(wait, std.num.max(a.keep_wait(), 50))
     wait = std.num.min(wait, a.hover_nap() ?? 2000)
+    wait = std.num.min(wait, a.word_nap() ?? 2000)
     wait = std.num.min(wait, a.quick_nap() ?? 2000)
     wait = std.num.min(wait, a.bulb_nap() ?? 2000)
     wait = std.num.min(wait, a.kernel_nap() ?? 2000)

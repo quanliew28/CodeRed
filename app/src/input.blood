@@ -37,7 +37,7 @@ pub fn App.put(mut a: App, text: str) {
     }
     a.with_doc { mut d => {
         // One key at a time closes brackets; a whole phrase goes in as it is.
-        if std.text.next_grapheme(text, 0) == text.len() { let _ = d.type_text(text) } else { let _ = d.insert(text) }
+        if std.text.next_grapheme(text, 0) == text.len() { let _ = d.type_text(text) } else { let _ = d.type_phrase(text) }
     } }
     a.follow_list()
     // Suggestions, hints and on-type formatting are worked out from the file's own text, which a notebook's cells aren't.
@@ -285,7 +285,7 @@ priv fn App.show_row(mut a: App) {
 pub fn App.place_at(a: App, g: u64, x: f32, y: f32) -> (u64, u64) {
     let f = a.frame().groups[g]
     let tab = a.groups[g].tabs[a.groups[g].at]
-    let down = std.f64.max((y - f.text.y).to_f64() + tab.top, 0.0)
+    let down = std.f64.max((y - f.text.y).to_f64() + tab.top - a.pads(g).0, 0.0)
     let col = std.f32.max((x - f.text.x + tab.left) / a.cell + 0.5, 0.0).to_u64()
     ((down / a.line_h().to_f64()).to_u64(), col)
 }
@@ -294,7 +294,9 @@ pub fn App.place_at(a: App, g: u64, x: f32, y: f32) -> (u64, u64) {
 pub fn App.offset_at(mut a: App, g: u64, x: f32, y: f32) -> u64 {
     let (row, col) = a.place_at(g, x, y)
     let .Some((i, k)) = a.lay(g) else { return 0 }
-    a.files[i].doc.at_place(a.groups[g].laid[k].rows, row, col)
+    let at = a.files[i].doc.at_place(a.groups[g].laid[k].rows, row, col)
+    // `editor.stickyTabStops`: a press in the indentation lands on a stop.
+    a.files[i].doc.snap_stop(at, .Nearest) ?? at
 }
 
 priv fn App.press(mut a: App, x: f32, y: f32, m: ui.Mods, clicks: u64, button: ui.Button) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
@@ -339,6 +341,7 @@ priv fn App.press(mut a: App, x: f32, y: f32, m: ui.Mods, clicks: u64, button: u
         }
         .Map { group } => a.press_map(group, y)
         .Sticky { group, line, end } => a.press_sticky(group, Stuck { line, end }, x, m)
+        .Track { group, across } => a.press_track(group, across, x, y)
         .Across { group } => for s2 in a.canvas.spots { if s2.act == (Act.Across { group }) { a.grab = .Across { group, by: x - s2.at.x } } }
         .Row { at } => a.press_row(at, x, y, m, clicks)
         // A notebook's spots don't name their group.
@@ -362,7 +365,7 @@ pub fn App.do_act(mut a: App, act: Act, clicks: u64) needs { std.sys.Fs, std.os.
         .PeekCode => { a.focus = .Peek; if clicks > 1 { a.leave_peek_for() } }
         .PeekList => a.focus = .Peek
         .PeekClose => a.close_peek(true)
-        .None | .PeekBody | .GroupEdge { .. } | .SideEdge | .DockEdge | .TermText | .TermEdge { .. } | .Text { .. } | .Gutter { .. } | .Thumb { .. } | .Map { .. } | .Across { .. } => ()
+        .None | .PeekBody | .GroupEdge { .. } | .SideEdge | .DockEdge | .TermText | .TermEdge { .. } | .Text { .. } | .Gutter { .. } | .Thumb { .. } | .Map { .. } | .Across { .. } | .Track { .. } => ()
         .Shade => a.cancel_picker()
         .Tip => ()
         .TipLink { at } => a.take_link(at)
@@ -441,6 +444,7 @@ priv fn App.press_text(mut a: App, g: u64, x: f32, y: f32, m: ui.Mods, clicks: u
     let .Some(i) = a.here() else { return }
     if a.book_here() is .Some(_) { return }
     let gutter = x < a.frame().groups[g].text.x
+    if clicks == 1 && !gutter && !m.shift && !m.opt && a.format_of(i).unfold_after && a.past_fold(g, i, x, y) { a.files[i].doc.set_cursor(at); a.click_fold(g, a.files[i].doc.buf.line_of(at)); return }
     let unit = if gutter { 3 } else { (clicks + 2) % 3 + 1 }
     let (from, to) = a.unit_at(i, at, unit)
     if m.shift && !gutter && (m.opt || a.format_of(i).boxes) { a.drag_box(g, .None, x, y); return }
@@ -457,6 +461,17 @@ priv fn App.press_text(mut a: App, g: u64, x: f32, y: f32, m: ui.Mods, clicks: u
     if clicks == 1 && !gutter && !m.shift && !m.opt && a.lift_text(g, x, y) { return }
     a.files[i].doc.set_sel(from, to)
     a.grab = .Text { group: g, unit, from, to }
+}
+
+/// Whether a point is on the empty space after a folded line: `editor.unfoldOnClickAfterEndOfLine`.
+priv fn App.past_fold(mut a: App, g: u64, i: u64, x: f32, y: f32) -> bool {
+    let (row, col) = a.place_at(g, x, y)
+    let .Some((_, k)) = a.lay(g) else { return false }
+    let at = a.files[i].doc.at_place(a.groups[g].laid[k].rows, row, col)
+    let line = a.files[i].doc.buf.line_of(at)
+    if !a.files[i].folds.is_shut(line) { return false }
+    let (end_row, end_col) = a.files[i].doc.place(a.groups[g].laid[k].rows, a.files[i].doc.buf.line_end(line))
+    row == end_row && col > end_col
 }
 
 /// The character, word or line at `at`.
@@ -549,7 +564,7 @@ priv fn key_named(name: str) -> ui.KeyIn {
     match name {
         "enter" => .Enter, "escape" => .Escape, "tab" => .Tab, "backspace" => .Backspace, "delete" => .Delete, "space" => .Space
         "left" => .Left, "right" => .Right, "up" => .Up, "down" => .Down, "home" => .Home, "end" => .End, "pageup" => .PageUp, "pagedown" => .PageDown
-        "f2" => .F { n: 2 }, "f4" => .F { n: 4 }, "f5" => .F { n: 5 }, "f6" => .F { n: 6 }, "f8" => .F { n: 8 }, "f9" => .F { n: 9 }, "f10" => .F { n: 10 }, "f11" => .F { n: 11 }, "f12" => .F { n: 12 }
+        "insert" => .Insert, "f2" => .F { n: 2 }, "f4" => .F { n: 4 }, "f5" => .F { n: 5 }, "f6" => .F { n: 6 }, "f8" => .F { n: 8 }, "f9" => .F { n: 9 }, "f10" => .F { n: 10 }, "f11" => .F { n: 11 }, "f12" => .F { n: 12 }
         _ => .Char { ch: std.text.decode_char(name, 0).c }
     }
 }

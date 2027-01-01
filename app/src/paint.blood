@@ -59,12 +59,12 @@ pub fn App.frame(a: App) -> Frame {
         let crumbs = a.crumbs_h(g)
         let y = all.y + tabs + crumbs
         let half = if a.in_diff(g) { std.f32.floor(each / 2.0) } else { 0.0 }
-        let gutter_w = std.f32.min(std.f32.max(0.0, each - half - a.cell * 4.0), std.f32.round((width.to_f32() + 4.5) * a.cell))
+        let gutter_w = std.f32.min(std.f32.max(0.0, each - half - a.cell * 4.0), std.f32.round((width.to_f32() + if fmt.glyphs { 4.5 } else { 2.5 }) * a.cell))
         let text_w = each - half - gutter_w
         let map_w = if active is .Some(_) && !a.in_diff(g) { a.map_width(fmt, text_w) } else { 0.0 }
         let left = if fmt.map_left { map_w } else { 0.0 }
         let x0 = all.x + half + left + gutter_w
-        let tw = if map_w > 0.0 { text_w - map_w - BAR_ROOM } else { text_w }
+        let tw = if map_w > 0.0 { text_w - map_w - fmt.bar_wide.to_f32() } else { text_w }
         groups.push(GroupFrame {
             all, tabs: rect(all.x, all.y, each, tabs), crumbs: rect(all.x, all.y + tabs, each, crumbs), gutter: rect(all.x + half + left, y, gutter_w, below - y), text: rect(x0, y, tw, below - y), was: rect(all.x, y, half, below - y)
             map: rect(if fmt.map_left { all.x } else { x0 + tw }, y, map_w, below - y), bar: rect(x0, y, text_w - left, below - y)
@@ -503,7 +503,9 @@ priv fn App.paint_text(mut a: App, g: u64, i: u64, tab: Tab, f: GroupFrame) {
     let .Some((_, laid)) = a.lay(g) else { return }
     let shape = a.groups[g].laid[laid].rows.shape
     let count = a.groups[g].laid[laid].rows.count(a.files[i].doc)
-    let top = (tab.top / lh.to_f64()).to_u64()
+    // Where the rows are scrolled to: `editor.padding.top` is room above the first.
+    let past_rows = a.past_rows(g)
+    let top = (std.f64.max(past_rows, 0.0) / lh.to_f64()).to_u64()
     let first = if top > OVERSCAN { top - OVERSCAN } else { 0 }
     let last = std.num.min(count, top + (f.text.h / lh).to_u64() + 2 + OVERSCAN)
     let active = g == a.group && a.focus is .Editor
@@ -532,7 +534,7 @@ priv fn App.paint_text(mut a: App, g: u64, i: u64, tab: Tab, f: GroupFrame) {
         for k in sub..std.num.max(c.rows.len(), sub + 1) {
             if n >= last || k >= c.rows.len() { n += 1; break }
             let end = k + 1 == c.rows.len()
-            rows.push(Strip { line, y: f.text.y + (n.to_f64() * lh.to_f64() - tab.top).to_f32(), start, lo: c.rows[k].at, hi: if end { text.len() } else { c.rows[k + 1].at }, col: c.rows[k].col, indent: if k > 0 { c.indent } else { 0 }, first: k == 0, last: end })
+            rows.push(Strip { line, y: f.text.y + (n.to_f64() * lh.to_f64() - past_rows).to_f32(), start, lo: c.rows[k].at, hi: if end { text.len() } else { c.rows[k + 1].at }, col: c.rows[k].col, indent: if k > 0 { c.indent } else { 0 }, first: k == 0, last: end })
             n += 1
         }
         texts.push((line, move text))
@@ -554,7 +556,8 @@ priv fn App.paint_text(mut a: App, g: u64, i: u64, tab: Tab, f: GroupFrame) {
     let path = a.files[i].path.clone()
     if a.files[i].counted == 0 { a.files[i].counted = a.files[i].doc.buf.line_count() }
     let paused = a.paused_at(path)
-    if !path.is_empty() {
+    // `editor.glyphMargin` off takes the strip for breakpoints and the like away.
+    if !path.is_empty() && fmt.glyphs {
         let over = a.canvas.spot(dots, .Dots { group: g }, .Hand)
         for r in rows {
             if !r.first { continue }
@@ -569,9 +572,12 @@ priv fn App.paint_text(mut a: App, g: u64, i: u64, tab: Tab, f: GroupFrame) {
     for r in rows {
         if !r.first { continue }
         let n = line_label(fmt.line_numbers, r.line, main_line, a.files[i].doc.buf.line_count())
-        if n.is_empty() { continue }
+        // `editor.renderFinalNewline`: the empty line after the last ending.
+        let last_empty = r.line + 1 == a.files[i].doc.buf.line_count() && a.files[i].doc.buf.line_start(r.line) == a.files[i].doc.buf.len()
+        if n.is_empty() || (last_empty && fmt.final_number == "off") { continue }
         let w = n.len().to_f32() * a.cell
-        a.canvas.text(f.gutter.x + f.gutter.w - w - a.cell * 2.0, r.y + drop, n, ty, if r.line == main_line { t.line_on } else { t.faint })
+        let ink = if r.line == main_line { t.line_on } else if last_empty && fmt.final_number == "dimmed" { t.faint.with_alpha(0.4) } else { t.faint }
+        a.canvas.text(f.gutter.x + f.gutter.w - w - a.cell * 2.0, r.y + drop, n, ty, ink)
     }
     let mx = f.gutter.x + f.gutter.w - a.cell * 1.75
     for m in a.files[i].base.marks {
@@ -605,7 +611,7 @@ priv fn App.paint_text(mut a: App, g: u64, i: u64, tab: Tab, f: GroupFrame) {
     if tab.diff {
         for m in a.files[i].base.marks { for r in rows { if r.line >= m.from && r.line < m.to { a.canvas.fill(rect(f.text.x, r.y, f.text.w, lh), ui.Color.mix_srgb(t.bg, t.string, 0.13)) } } }
         // Where the other side has more.
-        for n in first..last { if a.groups[g].laid[laid].rows.is_gap(a.files[i].doc, n) { a.canvas.fill(rect(f.text.x, f.text.y + (n.to_f64() * lh.to_f64() - tab.top).to_f32(), f.text.w, lh), t.side) } }
+        for n in first..last { if a.groups[g].laid[laid].rows.is_gap(a.files[i].doc, n) { a.canvas.fill(rect(f.text.x, f.text.y + (n.to_f64() * lh.to_f64() - past_rows).to_f32(), f.text.w, lh), t.side) } }
     }
     let from_col = (tab.left / a.cell).to_u64()
     let to_col = from_col + (f.text.w / a.cell).to_u64() + 2
@@ -628,7 +634,7 @@ priv fn App.paint_text(mut a: App, g: u64, i: u64, tab: Tab, f: GroupFrame) {
         if mark_text && cursor_lines.contains(r.line) { a.canvas.fill(rect(f.text.x, y, f.text.w, lh), t.current); a.paint_rulers(fmt.rulers, rect(f.text.x, y, f.text.w, lh), tab.left) }
         if paused is .Some(p) && p.0 == r.line { a.canvas.fill(rect(f.text.x, y, f.text.w, lh), ui.Color.mix_srgb(t.bg, if p.1 { t.number } else { t.string }, 0.22)) }
         let shut = r.last && !tab.diff && a.files[i].folds.is_shut(r.line)
-        if shut { a.canvas.fill(rect(f.text.x, y, f.text.w, lh), t.select.with_alpha(0.25)) }
+        if shut && fmt.fold_highlight { a.canvas.fill(rect(f.text.x, y, f.text.w, lh), t.select.with_alpha(0.25)) }
         // Matches, then selections over them.
         if a.finder.open && g == a.group {
             for h in a.finder.scope { if h.from <= end && h.to >= start { a.canvas.fill(rect(f.text.x, y, f.text.w, lh), t.scope) } }
@@ -656,7 +662,7 @@ priv fn App.paint_text(mut a: App, g: u64, i: u64, tab: Tab, f: GroupFrame) {
                 a.canvas.outline(rect(x0 + x, y, w, lh), t.active, t.faint, 2.0)
             }
         }
-        a.paint_guides(lines, at, r, f.text.x - tab.left, y, size)
+        a.paint_guides(lines, at, r, f.text.x - tab.left, y, a.files[i].doc.indent.one())
         let shown = r.col + from_col
         if fmt.controls { a.paint_controls(text, r, x0, y, lh, drop, ty, to_col, size) }
         a.paint_blanks(lines, text, r, x0, y + drop, ty, (from_col, to_col), size)
@@ -712,7 +718,7 @@ priv fn App.paint_text(mut a: App, g: u64, i: u64, tab: Tab, f: GroupFrame) {
         }
     }
     if lamp is .Some((line, false)) { for r in rows { if r.first && r.line == line { a.paint_bulb(rect(f.text.x - tab.left, r.y, a.cell * 2.4, lh)) } } }
-    if fmt.bar_down { a.canvas.sheet(f.bar, .None); if !tab.diff { a.paint_ruler(g, i, laid, f.bar, count) }; a.paint_thumb(g, tab, f.bar, count, lh, fmt.past_end); a.canvas.sheet(f.text, .None) }
+    if fmt.bar_down { a.canvas.sheet(f.bar, .None); if !tab.diff { a.paint_ruler(g, i, laid, f.bar, count) }; a.paint_thumb(g, tab, f.bar, count, lh, i, laid); a.canvas.sheet(f.text, .None) }
     if shape.wrap == 0 && !tab.diff {
         let wide = a.groups[g].laid[laid].wide
         for (_, text) in texts {
@@ -732,11 +738,13 @@ priv fn App.paint_text(mut a: App, g: u64, i: u64, tab: Tab, f: GroupFrame) {
 /// of its row.
 priv fn App.paint_caret(mut a: App, fmt: Format, text: str, at: u64, cell: ui.Rect, drop: f32, ty: Type) {
     let ink = a.theme.caret
-    let style = fmt.caret_style
+    let style = if a.overtype { fmt.over_caret.clone() } else { fmt.caret_style.clone() }
     if style == "line" || style == "line-thin" {
         // `editor.cursorWidth` is only for "line", and never wider than a character.
         let w: f32 = if style == "line-thin" { 1.0 } else if fmt.caret_width == 0 { 2.0 } else { std.f32.min(fmt.caret_width.to_f32(), a.cell) }
-        a.canvas.fill(rect(cell.x, cell.y, w, cell.h), ink)
+        // `editor.cursorHeight`, no taller than the line and in its middle.
+        let h = if fmt.caret_height == 0 { cell.h } else { std.f32.min(fmt.caret_height.to_f32(), cell.h) }
+        a.canvas.fill(rect(cell.x, cell.y + (cell.h - h) / 2.0, w, h), ink)
         return
     }
     let next = if at < text.len() { std.text.next_grapheme(text, at) } else { at }
@@ -852,35 +860,76 @@ pub fn App.paint_line(mut a: App, text: str, spans: Vec<syntax.Span>, inks: Vec<
     }
 }
 
-priv fn App.thumb(a: App, tab: Tab, area: ui.Rect, count: u64, lh: f32, past: bool) -> Option<ui.Rect> {
-    let all = scroll_most(count, lh, area.h, past) + area.h.to_f64()
-    if count.to_f64() * lh.to_f64() <= area.h.to_f64() { return .None }
+/// The slider beside the text, `editor.scrollbar.verticalScrollbarSize` wide, less a margin.
+priv fn App.thumb(a: App, g: u64, tab: Tab, area: ui.Rect, i: u64, k: u64) -> Option<ui.Rect> {
+    let count = a.groups[g].laid[k].rows.count(a.files[i].doc)
+    let (most, below) = a.most_down(g, i, k)
+    let all = most + area.h.to_f64()
+    let wide = a.format_of(i).bar_wide.to_f32()
+    if wide == 0.0 || a.pads(g).0 + count.to_f64() * a.line_h().to_f64() + below <= area.h.to_f64() { return .None }
     let h = std.f32.max((area.h.to_f64() / all).to_f32() * area.h, 24.0)
-    let most = all - area.h.to_f64()
-    .Some(rect(area.x + area.w - 11.0, area.y + (tab.top / most).to_f32() * (area.h - h), 9.0, h))
+    let (edge, w) = if wide > 5.0 { (2.0f32, wide - 5.0) } else { (0.0f32, wide) }
+    .Some(rect(area.x + area.w - w - edge, area.y + std.f64.min(tab.top / std.f64.max(most, 1.0), 1.0).to_f32() * (area.h - h), w, h))
 }
 
-priv fn App.paint_thumb(mut a: App, g: u64, tab: Tab, area: ui.Rect, count: u64, lh: f32, past: bool) {
-    let .Some(r) = a.thumb(tab, area, count, lh, past) else { return }
+priv fn App.paint_thumb(mut a: App, g: u64, tab: Tab, area: ui.Rect, count: u64, lh: f32, i: u64, k: u64) {
+    let .Some(r) = a.thumb(g, tab, area, i, k) else { return }
     let held = a.grab is .Thumb { .. }
-    let hot = a.canvas.spot(rect(r.x - 2.0, r.y, 13.0, r.h), .Thumb { group: g }, .Arrow)
+    // The strip it runs in, which `editor.scrollbar.scrollByPage` says how a click on goes.
+    let wide = a.format_of(i).bar_wide.to_f32()
+    let _ = a.canvas.spot(rect(area.x + area.w - wide, area.y, wide, area.h), .Track { group: g, across: false }, .Arrow)
+    let hot = a.canvas.spot(rect(r.x - 2.0, r.y, r.w + 4.0, r.h), .Thumb { group: g }, .Arrow)
     a.canvas.fill(r, a.theme.dim.with_alpha(if held { 0.6 } else if hot { 0.45 } else { 0.25 }), 4.5)
+}
+
+/// A press on the strip beside or below the slider: by a page towards the press, or with the slider's
+/// middle to it, and the slider is then held.
+pub fn App.press_track(mut a: App, g: u64, across: bool, x: f32, y: f32) {
+    let n = a.groups[g].at
+    let tab = a.groups[g].tabs[n]
+    let .Some((i, k)) = a.lay(g) else { return }
+    let by_page = a.format_of(i).by_page
+    let f = a.frame().groups[g]
+    if across {
+        let .Some((r, _, _)) = a.across(g, tab, f.text, k) else { return }
+        if by_page { a.groups[g].tabs[n].left += if x < r.x { 0.0 - f.text.w } else { f.text.w }; a.clamp(g) } else { a.drag_across(g, x - r.w / 2.0) }
+        let now = a.groups[g].tabs[n]
+        if a.across(g, now, f.text, k) is .Some((to, _, _)) { a.grab = .Across { group: g, by: x - to.x } }
+    } else {
+        let .Some(r) = a.thumb(g, tab, f.bar, i, k) else { return }
+        if by_page { a.groups[g].tabs[n].top += (if y < r.y { 0.0 - f.text.h } else { f.text.h }).to_f64(); a.clamp(g) } else { a.drag_thumb(g, y - r.h / 2.0) }
+        let now = a.groups[g].tabs[n]
+        if a.thumb(g, now, f.bar, i, k) is .Some(to) { a.grab = .Thumb { group: g, by: y - to.y } }
+    }
+    a.stale = true
+}
+
+/// `editor.scrollbar.horizontalScrollbarSize` and `verticalScrollbarSize` for what group `g` shows.
+priv fn App.bar_sizes(a: App, g: u64, k: u64) -> (f32, f32) {
+    let .Some(i) = a.index(a.groups[g].laid[k].file) else { return (12.0, 14.0) }
+    let f = a.format_of(i)
+    (f.bar_high.to_f32(), f.bar_wide.to_f32())
 }
 
 /// The bar along the bottom, when a line has been seen that doesn't fit.
 priv fn App.across(a: App, g: u64, tab: Tab, area: ui.Rect, k: u64) -> Option<(ui.Rect, f32, f32)> {
     let all = a.breadth(g, k)
     if a.groups[g].laid[k].wide <= area.w && tab.left <= 0.0 { return .None }
-    let track = area.w - 14.0
+    let (high, side) = a.bar_sizes(g, k)
+    if high == 0.0 { return .None }
+    let (edge, tall) = if high > 3.0 { (2.0f32, high - 3.0) } else { (0.0f32, high) }
+    let track = area.w - side
     let w = std.f32.clamp(area.w / std.f32.max(all, area.w) * track, 24.0, std.f32.max(track, 24.0))
     let most = std.f32.max(all - area.w, 1.0)
-    .Some((rect(area.x + std.f32.min(tab.left / most, 1.0) * (track - w), area.y + area.h - 11.0, w, 9.0), track - w, most))
+    .Some((rect(area.x + std.f32.min(tab.left / most, 1.0) * (track - w), area.y + area.h - tall - edge, w, tall), track - w, most))
 }
 
 priv fn App.paint_across(mut a: App, g: u64, tab: Tab, area: ui.Rect, k: u64) {
     let .Some((r, _, _)) = a.across(g, tab, area, k) else { return }
     let held = a.grab is .Across { .. }
-    let hot = a.canvas.spot(rect(r.x, r.y - 2.0, r.w, 13.0), .Across { group: g }, .Arrow)
+    let (high, side) = a.bar_sizes(g, k)
+    let _ = a.canvas.spot(rect(area.x, area.y + area.h - high, std.f32.max(area.w - side, 0.0), high), .Track { group: g, across: true }, .Arrow)
+    let hot = a.canvas.spot(rect(r.x, r.y - 2.0, r.w, r.h + 4.0), .Across { group: g }, .Arrow)
     a.canvas.fill(r, a.theme.dim.with_alpha(if held { 0.6 } else if hot { 0.45 } else { 0.25 }), 4.5)
 }
 
@@ -901,11 +950,8 @@ pub fn App.drag_thumb(mut a: App, g: u64, y: f32) {
     let n = a.groups[g].at
     let tab = a.groups[g].tabs[n]
     let .Some((i, k)) = a.lay(g) else { return }
-    let count = a.groups[g].laid[k].rows.count(a.files[i].doc)
-    let lh = a.line_h()
-    let past = a.format_of(i).past_end
-    let .Some(r) = a.thumb(tab, area, count, lh, past) else { return }
-    let most = scroll_most(count, lh, area.h, past)
+    let .Some(r) = a.thumb(g, tab, area, i, k) else { return }
+    let most = a.most_down(g, i, k).0
     a.groups[g].tabs[n].top = (y - area.y).to_f64() / std.f32.max(area.h - r.h, 1.0).to_f64() * most
     a.clamp(g)
     a.stale = true
@@ -939,9 +985,10 @@ priv fn App.paint_status(mut a: App, at: ui.Rect) {
         (a.files[i].paint.language.clone(), .None)
         (if a.files[i].doc.eol is .Lf { "LF" } else { "CRLF" }, .Some(Cmd.EolSwap))
         (encoding_name(a.files[i].encoding), .Some(Cmd.Encoding))
-        (if ind.tabs { "Tab Size: ${ind.size}" } else { "Spaces: ${ind.size}" }, .Some(if ind.tabs { Cmd.IndentSpaces } else { Cmd.IndentTabs }))
+        (if ind.tabs { "Tab Size: ${ind.size}" } else if ind.one() == ind.size { "Spaces: ${ind.size}" } else { "Spaces: ${ind.one()} (Tab Size: ${ind.size})" }, .Some(if ind.tabs { Cmd.IndentSpaces } else { Cmd.IndentTabs }))
         (place, .Some(Cmd.GoToLine))
     ]
+    if a.overtype { items.push(("OVR", .Some(Cmd.Overtype))) }
     if a.book_here() is .Some(k) { items = a.nb_status(k) }
     let x = at.x + at.w - bell
     for (text, cmd) in items {

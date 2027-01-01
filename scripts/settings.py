@@ -169,6 +169,8 @@ PARTLY = {
     'window.title': '`${remoteName}` and `${folderLocation}` are empty',
     'search.quickAccess.preserveInput': 'Quick Search (the `%` quick access provider) is not implemented; the name is read and scoped, but there is no Quick Search input to restore',
     'search.useIgnoreFilesInFindFiles': 'CodeRed has no extension host or `workspace.findFiles` API; the name is read and scoped and `App.find_files_heeds_ignores` mirrors the policy, but no API call uses it',
+    'editor.useTabStops': 'Indenting does not realign a line that an `onEnter` rule put off its tab stop, such as one continuing a block comment.',
+    'editor.foldingMaximumRegions': 'Nothing says that the limit was reached.',
 }
 # Where CodeRed has nothing for the setting to act on: a name or a prefix ending in a dot, and why.
 NA = [
