@@ -160,7 +160,6 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # Read, but not all of it does what upstream does.
 PARTLY = {
     'editor.cursorBlinking': '`smooth`, `phase` and `expand` blink as `blink` does',
-    'editor.wordSeparators': 'whole-word Find and growing the selection still use the usual separators',
     'workbench.tree.indent': 'the explorer only; its folder marks take the room they always did',
     'window.title': '`${remoteName}` and `${folderLocation}` are empty',
     'window.menuBarVisibility': '`compact` shows the bar as `classic` does',
