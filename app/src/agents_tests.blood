@@ -666,3 +666,98 @@ test "chat: conversations are listed by how long ago" {
         }?
     }
 }
+
+// --- what can be chosen, and the agent's commands -----------------------------------------------------
+
+priv fn values(id: str, now: str) -> str { "{\"type\":\"select\",\"id\":\"$id\",\"name\":\"${id.upper()}\",\"category\":\"$id\",\"currentValue\":\"$now\",\"options\":[{\"value\":\"a\",\"name\":\"Alpha $id\"},{\"value\":\"b\",\"name\":\"Beta $id\",\"description\":\"the second\"}]}" }
+
+test "chat: config options are chosen from menus, and stand instead of modes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.with_agents()
+            assert a.start_agent()
+            a.agent_says("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}")
+            assert a.to_agent().contains("\"configOptions\":{\"boolean\":true}")
+            let fast = "{\"type\":\"boolean\",\"id\":\"fast\",\"name\":\"Fast\",\"category\":\"speed\",\"currentValue\":false}"
+            a.agent_says("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s1\",\"configOptions\":[${values("mode", "a")},${values("model", "b")},$fast],\"modes\":{\"currentModeId\":\"z\",\"availableModes\":[{\"id\":\"z\",\"name\":\"Old\"}]}}}")
+            let _ = a.to_agent()
+            a.show_chat()
+            a.paint()
+            let words = a.canvas.words()
+            assert words.contains("Alpha mode ▾") && words.contains("Beta model ▾") && words.contains("Fast: Off") && !words.contains("Old")
+            assert a.chat_name(.Setting { at: 0 }) == "MODE, Alpha mode"
+            assert a.press_on(.Chat { act: .Setting { at: 0 } })
+            a.paint()
+            assert a.canvas.words().contains("Beta mode") && a.chat_name(.Take { at: 0 }).contains("checked")
+            // The keys move and choose, and nothing is shown as chosen until the agent says so.
+            a.keys("down")
+            a.keys("enter")
+            assert a.chat.picking is .None
+            assert a.to_agent().contains("\"method\":\"session/set_config_option\",\"params\":{\"sessionId\":\"s1\",\"configId\":\"mode\",\"value\":\"b\"}")
+            assert a.setting_label(0) == "Alpha mode ▾"
+            a.agent_says("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"configOptions\":[${values("mode", "b")}]}}")
+            assert a.setting_label(0) == "Beta mode ▾" && a.chat.talk[0].session.settings.len() == 1
+            a.agent_tells("{\"sessionUpdate\":\"config_option_update\",\"configOptions\":[$fast]}")
+            assert a.press_on(.Chat { act: .Setting { at: 0 } })
+            assert a.to_agent().contains("\"configId\":\"fast\",\"type\":\"boolean\",\"value\":true")
+            // A menu is put away by Escape, and nothing is sent.
+            a.agent_tells("{\"sessionUpdate\":\"config_option_update\",\"configOptions\":[${values("model", "a")}]}")
+            a.run(.ChatModel)
+            assert a.chat.picking is .Some(_)
+            a.keys("escape")
+            assert a.chat.picking is .None && a.to_agent().is_empty() && a.focus == (Focus.In { field: .Chat })
+        }?
+    }
+}
+
+test "chat: an agent with the older modes has them set their own way" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.with_agents()
+            assert a.start_agent()
+            a.agent_says("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}")
+            a.agent_says("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s1\",\"modes\":{\"currentModeId\":\"ask\",\"availableModes\":[{\"id\":\"ask\",\"name\":\"Ask\"},{\"id\":\"code\",\"name\":\"Code\",\"description\":\"writes\"}]}}}")
+            let _ = a.to_agent()
+            a.run(.ChatMode)
+            a.keys("down")
+            a.keys("enter")
+            assert a.to_agent().contains("\"method\":\"session/set_mode\",\"params\":{\"sessionId\":\"s1\",\"modeId\":\"code\"}")
+            a.agent_says("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{}}")
+            assert a.setting_label(0) == "Code ▾"
+            a.agent_tells("{\"sessionUpdate\":\"current_mode_update\",\"currentModeId\":\"ask\"}")
+            assert a.setting_label(0) == "Ask ▾"
+            assert !a.chat.talk[0].session.set("mode", "other") && a.to_agent().is_empty()
+        }?
+    }
+}
+
+test "chat: the agent's commands are completed after a slash" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.ready()
+            a.agent_tells("{\"sessionUpdate\":\"available_commands_update\",\"availableCommands\":[{\"name\":\"clear\",\"description\":\"Forget it\"},{\"name\":\"plan\",\"description\":\"Make a plan\",\"input\":{\"hint\":\"what to plan\"}}]}")
+            a.show_chat()
+            a.types("/")
+            a.paint()
+            assert a.canvas.words().contains("/clear") && a.canvas.words().contains("Make a plan")
+            a.types("pl")
+            assert a.chat_completions().len() == 1
+            a.keys("enter")
+            assert a.chat.typed.buf.all() == "/plan " && a.to_agent().is_empty()
+            a.paint()
+            assert a.canvas.words().contains("what to plan")
+            a.types("it")
+            a.keys("enter")
+            assert a.to_agent().contains("\"text\":\"/plan it\"")
+            a.agent_says("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"stopReason\":\"end_turn\"}}")
+            // One that's typed whole and takes nothing goes with one Enter.
+            a.types("/clear")
+            a.keys("enter")
+            assert a.to_agent().contains("\"text\":\"/clear\"")
+            a.agent_says("{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"stopReason\":\"end_turn\"}}")
+            a.types("/c")
+            a.keys("escape")
+            assert a.chat_completions().is_empty() && a.focus == (Focus.In { field: .Chat })
+        }?
+    }
+}

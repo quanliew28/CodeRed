@@ -72,6 +72,29 @@ pub struct Asking { pub reply: str, pub call: Call, pub choices: Vec<Choice> }
 @derive(Eq, Show)
 pub struct Method { pub id: str, pub name: str, pub about: str }
 
+/// One thing a session setting can be set to. `group` is the heading it comes under, if any.
+@derive(Eq, Show)
+pub struct Value { pub value: str, pub name: str, pub about: str = "", pub group: str = "" }
+
+/// Something of a session that can be chosen: one of the protocol's config options, or its modes in
+/// the shape of one. An on-off option is `boolean`, and its `current` is "true" or "false".
+@derive(Eq, Show)
+pub struct Setting {
+    pub id: str
+    pub name: str
+    pub about: str = ""
+    pub category: str = ""
+    pub boolean: bool = false
+    pub current: str = ""
+    pub values: Vec<Value> = []
+    /// The older modes, which are set by a request of their own.
+    priv mode: bool = false
+}
+
+/// A command the agent takes when a message starts with its name. `hint` says what may follow.
+@derive(Eq, Show)
+pub struct Slash { pub name: str, pub about: str, pub hint: str = "" }
+
 /// What only the editor can do. `reply` goes back with the answer.
 @derive(Eq, Show)
 pub enum Event {
@@ -84,7 +107,7 @@ pub enum Event {
 }
 
 @derive(Eq)
-priv enum Ask { Start, Open, Resume, SignIn, Prompt }
+priv enum Ask { Start, Open, Resume, SignIn, Prompt, Mode { id: str }, Config }
 
 pub struct Session {
     pub phase: Phase = .Starting
@@ -95,6 +118,10 @@ pub struct Session {
     pub name: str = ""
     pub items: Vec<Item> = []
     pub plan: Vec<Step> = []
+    pub settings: Vec<Setting> = []
+    pub slashes: Vec<Slash> = []
+    /// What the agent calls the conversation, if it does.
+    pub title: str = ""
     pub asking: Vec<Asking> = []
     pub methods: Vec<Method> = []
     /// Somebody asked to stop the turn, and the agent hasn't said it has.
@@ -131,7 +158,7 @@ priv fn quote(s: str) -> str { let w = std.json.Writer.new(); w.str(s); std.json
 /// of a workspace; both are absolute. With `past`, an earlier session's name, it goes on with that.
 pub fn Session.new(root: str, version: str, more: Vec<str> = [], past: str = "") -> Session {
     let s = Session { root: root.clone(), more: more.clone(), past: past.clone() }
-    s.ask(.Start, "initialize", "{\"protocolVersion\":$PROTOCOL,\"clientCapabilities\":{\"fs\":{\"readTextFile\":true,\"writeTextFile\":true},\"terminal\":false},\"clientInfo\":{\"name\":\"codered\",\"title\":\"CodeRed\",\"version\":${quote(version)}}}")
+    s.ask(.Start, "initialize", "{\"protocolVersion\":$PROTOCOL,\"clientCapabilities\":{\"fs\":{\"readTextFile\":true,\"writeTextFile\":true},\"terminal\":false,\"session\":{\"configOptions\":{\"boolean\":true}}},\"clientInfo\":{\"name\":\"codered\",\"title\":\"CodeRed\",\"version\":${quote(version)}}}")
     s
 }
 
@@ -231,6 +258,23 @@ pub fn Session.choose(mut s: Session, choice: str) -> bool {
     true
 }
 
+/// Sets one of the session's settings to a value it offers. What's shown changes when the agent
+/// says it has.
+pub fn Session.set(mut s: Session, id: str, value: str) -> bool {
+    if !(s.phase is .Ready | .Working) { return false }
+    for i in 0..s.settings.len() {
+        if s.settings[i].id != id { continue }
+        let boolean = s.settings[i].boolean
+        if boolean { if value != "true" && value != "false" { return false } } else if !s.settings[i].values.any({ (v: Value) -> bool => v.value == value }) { return false }
+        if s.settings[i].mode { s.ask(.Mode { id: value.clone() }, "session/set_mode", "{\"sessionId\":${quote(s.id)},\"modeId\":${quote(value)}}") } else {
+            let what = if boolean { "\"type\":\"boolean\",\"value\":$value" } else { "\"value\":${quote(value)}" }
+            s.ask(.Config, "session/set_config_option", "{\"sessionId\":${quote(s.id)},\"configId\":${quote(id)},$what}")
+        }
+        return true
+    }
+    false
+}
+
 /// Asks the agent to sign in the way somebody chose, and to open a session after that.
 pub fn Session.sign_in(mut s: Session, method: str) {
     if !(s.phase is .SignIn) || !s.methods.any({ (m: Method) -> bool => m.id == method }) { return }
@@ -316,14 +360,22 @@ priv fn Session.take(mut s: Session, line: str) {
         let p = match v.get_view("params") { .Some(p) => p.to_owned(), .None => empty }
         match v.get_view("id") {
             .Some(id) => s.asked_of_us(m, id.encode(), p)
-            .None => if m == "session/update" && word(p, "sessionId") == s.id && p.get_view("update") is .Some(u) { s.update(u.to_owned()) }
+            .None => if m == "session/update" && p.get_view("update") is .Some(u) {
+                // What can be chosen may be told before the answer that names the session.
+                let early = s.id.is_empty() && s.phase is .Opening && !word(u.to_owned(), "sessionUpdate").ends_with("_chunk") && !word(u.to_owned(), "sessionUpdate").starts_with("tool") && word(u.to_owned(), "sessionUpdate") != "plan"
+                if early || word(p, "sessionId") == s.id { s.update(u.to_owned()) }
+            }
         }
         return
     }
     let id: Option<u64> = match v.get_view("id") { .Some(i) => i.as_u64(), .None => .None }
     let .Some(n) = id else { return }
     let what: Option<Ask> = .None
-    for i in 0..s.asked.len() { if s.asked[i].0 == n { what = .Some(if s.asked[i].1 is .Start { .Start } else if s.asked[i].1 is .Open { .Open } else if s.asked[i].1 is .Resume { .Resume } else if s.asked[i].1 is .SignIn { .SignIn } else { .Prompt }); let _ = try s.asked.remove(i); break } }
+    for i in 0..s.asked.len() {
+        if s.asked[i].0 != n { continue }
+        if (try s.asked.remove(i)) is .Ok(x) { let (_, ask) = move x; what = .Some(move ask) }
+        break
+    }
     let .Some(w) = what else { return }
     if v.get_view("error") is .Some(e) {
         let why = word(e, "message")
@@ -333,6 +385,7 @@ priv fn Session.take(mut s: Session, line: str) {
             .Open => if auth && !s.methods.is_empty() { s.phase = .SignIn; s.note("The agent asks you to sign in.") } else { s.fail(if auth { "The agent asks you to sign in. Do that with its own program first. $why" } else { "The agent couldn't open a session. $why" }) }
             .SignIn => { s.phase = .SignIn; s.wrong("Signing in didn't work. $why") }
             .Resume => if auth && !s.methods.is_empty() { s.phase = .SignIn; s.note("The agent asks you to sign in.") } else if auth { s.fail("The agent asks you to sign in. Do that with its own program first. $why") } else { s.lose(why) }
+            .Mode { .. } | .Config => s.wrong("That couldn't be set. $why")
             .Prompt => { s.phase = .Ready; s.cancelling = false; s.drop_asking(); s.wrong(if why.is_empty() { "The request failed." } else { why }) }
         }
         s.version += 1
@@ -362,11 +415,18 @@ priv fn Session.take(mut s: Session, line: str) {
         .Open => {
             s.id = word(r, "sessionId")
             if s.id.is_empty() { s.fail("The agent opened a session without a name."); return }
+            s.offer(r)
             s.phase = .Ready
             s.version += 1
             s.send_held()
         }
+        .Mode { id } => {
+            for i in 0..s.settings.len() { if s.settings[i].mode { s.settings[i].current = id.clone() } }
+            s.version += 1
+        }
+        .Config => s.offer(r)
         .Resume => {
+            s.offer(r)
             s.replaying = false
             s.phase = .Ready
             s.version += 1
@@ -390,6 +450,59 @@ priv fn Session.take(mut s: Session, line: str) {
     }
 }
 
+/// What an answer or an update says can be chosen. Config options stand instead of modes.
+priv fn Session.offer(mut s: Session, r: std.json.Value) {
+    if r.get_view("configOptions") is .Some(all) && all.is_array() {
+        let found: Vec<Setting> = []
+        for i in 0..std.num.min(all.len(), 12) { if all.at_view(i) is .Some(o) && setting_of(o.to_owned()) is .Some(one) { found.push(one.clone()) } }
+        s.settings = move found
+        s.version += 1
+        return
+    }
+    if s.settings.any({ (x: Setting) -> bool => !x.mode }) { return }
+    let .Some(m) = r.get_view("modes") else { return }
+    let mode = Setting { id: "mode", name: "Mode", category: "mode", current: word(m.to_owned(), "currentModeId"), mode: true }
+    let modes = m.to_owned()
+    if modes.get_view("availableModes") is .Some(all) && all.is_array() {
+        for i in 0..std.num.min(all.len(), 200) {
+            let .Some(x) = all.at_view(i) else { continue }
+            let v = x.to_owned()
+            if !word(v, "id").is_empty() { mode.values.push(Value { value: word(v, "id"), name: word(v, "name"), about: word(v, "description") }) }
+        }
+    }
+    if mode.values.is_empty() { return }
+    s.settings = [move mode]
+    s.version += 1
+}
+
+priv fn setting_of(o: std.json.Value) -> Option<Setting> {
+    let kind = word(o, "type")
+    let one = Setting { id: word(o, "id"), name: word(o, "name"), about: word(o, "description"), category: word(o, "category") }
+    if one.id.is_empty() { return .None }
+    if kind == "boolean" {
+        one.boolean = true
+        one.current = if flag(o, "currentValue") { "true" } else { "false" }
+        return .Some(move one)
+    }
+    // A kind that isn't known yet is left out.
+    if kind != "select" { return .None }
+    one.current = word(o, "currentValue")
+    if o.get_view("options") is .Some(all) && all.is_array() {
+        for i in 0..std.num.min(all.len(), 200) {
+            let .Some(x) = all.at_view(i) else { continue }
+            let v = x.to_owned()
+            if v.get_view("options") is .Some(some) && some.is_array() {
+                for k in 0..std.num.min(some.len(), 200) { if some.at_view(k) is .Some(y) { add_value(mut one, y.to_owned(), word(v, "name")) } }
+            } else { add_value(mut one, v, "") }
+        }
+    }
+    if one.values.is_empty() { .None } else { .Some(move one) }
+}
+
+priv fn add_value(mut one: Setting, v: std.json.Value, group: str) {
+    if !word(v, "value").is_empty() && one.values.len() < 400 { one.values.push(Value { value: word(v, "value"), name: word(v, "name"), about: word(v, "description"), group: group.clone() }) }
+}
+
 priv fn Session.update(mut s: Session, u: std.json.Value) {
     let what = word(u, "sessionUpdate")
     // The conversation told again is here already, as it was written down.
@@ -406,6 +519,25 @@ priv fn Session.update(mut s: Session, u: std.json.Value) {
             s.plan = move plan
             s.version += 1
         }
+        "config_option_update" => s.offer(u)
+        "current_mode_update" => {
+            for i in 0..s.settings.len() { if s.settings[i].mode { s.settings[i].current = word(u, "currentModeId") } }
+            s.version += 1
+        }
+        "available_commands_update" => if u.get_view("availableCommands") is .Some(all) && all.is_array() {
+            let found: Vec<Slash> = []
+            for i in 0..std.num.min(all.len(), 200) {
+                let .Some(x) = all.at_view(i) else { continue }
+                let c = x.to_owned()
+                let name = word(c, "name")
+                if name.is_empty() || name.contains(" ") || name.contains("\n") { continue }
+                let hint = match c.get_view("input") { .Some(h) => word(h.to_owned(), "hint"), .None => "" }
+                found.push(Slash { name, about: word(c, "description"), hint })
+            }
+            s.slashes = move found
+            s.version += 1
+        }
+        "session_info_update" => if u.get_view("title") is .Some(t) { s.title = t.as_str() ?? ""; s.version += 1 }
         _ => ()
     }
 }
