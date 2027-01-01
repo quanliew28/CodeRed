@@ -12,6 +12,16 @@ Positions in VS Code are 1-based `(lineNumber, column)` where column counts **UT
 
 `platform/contextkey/common/contextkey.ts` parses slash-delimited regular expressions, compares numeric values and tests array membership or object keys for `in`. CodeRed uses Blood regular expressions, string arrays and the keys of selected configuration objects.
 
+## TextMate grammars and token colours
+
+From `microsoft/vscode-textmate` v9.4.1, which `package.json` asks for as `^9.4.1`:
+
+- `src/grammar/grammar.ts` `_collectInjections`: the grammar's own `injections`, then the grammars that extensions aim at the root scope or a dotted prefix of it, sorted by priority. `src/matcher.ts`: selectors with `L:`/`R:`, `-`, `|`, `,` and brackets; names in a selector match further and further into the stack.
+- `src/grammar/tokenizeString.ts` `matchInjections`: the earliest start wins, the first of equals; an injection beats the rule only when it starts earlier, or at the same place with `L:`. `_checkWhileConditions`, `handleCaptures`: which scopes captures and begin, end and content names get. `src/rule.ts`, `src/utils.ts` `replaceCaptures`: `$1` and `${1:/downcase}` in names.
+- `src/theme.ts`: rules sorted and inherited down the names; specificity is depth, then each parent's length, then the number of parents; `>`; what a rule leaves out comes from the scopes outside.
+
+From `src/vs/workbench/`: `services/textMate/common/TMGrammarFactory.ts` and `textMateTokenizationFeatureImpl.ts` for `injectTo` and `embeddedLanguages`; `services/themes/common/colorThemeData.ts` for the default rule from `editor.foreground`, rules without a scope being ignored, and `editor.tokenColorCustomizations` (the groups' scopes, then `textMateRules`, general before theme-specific). Its `keywords` group holds `keyword - keyword.operator`, which `theme.ts` reads as a rule that never applies; that is copied.
+
 ## Saving before tasks
 
 `workbench/contrib/tasks/browser/terminalTaskSystem.ts` uses `-Command` for PowerShell and `/d /c` for cmd. PowerShell invokes a quoted executable with `&`. Cmd wraps the entire command line when both command and argument are quoted.

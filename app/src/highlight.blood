@@ -30,6 +30,13 @@ pub struct Highlight {
     priv marks: Vec<Mark>
     /// The brackets of the lines `spans` gave last.
     pub tints: Vec<Vec<Tint>> = []
+    /// With a grammar, the scopes of each part of those lines.
+    pub scoped: Vec<Vec<Scoped>> = []
+    /// What the theme makes of each stack of scopes, and which theme that was.
+    priv looks: Vec<Option<TokenLook>> = []
+    priv looks_of: u64 = 0
+    /// Scopes that are another language, as the grammar's extension says.
+    priv embedded: Vec<(str, str)> = []
     /// Lines lexed so far, for tests and benchmarks.
     pub lexed: u64 = 0
     /// The line to catch up to; 0 when there's nothing to do.
@@ -75,8 +82,11 @@ pub fn Highlight.use_grammar(mut h: Highlight, m: Machine) {
     h.own = .Grammar
     h.fresh.stack = m.start()
     h.marks.clear()
+    h.looks.clear()
     h.machine = .Some(m.clone())
 }
+
+pub fn Highlight.embed(mut h: Highlight, embedded: Vec<(str, str)>) { h.embedded = embedded.clone() }
 
 pub fn Highlight.by_grammar(h: Highlight) -> bool { h.waiting || h.own is .Grammar }
 
@@ -96,13 +106,60 @@ pub fn Highlight.edited(mut h: Highlight, line: u64) { let keep = line / STRIDE 
 pub fn Highlight.stage(h: Highlight) -> u64 { (if h.goal > 0 { 1 } else { 0 }) + (if h.waiting { 2 } else { 0 }) + (if h.own is .Grammar { 4 } else { 0 }) }
 
 /// The spans and bracket colours of lines besides those in view: what's remembered about the view stays.
-pub fn Highlight.glance(mut h: Highlight, buf: codered.core.Buffer, from: u64, to: u64) -> (Vec<Vec<syntax.Span>>, Vec<Vec<Tint>>) {
+pub fn Highlight.glance(mut h: Highlight, buf: codered.core.Buffer, from: u64, to: u64) -> (Vec<Vec<syntax.Span>>, Vec<Vec<Tint>>, Vec<Vec<Scoped>>) {
     let goal = h.goal
     let tints = std.mem.take(mut h.tints)
+    let scoped = std.mem.take(mut h.scoped)
     let out = h.spans(buf, from, to)
     h.goal = goal
     let theirs = std.mem.replace(mut h.tints, move tints)
-    (move out, move theirs)
+    let parts = std.mem.replace(mut h.scoped, move scoped)
+    (move out, move theirs, move parts)
+}
+
+/// How the theme paints the parts of one line. `stamp` is another number for every theme.
+pub fn Highlight.dress(mut h: Highlight, theme: TokenTheme, stamp: u64, parts: Vec<Scoped>) -> Vec<Cloth> {
+    let out: Vec<Cloth> = []
+    if parts.is_empty() || (theme.empty && theme.plain.color is .None) { return out }
+    if h.looks_of != stamp { h.looks.clear(); h.looks_of = stamp }
+    let held = std.mem.take(mut h.machine)
+    let .Some(kept) = move held else { return out }
+    let m = move kept
+    for p in parts {
+        let look = theme.look(m.scopes, p.scope, mut h.looks)
+        let style = look.style ?? 0
+        if look.color is .None && style == 0 { continue }
+        let n = out.len()
+        if n > 0 && out[n - 1].to == p.start && out[n - 1].color == look.color && out[n - 1].style == style { out[n - 1].to = p.end } else { out.push(Cloth { from: p.start, to: p.end, color: look.color, style }) }
+    }
+    h.machine = .Some(move m)
+    out
+}
+
+/// The language a scope of line `line` is in, at byte `at` of it, where that's another than the file's.
+pub fn Highlight.language_within(mut h: Highlight, buf: codered.core.Buffer, line: u64, at: u64) -> Option<str> {
+    if h.embedded.is_empty() { return .None }
+    let (_, _, parts) = h.glance(buf, line, line + 1)
+    if parts.is_empty() { return .None }
+    let .Some(m) = h.machine else { return .None }
+    for p in parts[0] {
+        if at < p.start || at >= p.end { continue }
+        // The innermost scope that names one counts, and of its keys the longest.
+        let path = m.scopes.path(p.scope)
+        for k in 0..path.len() {
+            let name = path[path.len() - 1 - k].clone()
+            let best = ""
+            let language = ""
+            for (scope, id) in h.embedded { if scope.len() >= best.len() && scope_under(name, scope) { best = scope.clone(); language = id.clone() } }
+            if !language.is_empty() { return .Some(language) }
+        }
+    }
+    .None
+}
+
+pub fn comment_of(language: str) -> str {
+    for (_, label, _, mark) in LANGUAGES { if language_id(label) == language { return mark.clone() } }
+    ""
 }
 
 pub fn Highlight.behind(h: Highlight) -> bool { h.goal > 0 }
@@ -131,6 +188,7 @@ pub fn Highlight.spans(mut h: Highlight, buf: codered.core.Buffer, from: u64, to
     h.goal = if far && from - have <= REACH { from } else { 0 }
     let at = if far { h.fresh.clone() } else { h.marks[line / STRIDE].clone() }
     let tints: Vec<Vec<Tint>> = []
+    let scoped: Vec<Vec<Scoped>> = []
     // As upstream's language configurations have it.
     let paired = !(h.language is "HTML" | "Markdown") && buf.len() <= TINT_MAX
     while line < to {
@@ -151,11 +209,18 @@ pub fn Highlight.spans(mut h: Highlight, buf: codered.core.Buffer, from: u64, to
         }
         if line >= from && tints.len() <= line - from { tints.push([]) }
         h.lexed += 1
+        if line >= from && h.own is .Grammar {
+            // Lines too long to lex keep their places in the list.
+            while scoped.len() < out.len() { scoped.push([]) }
+            scoped.push(if end - start <= LEX_MAX && h.machine is .Some(m) { m.scoped.clone() } else { [] })
+        }
         if line >= from { out.push(move spans) }
         line += 1
     }
     if to >= buf.line_count() { tint_end(at.open, from, mut tints) }
+    while scoped.len() < out.len() { scoped.push([]) }
     h.tints = move tints
+    h.scoped = move scoped
     out
 }
 

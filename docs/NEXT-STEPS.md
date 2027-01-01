@@ -1,6 +1,6 @@
 # Next steps
 
-For 0.5, support SVG and font assets for file icons and close the remaining settings gaps. TextMate grammars need injections, and text needs more than its eight kinds of colour.
+For 0.5, support SVG and font assets for file icons and close the remaining settings gaps. Only files coloured by an extension's grammar get a theme's finer colours; grammars for the built-in languages, which extensions would also inject into, are next.
 
 The agents panel comes before 1.0. Start with upstream's `src/vs/workbench/contrib/chat` and which protocol the agents speak over standard input and output. They need `App.trusted()`, and their edits go through `Doc.apply`.
 

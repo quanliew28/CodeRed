@@ -36,6 +36,7 @@ Blood 0.0.28, pinned in `workspace.blood`. `scripts/dev` lists every command; it
 - `app/src/profiles.blood` profiles: `App.home` is the profile's folder, for settings and what goes with them; windows, sessions, trust and recent folders go in `App.shared()`.
 - `app/src/themes.blood` choosing colours and icons; `App.try_look` puts on what the list has lit.
 - `app/src/zoom.blood` the window's zoom: `App.w` and every place are in our own points, and only `main.blood` multiplies by `a.scale`. Also `App.set_setting`, which changes settings.json and keeps its comments.
+- `app/src/textmate.blood` grammars, matched as vscode-textmate does it, injections too; `scopes.blood` scope names, their stacks and selectors. `token_theme.blood` what `tokenColors` make of a stack: `App.dress` paints it, under meanings and brackets. `faces.blood` bold and italic; `main.blood` registers the faces.
 - `app/src/tint.blood` bracket colours, worked out with the text's own in `highlight.blood`.
 - `app/src/hover.blood` the box for the word pointed at: when it asks, shows and goes; `prose.blood` the Markdown in it.
 - `app/src/finder.blood` the find box; `look.blood` searching the folder, `swap.blood` replacing in it and showing what that will do, and `unswap.blood` undoing it. An expression runs on PCRE in `core/src/doc/search.blood`, with the other engine only to find where to try.

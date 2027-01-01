@@ -1,0 +1,214 @@
+/// What a theme's `tokenColors` make of a stack of scopes, as vscode-textmate's theme.ts has it: the
+/// most particular rule for the innermost name whose parents are all around it, and what that leaves
+/// out is taken from the scopes outside.
+namespace codered
+
+pub const ITALIC: u8 = 1
+pub const BOLD: u8 = 2
+pub const UNDERLINE: u8 = 4
+pub const STRIKE: u8 = 8
+
+/// How text looks. `.None` leaves it to what's around.
+@derive(Copy, Eq)
+pub struct TokenLook { pub color: Option<ui.Color> = .None, pub style: Option<u8> = .None }
+
+/// One selector of a rule: `scope`, inside `parents`, the nearest first.
+pub struct TokenRule { pub scope: str, pub parents: Vec<str>, pub index: u64, pub look: TokenLook }
+
+priv struct Ruling { depth: u64, parents: Vec<str>, look: TokenLook }
+priv struct Branch { main: Ruling, others: Vec<Ruling> = [], kids: Map<str, u64> = Map.new(), sorted: Vec<Ruling> = [] }
+
+/// A stretch of a line as the theme paints it.
+@derive(Copy, Eq)
+pub struct Cloth { pub from: u64, pub to: u64, pub color: Option<ui.Color>, pub style: u8 }
+
+/// A theme ready for asking.
+pub struct TokenTheme {
+    branches: Vec<Branch> = []
+    /// What text has that no rule speaks of. No colour leaves it to what it had.
+    pub plain: TokenLook = TokenLook {}
+    pub empty: bool = true
+}
+
+// --- reading rules ----------------------------------------------------------------------------------------
+
+priv fn style_of(text: str) -> u8 {
+    let out: u8 = 0
+    for word in text.split(" ") {
+        out = out | match word { "italic" => ITALIC, "bold" => BOLD, "underline" => UNDERLINE, "strikethrough" => STRIKE, _ => 0u8 }
+    }
+    out
+}
+
+/// Adds one selector, such as `source.js string > punctuation`.
+pub fn add_rule(mut out: Vec<TokenRule>, selector: str, look: TokenLook) {
+    let words = selector.trim().split(" ")
+    let scope = words[words.len() - 1].clone()
+    let parents: Vec<str> = []
+    for k in 1..words.len() { parents.push(words[words.len() - 1 - k].clone()) }
+    let index = out.len()
+    out.push(TokenRule { scope, parents: move parents, index, look })
+}
+
+/// The `foreground` and `fontStyle` of a rule's settings.
+pub fn token_style(style: std.json.Value) -> TokenLook {
+    TokenLook {
+        color: match style.get_view("foreground") { .Some(x) => hex_colour(x.as_str() ?? ""), .None => .None }
+        style: match style.get_view("fontStyle") { .Some(x) => match x.as_str() { .Some(s) => .Some(style_of(s)), .None => .None }, .None => .None }
+    }
+}
+
+/// The rules of a `tokenColors` or `textMateRules` list, after those that are there. As upstream, one
+/// without a scope says nothing.
+pub fn token_rules(v: std.json.Value, mut out: Vec<TokenRule>) {
+    if !v.is_array() { return }
+    for i in 0..v.len() {
+        let .Some(rule) = v.at_view(i) else { continue }
+        let .Some(style) = rule.get_view("settings") else { continue }
+        let look = token_style(style.to_owned())
+        if look.color is .None && look.style is .None { continue }
+        let .Some(scope) = rule.get_view("scope") else { continue }
+        // A list keeps its commas; only a single string is split at them.
+        if scope.is_array() {
+            for k in 0..scope.len() { if scope.at_view(k) is .Some(one) && one.as_str() is .Some(s) && !s.is_empty() && out.len() < RULE_MAX { add_rule(mut out, s, look) } }
+        } else if scope.as_str() is .Some(all) && !all.is_empty() {
+            let parts = all.split(",")
+            let (first, last) = (0u64, parts.len())
+            while first < last && parts[first].is_empty() { first += 1 }
+            while last > first && parts[last - 1].is_empty() { last -= 1 }
+            for k in first..last { if out.len() < RULE_MAX { add_rule(mut out, parts[k], look) } }
+        }
+    }
+}
+
+priv const RULE_MAX: u64 = 20_000
+priv const SEGMENTS_MAX: u64 = 30
+
+// --- the tree of names ------------------------------------------------------------------------------------
+
+/// Shorter lists of parents come first.
+priv fn parents_order(a: Vec<str>, b: Vec<str>) -> Ordering {
+    if a.len() != b.len() { return a.len().cmp(b.len()) }
+    for k in 0..a.len() { if a[k] != b[k] { return a[k].cmp(b[k]) } }
+    .Equal
+}
+
+priv fn Ruling.take(mut h: Ruling, depth: u64, look: TokenLook) {
+    h.depth = std.num.max(h.depth, depth)
+    if look.style is .Some(_) { h.look.style = look.style }
+    if look.color is .Some(_) { h.look.color = look.color }
+}
+
+priv fn Branch.child(mut all: Vec<Branch>, at: u64, part: str) -> u64 {
+    if (try all[at].kids.get(part)).ok() is .Some(n) { return n }
+    let made = Branch { main: all[at].main.clone(), others: all[at].others.clone() }
+    let n = all.len()
+    all.push(move made)
+    all[at].kids.insert(part.clone(), n)
+    n
+}
+
+priv fn insert(mut all: Vec<Branch>, r: TokenRule) {
+    let at: u64 = 0
+    let depth: u64 = 0
+    if !r.scope.is_empty() {
+        for part in r.scope.split(".") {
+            if part.is_empty() || depth >= SEGMENTS_MAX { break }
+            at = Branch.child(mut all, at, part)
+            depth += 1
+        }
+    }
+    if r.parents.is_empty() { all[at].main.take(depth, r.look); return }
+    for k in 0..all[at].others.len() {
+        if parents_order(all[at].others[k].parents, r.parents) is .Equal { all[at].others[k].take(depth, r.look); return }
+    }
+    // A new one starts from what the name says by itself.
+    let main = all[at].main.look
+    let look = TokenLook { color: match r.look.color { .Some(c) => .Some(c), .None => main.color }, style: match r.look.style { .Some(s) => .Some(s), .None => main.style } }
+    all[at].others.push(Ruling { depth, parents: r.parents.clone(), look })
+}
+
+/// The deeper name first, then the longer parents one by one, then more of them.
+priv fn particular(a: Ruling, b: Ruling) -> Ordering {
+    if a.depth != b.depth { return b.depth.cmp(a.depth) }
+    let (i, j): (u64, u64) = (0, 0)
+    while true {
+        if i < a.parents.len() && a.parents[i] == ">" { i += 1 }
+        if j < b.parents.len() && b.parents[j] == ">" { j += 1 }
+        if i >= a.parents.len() || j >= b.parents.len() { break }
+        if a.parents[i].len() != b.parents[j].len() { return b.parents[j].len().cmp(a.parents[i].len()) }
+        i += 1
+        j += 1
+    }
+    b.parents.len().cmp(a.parents.len())
+}
+
+/// `plain` is what text has that no rule names.
+pub fn TokenTheme.new(rules: Vec<TokenRule>, plain: TokenLook) -> TokenTheme {
+    let order: Vec<u64> = [k for k in 0..rules.len()]
+    order.sort_by({ (x: u64, y: u64) -> Ordering => rules[x].scope.cmp(rules[y].scope).then(parents_order(rules[x].parents, rules[y].parents)).then(rules[x].index.cmp(rules[y].index)) })
+    let all: Vec<Branch> = [Branch { main: Ruling { depth: 0, parents: [], look: TokenLook {} } }]
+    for k in order { insert(mut all, rules[k]) }
+    for n in 0..all.len() {
+        let sorted = all[n].others.clone()
+        sorted.push(all[n].main.clone())
+        sorted.sort_by({ (x: Ruling, y: Ruling) -> Ordering => particular(x, y) })
+        all[n].sorted = move sorted
+    }
+    TokenTheme { branches: move all, plain, empty: rules.is_empty() }
+}
+
+// --- asking -----------------------------------------------------------------------------------------------
+
+/// Whether the parents of a rule are around `stack`, the nearest first. `>` asks for the very next one.
+priv fn around(scopes: Scopes, stack: u64, parents: Vec<str>) -> bool {
+    let at = stack
+    let k: u64 = 0
+    while k < parents.len() {
+        let next = false
+        if parents[k] == ">" {
+            if k + 1 == parents.len() { return false }
+            k += 1
+            next = true
+        }
+        while at > 0 && !scope_under(scopes.leaf(at), parents[k]) {
+            if next { return false }
+            at = scopes.below(at)
+        }
+        if at == 0 { return false }
+        at = scopes.below(at)
+        k += 1
+    }
+    true
+}
+
+/// What the theme says of a stack's innermost name, where it stands.
+priv fn TokenTheme.own(t: TokenTheme, scopes: Scopes, stack: u64) -> TokenLook {
+    if t.branches.is_empty() { return TokenLook {} }
+    let at: u64 = 0
+    for part in scopes.leaf(stack).split(".") {
+        let .Some(next) = (try t.branches[at].kids.get(part)).ok() else { break }
+        at = next
+    }
+    let outer = scopes.below(stack)
+    for h in t.branches[at].sorted { if around(scopes, outer, h.parents) { return h.look } }
+    TokenLook {}
+}
+
+/// The look of a stack. `known` keeps those worked out, by number; it goes with one theme.
+pub fn TokenTheme.look(t: TokenTheme, scopes: Scopes, stack: u64, mut known: Vec<Option<TokenLook>>) -> TokenLook {
+    // Those outside that aren't known yet, the innermost first.
+    let missing: Vec<u64> = []
+    let at = stack
+    while at > 0 && (at >= known.len() || known[at] is .None) { missing.push(at); at = scopes.below(at) }
+    let look = if at == 0 { t.plain } else { known[at] ?? t.plain }
+    while known.len() <= stack { known.push(.None) }
+    for k in 0..missing.len() {
+        let n = missing[missing.len() - 1 - k]
+        let own = t.own(scopes, n)
+        if own.color is .Some(_) { look.color = own.color }
+        if own.style is .Some(_) { look.style = own.style }
+        known[n] = .Some(look)
+    }
+    look
+}

@@ -28,6 +28,7 @@ macOS frameworks (AppKit, Metal, QuartzCore, CoreText, CoreGraphics, ImageIO, Un
 | Project | Commit | Licence | Use |
 |---|---|---|---|
 | microsoft/vscode | `2b340e8` | MIT, (c) 2015 - present Microsoft Corporation | behaviour and tests to be ported; notice required |
+| microsoft/vscode-textmate | `v9.4.1` | MIT, (c) Microsoft Corporation | translated into `app/src/textmate.blood`, `scopes.blood` (`matcher.ts`) and `token_theme.blood` (`theme.ts`); notice required |
 | karamage/vein | `60e1f56` | MIT, (c) 2026 karamage | design lessons; no code copied by this audit |
 | anomalyco/switchblade | `9bd4c51` | MIT, (c) 2026 Anomaly | packaging and structure reference |
 | anomalyco/bloodshot | `c524d08` | MIT; bundled fonts OFL, some data Apache-2.0 | structure reference |
