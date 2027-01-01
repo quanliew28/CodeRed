@@ -13,10 +13,9 @@ pub struct Edited { pub from: u64, pub to: u64, pub new: bool, pub old: u64 = 0,
 pub struct Base { pub key: str = "", pub known: bool = false, pub text: Vec<u8> = [], pub marks: Vec<Edited> = [], priv seen: u64 = 0, pub gen: u64 = 0 }
 
 /// A line in the list of changes: the head of a part, or one of its files.
-@derive(Copy, Eq)
 /// With several repositories listed, each has a line of its own, `head`, and those the panel isn't
 /// about say which they are.
-pub struct ScmRow { pub part: Part, pub change: Option<u64> = .None, pub repo: Option<u64> = .None, pub head: bool = false }
+pub struct ScmRow { pub part: Part, pub change: Option<u64> = .None, pub repo: Option<u64> = .None, pub head: bool = false, pub dir: str = "", pub label: str = "", pub depth: u64 = 0 }
 
 pub fn App.git_rows(a: App) -> Vec<ScmRow> {
     let out: Vec<ScmRow> = []
@@ -36,6 +35,7 @@ priv fn App.part_rows(a: App, now: Status, repo: Option<u64>, mut out: Vec<ScmRo
         if now.count(part) == 0 && !(part is .Staged && a.settings.git_opts.always_staged && !now.changes.is_empty()) { continue }
         out.push(ScmRow { part, repo })
         if repo is .None && a.git.shut.contains(part) { continue }
+        if a.as_tree() { a.tree_rows(now, part, repo, mut out); continue }
         for k in 0..now.changes.len() { if now.changes[k].part == part { out.push(ScmRow { part, change: .Some(k), repo }) } }
     }
 }
@@ -56,7 +56,7 @@ pub fn App.say_scm(a: App, at: u64) -> str {
     if rows[at].head && rows[at].repo is .Some(id) { return "Repository ${base_name(a.repo_root(id))}" }
     match rows[at].change {
         .Some(k) => { let c = a.row_status(rows[at]).changes[k]; "${c.path}, ${match c.letter { "M" => "modified", "A" => "added", "D" => "deleted", "R" => "renamed", "C" => "copied", "U" => "untracked", "T" => "type changed", _ => "conflict" }}" }
-        .None => "${part_name(rows[at].part)}, ${a.row_status(rows[at]).count(rows[at].part)}"
+        .None => if rows[at].dir.is_empty() { "${part_name(rows[at].part)}, ${a.row_status(rows[at]).count(rows[at].part)}" } else { "${rows[at].label}, folder" }
     }
 }
 
@@ -74,7 +74,7 @@ pub fn App.open_scm(mut a: App) {
 priv fn App.scm_target(a: App, staged: bool) -> Option<ScmRow> {
     if a.focus is .Scm {
         let rows = a.git_rows()
-        return match a.git.at { .Some(k) => if k < rows.len() && rows[k].repo is .None && !rows[k].head { .Some(rows[k]) } else { .None }, .None => .None }
+        return match a.git.at { .Some(k) => if k < rows.len() && rows[k].repo is .None && !rows[k].head { .Some(rows[k].clone()) } else { .None }, .None => .None }
     }
     let .Some(i) = a.here() else { return .None }
     for k in 0..a.git.now.changes.len() { let c = a.git.now.changes[k]; if (c.part is .Staged) == staged && join(a.git.root, c.path) == a.files[i].path { return .Some(ScmRow { part: c.part, change: .Some(k) }) } }
@@ -84,6 +84,16 @@ priv fn App.scm_target(a: App, staged: bool) -> Option<ScmRow> {
 pub fn App.scm_do(mut a: App, cmd: Cmd) needs { std.sys.Fs, std.sys.Process } {
     if !a.git_ready() { return }
     let .Some(r) = a.scm_target(cmd is .GitUnstage) else { a.say("There's no change here to do that with."); return }
+    if !r.dir.is_empty() {
+        let part = r.part
+        match cmd {
+            .GitStage => if !(part is .Staged) { let paths = a.paths_under(part, r.dir); a.stage_paths(paths) }
+            .GitUnstage => if part is .Staged { let paths = a.paths_under(part, r.dir); a.unstage_paths(paths) }
+            .GitDiscard => if part is .Changes | .Untracked { a.ask_discard(.None, part, r.dir) }
+            _ => {}
+        }
+        return
+    }
     match cmd {
         .GitStage => if !(r.part is .Staged) { a.stage(r.part, r.change) }
         .GitUnstage => if r.part is .Staged { a.unstage(r.change) }
@@ -119,6 +129,7 @@ pub fn App.take_scm(mut a: App, at: u64) needs { std.sys.Fs, std.sys.Process } {
     }
     if rows[at].change is .Some(_) { a.scm_do(if a.settings.git_diff_click { .GitChanges } else { .GitOpen }); a.focus = .Scm; return }
     let part = rows[at].part
+    if !rows[at].dir.is_empty() { a.shut_folder(part, rows[at].dir); return }
     if a.git.shut.contains(part) { a.git.shut = [p for p in a.git.shut if p != part] } else { a.git.shut.push(part) }
 }
 
@@ -127,8 +138,8 @@ pub fn App.scm_items(a: App) -> Vec<(str, Cmd)> {
     let rows = a.git_rows()
     let .Some(k) = a.git.at else { return [("Refresh", .GitRefresh)] }
     if k >= rows.len() || rows[k].repo is .Some(_) { return [("Refresh", .GitRefresh)] }
-    let one = rows[k].change is .Some(_)
-    let out: Vec<(str, Cmd)> = if one { [("Open Changes", .GitChanges), ("Open File", .GitOpen)] } else { [] }
+    let one = rows[k].change is .Some(_) || !rows[k].dir.is_empty()
+    let out: Vec<(str, Cmd)> = if rows[k].change is .Some(_) { [("Open Changes", .GitChanges), ("Open File", .GitOpen)] } else { [] }
     match rows[k].part {
         .Staged => out.push((if one { "Unstage Changes" } else { "Unstage All Changes" }, .GitUnstage))
         .Merge => out.push((if one { "Stage Changes" } else { "Stage All Merge Changes" }, .GitStage))
@@ -138,7 +149,7 @@ pub fn App.scm_items(a: App) -> Vec<(str, Cmd)> {
 }
 
 pub fn App.scm_menu(mut a: App, x: f32, y: f32) {
-    a.menu = .Some(Menu { x, y, items: [("Pull", .GitPull), ("Push", .GitPush), ("Fetch", .GitFetch), ("Sync", .GitSync), ("Checkout to...", .GitCheckout), ("Create Branch...", .GitBranch), ("Commit All", .GitCommitAll), ("Commit Empty", .GitCommitEmpty), ("Push (Force)", .GitPushForce), ("Stage All Changes", .GitStageAll), ("Unstage All Changes", .GitUnstageAll), ("Discard All Changes", .GitDiscardAll)] })
+    a.menu = .Some(Menu { x, y, items: [("Pull", .GitPull), ("Push", .GitPush), ("Fetch", .GitFetch), ("Sync", .GitSync), ("Checkout to...", .GitCheckout), ("Create Branch...", .GitBranch), ("Commit All", .GitCommitAll), ("Commit Empty", .GitCommitEmpty), ("Push (Force)", .GitPushForce), ("Stage All Changes", .GitStageAll), ("Unstage All Changes", .GitUnstageAll), ("Discard All Changes", .GitDiscardAll), if a.as_tree() { ("View as List", .GitViewList) } else { ("View as Tree", .GitViewTree) }] })
     a.stale = true
 }
 
@@ -169,10 +180,15 @@ pub fn App.scm_key(mut a: App, c: str) -> bool needs { std.sys.Fs, std.os.Libc, 
         _ => return false
     }
     a.git.at = .Some(to)
-    let h = a.frame().side.h - a.scm_head()
-    let y = to.to_f32() * ROW_H
-    if y < a.git.top { a.git.top = y } else if y + ROW_H > a.git.top + h { a.git.top = y + ROW_H - h }
+    a.scroll_change(to)
     true
+}
+
+/// Scrolls the list of changes so that a line shows.
+fn App.scroll_change(mut a: App, at: u64) {
+    let h = a.frame().side.h - a.scm_head()
+    let y = at.to_f32() * ROW_H
+    if y < a.git.top { a.git.top = y } else if y + ROW_H > a.git.top + h { a.git.top = y + ROW_H - h }
 }
 
 /// Saves what would be left out, stages again what of it was staged, and goes on committing.
@@ -375,13 +391,17 @@ pub fn App.paint_scm(mut a: App, at: ui.Rect) {
         let now = a.row_status(rows[i])
         let (label, detail, letter) = match rows[i].change {
             .Some(k) => { let c = now.changes[k]; (base_name(c.path), if c.from.is_empty() { if c.path.contains("/") { parent_of(c.path) } else { "" } } else { "from ${c.from}" }, c.letter.clone()) }
-            .None => (part_name(part), "", "${now.count(part)}")
+            .None => if rows[i].dir.is_empty() { (part_name(part), "", "${now.count(part)}") } else { (rows[i].label.clone(), "", "") }
         }
-        let head = rows[i].change is .None
+        let folder = !rows[i].dir.is_empty()
+        let head = rows[i].change is .None && !folder
+        // In a tree, a file's folder is the line above it.
+        let detail = if a.as_tree() && !detail.starts_with("from ") { "" } else { detail }
         let lw = a.canvas.width(letter, T_SMALL)
         let _ = a.canvas.label(rect(right - lw, r.y, lw + 1.0, ROW_H), letter, T_SMALL, if head { t.dim } else { a.git_ink(letter) })
         let edge = right - lw - 6.0
-        if (hot || chosen) && rows[i].repo is .None {
+        // `scm.alwaysShowActions`.
+        if (hot || chosen || a.settings.git_opts.more.always_actions) && rows[i].repo is .None {
             let acts: Vec<(str, Cmd)> = match part { .Staged => [("minus", .GitUnstage)], .Merge => [("plus", .GitStage)], .Changes | .Untracked => [("plus", .GitStage), ("arrow.uturn.backward", .GitDiscard)] }
             if a.settings.git_inline_open && rows[i].change is .Some(_) {
                 if a.settings.git_diff_click { acts.push(("arrow.up.forward.square", .GitOpen)) } else { acts.push(("arrow.left.arrow.right", .GitChanges)) }
@@ -394,7 +414,8 @@ pub fn App.paint_scm(mut a: App, at: ui.Rect) {
                 a.canvas.icon(b, icon, 10.0, if over { t.text } else { t.dim })
             }
         }
-        let x = r.x + if head { 24.0 } else { 26.0 }
+        let x = r.x + if head { 24.0 } else { 26.0 + rows[i].depth.to_f32() * 12.0 + if folder { 10.0 } else { 0.0 } }
+        if folder { a.canvas.icon(rect(x - 16.0, r.y, 14.0, ROW_H), if a.git.shut_dirs.contains(folder_key(part, rows[i].dir)) { "chevron.right" } else { "chevron.down" }, 9.0, t.dim) }
         if head { a.canvas.icon(rect(r.x + 8.0, r.y, 14.0, ROW_H), if a.git.shut.contains(part) { "chevron.right" } else { "chevron.down" }, 9.0, t.dim) }
         let used = a.canvas.label(rect(x, r.y, std.f32.max(edge - x - 4.0, 0.0), ROW_H), label, if head { T_BOLD } else { T_UI }, if chosen && t.on_active is .Some(x) { x } else if letter == "D" { t.dim } else { t.text })
         if edge - x - used > 34.0 { let _ = a.canvas.label(rect(x + used + 8.0, r.y, edge - x - used - 12.0, ROW_H), detail, T_SMALL, t.dim) }
