@@ -1028,3 +1028,132 @@ test "chat: code blocks have Copy and Insert at Cursor through Doc.apply" {
         }?
     }
 }
+
+// --- screen readers -----------------------------------------------------------------------------------
+
+priv fn find_named(all: Vec<Named>, act: Act) -> Option<Named> {
+    for n in all { if n.act == act { return .Some(n.clone()) } }
+    .None
+}
+
+priv fn has_note(all: Vec<Named>, part: str) -> bool {
+    all.any({ (n: Named) -> bool => (n.kind is .Note) && n.label.contains(part) })
+}
+
+priv fn check_chat_spots_named(a: App) {
+    let all = a.names()
+    for s in a.canvas.spots {
+        if !(s.act is .Chat { .. }) { continue }
+        if s.act is .Chat { act: .Edge | .Talk } { continue }
+        assert find_named(all, s.act) is .Some(_)
+    }
+}
+
+test "chat: screen reader names and states cover messages, chips, diffs, permissions and sessions" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.two_files(dir)
+            a.with_agents()
+            a.show_chat()
+            a.paint()
+            // Welcome, multiline input, and header/attachment spots.
+            let n0 = a.names()
+            check_chat_spots_named(a)
+            assert has_note(n0, "Build with Agent")
+            assert find_named(n0, .Chat { act: .History }) is .Some(h) && (h.kind is .Switch) && !h.on
+            assert find_named(n0, .Chat { act: .Agent }) is .Some(ag) && ag.label.contains("switch agent")
+            assert find_named(n0, .Chat { act: .Suggested }) is .Some(su) && su.label == "Add a.txt to context"
+            assert a.typing().label == "Chat input" && a.typing().lines
+            // Attaching via screen-reader press.
+            a.press_act(.Chat { act: .Suggested })
+            a.paint()
+            let n1 = a.names()
+            check_chat_spots_named(a)
+            assert find_named(n1, .Chat { act: .Attached { at: 0 } }) is .Some(at) && at.label == "Attached file, a.txt"
+            assert find_named(n1, .Chat { act: .Detach { at: 0 } }) is .Some(dt) && dt.label == "Remove from context, a.txt"
+            // Start agent with config options (select + boolean).
+            assert a.start_agent()
+            a.agent_says("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}")
+            let fast = "{\"type\":\"boolean\",\"id\":\"fast\",\"name\":\"Fast\",\"category\":\"speed\",\"currentValue\":true}"
+            a.agent_says("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s1\",\"configOptions\":[${values("mode", "a")},$fast]}}")
+            let _ = a.to_agent()
+            a.paint()
+            let n2 = a.names()
+            check_chat_spots_named(a)
+            assert find_named(n2, .Chat { act: .Setting { at: 0 } }) is .Some(m) && (m.kind is .Button) && !m.on && m.label == "MODE, Alpha mode"
+            assert find_named(n2, .Chat { act: .Setting { at: 1 } }) is .Some(b) && (b.kind is .Switch) && b.on && b.label == "Fast"
+            // Opening the mode picker marks the chip on and announces the highlighted choice.
+            a.press_act(.Chat { act: .Setting { at: 0 } })
+            a.paint()
+            let n3 = a.names()
+            check_chat_spots_named(a)
+            assert find_named(n3, .Chat { act: .Setting { at: 0 } }) is .Some(m2) && m2.on
+            assert find_named(n3, .Chat { act: .Take { at: 0 } }) is .Some(t0) && t0.on && t0.label.contains("checked")
+            assert a.news().contains("Alpha mode, checked")
+            a.keys("down")
+            assert a.news().contains("Beta mode")
+            a.keys("escape")
+            // Conversation with message, code block, thought, tool call with diff, plan, changed file and permission card.
+            a.types("fix it")
+            a.keys("enter")
+            a.agent_tells(chunk("agent", "Fixed:\n```rust\nfn ok() {}\n```"))
+            a.agent_tells("{\"sessionUpdate\":\"agent_thought_chunk\",\"content\":{\"type\":\"text\",\"text\":\"Checking file\"}}")
+            a.agent_tells("{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"t1\",\"title\":\"Edit a.txt\",\"kind\":\"edit\",\"status\":\"completed\",\"content\":[{\"type\":\"diff\",\"path\":\"$dir/a.txt\",\"oldText\":\"one\\n\",\"newText\":\"two\\n\"}]}")
+            a.agent_tells("{\"sessionUpdate\":\"plan\",\"entries\":[{\"content\":\"Check\",\"priority\":\"high\",\"status\":\"completed\"},{\"content\":\"Patch\",\"priority\":\"low\",\"status\":\"in_progress\"}]}")
+            a.agent_asks(5, "fs/write_text_file", write_params("$dir/a.txt", "two\n"))
+            a.agent_asks(7, "session/request_permission", "\"toolCall\":{\"toolCallId\":\"t2\",\"title\":\"Run tests\",\"kind\":\"execute\",\"rawInput\":{\"command\":\"cargo test\"}},\"options\":[{\"optionId\":\"y\",\"name\":\"Allow Once\",\"kind\":\"allow_once\"},{\"optionId\":\"n\",\"name\":\"Reject\",\"kind\":\"reject_once\"}]")
+            a.paint()
+            let n4 = a.names()
+            check_chat_spots_named(a)
+            assert has_note(n4, "You: fix it") && has_note(n4, "Attached: a.txt")
+            assert has_note(n4, "Fake: Fixed:")
+            assert has_note(n4, "Todos (1/2): Check, completed; Patch, in progress")
+            assert has_note(n4, "1 file changed")
+            assert has_note(n4, "Fake asks for permission: Run tests") && has_note(n4, "cargo test")
+            assert find_named(n4, .Chat { act: .Choose { at: 0 } }) is .Some(c0) && c0.label == "Allow Once, allows this once"
+            assert find_named(n4, .Chat { act: .Choose { at: 1 } }) is .Some(c1) && c1.label == "Reject, rejects this once"
+            assert find_named(n4, .Chat { act: .Show { at: 0 } }) is .Some(sh) && sh.label == "Show changes to a.txt"
+            assert find_named(n4, .Chat { act: .Keep { at: 0 } }) is .Some(kp) && kp.label == "Keep changes to a.txt"
+            assert find_named(n4, .Chat { act: .Undo { at: 0 } }) is .Some(un) && un.label == "Undo changes to a.txt"
+            assert a.news() == "Fake asks for permission: Run tests"
+            // Answer permission so we can expand the thought and tool call and check their states + diff notes.
+            a.press_act(.Chat { act: .Choose { at: 0 } })
+            a.agent_says("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"stopReason\":\"end_turn\"}}")
+            a.paint()
+            let n5 = a.names()
+            assert find_named(n5, .Chat { act: .Flip { at: 2 } }) is .Some(th) && (th.kind is .Switch) && !th.on && th.label == "Thinking, collapsed"
+            assert find_named(n5, .Chat { act: .Flip { at: 3 } }) is .Some(tl) && (tl.kind is .Switch) && !tl.on && tl.label == "Tool call, Edit a.txt, completed, collapsed"
+            a.press_act(.Chat { act: .Flip { at: 2 } })
+            a.press_act(.Chat { act: .Flip { at: 3 } })
+            a.paint()
+            let n6 = a.names()
+            check_chat_spots_named(a)
+            assert find_named(n6, .Chat { act: .Flip { at: 2 } }) is .Some(th2) && th2.on && th2.label == "Thinking, expanded"
+            assert find_named(n6, .Chat { act: .Flip { at: 3 } }) is .Some(tl2) && tl2.on && tl2.label == "Tool call, Edit a.txt, completed, expanded"
+            assert has_note(n6, "Thinking: Checking file")
+            assert has_note(n6, "Diff a.txt: 1 added, 1 removed")
+            // Sessions history list and locked banner.
+            a.run(.ChatStop)
+            a.run(.ChatNew)
+            a.press_act(.Chat { act: .History })
+            a.paint()
+            let n7 = a.names()
+            check_chat_spots_named(a)
+            assert find_named(n7, .Chat { act: .History }) is .Some(h2) && (h2.kind is .Switch) && h2.on
+            assert find_named(n7, .Chat { act: .Past { at: 0 } }) is .Some(p0) && p0.on && p0.label.contains("Open chat, fix it, Fake")
+            assert find_named(n7, .Chat { act: .Forget { at: 0 } }) is .Some(f0) && f0.label == "Delete chat, fix it"
+            assert a.typing().label == "Chat sessions" && a.typing().value.contains("fix it")
+            assert a.news().contains("fix it")
+            // Modal question hides chat notes underneath.
+            a.press_act(.Chat { act: .Forget { at: 0 } })
+            a.paint()
+            assert a.question is .Some(_) && !has_note(a.names(), "fix it") || a.names().any({ (x: Named) -> bool => x.label.contains("delete this chat") })
+            assert !a.names().any({ (x: Named) -> bool => x.act is .Chat { act: .Past { .. } } })
+            a.keys("escape")
+            // Reopening a non-resumable session exposes the locked note.
+            a.press_act(.Chat { act: .Past { at: 0 } })
+            a.paint()
+            assert has_note(a.names(), "only be read")
+        }?
+    }
+}
