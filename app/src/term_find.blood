@@ -1,0 +1,293 @@
+/// Find in the terminal, over what it has printed: the box, the matches and going between them.
+/// The keys are those of VS Code's terminal.find.contribution.ts.
+namespace codered
+
+/// A match: from a row and column to the one just past it, rows counted from the oldest kept.
+@derive(Copy, Eq, Show)
+pub struct TermHit { pub row: u64, pub col: u64, pub end_row: u64, pub end_col: u64 }
+
+/// What was searched last.
+@derive(Copy, Eq)
+priv struct TermSeen { term: u64 = 0, screen: u64 = 0, query: u64 = 0 }
+
+pub struct TermFind {
+    pub open: bool = false
+    /// Whether the keyboard is in the box and not at the shell.
+    pub typing: bool = false
+    pub what: codered.core.Doc
+    pub case: bool = false
+    pub word: bool = false
+    pub regex: bool = false
+    pub hits: Vec<TermHit> = []
+    pub at: u64 = 0
+    priv seen: TermSeen = TermSeen {}
+}
+
+/// How far back is searched, so that a very long history can't hold up a frame.
+priv const TERM_SEARCHED: u64 = 50_000
+
+// --- what's on the screen --------------------------------------------------------------------------------
+
+/// Shows the screen from row `top`, or as near as there is.
+priv fn Term.show_row(mut t: Term, top: u64) {
+    let last = t.screen.total_rows() - std.num.min(t.screen.rows(), t.screen.total_rows())
+    t.screen.scroll(.Bottom)
+    if top < last { t.screen.scroll(.Delta((last - top).to_i64())) }
+}
+
+/// A line as the program wrote it, over as many rows as it wrapped to. `starts` is where in the
+/// text each of its rows begins.
+pub struct TermLine { pub row: u64, pub starts: Vec<u64>, pub text: str }
+
+priv fn cells_wide(s: str) -> u64 {
+    let n: u64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        let next = std.text.next_grapheme(s, at)
+        n += std.num.max(std.text.grapheme_width(s[at..next]), 1)
+        at = next
+    }
+    n
+}
+
+/// The lines from row `from` to the last. Rows can only be read where the screen is scrolled to,
+/// so it's moved over them and put back.
+pub fn Term.lines(mut t: Term, from: u64, to: u64) -> Vec<TermLine> {
+    let total = t.screen.total_rows()
+    let rows = t.screen.rows()
+    let cols = t.screen.cols()
+    let was = t.screen.viewport_offset()
+    let last = total - std.num.min(rows, total)
+    let out: Vec<TermLine> = []
+    let row = std.num.min(from, total)
+    let open = false
+    while row < std.num.min(to, total) {
+        let top = std.num.min(row, last)
+        t.show_row(top)
+        for v in row - top..rows {
+            if row >= std.num.min(to, total) { break }
+            let text = t.screen.row_text(v)
+            let wraps = t.screen.row_wrapped(v)
+            // A row that goes on into the next keeps the blanks at its end.
+            if wraps { let w = cells_wide(text); if w < cols { text = "$text${" ".repeat(cols - w)}" } }
+            if open { let k = out.len() - 1; out[k].starts.push(out[k].text.len()); out[k].text.push(text) } else { out.push(TermLine { row, starts: [0], text: move text }) }
+            open = wraps
+            row += 1
+        }
+    }
+    t.screen.scroll(.Bottom)
+    if was > 0 { t.screen.scroll(.Delta(was.to_i64())) }
+    out
+}
+
+/// The row and column of byte `at` of a line. An end sits behind what's before it, not at the
+/// start of the next row.
+pub fn TermLine.place(l: TermLine, at: u64, end: bool) -> (u64, u64) {
+    let k: u64 = 0
+    while k + 1 < l.starts.len() && (l.starts[k + 1] < at || (!end && l.starts[k + 1] == at)) { k += 1 }
+    (l.row + k, cells_wide(l.text[l.starts[k]..at]))
+}
+
+// --- searching -------------------------------------------------------------------------------------------
+
+/// Searches again when the query, the terminal or what's on it has changed. `fresh` starts at the
+/// bottom-most match, as upstream does while one types.
+pub fn App.term_refind(mut a: App) {
+    if !a.term_find.open { return }
+    let .Some(i) = a.term() else { a.term_find.hits.clear(); return }
+    let flags: u64 = (if a.term_find.case { 1 } else { 0 }) + (if a.term_find.word { 2 } else { 0 }) + if a.term_find.regex { 4 } else { 0 }
+    let now = TermSeen { term: a.terms[i].id, screen: a.terms[i].screen.generation(), query: a.term_find.what.version * 8 + flags }
+    if now == a.term_find.seen { return }
+    let fresh = now.query != a.term_find.seen.query || now.term != a.term_find.seen.term
+    let old: Option<TermHit> = if a.term_find.at < a.term_find.hits.len() { .Some(a.term_find.hits[a.term_find.at]) } else { .None }
+    let q = codered.core.Query { text: a.term_find.what.buf.all(), match_case: a.term_find.case, whole_word: a.term_find.word, regex: a.term_find.regex }
+    let s = q.compile()
+    let hits: Vec<TermHit> = []
+    if !q.text.is_empty() {
+        let total = a.terms[i].screen.total_rows()
+        for l in a.terms[i].lines(total - std.num.min(total, TERM_SEARCHED), total) {
+            for h in s.find_all(std.bytes.of_str(l.text), 1000) {
+                let (row, col) = l.place(h.from, false)
+                let (end_row, end_col) = l.place(h.to, true)
+                hits.push(TermHit { row, col, end_row, end_col })
+            }
+        }
+    }
+    a.term_find.hits = move hits
+    // Reading the rows moved the screen and moved it back.
+    a.term_find.seen = TermSeen { screen: a.terms[i].screen.generation(), ..now }
+    let n = a.term_find.hits.len()
+    a.term_find.at = if n == 0 { 0 } else { n - 1 }
+    if !fresh && old is .Some(o) { for k in 0..n { if a.term_find.hits[k] == o { a.term_find.at = k } } }
+    if fresh { if n > 0 { a.term_show_hit() } else { a.terms[i].screen.clear_selection() } }
+}
+
+/// Selects the current match, as upstream does, and brings it into view.
+priv fn App.term_show_hit(mut a: App) {
+    let .Some(i) = a.term() else { return }
+    if a.term_find.at >= a.term_find.hits.len() { return }
+    let h = a.term_find.hits[a.term_find.at]
+    let cols = a.terms[i].screen.cols()
+    let (end_row, end_col) = if h.end_col > 0 { (h.end_row, h.end_col - 1) } else { (h.end_row - 1, cols - 1) }
+    a.terms[i].screen.set_selection(vt.Selection { anchor: vt.AbsPoint.new(h.row, h.col), focus: vt.AbsPoint.new(end_row, end_col), kind: .Char })
+    let rows = a.terms[i].screen.rows()
+    let total = a.terms[i].screen.total_rows()
+    let top = total - std.num.min(total, rows + a.terms[i].screen.viewport_offset())
+    if h.row < top || h.row >= top + rows { a.terms[i].show_row(h.row - std.num.min(h.row, rows / 2)) }
+    // Moving the screen isn't a change to search again for.
+    a.term_find.seen = TermSeen { screen: a.terms[i].screen.generation(), ..a.term_find.seen }
+    a.stale = true
+}
+
+/// To the match below, or the one above, around.
+pub fn App.term_find_step(mut a: App, up: bool) {
+    if !a.term_find.open { a.term_find_open(); if up { return } }
+    a.term_refind()
+    let n = a.term_find.hits.len()
+    if n == 0 { return }
+    a.term_find.at = (a.term_find.at + if up { n - 1 } else { 1 }) % n
+    a.term_show_hit()
+}
+
+pub fn App.term_find_open(mut a: App) {
+    if a.terms.is_empty() { return }
+    // What's selected on one line is what's looked for.
+    if a.term() is .Some(i) { let s = a.terms[i].screen.selected_text(); if !a.term_find.typing && !s.is_empty() && !s.contains("\n") { a.term_find.what = field(s) } }
+    a.term_find.what.select_all()
+    a.term_find.open = true
+    a.term_find.typing = true
+    a.term_find.seen = TermSeen {}
+    a.focus = .Term
+    a.term_refind()
+    a.stale = true
+}
+
+pub fn App.term_find_close(mut a: App) {
+    a.term_find.open = false
+    a.term_find.typing = false
+    a.term_find.hits.clear()
+    a.stale = true
+}
+
+pub fn App.term_find_flip(mut a: App, n: u64) {
+    match n { 0 => a.term_find.case = !a.term_find.case, 1 => a.term_find.word = !a.term_find.word, _ => a.term_find.regex = !a.term_find.regex }
+    a.term_refind()
+    a.stale = true
+}
+
+/// Text for the box, typed or pasted.
+pub fn App.term_find_type(mut a: App, text: str) {
+    let line = text.replace("\r", "").split("\n")[0].clone()
+    let _ = a.term_find.what.insert(line)
+    a.typed_at = a.now
+    a.term_refind()
+    a.stale = true
+}
+
+/// The keys of the box, and Escape while it shows. True when the key is used up.
+pub fn App.term_find_key(mut a: App, key: ui.KeyIn, m: ui.Mods, c: str) -> bool {
+    if !a.term_find.open { return false }
+    if c == "escape" || c == "shift+escape" { a.term_find_close(); return true }
+    if !a.term_find.typing { return false }
+    // Enter goes up, as upstream has it: the newest is at the bottom.
+    match c { "enter" => { a.term_find_step(true); return true }, "shift+enter" => { a.term_find_step(false); return true }, _ => () }
+    let main = if std.os.target() is .MacOs { m.cmd } else { m.ctrl }
+    let letter = if key is .Char { ch } { ch } else { ' ' }
+    if main && !m.shift && !m.opt && key is .Char { .. } {
+        match letter {
+            'a' => { a.term_find.what.select_all(); a.stale = true; return true }
+            'v' => { a.wants.push(.ClipGet); return true }
+            'c' | 'x' => {
+                let s = a.term_find.what.cursor()
+                if !s.is_empty() { a.wants.push(.ClipSet { text: a.term_find.what.buf.text(s.from(), s.to()) }); if letter == 'x' { let _ = a.term_find.what.delete_right() } } else if letter == 'c' { return false }
+                a.term_refind()
+                a.stale = true
+                return true
+            }
+            _ => return false
+        }
+    }
+    let word = if std.os.target() is .MacOs { m.opt } else { m.ctrl }
+    match key {
+        .Backspace => { let _ = if word { a.term_find.what.delete_word_left() } else { a.term_find.what.backspace() } }
+        .Delete => { let _ = a.term_find.what.delete_right() }
+        .Left => a.term_find.what.move_by(if word { .WordLeft } else { .Left }, m.shift)
+        .Right => a.term_find.what.move_by(if word { .WordRight } else { .Right }, m.shift)
+        .Home => a.term_find.what.move_by(.Home, m.shift)
+        .End => a.term_find.what.move_by(.End, m.shift)
+        .Space => if !m.cmd && !m.ctrl { a.term_find_type(" ") } else { return false }
+        // Commands keep their keys; what's typed comes as text.
+        _ => return !(m.cmd || m.ctrl || m.opt) && !(key is .F { .. })
+    }
+    a.typed_at = a.now
+    a.term_refind()
+    a.stale = true
+    true
+}
+
+// --- painting --------------------------------------------------------------------------------------------
+
+/// Lights the matches on the rows in view of the active terminal.
+pub fn App.paint_term_hits(mut a: App, f: ui.Rect, top: u64, rows: u64, cols: u64) {
+    if !a.term_find.open { return }
+    let t = a.skin(.Term)
+    let (lh, cw) = (a.term_line(), a.term_cell_w())
+    for h in a.term_find.hits {
+        if h.end_row < top || h.row >= top + rows { continue }
+        for row in std.num.max(h.row, top)..std.num.min(h.end_row + 1, top + rows) {
+            let from = if row == h.row { h.col } else { 0 }
+            let to = std.num.min(if row == h.end_row { h.end_col } else { cols }, cols)
+            if to > from { a.canvas.fill(rect(f.x + from.to_f32() * cw, f.y + (row - top).to_f32() * lh, (to - from).to_f32() * cw, lh), t.accent.with_alpha(0.22)) }
+        }
+    }
+}
+
+/// The box, at the top right of the terminal it searches.
+pub fn App.paint_term_find(mut a: App, f: ui.Rect) {
+    if !a.term_find.open { return }
+    let t = a.skin(.Find)
+    let w = std.f32.min(400.0, std.f32.max(f.w, 260.0))
+    let at = rect(f.x + f.w - w, f.y, w, 36.0)
+    a.canvas.float(at, t.panel)
+    let _ = a.canvas.spot(at, .None, .Arrow)
+    let box = rect(at.x + 5.0, at.y + 5.0, std.f32.max(w - 238.0, 40.0), 26.0)
+    let on = a.term_find.typing && a.focus is .Term
+    a.canvas.outline(box, t.bg, if on { t.accent } else { t.line }, 4.0)
+    let _ = a.canvas.spot(box, .Run { cmd: .TermFind }, .Beam)
+    let text = a.term_find.what.buf.all()
+    let s = a.term_find.what.cursor()
+    let x = box.x + 8.0
+    let room = box.w - 16.0
+    let from: u64 = 0
+    while a.canvas.width(text[from..], T_UI) > room && from < s.head { from = std.text.next_grapheme(text, from) }
+    if on && !s.is_empty() {
+        let lo = std.num.max(s.from(), from)
+        let hi = std.num.max(s.to(), from)
+        a.canvas.fill(rect(x + a.canvas.width(text[from..lo], T_UI), box.y + 4.0, a.canvas.width(text[lo..hi], T_UI), box.h - 8.0), t.select, 2.0)
+    }
+    if text.is_empty() && a.preedit.is_empty() { let _ = a.canvas.label(rect(x, box.y, room, box.h), "Find", T_UI, t.faint) }
+    let shown = text[from..].clone()
+    let _ = a.canvas.label(rect(x, box.y, room, box.h), shown, T_UI, t.text)
+    if on {
+        let cx = x + a.canvas.width(text[from..s.head], T_UI)
+        a.canvas.caret = rect(cx, box.y, 1.0, box.h)
+        if !a.preedit.is_empty() { let making = a.preedit.clone(); a.canvas.text(cx, box.y + (box.h - line_box(T_UI)) / 2.0, making, T_UI, t.text) } else if a.caret_on() { a.canvas.fill(rect(cx, box.y + 5.0, 1.5, box.h - 10.0), t.accent) }
+    }
+    let bx = box.x + box.w + 4.0
+    for (label, lit, cmd) in [("Aa", a.term_find.case, Cmd.TermFindCase), ("ab", a.term_find.word, Cmd.TermFindWord), (".*", a.term_find.regex, Cmd.TermFindRegex)] {
+        let r = rect(bx, at.y + 7.0, 24.0, 22.0)
+        let hot = a.canvas.spot(r, .Run { cmd }, .Hand)
+        if lit { a.canvas.outline(r, t.select, t.accent, 4.0) } else if hot { a.canvas.fill(r, t.active, 4.0) }
+        let _ = a.canvas.label(rect(r.x + 5.0, r.y, 22.0, r.h), label, T_SMALL, if lit { t.text } else { t.dim })
+        bx += 26.0
+    }
+    let n = a.term_find.hits.len()
+    let say = if n == 0 { "No results" } else { "${a.term_find.at + 1} of $n" }
+    let _ = a.canvas.label(rect(bx + 4.0, at.y + 5.0, 70.0, 26.0), say, T_SMALL, if n == 0 && !text.is_empty() { t.bad } else { t.dim })
+    // Up is the one before, as upstream's arrows have it.
+    for (dx, icon, cmd) in [(70.0f32, "arrow.up", Cmd.TermFindPrev), (48.0, "arrow.down", Cmd.TermFindNext), (26.0, "xmark", Cmd.TermFindHide)] {
+        let r = rect(at.x + w - dx, at.y + 8.0, 20.0, 20.0)
+        if a.canvas.spot(r, .Run { cmd }, .Hand) { a.canvas.fill(r, t.active, 4.0) }
+        a.canvas.icon(r, icon, 10.0, t.dim)
+    }
+}
