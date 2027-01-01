@@ -35,7 +35,7 @@ PY
 |---|---|---|---|
 | core | 61 | 57 | 93% |
 | ui | 22 | 17 | 77% |
-| workbench | 53 | 44 | 83% |
+| workbench | 53 | 45 | 84% |
 | extensions | 6 | 0 | 0% |
 | platform | 12 | 3 | 25% |
 | performance | 11 | 11 | 100% |
@@ -140,7 +140,7 @@ PY
 | `workbench.find.widget` | P0 | TESTED | Find and replace widget |  |
 | `workbench.tabs.basic` | P0 | VERIFIED | Editor tabs with dirty marks, close, reorder |  |
 | `workbench.tabs.preview` | P2 | TESTED | Preview tabs | A preview's name is dimmer, not in italics |
-| `workbench.tabs.split` | P2 | PARTIAL | Editor groups and splits | Side by side only, four at most; both sides share one cursor |
+| `workbench.tabs.split` | P2 | TESTED | Editor groups and splits | Sixteen groups at most; Tabs can't be dragged into another group or to an edge; commands and keys move them; No locked or maximized groups, and no second editor inside a group; After a restart each tab keeps its place, but editors of the same file start with one cursor |
 | `workbench.tabs.breadcrumbs` | P3 | NOT STARTED | Breadcrumbs |  |
 | `workbench.explorer.tree` | P0 | TESTED | File explorer tree | Folders with one folder in them aren't drawn as one row; No typing to find a row; Ignored files are worked out from .gitignore files, not asked of Git |
 | `workbench.explorer.ops` | P1 | TESTED | Create, rename, delete, move files | Pasting to and from Finder and other programs is written but hasn't been tried by hand; What was replaced can't be brought back by undo, as upstream; Merging folders is offered when moving, not when copying; Windows Reveal supports drive paths only and needs native UI testing; On Windows only fixed drives have a Recycle Bin; elsewhere deleting is refused |

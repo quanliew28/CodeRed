@@ -1,0 +1,120 @@
+/// Editors beside and below each other.
+namespace codered
+
+priv fn App.cursor_at(a: App) -> u64 { match a.here() { .Some(i) => a.files[i].doc.cursor().head, .None => 0 } }
+priv fn App.names_in(a: App, g: u64) -> str { std.text.join([a.tab_name(g, k) for k in 0..a.groups[g].tabs.len()], ",") }
+
+test "rows and columns of groups are split, joined and written down" {
+    let c = Cell.One.split(0, false, false)
+    assert c.written() == "r(500 1,500 1)"
+    // The other way round goes inside; the same way goes beside.
+    assert c.split(1, true, false).written() == "r(500 1,500 d(500 1,500 1))"
+    assert c.split(0, false, false).written() == "r(250 1,250 1,500 1)"
+    let deep = c.split(1, true, false).split(2, false, false)
+    assert deep.written() == "r(500 1,500 d(500 1,500 r(500 1,500 1)))" && deep.count() == 4
+    assert (read_cell(deep.written()) ?? Cell.One).written() == deep.written()
+    // A row of one is that one, and one inside another that goes the same way is the same row.
+    assert (deep.without(1) ?? Cell.One).written() == "r(500 1,250 1,250 1)"
+    assert (c.without(0) ?? c).written() == "1" && Cell.One.without(0) is .None
+    for bad in ["", "r", "r(", "r(500 1)", "r(500 1,500 1", "r(500 1,500 1)x", "q(1 1,1 1)", "r(a 1,2 1)", "r(1 ,2 1)"] { assert read_cell(bad) is .None }
+    // Everything is filled and nothing is covered twice.
+    let places: Vec<ui.Rect> = []
+    let edges: Vec<Edge> = []
+    let rows: u64 = 0
+    deep.lay_out(rect(10.0, 20.0, 801.0, 601.0), mut places, mut edges, mut rows)
+    let area: f32 = 0.0
+    for p in places { area += p.w * p.h }
+    assert places.len() == 4 && edges.len() == 3 && rows == 3 && area == 801.0 * 601.0
+}
+
+test "each editor of a file has its own cursors and place" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.txt", "one\ntwo\nthree\n")).is_ok()
+            assert a.open("$dir/a.txt")
+            a.keys("down")
+            a.keys("cmd+k cmd+\\")
+            assert a.groups.len() == 2 && a.group == 1 && a.grid.written() == "d(500 1,500 1)" && a.cursor_at() == 4
+            a.keys("down =X")
+            assert a.cursor_at() == 9
+            // Above, the cursor is where it was; what's typed there moves the one below.
+            a.keys("cmd+k cmd+up")
+            assert a.group == 0 && a.cursor_at() == 4
+            a.keys("=ab")
+            a.paint()
+            assert a.sels_of(1, 0).0[0].head == 11
+            a.keys("cmd+k cmd+down")
+            assert a.cursor_at() == 11 && a.files.len() == 1
+            a.keys("=Y")
+            assert a.files[0].doc.buf.all() == "one\nabtwo\nXYthree\n"
+            a.keys("cmd+z cmd+z cmd+z")
+            a.keys("cmd+1")
+            assert a.cursor_at() <= a.files[0].doc.buf.len()
+            // Closing one leaves the other its own.
+            a.keys("cmd+up cmd+2 cmd+down cmd+w")
+            assert a.groups.len() == 1 && a.cursor_at() == 0 && a.grid.written() == "1" && a.files[0].doc.asides.is_empty()
+        }?
+    }
+}
+
+test "tabs move between groups, and groups join" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            for n in ["a", "b", "c"] { assert (try write("$dir/$n.txt", "$n\n")).is_ok(); assert a.open("$dir/$n.txt"); a.pin() }
+            assert a.names_in(0) == "a.txt,b.txt,c.txt"
+            // Past the last group, a tab gets one of its own.
+            a.run(.TabOn)
+            assert a.groups.len() == 2 && a.names_in(0) == "a.txt,b.txt" && a.names_in(1) == "c.txt" && a.group == 1
+            a.run(.TabBack)
+            assert a.groups.len() == 1 && a.names_in(0) == "a.txt,b.txt,c.txt" && a.grid.written() == "1"
+            a.run(.TabOn)
+            a.run(.SplitUp)
+            assert a.groups.len() == 3 && a.group == 1 && a.grid.written() == "r(500 1,500 d(500 1,500 1))"
+            a.keys("cmd+k cmd+left")
+            assert a.group == 0
+            a.keys("cmd+k cmd+left")
+            assert a.group == 0
+            a.run(.FocusSplitBack)
+            assert a.group == 2
+            a.run(.JoinAll)
+            assert a.groups.len() == 1 && a.files.len() == 3 && a.groups[0].tabs.len() == 3
+            // The last group and one more, by number.
+            a.keys("cmd+2")
+            assert a.groups.len() == 2 && a.group == 1
+            a.keys("cmd+4")
+            assert a.groups.len() == 2
+        }?
+    }
+}
+
+test "the line between groups is dragged, and the layout comes back" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.txt", "a\n")).is_ok()
+            assert a.open("$dir/a.txt")
+            a.run(.SplitRight)
+            a.run(.SplitDown)
+            a.paint()
+            let was = a.frame().groups[0].all
+            assert a.press_on(.GroupEdge { row: 0, part: 0, down: false })
+            a.drag_edge(0, 0, was.x + was.w + 60.0, 300.0)
+            let now = a.frame()
+            assert std.f32.abs(now.groups[0].all.w - was.w - 60.0) < 2.0 && now.groups[1].all.x == now.groups[2].all.x
+            // Never to nothing.
+            a.drag_edge(0, 0, 0.0, 0.0)
+            assert a.frame().groups[0].all.w >= 110.0
+            let kept = a.grid.written()
+            a.kept.owner = "me"
+            assert a.keep(true)
+            let b = App.new(a.home.clone())
+            b.trust.all = true
+            b.kept.owner = "me"
+            b.set_root(dir)
+            b.take_up(true)
+            assert b.groups.len() == 3 && b.grid.written() == kept && b.group == a.group
+            b.paint()
+            a.run(.EvenGroups)
+            assert a.grid.written() == "r(500 1,500 d(500 1,500 1))"
+        }?
+    }
+}

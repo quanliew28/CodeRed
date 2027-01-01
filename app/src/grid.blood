@@ -1,0 +1,351 @@
+/// Editors beside and below each other, as upstream's grid has them, and each one's own cursors.
+/// `App.groups` has the groups in reading order of the tree, so a leaf needs no number of its own.
+namespace codered
+
+/// The least room a group gets, and how many there may be.
+priv const GROUP_W: f32 = 120.0
+priv const GROUP_H: f32 = 90.0
+priv const GROUPS_MOST: u64 = 16
+
+/// A group, or several in a row, one below the other with `down`. `share` is each one's part of it.
+pub enum Cell { One, Row { down: bool, parts: Vec<Cell>, share: Vec<f32> } }
+
+/// A line between two parts of row number `row`, which takes up `all`.
+pub struct Edge { pub at: ui.Rect, pub all: ui.Rect, pub row: u64, pub part: u64, pub down: bool }
+
+@derive(Copy, Eq)
+pub enum Way { Left, Right, Up, Down }
+
+pub fn Cell.count(c: Cell) -> u64 { match c { .One => 1, .Row { parts, .. } => { let n: u64 = 0; for p in parts { n += p.count() }; n } } }
+
+/// `n` groups of the same size beside each other.
+pub fn even_row(n: u64) -> Cell { if n <= 1 { .One } else { .Row { down: false, parts: [Cell.One for _ in 0..n], share: [1.0 / n.to_f32() for _ in 0..n] } } }
+
+/// Where every group is, and the lines between them.
+pub fn Cell.lay_out(c: Cell, at: ui.Rect, mut places: Vec<ui.Rect>, mut edges: Vec<Edge>, mut rows: u64) {
+    let .Row { down, parts, share } = c else { places.push(at); return }
+    let row = rows
+    rows += 1
+    let room = if down { at.h } else { at.w }
+    let from: f32 = 0.0
+    let used: f32 = 0.0
+    for k in 0..parts.len() {
+        used += share[k]
+        // Whole points, so that lines stay sharp, and nothing is left over at the end.
+        let to = if k + 1 == parts.len() { room } else { std.f32.round(room * used) }
+        let r = if down { rect(at.x, at.y + from, at.w, std.f32.max(to - from, 0.0)) } else { rect(at.x + from, at.y, std.f32.max(to - from, 0.0), at.h) }
+        if k > 0 { edges.push(Edge { at: if down { rect(at.x, r.y, at.w, 1.0) } else { rect(r.x, at.y, 1.0, at.h) }, all: at, row, part: k - 1, down }) }
+        parts[k].lay_out(r, mut places, mut edges, mut rows)
+        from = to
+    }
+}
+
+/// Another group beside group `n`, or below or above it. It takes half of that one's room.
+pub fn Cell.split(c: Cell, n: u64, down: bool, before: bool) -> Cell {
+    let .Row { down: way, parts, share } = c else { return .Row { down, parts: [.One, .One], share: [0.5, 0.5] } }
+    let out: Vec<Cell> = []
+    let sizes: Vec<f32> = []
+    let left = n
+    let done = false
+    for k in 0..parts.len() {
+        let many = parts[k].count()
+        if done || left >= many { if !done { left -= many }; out.push(parts[k].clone()); sizes.push(share[k]); continue }
+        done = true
+        if parts[k] is .One && way == down { for _ in 0..2 { out.push(.One); sizes.push(share[k] / 2.0) } } else { out.push(parts[k].split(left, down, before)); sizes.push(share[k]) }
+    }
+    .Row { down: way, parts: move out, share: move sizes }
+}
+
+/// Without group `n`. The others share its room, and a row of one is that one.
+pub fn Cell.without(c: Cell, n: u64) -> Option<Cell> {
+    let .Row { down, parts, share } = c else { return .None }
+    let out: Vec<Cell> = []
+    let sizes: Vec<f32> = []
+    let left = n
+    let done = false
+    for k in 0..parts.len() {
+        let many = parts[k].count()
+        if done || left >= many { if !done { left -= many }; out.push(parts[k].clone()); sizes.push(share[k]); continue }
+        done = true
+        if parts[k].without(left) is .Some(x) {
+            // A row inside one that goes the same way is the same row.
+            if x is .Row { down: way, parts: inner, share: theirs } && way == down { for j in 0..inner.len() { out.push(inner[j].clone()); sizes.push(share[k] * theirs[j]) } } else { out.push(x.clone()); sizes.push(share[k]) }
+        }
+    }
+    if out.is_empty() { return .None }
+    if out.len() == 1 { return .Some(out[0].clone()) }
+    let sum: f32 = 0.0
+    for s in sizes { sum += s }
+    .Some(.Row { down, parts: move out, share: [s / sum for s in sizes] })
+}
+
+/// With the line after part `part` of row `row` at `to`, from 0 to 1 of that row.
+pub fn Cell.pushed(c: Cell, row: u64, part: u64, to: f32, least: f32, mut rows: u64) -> Cell {
+    let .Row { down, parts, share } = c else { return .One }
+    let mine = rows == row
+    rows += 1
+    let sizes = share.clone()
+    if mine && part + 1 < sizes.len() {
+        let from: f32 = 0.0
+        for k in 0..part { from += sizes[k] }
+        let both = sizes[part] + sizes[part + 1]
+        let low = std.f32.min(least, both / 2.0)
+        let size = std.f32.clamp(to - from, low, both - low)
+        sizes[part] = size
+        sizes[part + 1] = both - size
+    }
+    let out: Vec<Cell> = []
+    for p in parts { out.push(p.pushed(row, part, to, least, mut rows)) }
+    .Row { down, parts: move out, share: move sizes }
+}
+
+/// Every row in equal parts.
+pub fn Cell.evened(c: Cell) -> Cell {
+    let .Row { down, parts, .. } = c else { return .One }
+    .Row { down, parts: [p.evened() for p in parts], share: [1.0 / parts.len().to_f32() for _ in parts] }
+}
+
+/// As text for the session: `1` is a group, `r(600 1,400 d(500 1,500 1))` rows in thousandths.
+pub fn Cell.written(c: Cell) -> str {
+    let .Row { down, parts, share } = c else { return "1" }
+    let all = ["${(share[k] * 1000.0).to_u64()} ${parts[k].written()}" for k in 0..parts.len()]
+    "${if down { "d" } else { "r" }}(${std.text.join(all, ",")})"
+}
+
+/// Nothing when that isn't what `written` writes.
+pub fn read_cell(text: str) -> Option<Cell> { let at: u64 = 0; let c = cell_at(text, mut at, 0); if at == text.len() { c } else { .None } }
+
+priv fn cell_at(t: str, mut at: u64, deep: u64) -> Option<Cell> {
+    if at >= t.len() || deep > GROUPS_MOST { return .None }
+    let c = t.byte(at)
+    at += 1
+    if c == '1' { return .Some(.One) }
+    if !(c == 'r' || c == 'd') || at >= t.len() || t.byte(at) != '(' { return .None }
+    let parts: Vec<Cell> = []
+    let sizes: Vec<f32> = []
+    while at < t.len() && parts.len() < GROUPS_MOST {
+        at += 1
+        let n: u64 = 0
+        while at < t.len() && t.byte(at) >= '0' && t.byte(at) <= '9' && n < 10_000 { n = n * 10 + (t.byte(at) - '0').to_u64(); at += 1 }
+        if at >= t.len() || t.byte(at) != ' ' { return .None }
+        at += 1
+        let .Some(one) = cell_at(t, mut at, deep + 1) else { return .None }
+        parts.push(one.clone())
+        sizes.push(std.num.max(n, 20).to_f32())
+        if at >= t.len() { return .None }
+        if t.byte(at) == ')' { break }
+        if t.byte(at) != ',' { return .None }
+    }
+    if at >= t.len() || parts.len() < 2 { return .None }
+    at += 1
+    let sum: f32 = 0.0
+    for s in sizes { sum += s }
+    .Some(.Row { down: c == 'd', parts: move parts, share: [s / sum for s in sizes] })
+}
+
+// --- in the workbench ------------------------------------------------------------------------------------
+
+/// Every group's place in `at`, and the lines between.
+pub fn App.group_places(a: App, at: ui.Rect) -> (Vec<ui.Rect>, Vec<Edge>) {
+    let places: Vec<ui.Rect> = []
+    let edges: Vec<Edge> = []
+    let rows: u64 = 0
+    if a.grid.count() == a.groups.len() { a.grid.lay_out(at, mut places, mut edges, mut rows) } else { even_row(a.groups.len()).lay_out(at, mut places, mut edges, mut rows) }
+    (places, edges)
+}
+
+/// The room all the groups share.
+priv fn App.grid_room(a: App) -> ui.Rect {
+    let f = a.frame()
+    let (x, y, r, b) = (f.groups[0].all.x, f.groups[0].all.y, 0.0f32, 0.0f32)
+    for g in f.groups { r = std.f32.max(r, g.all.x + g.all.w); b = std.f32.max(b, g.all.y + g.all.h) }
+    rect(x, y, r - x, b - y)
+}
+
+/// Goes to a group. Its editor's own cursors come along.
+pub fn App.to_group(mut a: App, g: u64) { if g < a.groups.len() { a.group = g; a.take_view() } }
+
+/// The editor in front gets its cursors back, and the one that had the text keeps its own. To be
+/// called whenever another tab or group comes to the front, before anything asks for the cursor.
+pub fn App.take_view(mut a: App) {
+    let g = a.group
+    if g >= a.groups.len() || a.groups[g].tabs.is_empty() { return }
+    let at = a.groups[g].at
+    if at >= a.groups[g].tabs.len() { return }
+    if a.groups[g].tabs[at].view == 0 { a.views += 1; a.groups[g].tabs[at].view = a.views }
+    let view = a.groups[g].tabs[at].view
+    let file = a.groups[g].tabs[at].file
+    let .Some(i) = a.index(file) else { return }
+    let was = a.files[i].held_by
+    if was == view { return }
+    let open: Vec<u64> = []
+    for x in a.groups { for t in x.tabs { open.push(t.view) } }
+    if was != 0 && open.contains(was) { a.files[i].doc.put_aside(was) }
+    a.files[i].doc.asides.retain({ (x: codered.core.Aside) -> bool => open.contains(x.id) })
+    a.files[i].held_by = view
+    a.files[i].doc.take_up(view)
+    a.stale = true
+}
+
+/// The cursors of the editor in front of group `g`, and which of them is the main one.
+pub fn App.sels_of(a: App, g: u64, i: u64) -> (Vec<codered.core.Sel>, u64) {
+    let view = a.groups[g].tabs[a.groups[g].at].view
+    if view != a.files[i].held_by { for x in a.files[i].doc.asides { if x.id == view { return (x.sels.clone(), x.main) } } }
+    (a.files[i].doc.sels.clone(), a.files[i].doc.main)
+}
+
+/// The same editor again on that side.
+pub fn App.split_to(mut a: App, way: Way) {
+    a.focus = .Editor
+    a.take_view()
+    let .Some(t) = a.tab() else { return }
+    let g = a.group
+    let all = a.frame().groups[g].all
+    let down = way is .Up | .Down
+    if a.groups.len() >= GROUPS_MOST || (if down { all.h < GROUP_H * 2.0 } else { all.w < GROUP_W * 2.0 }) { a.say("There's no room for another editor here."); return }
+    let before = way is .Left | .Up
+    if a.grid.count() != a.groups.len() { a.grid = even_row(a.groups.len()) }
+    a.grid = a.grid.split(g, down, before)
+    let .Some(i) = a.index(t.file) else { return }
+    a.views += 1
+    let view = a.views
+    a.files[i].doc.put_aside(view)
+    let new = t
+    new.view = view
+    new.preview = false
+    let to = if before { g } else { g + 1 }
+    let _ = try a.groups.insert(to, Group { tabs: [new] })
+    a.to_group(to)
+    a.reveal()
+}
+
+/// Takes away a group that has no tabs left.
+pub fn App.drop_group(mut a: App, g: u64) {
+    if a.grid.count() == a.groups.len() { a.grid = a.grid.without(g) ?? Cell.One }
+    let _ = try a.groups.remove(g)
+    if a.group >= g && a.group > 0 { a.group -= 1 }
+    a.take_view()
+}
+
+/// The nearest group on that side.
+pub fn App.group_to(a: App, way: Way) -> Option<u64> {
+    let f = a.frame()
+    let from = f.groups[a.group].all
+    let (x, y) = (from.x + from.w / 2.0, from.y + from.h / 2.0)
+    let best: Option<(f32, u64)> = .None
+    for g in 0..f.groups.len() {
+        let r = f.groups[g].all
+        let there = match way { .Left => r.x + r.w <= from.x + 1.0, .Right => r.x >= from.x + from.w - 1.0, .Up => r.y + r.h <= from.y + 1.0, .Down => r.y >= from.y + from.h - 1.0 }
+        if g == a.group || !there { continue }
+        // First how far that way, then how far to the side.
+        let across = way is .Left | .Right
+        let gap = match way { .Left => from.x - r.x - r.w, .Right => r.x - from.x - from.w, .Up => from.y - r.y - r.h, .Down => r.y - from.y - from.h }
+        let (lo, hi, at) = if across { (r.y, r.y + r.h, y) } else { (r.x, r.x + r.w, x) }
+        let off = std.f32.max(gap, 0.0) * 1000.0 + if at < lo { lo - at } else if at > hi { at - hi } else { 0.0 }
+        if best is .None || (best is .Some(b) && off < b.0) { best = .Some((off, g)) }
+    }
+    match best { .Some(b) => .Some(b.1), .None => .None }
+}
+
+/// Moves the tab in front to another group. One that has the file already only shows it.
+pub fn App.move_tab(mut a: App, to: u64) {
+    a.take_view()
+    let .Some(t) = a.tab() else { return }
+    let from = a.group
+    if to >= a.groups.len() || to == from { return }
+    let known: Option<u64> = .None
+    for k in 0..a.groups[to].tabs.len() { if a.groups[to].tabs[k].file == t.file { known = .Some(k) } }
+    let at = known ?? std.num.min(a.groups[to].at + 1, a.groups[to].tabs.len())
+    if known is .None { let _ = try a.groups[to].tabs.insert(at, t) }
+    a.groups[to].at = at
+    let old = a.groups[from].at
+    let _ = try a.groups[from].tabs.remove(old)
+    if a.groups[from].at > 0 { a.groups[from].at -= 1 }
+    a.group = to
+    if a.groups[from].tabs.is_empty() && a.groups.len() > 1 {
+        if a.grid.count() == a.groups.len() { a.grid = a.grid.without(from) ?? Cell.One }
+        let _ = try a.groups.remove(from)
+        if from < to { a.group -= 1 }
+    }
+    a.focus = .Editor
+    a.take_view()
+    a.stale = true
+}
+
+/// All of this group's tabs go to the next one, or the one before when it's the last.
+priv fn App.join_group(mut a: App) {
+    if a.groups.len() < 2 { return }
+    let was = a.groups.len()
+    let g = a.group
+    let front = match a.tab() { .Some(t) => t.file, .None => 0 }
+    while a.groups.len() == was {
+        a.group = g
+        let to = if g + 1 < was { g + 1 } else { g - 1 }
+        if a.groups[g].tabs.is_empty() { a.drop_group(g); break }
+        a.move_tab(to)
+    }
+    for k in 0..a.groups[a.group].tabs.len() { if a.groups[a.group].tabs[k].file == front { let to = a.group; a.groups[to].at = k } }
+    a.take_view()
+}
+
+pub fn App.grid_do(mut a: App, cmd: Cmd) {
+    a.stale = true
+    let n = a.groups.len()
+    match cmd {
+        .Split | .SplitRight => a.split_to(.Right)
+        .SplitLeft => a.split_to(.Left)
+        .SplitDown | .SplitOther => a.split_to(.Down)
+        .SplitUp => a.split_to(.Up)
+        .FocusSplit => { let g = (a.group + 1) % n; a.to_group(g); a.focus = .Editor }
+        .FocusSplitBack => { let g = (a.group + n - 1) % n; a.to_group(g); a.focus = .Editor }
+        .GroupLeft | .GroupRight | .GroupUp | .GroupDown => {
+            let way: Way = match cmd { .GroupLeft => .Left, .GroupRight => .Right, .GroupUp => .Up, _ => .Down }
+            if a.group_to(way) is .Some(g) { a.to_group(g) }
+            a.focus = .Editor
+        }
+        .FocusGroup { n: k } => {
+            // One more than there are opens it, as upstream.
+            if k < n { a.to_group(k) } else if k == n { a.group = n - 1; a.take_view(); a.split_to(.Right) }
+            a.focus = .Editor
+        }
+        .TabOn => { let g = a.group + 1; if g < n { a.move_tab(g) } else if a.groups[a.group].tabs.len() > 1 { a.split_to(.Right); a.close_twin(a.group - 1) } }
+        .TabBack => if a.group > 0 { let g = a.group - 1; a.move_tab(g) }
+        .JoinGroup => a.join_group()
+        .JoinAll => { while a.groups.len() > 1 { let was = a.groups.len(); a.join_group(); if a.groups.len() == was { break } } }
+        .EvenGroups => a.grid = a.grid.evened()
+        _ => ()
+    }
+}
+
+/// Closes the tab in front of group `g`, which another group shows as well.
+priv fn App.close_twin(mut a: App, g: u64) {
+    let at = a.groups[g].at
+    let _ = try a.groups[g].tabs.remove(at)
+    if a.groups[g].at > 0 { a.groups[g].at -= 1 }
+}
+
+pub fn App.drag_edge(mut a: App, row: u64, part: u64, x: f32, y: f32) {
+    let (_, edges) = a.group_places(a.grid_room())
+    for e in edges {
+        if e.row != row || e.part != part { continue }
+        let room = if e.down { e.all.h } else { e.all.w }
+        if room <= 0.0 { return }
+        let rows: u64 = 0
+        a.grid = a.grid.pushed(row, part, if e.down { (y - e.all.y) / room } else { (x - e.all.x) / room }, (if e.down { GROUP_H } else { GROUP_W }) / room, mut rows)
+        a.stale = true
+        return
+    }
+}
+
+/// The lines between the groups, which can be dragged.
+pub fn App.paint_edges(mut a: App) {
+    if a.groups.len() < 2 { return }
+    let t = a.theme
+    let (_, edges) = a.group_places(a.grid_room())
+    for e in edges {
+        a.canvas.sheet(e.at, .Some(t.line))
+        let r = if e.down { rect(e.at.x, e.at.y - 2.0, e.at.w, 5.0) } else { rect(e.at.x - 2.0, e.at.y, 5.0, e.at.h) }
+        a.canvas.sheet(r, .None)
+        if a.canvas.spot(r, .GroupEdge { row: e.row, part: e.part, down: e.down }, if e.down { .Down } else { .Across }) { a.canvas.fill(r, t.accent) }
+    }
+}

@@ -6,6 +6,8 @@ pub const MS: u64 = 1_000_000
 pub struct File {
     /// Never reused, so tabs and pending questions can't end up on another file.
     pub id: u64
+    /// The editor whose cursors these are.
+    pub held_by: u64 = 0
     /// Empty until it's saved somewhere.
     pub path: str
     pub name: str
@@ -43,7 +45,7 @@ pub struct File {
 
 @derive(Copy)
 /// With `diff` the text Git has stands beside the file. A `preview` makes way for the next one.
-pub struct Tab { pub file: u64, pub top: f64 = 0.0, pub left: f32 = 0.0, pub diff: bool = false, pub preview: bool = false }
+pub struct Tab { pub file: u64, pub top: f64 = 0.0, pub left: f32 = 0.0, pub diff: bool = false, pub preview: bool = false, pub view: u64 = 0 }
 pub struct Group { pub tabs: Vec<Tab> = [], pub at: u64 = 0, pub laid: Vec<Laid> = [] }
 
 @derive(Copy, Eq, Show)
@@ -82,13 +84,16 @@ pub struct Question { pub file: u64, pub title: str, pub detail: str, pub answer
 pub enum Want { ClipSet { text: str }, ClipGet, ClipSee, FilesSet { paths: Vec<str> }, FilesGet, OpenFile, OpenFolder, OpenSpace, AddFolder, SaveSpace, Window { path: str }, SaveAs { file: u64 }, FullScreen, Raise, Font, Trash { path: str }, Reveal { path: str }, Link { url: str } }
 
 @derive(Copy)
-pub enum Grab { None, Text { group: u64, unit: u64, from: u64, to: u64 }, Side, Dock, Thumb { group: u64, by: f32 }, Map { group: u64, y: f32, top: f64 }, Across { group: u64, by: f32 }, Box { group: u64, from: (u64, u64) }, Term { unit: u64, line: u64, from: u64, to: u64 }, TermMouse }
+pub enum Grab { None, Text { group: u64, unit: u64, from: u64, to: u64 }, Side, Dock, Thumb { group: u64, by: f32 }, Map { group: u64, y: f32, top: f64 }, Across { group: u64, by: f32 }, Box { group: u64, from: (u64, u64) }, Edge { row: u64, part: u64, down: bool }, Term { unit: u64, line: u64, from: u64, to: u64 }, TermMouse }
 
 pub struct App {
     pub root: str = ""
     pub home: str = ""
     pub files: Vec<File> = []
     pub groups: Vec<Group> = [Group {}]
+    /// How they're laid out, and the last number an editor got. See grid.blood.
+    pub grid: Cell = .One
+    pub views: u64 = 0
     pub group: u64 = 0
     pub focus: Focus = .Editor
     pub side_open: bool = true
@@ -314,10 +319,11 @@ pub fn App.show(mut a: App, id: u64) {
     a.stale = true
     a.focus = .Editor
     let g = a.group
-    for i in 0..a.groups[g].tabs.len() { if a.groups[g].tabs[i].file == id { a.groups[g].at = i; a.groups[g].tabs[i].preview = false; return } }
+    for i in 0..a.groups[g].tabs.len() { if a.groups[g].tabs[i].file == id { a.groups[g].at = i; a.groups[g].tabs[i].preview = false; a.take_view(); return } }
     let at = if a.groups[g].tabs.is_empty() { 0 } else { a.groups[g].at + 1 }
     let _ = try a.groups[g].tabs.insert(at, Tab { file: id })
     a.groups[g].at = at
+    a.take_view()
 }
 
 pub fn App.add(mut a: App, path: str, name: str, move doc: codered.core.Doc) -> u64 {
@@ -379,7 +385,7 @@ pub fn App.peek_at(mut a: App, id: u64) {
     let g = a.group
     a.stale = true
     a.focus = .Editor
-    for k in 0..a.groups[g].tabs.len() { if a.groups[g].tabs[k].file == id { a.groups[g].at = k; return } }
+    for k in 0..a.groups[g].tabs.len() { if a.groups[g].tabs[k].file == id { a.groups[g].at = k; a.take_view(); return } }
     for k in 0..a.groups[g].tabs.len() {
         if !a.groups[g].tabs[k].preview { continue }
         let was = a.groups[g].tabs[k].file
@@ -388,6 +394,7 @@ pub fn App.peek_at(mut a: App, id: u64) {
         a.groups[g].tabs[k] = Tab { file: id, preview: true }
         a.groups[g].at = k
         if !a.is_shown(was) && a.index(was) is .Some(i) { a.untell(i); let _ = try a.files.remove(i) }
+        a.take_view()
         return
     }
     a.show(id)
@@ -575,6 +582,7 @@ pub fn App.reload(mut a: App, i: u64) needs { std.sys.Fs } {
     doc.version = a.files[i].doc.version + 1
     let head = a.files[i].doc.cursor().head
     doc.set_cursor(head)
+    doc.keep_asides(a.files[i].doc)
     a.files[i].doc = move doc
     a.files[i].paint = a.highlighter(base_name(path), path, first_line(a.files[i].doc.buf))
     a.files[i].encoding = l.encoding.clone()
@@ -605,8 +613,9 @@ priv fn App.drop_tab(mut a: App, g: u64, at: u64) {
     let id = a.groups[g].tabs[at].file
     let _ = try a.groups[g].tabs.remove(at)
     if a.groups[g].at > at || a.groups[g].at >= a.groups[g].tabs.len() { a.groups[g].at = if a.groups[g].at > 0 { a.groups[g].at - 1 } else { 0 } }
-    if a.groups[g].tabs.is_empty() && a.groups.len() > 1 { let _ = try a.groups.remove(g); if a.group >= g && a.group > 0 { a.group -= 1 } }
+    if a.groups[g].tabs.is_empty() && a.groups.len() > 1 { a.drop_group(g) }
     if !a.is_shown(id) && a.index(id) is .Some(i) { a.untell(i); let _ = try a.files.remove(i) }
+    a.take_view()
     a.stale = true
 }
 
@@ -1315,7 +1324,7 @@ pub fn App.run(mut a: App, cmd: Cmd) needs { std.sys.Fs, std.os.Libc } {
         .NextTab | .PrevTab => {
             let g = a.group
             let n = a.groups[g].tabs.len()
-            if n > 0 { a.groups[g].at = (a.groups[g].at + if cmd is .NextTab { 1 } else { n - 1 }) % n; a.focus = .Editor }
+            if n > 0 { a.groups[g].at = (a.groups[g].at + if cmd is .NextTab { 1 } else { n - 1 }) % n; a.take_view(); a.focus = .Editor }
         }
         .Quit => a.quit()
         .Undo => if !a.undo_files(false) { a.with_doc { mut d => { let _ = d.undo() } } }
@@ -1400,8 +1409,7 @@ pub fn App.run(mut a: App, cmd: Cmd) needs { std.sys.Fs, std.os.Libc } {
         .PrevResult => a.step_look(true)
         .Explorer => { a.side_open = true; a.panel = .Files; a.focus = .Tree; if a.row is .None && a.rows.len() > 0 { a.row = .Some(0) } }
         .RefreshTree => { a.lister.due = true; a.load_tree() }
-        .Split => { if a.tab() is .Some(t) && a.groups.len() < 4 { let g = a.group + 1; let _ = try a.groups.insert(g, Group { tabs: [t] }); a.group = g }; a.focus = .Editor }
-        .FocusSplit => { a.group = (a.group + 1) % a.groups.len(); a.focus = .Editor }
+        .Split | .SplitLeft | .SplitRight | .SplitUp | .SplitDown | .SplitOther | .FocusSplit | .FocusSplitBack | .GroupLeft | .GroupRight | .GroupUp | .GroupDown | .FocusGroup { .. } | .TabOn | .TabBack | .JoinGroup | .JoinAll | .EvenGroups => a.grid_do(cmd)
         .Import => a.ask_import()
         .Suggest => a.suggest(true)
         .Hints => a.want_hints()

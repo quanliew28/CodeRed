@@ -69,6 +69,8 @@ pub struct Manner {
     pub trim_auto: bool = true
 }
 
+pub struct Aside { pub id: u64, pub sels: Vec<Sel>, pub main: u64 }
+
 pub struct Doc {
     pub buf: Buffer
     /// Sorted and apart from each other. Never empty.
@@ -86,6 +88,8 @@ pub struct Doc {
     pub changed_tail: u64 = 0
     /// All of that change, piece by piece.
     pub moved: Vec<Moved> = []
+    /// Cursors of editors that show this text and don't have the keyboard.
+    pub asides: Vec<Aside> = []
     priv undos: Vec<Step> = []
     priv redos: Vec<Step> = []
     priv last: Op = .Other
@@ -274,7 +278,7 @@ pub fn Doc.apply(mut d: Doc, move changes: Vec<Change>, move after: Vec<Sel>, ma
         grown += c.text.len()
         shrunk += c.to - c.from
     }
-    d.buf.replace_all([(c.from, c.to, c.text.clone()) for c in changes])
+    d.swap_in([(c.from, c.to, c.text.clone()) for c in changes])
     d.moved = [Moved { at: e.at, gone: e.removed.len(), come: e.added.len() } for e in edits]
     d.select(move after, main)
     d.trail.clear()
@@ -356,7 +360,7 @@ pub fn Doc.undo(mut d: Doc) -> bool {
     for n in 0..lots.len() {
         let (lo, hi) = lots[lots.len() - 1 - n]
         // Each stands in the text as it is now where it says, since only ones before it move it.
-        d.buf.replace_all([(s.edits[k].at, s.edits[k].at + s.edits[k].added.len(), s.edits[k].removed.clone()) for k in lo..hi])
+        d.swap_in([(s.edits[k].at, s.edits[k].at + s.edits[k].added.len(), s.edits[k].removed.clone()) for k in lo..hi])
         for m in 0..hi - lo { let e = s.edits[hi - 1 - m]; moved.push(Moved { at: e.at, gone: e.added.len(), come: e.removed.len() }) }
         first = std.num.min(first, s.edits[lo].at)
         let (added, removed) = (0u64, 0u64)
@@ -391,7 +395,7 @@ pub fn Doc.redo(mut d: Doc) -> bool {
             added += e.added.len()
             removed += e.removed.len()
         }
-        d.buf.replace_all(changes)
+        d.swap_in(changes)
         first = std.num.min(first, s.edits[lo].at)
         tail = std.num.min(tail, d.buf.len() - s.edits[hi - 1].at - s.edits[hi - 1].added.len())
         lo = hi
@@ -453,6 +457,55 @@ pub fn Doc.select(mut d: Doc, move sels: Vec<Sel>, main: u64) {
             d.ahead.clear()
         }
     } else { d.sels = move out }
+}
+
+/// The one place the text changes: the cursors put aside go along with what they're at.
+priv fn Doc.swap_in(mut d: Doc, edits: Vec<(u64, u64, Vec<u8>)>) {
+    for k in 0..d.asides.len() { d.asides[k].sels = followed(d.asides[k].sels, edits) }
+    d.buf.replace_all(edits)
+}
+
+/// `sels` after `edits`, both in order and both in places of the text before them.
+priv fn followed(sels: Vec<Sel>, edits: Vec<(u64, u64, Vec<u8>)>) -> Vec<Sel> {
+    let next: u64 = 0
+    let grown: u64 = 0
+    let shrunk: u64 = 0
+    let out: Vec<Sel> = Vec.with_capacity(sels.len())
+    for s in sels {
+        let ends = [s.from(), s.to()]
+        for e in 0..2 {
+            let at = ends[e]
+            while next < edits.len() && edits[next].1 <= at && edits[next].0 < at { grown += edits[next].2.len(); shrunk += edits[next].1 - edits[next].0; next += 1 }
+            // Inside what went, it's where that began.
+            let stays = if next < edits.len() && edits[next].0 < at { edits[next].0 } else { at }
+            ends[e] = stays + grown - shrunk
+        }
+        out.push(if s.anchor <= s.head { Sel { anchor: ends[0], head: ends[1] } } else { Sel { anchor: ends[1], head: ends[0] } })
+    }
+    out
+}
+
+/// Keeps the cursors as they are now under `id`, for when another editor of this text has the keyboard.
+pub fn Doc.put_aside(mut d: Doc, id: u64) {
+    d.asides.retain({ (x: Aside) -> bool => x.id != id })
+    d.asides.push(Aside { id, sels: d.sels.clone(), main: d.main })
+}
+
+/// Keeps the cursors that `old` had put aside about where they were, for text read again.
+pub fn Doc.keep_asides(mut d: Doc, old: Doc) { d.asides = [Aside { id: x.id, sels: [Sel { anchor: d.snap(s.anchor), head: d.snap(s.head) } for s in x.sels], main: x.main } for x in old.asides] }
+
+/// Goes on with the cursors kept under `id`, if there are any. Going back to an earlier cursor
+/// doesn't go back to the other editor's.
+pub fn Doc.take_up(mut d: Doc, id: u64) {
+    for k in 0..d.asides.len() {
+        if d.asides[k].id != id { continue }
+        let .Ok(x) = try d.asides.remove(k) else { return }
+        d.select(x.sels.clone(), x.main)
+        break
+    }
+    d.trail.clear()
+    d.ahead.clear()
+    d.sealed = true
 }
 
 pub fn Doc.set_cursor(mut d: Doc, at: u64) { d.set_sel(at, at) }
