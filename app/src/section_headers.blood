@@ -1,0 +1,224 @@
+/// Names of parts of a file, written large over the minimap: `editor.minimap.showRegionSectionHeaders`,
+/// `showMarkSectionHeaders`, `markSectionHeaderRegex`, `sectionHeaderFontSize` and
+/// `sectionHeaderLetterSpacing`. Follows upstream's findSectionHeaders.ts.
+namespace codered
+
+priv const DEFAULT_MARK: str = "\\bMARK:\\s*(?<separator>\\-?)\\s*(?<label>.*)$"
+
+/// What `Format.sections` holds.
+pub struct EditorSections {
+    pub regions: bool = true
+    pub marks: bool = true
+    pub pattern: str = DEFAULT_MARK
+    pub size: f32 = 9.0
+    pub spacing: f32 = 1.0
+}
+
+pub fn EditorSections.take(mut s: EditorSections, v: std.json.Value) {
+    if v.get_view("editor.minimap.showRegionSectionHeaders") is .Some(x) && x.as_bool() is .Some(b) { s.regions = b }
+    if v.get_view("editor.minimap.showMarkSectionHeaders") is .Some(x) && x.as_bool() is .Some(b) { s.marks = b }
+    // One that isn't an expression leaves the default, as upstream.
+    if v.get_view("editor.minimap.markSectionHeaderRegex") is .Some(x) && x.as_str() is .Some(w) {
+        let made = try regex.compile_pcre(w.clone())
+        s.pattern = if made is .Ok(_) { w.clone() } else { DEFAULT_MARK }
+    }
+    if v.get_view("editor.minimap.sectionHeaderFontSize") is .Some(x) && x.as_f64() is .Some(n) { s.size = std.f64.clamp(n, 4.0, 32.0).to_f32() }
+    if v.get_view("editor.minimap.sectionHeaderLetterSpacing") is .Some(x) && x.as_f64() is .Some(n) { s.spacing = std.f64.clamp(n, 0.0, 5.0).to_f32() }
+}
+
+/// A header: its line, its words, and whether a rule goes above them.
+pub struct Header { pub line: u64, pub label: str, pub rule: bool }
+
+/// The headers of a file, and what they were found in and with.
+pub struct Sections { pub all: Vec<Header> = [], pub version: u64 = 0, pub how: str = "" }
+
+priv fn App.section_key(a: App, i: u64) -> str {
+    let s = a.format_of(i).sections
+    "${s.regions} ${s.marks} ${s.pattern}"
+}
+
+/// What follows `#region`, without the end of the comment it's in.
+priv fn region_label(line: str) -> str {
+    let found: Option<u64> = try line.find("region")
+    let .Some(at) = found else { return "" }
+    let s = line[at + 6..].trim()
+    if s.ends_with("-->") { s = s[..s.len() - 3].trim() } else if s.ends_with("*/") { s = s[..s.len() - 2].trim() }
+    s.clone()
+}
+
+priv fn header_of(line: u64, label: str) -> Header {
+    let s = label.trim()
+    let rule = s.starts_with("-")
+    let from: u64 = 0
+    let to = s.len()
+    while from < to && s.byte(from) == '-' { from += 1 }
+    while to > from && s.byte(to - 1) == '-' { to -= 1 }
+    Header { line, label: s[from..to].clone(), rule }
+}
+
+priv fn File.rough_tones(mut f: File, line: u64) -> Vec<Vec<syntax.Span>> { f.paint.glance(f.doc.buf, line, line + 1).0 }
+
+/// Whether the byte `at` of `line` is in a comment, by the colours as near as they're known.
+priv fn App.in_comment(mut a: App, i: u64, line: u64, at: u64) -> bool {
+    let spans = a.files[i].rough_tones(line)
+    if spans.is_empty() { return false }
+    for s in spans[0] { if s.tone is .Comment && s.start <= at && at < s.end { return true } }
+    false
+}
+
+/// What group `g` of a match took.
+priv fn group_of(text: str, all: Vec<Option<regex.Span>>, g: Option<u32>) -> str {
+    let .Some(n) = g else { return "" }
+    if n.to_u64() >= all.len() { return "" }
+    match all[n.to_u64()] { .Some(x) => text[x.lo..x.hi].clone(), .None => "" }
+}
+
+priv fn App.mark_headers(mut a: App, i: u64, pattern: str) -> Vec<Header> {
+    let out: Vec<Header> = []
+    if pattern.trim().is_empty() { return out }
+    // A pattern that names a line end may reach over lines, and then `.` does too.
+    let flags = if pattern.contains("\\n") { "(?ms)" } else { "(?m)" }
+    let made = try regex.compile_pcre("$flags$pattern")
+    let .Ok(m) = move made else { return out }
+    let label = m.capture_index("label")
+    let separator = m.capture_index("separator")
+    let text = a.files[i].doc.buf.all().replace("\r\n", "\n")
+    let hay = std.bytes.of_str(text)
+    let sc = m.scratch()
+    let at: u64 = 0
+    let line: u64 = 0
+    let seen: u64 = 0
+    let last_end: Option<u64> = .None
+    while at <= text.len() && out.len() < 1000 {
+        // One that takes too many steps is given up on.
+        let all: Vec<Option<regex.Span>> = []
+        if (try m.try_captures_at_scratch(hay[..], at, mut sc)) is .Ok(.Some(found)) { all = found.clone() }
+        if all.is_empty() { break }
+        let .Some(span) = all[0] else { break }
+        while seen < span.lo { if text.byte(seen) == '\n' { line += 1 }; seen += 1 }
+        let start = span.lo
+        while start > 0 && text.byte(start - 1) != '\n' { start -= 1 }
+        let words = group_of(text, all, label)
+        let ruled = !group_of(text, all, separator).is_empty()
+        let lines_in: u64 = 0
+        for k in span.lo..span.hi { if text.byte(k) == '\n' { lines_in += 1 } }
+        // Only one to a line.
+        let free = match last_end { .Some(e) => e < line, .None => true }
+        if free && (!words.is_empty() || ruled) && a.in_comment(i, line, span.lo - start) {
+            out.push(Header { line, label: words, rule: ruled })
+            last_end = .Some(line + lines_in)
+        }
+        at = if span.hi > span.lo { span.hi } else { span.hi + 1 }
+    }
+    out
+}
+
+priv fn App.region_headers(a: App, i: u64) -> Vec<Header> {
+    let out: Vec<Header> = []
+    let mark = a.files[i].fold_style().mark
+    if mark.is_empty() { return out }
+    for n in 0..a.files[i].doc.buf.line_count() {
+        let start = a.files[i].doc.buf.line_start(n)
+        let end = a.files[i].doc.buf.line_end(n)
+        // A marker stands at the start of its line.
+        if end - start > 500 || end == start { continue }
+        let text = a.files[i].doc.buf.text(start, end)
+        if codered.core.region_mark(text, mark) != 1 { continue }
+        let h = header_of(n, region_label(text))
+        if !h.label.is_empty() || h.rule { out.push(h) }
+    }
+    out
+}
+
+priv fn copied(h: Header) -> Header { Header { line: h.line, label: h.label.clone(), rule: h.rule } }
+
+/// Both kinds in the order of their lines.
+priv fn in_line_order(a: Vec<Header>, b: Vec<Header>) -> Vec<Header> {
+    let out: Vec<Header> = []
+    let j: u64 = 0
+    for n in 0..a.len() {
+        while j < b.len() && b[j].line < a[n].line { out.push(copied(b[j])); j += 1 }
+        out.push(copied(a[n]))
+    }
+    for k in j..b.len() { out.push(copied(b[k])) }
+    out
+}
+
+/// Finds the headers of file `i` again if it or the settings have changed and typing has paused.
+pub fn App.find_sections(mut a: App, i: u64) {
+    let how = a.section_key(i)
+    let version = a.files[i].doc.version
+    if a.files[i].sections.version == version && a.files[i].sections.how == how { return }
+    if a.files[i].sections.version > 0 && a.files[i].sections.how == how && a.now < a.typed_at + 250 * MS { return }
+    let s = a.format_of(i).sections.clone()
+    let all: Vec<Header> = []
+    if !a.files[i].big() {
+        let regions = if s.regions { a.region_headers(i) } else { [] }
+        let marks = if s.marks { a.mark_headers(i, s.pattern) } else { [] }
+        all = in_line_order(regions, marks)
+    }
+    a.files[i].sections = Sections { all, version, how }
+    a.stale = true
+}
+
+/// The sizes the headers are written in, for the window to measure.
+pub fn App.section_types(a: App) -> Vec<Type> {
+    let all = [Type { face: 2, pt: a.settings.base.sections.size }]
+    for (_, f) in a.settings.languages { let ty = Type { face: 2, pt: f.sections.size }; if !all.contains(ty) { all.push(ty) } }
+    all
+}
+
+priv fn App.spaced_width(a: App, t: str, ty: Type, spacing: f32) -> f32 {
+    let n: u64 = 0
+    for _ in t.chars() { n += 1 }
+    a.canvas.width(t, ty) + spacing * n.to_f32()
+}
+
+/// `label` with an ellipsis at whatever width it has no room past.
+priv fn App.fit_label(a: App, label: str, ty: Type, spacing: f32, room: f32) -> str {
+    if a.spaced_width(label, ty, spacing) <= room { return label.clone() }
+    let end = label.len()
+    while end > 0 {
+        end = std.text.prev_grapheme(label, end)
+        if a.spaced_width("${label[..end]}\u{2026}", ty, spacing) <= room { break }
+    }
+    "${label[..end]}\u{2026}"
+}
+
+/// Writes the headers in view over the minimap of file `i` in group `g`.
+pub fn App.paint_sections(mut a: App, g: u64, i: u64, k: u64, v: MapView) {
+    a.find_sections(i)
+    let s = a.format_of(i).sections.clone()
+    let ty = Type { face: 2, pt: s.size }
+    let tall = s.size * 1.5
+    let t = a.theme
+    // Those that would lie on one another go one below the other.
+    let next = v.at.y - 1000.0
+    for n in 0..a.files[i].sections.all.len() {
+        let line = a.files[i].sections.all[n].line
+        if line >= a.files[i].doc.buf.line_count() { continue }
+        let row = a.groups[g].laid[k].rows.of_line(line)
+        let y = v.at.y + (row.to_f32() - v.first.to_f32()) * v.row
+        if y < v.at.y - tall || y > v.at.y + v.at.h { continue }
+        let rule = a.files[i].sections.all[n].rule
+        let words = a.fit_label(a.files[i].sections.all[n].label, ty, s.spacing, v.at.w - 8.0)
+        let y = if words.is_empty() { y } else { std.f32.max(y, next) }
+        if !words.is_empty() {
+            next = y + tall
+            a.canvas.fill(rect(v.at.x, y, v.at.w, tall), t.bg.with_alpha(0.7))
+        }
+        if rule { a.canvas.fill(rect(v.at.x, y + 2.0, v.at.w, 1.0), t.text.with_alpha(0.4)) }
+        let top = y + (tall - line_box(ty)) / 2.0
+        let x = v.at.x + 8.0
+        if s.spacing == 0.0 { a.canvas.text(x, top, words, ty, t.text); continue }
+        let at: u64 = 0
+        while at < words.len() {
+            let to = std.text.next_grapheme(words, at)
+            let one = words[at..to].clone()
+            let w = a.canvas.width(one, ty)
+            a.canvas.text(x, top, one, ty, t.text)
+            x += w + s.spacing
+            at = to
+        }
+    }
+}

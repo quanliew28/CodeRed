@@ -159,6 +159,8 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # Read, but not all of it does what upstream does.
 PARTLY = {
+    'editor.minimap.showMarkSectionHeaders': "Whether a `MARK:` is in a comment goes by the quick colouring, which may miss a block comment opened far above.",
+    'editor.minimap.markSectionHeaderRegex': 'The expression is run by PCRE, whose syntax differs from JavaScript\'s in places.',
     'editor.guides.bracketPairs': "Pairs that open more than 500 lines above the view aren't drawn, and a theme's `editorBracketPairGuide` colours aren't read.",
     'editor.fontWeight': 'Only four weights (regular, medium, semibold and bold), so lighter ones are drawn regular, and one weight for every language.',
     'editor.fontLigatures': 'Only macOS turns ligatures and other font features on or off, and one setting holds for every language.',
