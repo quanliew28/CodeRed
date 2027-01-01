@@ -171,8 +171,6 @@ PARTLY = {
     'window.systemColorTheme': 'What the system is set to is looked up when the window gets the keyboard or within 30 seconds of a change.',
     'workbench.reduceMotion': "On Windows the system's choice is not read, and a change elsewhere takes up to 30 seconds to be noticed.",
     'editor.dropIntoEditor.enabled': 'Only files dragged from the explorer can be dropped into text, not ones from other programs.',
-    'editor.foldingStrategy': "A server's `workspace/foldingRange/refresh` is not heeded: its ranges are asked for again only after an edit.",
-    'editor.foldingImportsByDefault': 'A file closed and opened again has its imports closed again, even if they were left open.',
     'editor.minimap.markSectionHeaderRegex': "The expression is run by PCRE, whose syntax differs from JavaScript's in places.",
     'editor.guides.bracketPairs': "Pairs that open more than 500 lines above the view aren't drawn, and a theme's `editorBracketPairGuide` colours aren't read.",
     'editor.fontWeight': 'Only four weights (regular, medium, semibold and bold), so lighter ones are drawn regular, and one weight for every language.',
