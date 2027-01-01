@@ -159,6 +159,7 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # Read, but not all of it does what upstream does.
 PARTLY = {
+    'files.simpleDialog.selectInitialPath': '`auto` never selects: CodeRed is not told whether a screen reader is on.',
     'debug.console.filters': 'A preset matches text with `*`, but not by camel-case initials.',
     'debug.console.fontFamily': 'Rows with characters outside ASCII in a font of your own are wrapped by an estimate.',
     'debug.inlineValues': 'Pointing at a value that was cut short does not show it whole.',
