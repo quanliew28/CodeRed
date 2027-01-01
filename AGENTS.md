@@ -86,6 +86,7 @@ Blood 0.0.30, pinned in `workspace.blood`. `scripts/dev` lists every command; it
 - After adding a setting, run `python3 -I scripts/settings_catalog.py UPSTREAM` as well as `scripts/settings.py`, or the settings editor won't list it.
 - `menubar/` the Mac's menu bar, the only native code of our own; what's in the menus is `app/src/menubar.blood`. Elsewhere the same menus are painted in the window; `a.bar_here` turns that on in a test.
 - `assets/icon.svg` the icon. After a change, make `icon.png` from it with `sips -s format png`.
+- `scripts/publish.sh` releases: CI runs it on `main`, and a version that isn't out yet is published at once, for everyone. So change the version (`app/package.blood`, `app/src/main.blood`, `scripts/Info.plist`) only when its release has been agreed to, with notes in `docs/releases/vX.Y.Z.md`.
 - `probes/` a separate package that proves what the compiler can do.
 
 ## Rules
