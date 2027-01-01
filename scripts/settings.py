@@ -181,7 +181,6 @@ PARTLY = {
     'git.showActionButton': 'The button has no Continue form during a merge or rebase, and its menu has no Commit (Amend).',
     'git.closeDiffOnOperation': 'A comparison with the file itself on the right turns back into the file rather than closing.',
     'git.supportCancellation': 'Cancel is in the Source Control view and the command palette, not in a notification.',
-    'git.path': 'Relative paths are always ignored, and a file is not asked for its version before it is used.',
     'git.branchProtection': 'Patterns are matched by the CodeRed glob matcher, which has no extglobs, and no extension can add protected branches.',
     'explorer.autoRevealExclude': 'Uses the CodeRed glob matcher, which supports a subset of VS Code patterns.',
     'zenMode.silentNotifications': 'Hides non-prompt messages including errors because notifications lack severity.',
