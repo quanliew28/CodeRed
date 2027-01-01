@@ -5,10 +5,10 @@ The end goal is a drop-in replacement for VS Code on macOS, Linux and Windows: y
 - **0.2, done.** Restoring unsaved text and tabs, completion, creating, renaming and deleting files, search across files, VS Code's settings and shortcuts, Linux builds.
 - **0.3, done.** `.gitignore`, word wrap, folding, screen reader support, an icon and menus on the Mac, rename, references, formatting, a list of all problems.
 - **0.4, developer preview.** Git status, commits and diffs, the terminal, tasks and debugging over standard input and output.
-- **0.5, under way.** Profiles, basic JSON themes, file icon themes, snippets with linked stops, choices and variables, TextMate grammars, keymaps and an optional Open VSX installer work. Remaining work includes settings coverage and grammars for the built-in languages.
+- **0.5, under way.** Profiles (including `.code-profile` export and import), basic JSON themes, file icon themes, snippets with linked stops, choices and variables, TextMate grammars, keymaps, Settings Sync through a local folder or Git, and an optional Open VSX installer work. Remaining work includes settings coverage and grammars for the built-in languages.
 - **Agents panel, before 1.0. A first version works.** Talk to coding agents you already have, such as Claude Code or Codex, beside your code: read and approve what they want to run, and see their edits as diffs before they're kept. They run as programs of their own, only in folders you trust. CodeRed itself stays off the network.
 - **Notebooks. A first version works.** `.ipynb` files are shown and edited as cells, and Python cells run in trusted folders.
-- **0.6 to 1.0.** Testing, remote work and settings sync. Extension support is limited to declarative contributions for now. CodeRed will not execute extension JavaScript.
+- **0.6 to 1.0.** Testing, remote work and the rest of settings sync (accounts and VS Code's sync service are out of scope; CodeRed stays off the network). Extension support is limited to declarative contributions for now. CodeRed will not execute extension JavaScript.
 
 ## Platforms
 

@@ -35,7 +35,7 @@ PY
 |---|---|---|---|
 | core | 61 | 58 | 95% |
 | ui | 22 | 18 | 81% |
-| workbench | 65 | 56 | 86% |
+| workbench | 66 | 57 | 86% |
 | extensions | 6 | 0 | 0% |
 | platform | 12 | 3 | 25% |
 | performance | 11 | 11 | 100% |
@@ -159,7 +159,7 @@ PY
 | `workbench.command.context-keys` | P1 | TESTED | When-clause context keys | Names for features CodeRed doesn't have are never set; of the notebook's, only the focus and cell type ones; config. knows the defaults of 44 common settings; for the rest, only what's written in a settings file; 'in' doesn't see the names in a setting's defaults, such as those of files.exclude |
 | `workbench.command.menus` | P1 | TESTED | Menu bar and context menus | No menus from settings or extensions; Off the Mac, pressing Alt alone doesn't go to the menu bar; Alt with a menu's letter and Alt+F10 do; window.menuBarVisibility: compact shows the bar as classic does |
 | `workbench.config.layers` | P1 | PARTIAL | Default, user, workspace, folder settings | User, workspace, folder and language layers with a subset of settings |
-| `workbench.config.profiles` | P2 | TESTED | Profiles: switch, create, copy, rename, delete, remembered by folder | No Profiles editor, icons, templates, export or import; No temporary profiles, and no parts shared with the default profile; Language servers that run already keep their settings; A window without a folder forgets its profile |
+| `workbench.config.profiles` | P2 | TESTED | Profiles: switch, create, copy, rename, delete, remembered by folder and bare windows, export/import .code-profile files, and restart language servers on switch | No Profiles editor, icons or templates; No temporary profiles, and no parts shared with the default profile; Extension IDs in .code-profile files are listed by import but not installed or run |
 | `workbench.config.language-overrides` | P2 | TESTED | Per-language settings | Only the nine settings that may differ by language |
 | `workbench.config.settings-ui` | P3 | NOT STARTED | Settings editor |  |
 | `workbench.config.editorconfig` | P3 | NOT STARTED | EditorConfig files |  |
@@ -203,6 +203,7 @@ PY
 | `workbench.editor.limit` | P2 | TESTED | workbench.editor.limit.* closes least-recently-used saved editors |  |
 | `testing.explorer` | P1 | PARTIAL | Testing view: Test Explorer tree and list modes, filtering (@failed, @executed, @doc, !exclude), sorting, counts, gutter marks, inline failure messages, Test Results panel | Built-in runners only (Python unittest/pytest, Rust cargo test, Go go test, Vitest, Jest, Blood); extension test controllers aren't supported; Debugging tests from the Testing view isn't wired (app/src/debug.blood launches only explicit launch.json configurations); No code coverage view, continuous test run, test profiles picker, or multi-run history switcher; Seen in headless screenshots on macOS only; not yet exercised in a live window on macOS, Linux or Windows |
 | `testing.execution` | P1 | PARTIAL | Discovering and running tests in trusted folders: run all, file, cursor, failed, last, cancel, testing.saveBeforeTest, testing.automaticallyOpenResults | Verified with real tools on macOS for Python unittest, Blood (`blood test`), and Rust (`cargo test`); pytest, Go (`go test -json`), Vitest and Jest are verified only by parser/scanner unit tests with recorded outputs; One test job runs at a time (serial queue); workspace discovery is bounded to 4,000 folders and 2,000 test files; Rust doctests aren't run |
+| `workbench.userDataSync` | P2 | TESTED | Settings Sync: configure, turn on/off, sync now and show synced data; settings, keybindings and snippets merge through a local folder, optionally a Git repository there | Syncs to a local folder (iCloud Drive, Dropbox, Syncthing or similar) or a Git repository there through the git program; no VS Code sync service or account; Syncs settings.json, keybindings.json and snippets/; merged files are rewritten as sorted pretty JSON, so comments and original ordering aren't kept; Git pull, commit and push run only after Settings Sync is turned on and the window is trusted; pull uses --ff-only and Git failures are reported rather than retried; Show Synced Data is a text report; there is no dedicated Settings Sync editor |
 
 ## extensions
 

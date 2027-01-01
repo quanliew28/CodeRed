@@ -1,0 +1,430 @@
+/// Profiles' `.code-profile` export/import and Settings Sync.
+namespace codered
+
+priv fn sync_num(v: std.json.Value, key: str) -> u64 {
+    match v.get_view(key) { .Some(x) => x.as_u64() ?? 0, .None => 0 }
+}
+
+priv fn sync_has_backup(dir: str, start: str) -> bool needs { std.sys.Fs } {
+    for e in (try std.sys.Fs.list(dir)).ok() ?? Vec.new<std.sys.DirEntry>() {
+        if e.name.starts_with(start) && e.name.contains(".before-sync-") { return true }
+    }
+    false
+}
+
+priv fn sync_backup_has(dir: str, start: str, needle: str) -> bool needs { std.sys.Fs } {
+    for e in (try std.sys.Fs.list(dir)).ok() ?? Vec.new<std.sys.DirEntry>() {
+        if e.name.starts_with(start) && e.name.contains(".before-sync-") {
+            let text = match (try std.sys.Fs.read_text(join(dir, e.name))).ok() { .Some(t) => t, .None => "" }
+            if text.contains(needle) { return true }
+        }
+    }
+    false
+}
+
+/// Turns the loop until no program runs and no sync is waiting, for ten seconds at most.
+priv fn sync_settle(mut a: App) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let live: Vec<Running> = []
+    let end = std.sys.Clock.now() + 10_000 * MS
+    let calm: u64 = 0
+    while calm < 4 && std.sys.Clock.now() < end {
+        a.now += if a.running || a.sync.busy { 5 * MS } else { 150 * MS }
+        a.focused = false
+        a.tick(a.now)
+        a.run_errands(mut live)
+        calm = if a.running || a.sync.busy { 0 } else { calm + 1 }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    a.focused = true
+    end_errands(move live)
+}
+
+priv fn seed_sync_settings(a: App, sync_dir: str, per_platform: bool, ignored: Vec<str>) -> str needs { std.sys.Fs } {
+    let ignored_parts: Vec<str> = [sync_quote(x) for x in ignored]
+    let text = "{\n    \"settingsSync.ignoredSettings\": [${std.text.join(ignored_parts, ", ")}],\n    \"settingsSync.keybindingsPerPlatform\": ${if per_platform { "true" } else { "false" }},\n    \"codered.settingsSync.path\": ${sync_quote(sync_dir)},\n    \"editor.fontSize\": 14,\n    \"editor.tabSize\": 2,\n    \"editor.fontFamily\": \"Mono\",\n    \"secret.token\": \"local-secret\"\n}\n"
+    let _ = try std.sys.Fs.make_dir_all(a.home.clone())
+    let _ = try write(join(a.home, "settings.json"), text)
+    text
+}
+
+test "profiles: a .code-profile round-trips settings, shortcuts, snippets and extension IDs" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.kept.owner = "me"
+            a.user_home = dir.clone()
+            let base = a.home.clone()
+            assert (try std.sys.Fs.make_dir_all("${a.home}/snippets")).is_ok()
+            assert (try std.sys.Fs.make_dir_all("${a.home}/extensions/pub.ext-1.0.0")).is_ok()
+            assert (try write("${a.home}/settings.json", "{\"editor.tabSize\": 3, \"workbench.colorTheme\": \"CodeRed Dark\"}\n")).is_ok()
+            assert (try write("${a.home}/keybindings.json", "[{\"key\":\"cmd+alt+t\",\"command\":\"undo\"}]\n")).is_ok()
+            assert (try write("${a.home}/snippets/js.json", "{\"log\":{\"prefix\":\"lg\",\"body\":\"console.log($1)\"}}\n")).is_ok()
+            assert (try write("${a.home}/extensions/pub.ext-1.0.0/package.json", "{\"publisher\":\"pub\",\"name\":\"ext\",\"displayName\":\"Ext\"}")).is_ok()
+            a.load_config()
+            let out = "$dir/team.code-profile"
+            a.run(.ProfileExport)
+            let asking = match a.picker { .Some(p) => p.asking == "profile-export-path", .None => false }
+            assert asking
+            a.keys("cmd+a")
+            a.types(out.clone())
+            a.keys("enter")
+            assert (try std.sys.Fs.stat(out.clone())).is_ok()
+            let saved = got(out.clone()) ?? ""
+            let .Some(top) = read(saved.clone()) else { assert false; return }
+            assert json_s(top, "name") == "Default" && top.get_view("settings") is .Some(_) && top.get_view("keybindings") is .Some(_) && top.get_view("snippets") is .Some(_) && top.get_view("extensions") is .Some(_)
+            let parsed = profile_parse(saved.clone(), out.clone())
+            match parsed {
+                .Bad { why } => { assert why.is_empty() }
+                .Good { data } => {
+                    assert data.name == "Default"
+                    assert data.settings is .Some(_) && data.keybindings is .Some(_) && data.snippets.len() == 1 && data.extensions == ["pub.ext"]
+                    let settings_text = match data.settings { .Some(t) => t, .None => "" }
+                    let .Some(sv) = read(settings_text) else { assert false; return }
+                    assert sync_num(sv, "editor.tabSize") == 3
+                    assert data.snippets[0].0 == "js.json" && data.snippets[0].1.contains("console.log")
+                }
+            }
+            // Import from the picker into a new profile.
+            a.run(.ProfileImport)
+            let ask_path = match a.picker { .Some(p) => p.asking == "profile-import-path", .None => false }
+            assert ask_path
+            a.keys("cmd+a")
+            a.types(out.clone())
+            a.keys("enter")
+            let ask_target = match a.picker { .Some(p) => p.hint == "Import Profile Into", .None => false }
+            assert ask_target
+            a.keys("enter")
+            let ask_name = match a.picker { .Some(p) => p.asking == "profile-import-name", .None => false }
+            assert ask_name
+            a.keys("cmd+a")
+            a.types("Work")
+            a.keys("enter")
+            assert a.profile == "Work" && a.home != base && profile_names(base).contains("Work")
+            assert ((try got("${a.home}/settings.json")).ok() ?? "").contains("\"editor.tabSize\": 3")
+            assert ((try got("${a.home}/keybindings.json")).ok() ?? "").contains("cmd+alt+t")
+            assert ((try got("${a.home}/snippets/js.json")).ok() ?? "").contains("console.log")
+            // Extension code is listed, never installed or run.
+            assert (try std.sys.Fs.stat("${a.home}/extensions")).is_err()
+            assert a.files.any({ (f: File) -> bool => f.name == "Imported Profile.md" })
+            // Import into the existing default profile asks first, then backs up what was there.
+            a.switch_profile("")
+            a.run(.ProfileImport)
+            a.keys("cmd+a")
+            a.types(out.clone())
+            a.keys("enter")
+            // The second pick is the default profile.
+            a.keys("down enter")
+            assert a.question is .Some(_) && profile_names(base).contains("Work")
+            a.answer(0)
+            assert ((try got("${a.home}/settings.json")).ok() ?? "").contains("\"editor.tabSize\": 3")
+            assert (try std.sys.Fs.stat("${a.home}/settings.json.before-sync-1")).is_ok()
+            assert sync_has_backup(a.home, "settings.json")
+        }?
+    }
+}
+
+test "profiles: malformed .code-profile files are refused before any profile is changed" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.kept.owner = "me"
+            a.user_home = dir.clone()
+            let base = a.home.clone()
+            let cases: Vec<(str, str)> = [
+                ("bad.code-profile", "{not json"),
+                ("noname.code-profile", "{\"settings\":\"\",\"extensions\":\"[]\"}"),
+                ("badsettings.code-profile", "{\"name\":\"Bad\",\"settings\":\"{\\\"settings\\\":\\\"{oops}\\\"}\"}"),
+                ("escape.code-profile", "{\"name\":\"Bad\",\"snippets\":\"{\\\"snippets\\\":{\\\"../x.json\\\":\\\"{}\\\"}}\"}"),
+                ("badext.code-profile", "{\"name\":\"Bad\",\"extensions\":\"{\\\"not\\\":1}\"}")
+            ]
+            for (name, text) in cases {
+                let path = join(dir.clone(), name.clone())
+                assert (try write(path.clone(), text)).is_ok()
+                a.importing = .None
+                a.read_profile_file(path)
+                assert a.importing is .None && a.toast.contains("Can't import the profile.") && profile_names(base).is_empty()
+            }
+            // The command path refuses one too, and makes no profile.
+            let path = join(dir.clone(), "bad.code-profile")
+            a.run(.ProfileImport)
+            a.keys("cmd+a")
+            a.types(path)
+            a.keys("enter")
+            assert a.importing is .None && a.picker is .None && profile_names(base).is_empty() && a.toast.contains("Can't import the profile.")
+        }?
+    }
+}
+
+test "profiles: a window without a folder remembers its profile, and switching restarts servers" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.kept.owner = "me"
+            let base = a.home.clone()
+            let work_home = profile_home(base, "Work") ?? ""
+            let bare_home = profile_home(base, "Bare") ?? ""
+            assert (try std.sys.Fs.make_dir_all(work_home.clone())).is_ok()
+            assert (try std.sys.Fs.make_dir_all(bare_home.clone())).is_ok()
+            assert (try write("$work_home/settings.json", "{\"codered.languageServers\":{\"python\":[\"new-server\"]}}\n")).is_ok()
+            assert (try write("${a.home}/settings.json", "{\"codered.languageServers\":{\"python\":[\"old-server\"]}}\n")).is_ok()
+            a.load_config()
+            assert (try write("$dir/a.py", "print(1)\n")).is_ok()
+            assert a.open("$dir/a.py")
+            a.talks.push(Talk { language: "python".clone(), command: ["old-server".clone()], dir: dir.clone(), session: codered.lsp.Session.new(dir.clone(), 0, []) })
+            a.files[0].told = 1
+            a.files[0].problems = [codered.lsp.Problem { range: codered.lsp.Range {}, severity: .Error, message: "x".clone(), source: "".clone() }]
+            a.switch_profile("Work")
+            assert a.talks.len() == 1 && a.talks[0].command == ["new-server"] && a.talks[0].renew && a.files[0].told == 0 && a.files[0].problems.is_empty()
+            // A window with no folder remembers it for the next start.
+            a.set_root("")
+            a.switch_profile("Bare")
+            assert a.talks[0].command.is_empty() && a.talks[0].renew && a.talks[0].session.phase is .Down
+            assert profile_to_use(base.clone(), "", "", []) == "Bare"
+            let b = App.new(base.clone())
+            let chosen = profile_to_use(base.clone(), "", "", [])
+            assert b.wear_profile(chosen)
+            assert b.profile == "Bare"
+            // The default profile is remembered too, over another window's profile.
+            a.switch_profile("")
+            let other: Vec<Other> = [Other { owner: "x", used: 5, profile: "Work" }]
+            assert profile_to_use(base.clone(), "", "", other).is_empty()
+        }?
+    }
+}
+
+test "settings sync: paths, platforms and settings names" {
+    assert unused_settings("{\"settingsSync.ignoredSettings\":[],\"settingsSync.keybindingsPerPlatform\":true,\"codered.settingsSync.path\":\"\"}", false).is_empty()
+    assert sync_clean_path("~/Sync", "/Users/me", false) == "/Users/me/Sync"
+    assert sync_clean_path("/home/me/sync/", "/home/me", false) == "/home/me/sync"
+    assert sync_clean_path("~", "/home/me", false) == "/home/me"
+    assert sync_clean_path("C:\\Users\\Me\\Sync\\", "C:\\Users\\Me", true) == "C:/Users/Me/Sync"
+    assert sync_clean_path("~/Sync", "C:\\Users\\Me", true) == "C:/Users/Me/Sync"
+    assert sync_clean_path("c:\\Users\\Me\\Sync", "", true) == "C:/Users/Me/Sync"
+    assert sync_clean_path("  ", "/home/me", false) == ""
+    for (os, want) in [("macos", "mac"), ("linux", "linux"), ("windows", "win")] {
+        assert sync_platform_name(os) == want
+        assert sync_platform_number(os) > 0
+        assert sync_keybindings_name(true, sync_platform_name(os)) == "keybindings.$want.json"
+        assert sync_keybindings_name(false, sync_platform_name(os)) == "keybindings.json"
+    }
+    assert sync_platform_number("macos") == 1 && sync_platform_number("linux") == 2 && sync_platform_number("windows") == 3
+    // 3-way settings merge is deterministic and respects ignored settings.
+    let base = "{\"a\": 1, \"b\": 2, \"c\": 3}"
+    let local = "{\"a\": 10, \"b\": 2, \"c\": 3, \"ignored\": \"mine\"}"
+    let remote = "{\"a\": 1, \"b\": 20, \"c\": 3, \"ignored\": \"theirs\"}"
+    let m = sync_merge_settings(.Some(base.clone()), .Some(local.clone()), .Some(remote.clone()), ["ignored".clone()], .Newest, 10, 10)
+    let .Some(lv) = read(m.local.clone()) else { assert false; return }
+    let .Some(rv) = read(m.remote.clone()) else { assert false; return }
+    assert sync_num(lv, "a") == 10 && sync_num(lv, "b") == 20 && json_s(lv, "ignored") == "mine"
+    assert sync_num(rv, "a") == 10 && sync_num(rv, "b") == 20 && rv.get_view("ignored") is .None
+    let conflict_old = "{\"a\": 5}"
+    let conflict_new = "{\"a\": 9}"
+    let local_wins = sync_merge_settings(.Some(base.clone()), .Some(conflict_old.clone()), .Some(conflict_new.clone()), [], .Local, 1, 100)
+    let remote_wins = sync_merge_settings(.Some(base.clone()), .Some(conflict_old.clone()), .Some(conflict_new.clone()), [], .Remote, 100, 1)
+    assert local_wins.conflicts == 1 && remote_wins.conflicts == 1
+    let .Some(lw) = read(local_wins.local.clone()) else { assert false; return }
+    let .Some(rw) = read(remote_wins.local.clone()) else { assert false; return }
+    assert sync_num(lw, "a") == 5 && sync_num(rw, "a") == 9
+}
+
+test "settings sync: push, pull, ignored settings and conflict backups" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            let sync_dir = "$dir/sync"
+            assert (try std.sys.Fs.make_dir_all(sync_dir.clone())).is_ok()
+            let ignored: Vec<str> = ["secret.token".clone(), "editor.tabSize".clone()]
+            let _ = seed_sync_settings(a, sync_dir.clone(), true, ignored)
+            a.load_config()
+            assert a.settings.sync_ignored == ignored && a.settings.sync_path == sync_dir && a.settings.sync_per_platform
+            a.run(.SyncTurnOn)
+            assert a.sync_on() && a.sync.last.ok && a.toast.contains("change")
+            let remote_path = join(sync_dir.clone(), "settings.json")
+            let .Some(remote) = read(got(remote_path.clone()) ?? "") else { assert false; return }
+            assert sync_num(remote, "editor.fontSize") == 14
+            assert remote.get_view("editor.tabSize") is .None && remote.get_view("secret.token") is .None
+            let .Some(local) = read(got("${a.home}/settings.json") ?? "") else { assert false; return }
+            assert sync_num(local, "editor.tabSize") == 2 && json_s(local, "secret.token") == "local-secret"
+            // A pull takes remote changes, keeps local changes and leaves ignored settings alone.
+            let remote_base = got(remote_path.clone()) ?? ""
+            let remote_edit = with_setting(remote_base, "editor.fontSize", "16") ?? remote_base
+            let remote_edit2 = with_setting(remote_edit, "editor.wordWrap", "\"on\"") ?? remote_edit
+            assert (try write(remote_path.clone(), remote_edit2)).is_ok()
+            let local_text = got("${a.home}/settings.json") ?? ""
+            // Add a local non-ignored setting and change an ignored one.
+            let next_local = with_setting(local_text, "editor.tabSize", "8") ?? local_text
+            let next_local2 = with_setting(next_local, "secret.token", "\"changed-secret\"") ?? next_local
+            let next_local3 = with_setting(next_local2, "editor.fontFamily", "\"Fira Mono\"") ?? next_local2
+            assert (try write("${a.home}/settings.json", next_local3)).is_ok()
+            a.load_config()
+            a.sync_pull()
+            let .Some(after_pull) = read(got("${a.home}/settings.json") ?? "") else { assert false; return }
+            assert sync_num(after_pull, "editor.fontSize") == 16 && json_s(after_pull, "editor.wordWrap") == "on" && json_s(after_pull, "editor.fontFamily") == "Fira Mono"
+            assert sync_num(after_pull, "editor.tabSize") == 8 && json_s(after_pull, "secret.token") == "changed-secret"
+            let .Some(remote_after_pull) = read(got(remote_path.clone()) ?? "") else { assert false; return }
+            assert sync_num(remote_after_pull, "editor.fontSize") == 16 && json_s(remote_after_pull, "editor.wordWrap") == "on" && json_s(remote_after_pull, "editor.fontFamily") == "Fira Mono"
+            assert remote_after_pull.get_view("editor.tabSize") is .None && remote_after_pull.get_view("secret.token") is .None
+            // Both sides change the same setting: pull keeps remote and keeps a backup of local.
+            let remote_changed = with_setting(got(remote_path.clone()) ?? "", "editor.fontSize", "24") ?? ""
+            assert (try write(remote_path.clone(), remote_changed)).is_ok()
+            let local_changed = with_setting(got("${a.home}/settings.json") ?? "", "editor.fontSize", "20") ?? ""
+            assert (try write("${a.home}/settings.json", local_changed)).is_ok()
+            a.load_config()
+            a.sync_pull()
+            let .Some(after_conflict) = read(got("${a.home}/settings.json") ?? "") else { assert false; return }
+            assert sync_num(after_conflict, "editor.fontSize") == 24
+            assert a.sync.last.conflicts >= 1 && a.sync.last.backups.any({ (b: str) -> bool => b.contains("settings.json.before-sync-") })
+            assert sync_has_backup(a.home, "settings.json") && sync_backup_has(a.home, "settings.json", "20")
+            // Local wins on push; the remote copy is backed up first.
+            let remote_now = with_setting(got(remote_path.clone()) ?? "", "editor.fontSize", "28") ?? ""
+            assert (try write(remote_path.clone(), remote_now)).is_ok()
+            let local_now = with_setting(got("${a.home}/settings.json") ?? "", "editor.fontSize", "30") ?? ""
+            assert (try write("${a.home}/settings.json", local_now)).is_ok()
+            a.load_config()
+            a.sync_push()
+            let .Some(after_push_local) = read(got("${a.home}/settings.json") ?? "") else { assert false; return }
+            let .Some(after_push_remote) = read(got(remote_path.clone()) ?? "") else { assert false; return }
+            assert sync_num(after_push_local, "editor.fontSize") == 30 && sync_num(after_push_remote, "editor.fontSize") == 30
+            assert sync_has_backup(sync_dir.clone(), "settings.json") && sync_backup_has(sync_dir.clone(), "settings.json", "28")
+            assert after_push_remote.get_view("secret.token") is .None && after_push_remote.get_view("editor.tabSize") is .None
+            // The sync folder contains no ignored values anywhere in its settings.
+            assert !(got(remote_path) ?? "").contains("changed-secret")
+        }?
+    }
+}
+
+test "settings sync: keybindings per platform and snippets merge without losing edits" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            let sync_dir = "$dir/sync"
+            assert (try std.sys.Fs.make_dir_all(sync_dir.clone())).is_ok()
+            assert (try std.sys.Fs.make_dir_all("${a.home}/snippets")).is_ok()
+            let _ = seed_sync_settings(a, sync_dir.clone(), true, [])
+            assert (try write("${a.home}/keybindings.json", "[{\"key\":\"cmd+k\",\"command\":\"undo\"}]\n")).is_ok()
+            assert (try write("${a.home}/snippets/js.json", "{\n    \"log\": {\"prefix\": \"lg\", \"body\": \"console.log($1)\"}\n}\n")).is_ok()
+            a.load_config()
+            a.run(.SyncTurnOn)
+            let platform = sync_platform()
+            let remote_keys = join(sync_dir.clone(), sync_keybindings_name(true, platform.clone()))
+            assert (try std.sys.Fs.stat(remote_keys.clone())).is_ok()
+            assert (try std.sys.Fs.stat(join(sync_dir.clone(), "keybindings.json"))).is_err()
+            // Another platform's file is left alone.
+            let other = if platform == "linux" { "windows" } else { "linux" }
+            let other_remote = join(sync_dir.clone(), sync_keybindings_name(true, other))
+            assert (try write(other_remote.clone(), "[{\"key\":\"linux-only\",\"command\":\"undo\"}]\n")).is_ok()
+            // Each side adds a shortcut; both survive.
+            assert (try write(remote_keys.clone(), "[{\"key\":\"cmd+k\",\"command\":\"undo\"}, {\"key\":\"cmd+alt+x\",\"command\":\"redo\"}]\n")).is_ok()
+            assert (try write("${a.home}/keybindings.json", "[{\"key\":\"cmd+k\",\"command\":\"undo\"}, {\"key\":\"cmd+alt+y\",\"command\":\"undo\"}]\n")).is_ok()
+            // Snippets: remote adds a snippet and a whole file, local adds one snippet.
+            assert (try write("${sync_dir}/snippets/js.json", "{\n    \"log\": {\"prefix\": \"lg\", \"body\": \"console.log($1)\"},\n    \"warn\": {\"prefix\": \"lw\", \"body\": \"console.warn($1)\"}\n}\n")).is_ok()
+            assert (try write("${sync_dir}/snippets/py.json", "{\n    \"print\": {\"prefix\": \"pr\", \"body\": \"print($1)\"}\n}\n")).is_ok()
+            assert (try write("${a.home}/snippets/js.json", "{\n    \"log\": {\"prefix\": \"lg\", \"body\": \"console.log($1)\"},\n    \"err\": {\"prefix\": \"le\", \"body\": \"console.error($1)\"}\n}\n")).is_ok()
+            a.sync_now()
+            let .Some(local_keys) = read(got("${a.home}/keybindings.json") ?? "") else { assert false; return }
+            assert local_keys.is_array() && local_keys.len() == 3
+            let joined = got("${a.home}/keybindings.json") ?? ""
+            assert joined.contains("cmd+alt+x") && joined.contains("cmd+alt+y")
+            assert ((try got(other_remote)).ok() ?? "") == "[{\"key\":\"linux-only\",\"command\":\"undo\"}]\n"
+            let .Some(js_local) = read(got("${a.home}/snippets/js.json") ?? "") else { assert false; return }
+            assert js_local.get_view("log") is .Some(_) && js_local.get_view("warn") is .Some(_) && js_local.get_view("err") is .Some(_)
+            let .Some(py_local) = read(got("${a.home}/snippets/py.json") ?? "") else { assert false; return }
+            assert py_local.get_view("print") is .Some(_)
+            let .Some(js_remote) = read(got("${sync_dir}/snippets/js.json") ?? "") else { assert false; return }
+            assert js_remote.get_view("log") is .Some(_) && js_remote.get_view("warn") is .Some(_) && js_remote.get_view("err") is .Some(_)
+            // Removing a snippet on one side removes it on the other.
+            assert (try write("${a.home}/snippets/js.json", "{\n    \"err\": {\"prefix\": \"le\", \"body\": \"console.error($1)\"}\n}\n")).is_ok()
+            a.sync_now()
+            let .Some(js_after) = read(got("${sync_dir}/snippets/js.json") ?? "") else { assert false; return }
+            assert js_after.get_view("err") is .Some(_) && js_after.get_view("log") is .None && js_after.get_view("warn") is .None
+            // Turning per-platform off uses one keybindings.json, still merged.
+            let settings_path = "${a.home}/settings.json"
+            let next_settings = with_setting(got(settings_path.clone()) ?? "", "settingsSync.keybindingsPerPlatform", "false") ?? ""
+            assert (try write(settings_path, next_settings)).is_ok()
+            a.load_config()
+            assert !a.settings.sync_per_platform
+            a.sync_now()
+            let shared_keys = join(sync_dir.clone(), "keybindings.json")
+            assert (try std.sys.Fs.stat(shared_keys)).is_ok()
+            let .Some(shared) = read(got(join(sync_dir.clone(), "keybindings.json")) ?? "") else { assert false; return }
+            assert shared.is_array() && shared.len() >= 3
+        }?
+    }
+}
+
+test "settings sync: configure, turn off and show synced data work from the picker" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            let sync_dir = "$dir/sync"
+            assert (try std.sys.Fs.make_dir_all(sync_dir.clone())).is_ok()
+            a.user_home = dir.clone()
+            a.run(.SyncConfigure)
+            let hint = match a.picker { .Some(p) => p.hint == "Settings Sync" && p.given.len() == 6, .None => false }
+            assert hint
+            // First item: the sync folder, typed into the path prompt.
+            a.keys("enter")
+            let asking = match a.picker { .Some(p) => p.asking == "sync-path", .None => false }
+            assert asking
+            a.keys("cmd+a")
+            a.types(sync_dir.clone())
+            a.keys("enter")
+            assert a.settings.sync_path == sync_dir
+            // Second item: ignored settings, comma separated.
+            a.run(.SyncConfigure)
+            a.keys("down enter")
+            let asking_ignored = match a.picker { .Some(p) => p.asking == "sync-ignored", .None => false }
+            assert asking_ignored
+            a.keys("cmd+a")
+            a.types("editor.fontSize, editor.tabSize")
+            a.keys("enter")
+            assert a.settings.sync_ignored == ["editor.fontSize", "editor.tabSize"]
+            // Turn on and show synced data; it's a report about the folder, not a file on disk.
+            a.run(.SyncTurnOn)
+            assert a.sync_on() && a.sync.last.ok
+            a.run(.SyncShow)
+            let opened = match a.here() { .Some(i) => a.files[i].name.clone(), .None => "" }
+            assert opened == "Synced Data.md" && a.text().contains(sync_dir.clone()) && a.text().contains("Settings Sync: On")
+            a.run(.SyncTurnOff)
+            assert !a.sync_on()
+            a.sync_turn_on()
+            a.sync_turn_off()
+            a.run(.SyncNow)
+            assert a.toast.contains("off")
+        }?
+    }
+}
+
+test "settings sync: a Git sync folder is only touched after sync is enabled" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            let sync_dir = "$dir/sync"
+            let remote = "$dir/remote.git"
+            assert (try std.sys.Fs.make_dir_all(sync_dir.clone())).is_ok()
+            let inited = git_in(sync_dir.clone(), ["init", "-q"])
+            if inited.contains("no git") || inited.contains("command not found") { return }
+            let _ = git_in(sync_dir.clone(), ["config", "user.name", "Test"])
+            let _ = git_in(sync_dir.clone(), ["config", "user.email", "test@example.com"])
+            let _ = git_in(sync_dir.clone(), ["config", "commit.gpgsign", "false"])
+            let _ = git_in(sync_dir.clone(), ["commit", "-q", "--allow-empty", "-m", "first"])
+            let _ = git_in(dir.clone(), ["init", "--bare", "-q", remote.clone()])
+            let _ = git_in(sync_dir.clone(), ["remote", "add", "origin", remote.clone()])
+            let _ = git_in(sync_dir.clone(), ["push", "-q", "-u", "origin", "main"])
+            let _ = seed_sync_settings(a, sync_dir.clone(), true, [])
+            a.load_config()
+            a.errands.clear()
+            a.running = false
+            // Off: Sync Now does nothing, and no git program is started.
+            a.run(.SyncNow)
+            assert a.toast.contains("off") && !a.errands.any({ (e: Errand) -> bool => e.lane == "sync" })
+            let before = git_in(sync_dir.clone(), ["log", "--pretty=%s"])
+            // On: pull, merge, commit and push run through the ordinary errand runner.
+            assert (try write(join(sync_dir.clone(), ".gitignore"), "*.before-sync-*\n")).is_ok()
+            a.sync_turn_on()
+            assert a.sync_on() && a.sync.busy && a.errands.any({ (e: Errand) -> bool => e.lane == "sync" })
+            sync_settle(mut a)
+            assert !a.sync.busy && a.sync.last.ok && a.sync.last.git_used
+            assert (try std.sys.Fs.stat(join(sync_dir.clone(), "settings.json"))).is_ok()
+            let log = git_in(sync_dir.clone(), ["log", "--pretty=%s"])
+            assert log.contains("CodeRed Settings Sync") && log != before
+            assert git_in(sync_dir.clone(), ["status", "--porcelain"]).is_empty()
+            let head = git_in(sync_dir.clone(), ["rev-parse", "HEAD"])
+            let pushed = git_in(sync_dir.clone(), ["rev-parse", "origin/main"])
+            assert head == pushed
+        }?
+    }
+}
