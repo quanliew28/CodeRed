@@ -179,7 +179,6 @@ PARTLY = {
     'editor.fullwidthCharacterWidth': '`font` still gives a full-width character two columns, and `twoCells` centres it as if its glyph were one em wide.',
     'editor.roundedSelection': "High-contrast themes round selections too, and the first row in view is taken as a selection's first.",
     'editor.cursorSmoothCaretAnimation': '`explicit` glides for every move that leaves the text as it was, not only those the keyboard or mouse made.',
-    'editor.smoothScrolling': 'Only the wheel and scrolling that follows the cursor glide; jumps by scroll bar, minimap and folding do not.',
     'editor.selectionClipboard': "On Linux, as upstream, but what's selected is kept within CodeRed's window rather than in the system's primary selection.",
     'editor.scrollOnMiddleClick': "The pointer doesn't change shape to show the direction.",
     'editor.language.colorizedBracketPairs': 'Pairs of more than one character, such as `begin` and `end`, are left out.',
