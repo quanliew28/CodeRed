@@ -11,16 +11,16 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `breadcrumbs` | 33 | 1 | 0 | 0 |
 | `debug` | 31 | 4 | 0 | 0 |
 | `editor` | 226 | 17 | 18 | 35 |
-| `explorer` | 24 | 2 | 1 | 0 |
+| `explorer` | 25 | 1 | 1 | 0 |
 | `files` | 25 | 4 | 0 | 0 |
 | `git` | 87 | 13 | 5 | 0 |
 | `problems` | 5 | 1 | 0 | 0 |
 | `scm` | 25 | 5 | 2 | 0 |
 | `search` | 30 | 1 | 4 | 0 |
 | `window` | 17 | 7 | 5 | 4 |
-| `workbench` | 94 | 36 | 56 | 0 |
+| `workbench` | 101 | 29 | 56 | 0 |
 | `zenMode` | 9 | 0 | 0 | 0 |
-| All | 606 | 91 | 91 | 39 |
+| All | 614 | 83 | 91 | 39 |
 
 ## Partly
 
@@ -48,7 +48,6 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.selectionClipboard` | true | On Linux, as upstream, but what's selected is kept within CodeRed's window rather than in the system's primary selection. |
 | `editor.suggest.preview` | false | Only a suggestion that carries straight on from what is typed is shown ahead, and only its first line. |
 | `editor.tabFocusMode` | false | Tab only goes to the side bar or the panel, not through every control. |
-| `explorer.autoRevealExclude` | an object | A [set] in a pattern matches ASCII characters only, and braces expand to at most 64 patterns. |
 | `explorer.compactFolders` | true | Folders merged into one row cannot be chosen one by one, and they stay merged when a screen reader is in use. |
 | `files.autoGuessEncoding` | false | CodeRed guesses with its own detector, not upstream's jschardet, so the two can differ on short or unusual text. |
 | `files.candidateGuessEncodings` | [] | CodeRed guesses with its own detector, not upstream's jschardet, so the two can differ on short or unusual text. |
@@ -97,16 +96,9 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `workbench.editor.preferHistoryBasedLanguageDetection` | false | The guesser is not upstream's model, and history is one list for all folders. |
 | `workbench.editor.useModal` | some | `all` behaves as `some`: only Settings lies over the window, and with `off` it is a tab; no other editor is ever modal. |
 | `workbench.editorAssociations` |  | Only the text editor (`default`) and the notebook editor can be named. |
-| `workbench.editorLargeFileConfirmation` | see source | Comparisons and remote files do not ask. |
-| `workbench.externalBrowser` |  | Taken from the user's settings only, never a workspace's, trusted or not; a browser that starts and then fails is not noticed, so the system's does not take over. |
+| `workbench.externalBrowser` |  | Outside macOS a browser that starts and then fails is not noticed, so the system's does not take over. |
 | `workbench.layoutControl.type` | both | The layout button opens a list of the layout commands in the command box, not upstream's dropdown or Customize Layout picker with its toggles. |
-| `workbench.list.defaultFindMatchType` | fuzzy | Timeline, the Source Control graph, peeked references and the breadcrumb lists have no find box. |
-| `workbench.list.defaultFindMode` | highlight | Timeline, the Source Control graph, peeked references and the breadcrumb lists have no find box; a folder in the filtered explorer cannot be shut. |
 | `workbench.list.horizontalScrolling` | false | Only the explorer scrolls sideways, and it shows no horizontal scroll bar. |
-| `workbench.list.keyboardNavigation` | highlight | Timeline, the Source Control graph, peeked references and the breadcrumb lists have no find box. |
-| `workbench.list.multiSelectModifier` | ctrlCmd | The Testing tree, the Timeline and the Source Control graph choose one row at a time. |
-| `workbench.list.typeNavigationMode` | automatic | The settings editor's table of contents never has the keys, so typing does not go to names there. |
-| `workbench.localHistory.enabled` | true | Remote files are not kept; the Timeline has no Rename or Delete on an entry. |
 | `workbench.navigationControl.enabled` | true | Where Linux and Windows have no painted menu strip (a compact or hidden menu bar) there are no arrows. |
 | `workbench.reduceMotion` | auto | On Windows the system's choice is not read, and a change elsewhere takes up to 30 seconds to be noticed. |
 | `workbench.secondarySideBar.defaultVisibility` | visibleInWorkspace | The secondary side bar holds the Chat view only; while the setting is not set and no agent is configured it stays closed, and a new installation does not show it in an empty window. |
@@ -474,6 +466,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | Setting | Default |
 |---|---|
 | `explorer.autoReveal` | true |
+| `explorer.autoRevealExclude` | an object |
 | `explorer.confirmDelete` | true |
 | `explorer.confirmDragAndDrop` | true |
 | `explorer.confirmPasteNative` | true |
@@ -775,14 +768,21 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `workbench.editor.titleScrollbarVisibility` | auto |
 | `workbench.editor.untitled.labelFormat` | content |
 | `workbench.editor.wrapTabs` | false |
+| `workbench.editorLargeFileConfirmation` | see source |
 | `workbench.hover.delay` | isMacintosh ? 1500: 500 |
 | `workbench.iconTheme` | Seti |
 | `workbench.layoutControl.enabled` | true |
+| `workbench.list.defaultFindMatchType` | fuzzy |
+| `workbench.list.defaultFindMode` | highlight |
 | `workbench.list.fastScrollSensitivity` | 5 |
+| `workbench.list.keyboardNavigation` | highlight |
 | `workbench.list.mouseWheelScrollSensitivity` | 1 |
+| `workbench.list.multiSelectModifier` | ctrlCmd |
 | `workbench.list.openMode` | singleClick |
 | `workbench.list.scrollByPage` | false |
 | `workbench.list.smoothScrolling` | false |
+| `workbench.list.typeNavigationMode` | automatic |
+| `workbench.localHistory.enabled` | true |
 | `workbench.localHistory.exclude` |  |
 | `workbench.localHistory.maxFileEntries` | 50 |
 | `workbench.localHistory.maxFileSize` | 256 |
