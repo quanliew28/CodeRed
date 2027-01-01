@@ -159,6 +159,10 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # Read, but not all of it does what upstream does.
 PARTLY = {
+    'editor.fontWeight': 'Only four weights (regular, medium, semibold and bold), so lighter ones are drawn regular, and one weight for every language.',
+    'editor.fontLigatures': 'Only macOS turns ligatures and other font features on or off, and one setting holds for every language.',
+    'editor.letterSpacing': 'One value for every language.',
+    'editor.fullwidthCharacterWidth': '`font` still gives a full-width character two columns, and `twoCells` centres it as if its glyph were one em wide.',
     'editor.roundedSelection': 'High-contrast themes round selections too, and the first row in view is taken as a selection\'s first.',
     'editor.cursorSmoothCaretAnimation': '`explicit` glides for every move that leaves the text as it was, not only those the keyboard or mouse made.',
     'editor.smoothScrolling': 'Only the wheel and scrolling that follows the cursor glide; jumps by scroll bar, minimap and folding do not.',
