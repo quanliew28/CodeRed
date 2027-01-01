@@ -21,6 +21,14 @@ pub struct ColorBox {
     pub a: f64 = 1.0
     /// "hex", "rgb" or "hsl".
     pub form: str = "hex"
+    /// The server's ways of writing the colour, which is current, what's asked about them and
+    /// whether the answer is to be written.
+    pub server: bool = false
+    pub says: Vec<codered.lsp.Presented> = []
+    pub which: u64 = 0
+    pub ask: u64 = 0
+    pub spoke: str = ""
+    pub put: bool = false
     /// It came up by pointing, and goes when the pointer leaves.
     pub hovering: bool = false
     /// Which part is being dragged: 1 the square, 2 the hue, 3 the opacity.
@@ -109,17 +117,104 @@ pub fn App.open_color(mut a: App, at: u64, swatch: ui.Rect, hovering: bool) -> b
     if found.is_empty() { return false }
     let stop = std.num.min(at + 100, a.files[i].doc.buf.len())
     let text = std.text.from_utf8_lossy(a.files[i].doc.buf.read(at, stop))
-    let .Some((len, form)) = written_at(text, 0) else { return false }
+    // What a server found can be picked however it's written.
+    let told = a.swatch_told(a.files[i].id, at)
+    let (len, form) = match written_at(text, 0) {
+        .Some(x) => x
+        .None => { let .Some(end) = told else { return false }; if end <= at || end > a.files[i].doc.buf.len() { return false }; (end - at, "hex") }
+    }
     let (h, s, v) = hsv_of_rgb(found[0].rgb)
-    a.colorbox = .Some(ColorBox { file: a.files[i].id, version: a.files[i].doc.version, from: at, to: at + len, h, s, v, a: found[0].alpha.to_f64(), form: form.clone(), hovering, swatch })
+    let server = told is .Some(_)
+    a.colorbox = .Some(ColorBox { file: a.files[i].id, version: a.files[i].doc.version, from: at, to: at + len, h, s, v, a: found[0].alpha.to_f64(), form: form.clone(), hovering, swatch, server })
+    a.ask_presentations(false)
     a.stale = true
     true
 }
 
 pub fn App.close_color(mut a: App) { if a.colorbox is .Some(_) { a.colorbox = .None; a.stale = true } }
 
+/// Asks a server that found the colour how it can be written; with `put` the current way of it is
+/// written when the answer comes, as upstream does after a colour is picked.
+priv fn App.ask_presentations(mut a: App, put: bool) {
+    let .Some(b) = a.colorbox.clone() else { return }
+    let .Some(i) = a.here() else { return }
+    if !b.server || a.files[i].id != b.file { return }
+    let .Some(t) = a.talk_of(i) else { return }
+    if !(a.talks[t].session.phase is .Ready) { return }
+    a.send_now()
+    let path = a.files[i].path.clone()
+    let range = codered.lsp.Range { start: a.files[i].place_of(b.from), end: a.files[i].place_of(b.to) }
+    let next = b.clone()
+    next.ask = a.talks[t].session.presentations(path, range, rgb_of_hsv(b.h, b.s, b.v), pick_byte_alpha(b.a))
+    next.spoke = a.talks[t].language.clone()
+    next.put = put
+    a.colorbox = .Some(move next)
+    a.asked_at = a.now
+}
+
+priv fn pick_byte_alpha(v: f64) -> u32 { std.f64.clamp(v * 1000.0 + 0.5, 0.0, 1000.0).to_u64().to_u32() }
+
+pub fn App.take_presentations(mut a: App, language: str, id: u64, items: Vec<codered.lsp.Presented>) {
+    let .Some(b) = a.colorbox.clone() else { return }
+    if b.ask != id || b.spoke != language { return }
+    let .Some(i) = a.here() else { return }
+    if a.files[i].id != b.file || a.files[i].doc.version != b.version { a.close_color(); return }
+    let next = b.clone()
+    next.ask = 0
+    next.says = items.clone()
+    // At first the one that says what's written already.
+    if b.says.is_empty() && !b.put {
+        let written = std.text.ascii_lower_str(a.files[i].doc.buf.text(b.from, b.to))
+        for k in 0..items.len() { if std.text.ascii_lower_str(items[k].label.clone()) == written { next.which = k; break } }
+    }
+    if next.which >= items.len() { next.which = 0 }
+    let put = b.put
+    next.put = false
+    a.colorbox = .Some(move next)
+    if put { if items.is_empty() { a.write_own_color() } else { a.write_presented() } }
+    a.stale = true
+}
+
+/// The server's current way: its edit over the colour, and what else it changes, as one step of undo.
+priv fn App.write_presented(mut a: App) {
+    let .Some(b) = a.colorbox.clone() else { return }
+    let .Some(i) = a.here() else { return }
+    if b.which >= b.says.len() || a.files[i].id != b.file || a.files[i].doc.version != b.version { return }
+    let p = b.says[b.which].clone()
+    let (from, to, text) = match p.edit { .Some((r, t)) => (a.files[i].offset(r.start), a.files[i].offset(r.end), t.clone()), .None => (b.from, b.to, p.label.clone()) }
+    if to < from { return }
+    let edits: Vec<(u64, u64, str)> = [(from, to, text.clone())]
+    for (r, t) in p.also {
+        let (x, y) = (a.files[i].offset(r.start), a.files[i].offset(r.end))
+        // One that runs into another is left out.
+        if y >= x && !edits.any({ (e: (u64, u64, str)) -> bool => x < e.1 && y > e.0 }) { edits.push((x, y, t.clone())) }
+    }
+    if edits.len() == 1 && a.files[i].doc.buf.text(from, to) == text { return }
+    edits.sort_by({ (x: (u64, u64, str), y: (u64, u64, str)) -> Ordering => x.0.cmp(y.0) })
+    // Where the colour is once what's before it has changed.
+    let at = from
+    for (x, y, t) in edits { if y <= from && x < from { at = at + t.len() - (y - x) } }
+    let changes = [codered.core.Change { from: x, to: y, text: std.bytes.of_str(t) } for (x, y, t) in edits]
+    let after = at + text.len()
+    a.with_doc { mut d => {
+        d.seal()
+        let _ = d.apply(changes.clone(), [codered.core.Sel.at(after)], 0, .Other)
+        d.seal()
+    } }
+    let next = b.clone()
+    next.from = at
+    next.to = at + text.len()
+    next.version = a.files[i].doc.version
+    a.colorbox = .Some(move next)
+}
+
 /// Writes the picked colour over the old one, as one step of undo.
 priv fn App.write_color(mut a: App) {
+    let .Some(b) = a.colorbox.clone() else { return }
+    if b.server && !b.says.is_empty() { a.ask_presentations(true) } else { a.write_own_color() }
+}
+
+priv fn App.write_own_color(mut a: App) {
     let .Some(b) = a.colorbox.clone() else { return }
     let .Some(i) = a.here() else { return }
     if a.files[i].id != b.file || a.files[i].doc.version != b.version { a.close_color(); return }
@@ -142,6 +237,14 @@ priv fn App.write_color(mut a: App) {
 pub fn App.cycle_color(mut a: App) {
     let .Some(b) = a.colorbox.clone() else { return }
     let next = b.clone()
+    if b.server && !b.says.is_empty() {
+        next.which = (b.which + 1) % b.says.len()
+        a.colorbox = .Some(move next)
+        a.write_presented()
+        a.ask_presentations(false)
+        a.stale = true
+        return
+    }
     next.form = match b.form { "hex" => "rgb", "rgb" => "hsl", _ => "hex" }.clone()
     a.colorbox = .Some(move next)
     a.write_color()
@@ -195,14 +298,30 @@ pub fn App.point_color(mut a: App, x: f32, y: f32) {
         if b.hovering && !near_box(b.swatch, x, y) && !near_box(b.area, x, y) { a.close_color() }
         return
     }
-    let .Some(s) = a.canvas.hit(x, y) else { return }
-    let .Swatch { at } = s.act else { return }
+    let on: Option<(u64, ui.Rect)> = match a.canvas.hit(x, y) { .Some(s) => match s.act { .Swatch { at } => .Some((at, s.at)), _ => .None }, .None => .None }
+    let .Some((at, square)) = on else { a.color_due = .None; return }
     let .Some(i) = a.here() else { return }
-    if a.format_of(i).lang.color_on != "click" { let _ = a.open_color(at, s.at, true) }
+    let f = a.format_of(i)
+    if f.lang.color_on == "click" { a.color_due = .None; return }
+    // It opens after `editor.hover.delay`, as upstream's hover does.
+    if a.color_due is .Some((was, _, _)) && was == at { return }
+    a.color_due = .Some((at, square, a.now + f.hover_wait * MS))
+    a.color_tick()
 }
+
+pub fn App.color_tick(mut a: App) {
+    let .Some((at, square, due)) = a.color_due else { return }
+    if a.now < due { return }
+    a.color_due = .None
+    if a.colorbox is .Some(_) || a.menu is .Some(_) || a.picker is .Some(_) || a.question is .Some(_) { return }
+    let _ = a.open_color(at, square, true)
+}
+
+pub fn App.color_nap(a: App) -> Option<u64> { match a.color_due { .Some((_, _, due)) => .Some((due - std.num.min(due, a.now)) / MS + 1), .None => .None } }
 
 pub fn App.click_swatch(mut a: App, at: u64, swatch: ui.Rect) {
     let .Some(i) = a.here() else { return }
+    a.color_due = .None
     if a.format_of(i).lang.color_on != "hover" { let _ = a.open_color(at, swatch, false) }
 }
 
@@ -220,7 +339,7 @@ pub fn App.paint_color_box(mut a: App) {
     let _ = a.canvas.spot(head, .ColorForm, .Hand)
     a.canvas.fill(head, ui.Color.from_rgb(rgb_of_hsv(b.h, b.s, b.v), b.a.to_f32()), 3.0)
     let ink = if b.v > 0.6 && b.s < 0.6 || b.a < 0.5 && a.theme.dark == false { ui.Color.from_rgb(0x000000u32, 1.0) } else { ui.Color.from_rgb(0xffffffu32, 1.0) }
-    let _ = a.canvas.label(rect(head.x + 6.0, head.y, head.w - 6.0, head.h), color_text(b.form, b.h, b.s, b.v, b.a), T_SMALL, ink)
+    let _ = a.canvas.label(rect(head.x + 6.0, head.y, head.w - 6.0, head.h), if b.server && b.which < b.says.len() { b.says[b.which].label.clone() } else { color_text(b.form, b.h, b.s, b.v, b.a) }, T_SMALL, ink)
     let square = square_of(at)
     let _ = a.canvas.spot(square, .ColorPart { part: 1 }, .Arrow)
     let (cw, ch) = (square.w / SWATCHBOX_COLS.to_f32(), square.h / SWATCHBOX_ROWS.to_f32())

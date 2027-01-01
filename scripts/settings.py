@@ -188,8 +188,7 @@ PARTLY = {
     'workbench.editor.decorations.colors': 'Only Git status and problem marks decorate tabs; there are no extension decorations.',
     'debug.console.fontFamily': 'Rows with characters outside ASCII in a font of your own are wrapped by an estimate.',
     'editor.rename.enablePreview': 'The preview is a list to tick off, not the Refactor Preview view, and file operations cannot be left out of it.',
-    'editor.inlayHints.enabled': 'Wrapping does not count the room hints take, and they cannot be clicked or hovered.',
-    'editor.colorDecorators': "Wrapping does not count the squares' room, they keep their own border whatever the theme says, and the picker writes only hex, rgb and hsl, without asking the server for other ways of writing a colour.",
+    'editor.inlayHints.enabled': 'Hints cannot be clicked or hovered.',
     'editor.suggest.preview': 'Only a suggestion that carries straight on from what is typed is shown ahead, and only its first line.',
     'editor.codeLens': 'A lens takes a whole line of its own; only server commands and showing references can be run from one.',
     'editor.codeLensFontSize': 'The row stays a line high, so large letters overlap the text.',
@@ -250,7 +249,6 @@ PARTLY = {
     'git.mergeEditor': "The result is the file with Git's conflict marks, not the base with the other changes applied; there is no base view, layout choice, per-side checkbox or Resolve in Merge Editor button.",
     'debug.disassemblyView.showSourceCode': 'Source lines come only from files on disk, not from sources only the adapter has.',
     'files.participants.timeout': "Servers are asked first about what the explorer does, not about files made by saving an untitled one or by a server's own edit; no progress notification cancels the wait.",
-    'editor.colorDecoratorsActivatedOn': 'Pointing at a square opens the picker at once rather than after the hover delay.',
     'workbench.editor.useModal': '`all` behaves as `some`: only Settings lies over the window, and with `off` it is a tab; no other editor is ever modal.',
 }
 # Where CodeRed has nothing for the setting to act on: a name or a prefix ending in a dot, and why.

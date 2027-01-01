@@ -67,7 +67,11 @@ priv fn after_feed(text: str, i: u64) -> bool {
 /// Whether written line feeds break this line.
 priv fn has_feeds(text: str) -> bool { text.contains("\"") && text.contains("\\n") }
 
-pub fn cuts(text: str, s: Shape) -> Cuts {
+pub fn cuts(text: str, s: Shape) -> Cuts { cuts_with(text, s, []) }
+
+/// As `cuts`, with room taken among the text by what isn't in it: the byte of the line each stands
+/// before, in order, and how many columns it takes.
+pub fn cuts_with(text: str, s: Shape, extra: [(u64, u64)]) -> Cuts {
     let rows: Vec<Cut> = [Cut { at: 0, col: 0 }]
     if s.wrap == 0 || text.len() <= 1 { return Cuts { rows: move rows, indent: 0 } }
     let at: u64 = 0
@@ -83,6 +87,11 @@ pub fn cuts(text: str, s: Shape) -> Cuts {
     let room = s.wrap - indent
     let limit = s.wrap
     let good: Option<Cut> = .None
+    // Columns taken by what stands among the text: so far, before this row and before `good`.
+    let taken: u64 = 0
+    let held: u64 = 0
+    let good_held: u64 = 0
+    let n: u64 = 0
     let before: Break = .None
     let feeds = s.escaped && has_feeds(text)
     at = 0
@@ -92,11 +101,15 @@ pub fn cuts(text: str, s: Shape) -> Cuts {
         let next = if b < 0x80 && (at + 1 == text.len() || text.byte(at + 1) < 0x80) { at + 1 } else { std.text.next_grapheme(text, at) }
         let w = if b == '\t' { s.tab - col % s.tab } else if next == at + 1 { 1 } else { std.text.grapheme_width(text[at..next]) }
         let kind = break_of(text, at)
-        if feeds && after_feed(text, at) && at > rows[rows.len() - 1].at { rows.push(Cut { at, col }); limit = col + room; good = .None }
-        else if at > 0 && may_break(before, b, kind, s.keep_all) { good = .Some(Cut { at, col }) }
-        if col + w > limit && at > rows[rows.len() - 1].at {
+        let without = taken
+        while n < extra.len() && extra[n].0 <= at { taken += extra[n].1; n += 1 }
+        if feeds && after_feed(text, at) && at > rows[rows.len() - 1].at { rows.push(Cut { at, col }); limit = col + room; good = .None; held = without }
+        else if at > 0 && may_break(before, b, kind, s.keep_all) { good = .Some(Cut { at, col }); good_held = without }
+        if col + w + (taken - held) > limit && at > rows[rows.len() - 1].at {
             let cut = good ?? Cut { at, col }
-            if col + w - cut.col > room { cut = Cut { at, col } }
+            let cut_held = if good is .Some(_) { good_held } else { without }
+            if col + w + (taken - cut_held) - cut.col > room { cut = Cut { at, col }; cut_held = without }
+            held = cut_held
             rows.push(cut)
             limit = cut.col + room
             good = .None
@@ -120,6 +133,12 @@ pub struct Rows {
     /// Empty rows put in before a line, for lining two texts up. The line after the last stands for the end.
     priv gaps: Vec<(u64, u64)> = []
     priv padded: bool = false
+    /// What stands among the text without being in it: where and how many columns, in order; the
+    /// lines that had any when last fitted, and whether it's been changed since.
+    priv extra: Vec<(u64, u64)> = []
+    priv noted: Vec<u64> = []
+    priv injected: bool = false
+    priv injections: u64 = 0
     /// The row each line starts on, and at the end how many there are. Empty when every line is a row.
     priv starts: Vec<u32> = []
 }
@@ -128,6 +147,30 @@ pub fn Rows.new() -> Rows { Rows {} }
 
 /// Puts empty rows in before lines, given in order. Counts from the next `fit`.
 pub fn Rows.pad(mut r: Rows, gaps: Vec<(u64, u64)>) { if r.gaps != gaps { r.gaps = gaps.clone(); r.padded = true } }
+
+/// Gives room to what stands among the text, by byte offset and in order. Counts from the next `fit`.
+pub fn Rows.inject(mut r: Rows, extra: Vec<(u64, u64)>) { if r.extra != extra { r.extra = extra.clone(); r.injected = true; r.injections += 1 } }
+
+/// Goes up whenever what stands among the text changes.
+pub fn Rows.inject_count(r: Rows) -> u64 { r.injections }
+
+/// What stands in the line from `start` for `len` bytes, by the byte of the line.
+priv fn Rows.in_line(r: Rows, start: u64, len: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    if r.extra.is_empty() { return out }
+    let lo: u64 = 0
+    let hi = r.extra.len()
+    while lo < hi { let mid = (lo + hi) / 2; if r.extra[mid].0 < start { lo = mid + 1 } else { hi = mid } }
+    while lo < r.extra.len() && r.extra[lo].0 <= start + len { out.push((r.extra[lo].0 - start, r.extra[lo].1)); lo += 1 }
+    out
+}
+
+/// The rows of one line as this layout has them.
+pub fn Rows.cuts_of(r: Rows, d: Doc, line: u64) -> Cuts {
+    let text = d.row_text(line)
+    let extra = r.in_line(d.buf.line_start(line), text.len())
+    cuts_with(text, r.shape, extra[..])
+}
 
 /// Whether nothing of the text is on a row.
 pub fn Rows.is_gap(r: Rows, d: Doc, row: u64) -> bool {
@@ -150,22 +193,42 @@ pub fn Rows.off_gap(r: Rows, d: Doc, row: u64, down: bool) -> u64 {
 
 /// Brings the rows up to date. After one edit only the lines it touched are measured again.
 pub fn Rows.fit(mut r: Rows, d: Doc, shape: Shape, folds: Folds) {
-    if r.version == d.version && r.shape == shape && r.rev == folds.rev && !r.padded { return }
+    if r.version == d.version && r.shape == shape && r.rev == folds.rev && !r.padded && !r.injected { return }
     r.padded = false
+    let injected = r.injected
+    r.injected = false
     let lines = d.buf.line_count()
     if shape.wrap == 0 { r.counts.clear() }
     else if r.shape != shape || r.counts.is_empty() || (r.version != d.version && r.version + 1 != d.version) {
         let all: Vec<u32> = Vec.with_capacity(lines)
-        d.measure(0, lines, shape, mut all)
+        d.measure(0, lines, shape, r, mut all)
         r.counts = move all
     } else if r.version != d.version {
         let (first, last) = d.edited_lines()
         let after = lines - last - 1
         let all: Vec<u32> = Vec.with_capacity(lines)
         for i in 0..first { all.push(r.counts[i]) }
-        d.measure(first, last + 1, shape, mut all)
+        d.measure(first, last + 1, shape, r, mut all)
         for i in r.counts.len() - after..r.counts.len() { all.push(r.counts[i]) }
         r.counts = move all
+    }
+    // Only the lines that had something among their text, or have now, are measured again for it.
+    if !r.counts.is_empty() && (injected || r.version != d.version) && (!r.extra.is_empty() || !r.noted.is_empty()) {
+        let now: Vec<u64> = []
+        for (at, _) in r.extra { let line = d.buf.line_of(std.num.min(at, d.buf.len())); if now.is_empty() || now[now.len() - 1] != line { now.push(line) } }
+        let again = now.clone()
+        let (first, last) = if r.version != d.version { d.edited_lines() } else { (0u64, 0u64) }
+        for line in r.noted {
+            // Lines after an edit have moved by as many as it put in or took out.
+            let at = if r.version != d.version && line > first { if lines >= r.lines { line + (lines - r.lines) } else if line >= r.lines - lines { line - (r.lines - lines) } else { 0 } } else { line }
+            if at < lines { again.push(at) }
+        }
+        for line in again {
+            let one: Vec<u32> = []
+            d.measure(line, line + 1, shape, r, mut one)
+            r.counts[line] = one[0]
+        }
+        r.noted = now
     }
     r.starts.clear()
     if shape.wrap > 0 || !folds.shut.is_empty() || !r.gaps.is_empty() {
@@ -197,7 +260,7 @@ pub fn Doc.edited_lines(d: Doc) -> (u64, u64) {
 }
 
 /// Counts the rows of lines `from..to`.
-priv fn Doc.measure(d: Doc, from: u64, to: u64, shape: Shape, mut out: Vec<u32>) {
+priv fn Doc.measure(d: Doc, from: u64, to: u64, shape: Shape, r: Rows, mut out: Vec<u32>) {
     let line = from
     while line < to {
         let stop = std.num.min(line + 1024, to)
@@ -206,6 +269,8 @@ priv fn Doc.measure(d: Doc, from: u64, to: u64, shape: Shape, mut out: Vec<u32>)
         while line < stop {
             let end = std.bytes.find_byte(bytes, at, bytes.len(), '\n')
             let wide = end - at
+            let extra = if r.extra.is_empty() { [] } else { r.in_line(d.buf.line_start(line), wide) }
+            for (_, cols) in extra { wide += cols }
             // No character takes more cells than bytes, but for tabs.
             if wide <= shape.wrap { for i in at..end { if bytes[i] == '\t' { wide += shape.tab - 1 } } }
             let feeds = shape.escaped && has_feeds(std.text.from_utf8_lossy(bytes[at..end]))
@@ -213,7 +278,7 @@ priv fn Doc.measure(d: Doc, from: u64, to: u64, shape: Shape, mut out: Vec<u32>)
                 // The same text as `row_text` gives, without looking it up again.
                 let stop = if end > at && bytes[end - 1] == '\r' { end - 1 } else { end }
                 if stop > at + LINE_MAX { stop = at + LINE_MAX; while stop > at && is_cont(bytes[stop]) { stop -= 1 } }
-                cuts(std.text.from_utf8_lossy(bytes[at..stop]), shape).rows.len().to_u32()
+                cuts_with(std.text.from_utf8_lossy(bytes[at..stop]), shape, extra[..]).rows.len().to_u32()
             })
             at = std.num.min(end + 1, bytes.len())
             line += 1
@@ -258,7 +323,7 @@ pub fn Doc.place(d: Doc, r: Rows, at: u64) -> (u64, u64) {
     let line = d.buf.line_of(at)
     if r.shape.wrap == 0 { return (r.of_line(line), d.visual_col(at)) }
     let text = d.row_text(line)
-    let c = cuts(text, r.shape)
+    let c = r.cuts_of(d, line)
     let o = std.num.min(at - d.buf.line_start(line), text.len())
     let k = row_in(c, o)
     (r.of_line(line) + if r.shown(line) { k } else { 0 }, visual_len(text[..o], r.shape.tab) - c.rows[k].col + if k > 0 { c.indent } else { 0 })
@@ -270,7 +335,7 @@ pub fn Doc.at_place(d: Doc, r: Rows, row: u64, col: u64) -> u64 {
     if r.shape.wrap == 0 { return d.at_col(line, col) }
     let start = d.buf.line_start(line)
     let text = d.row_text(line)
-    let c = cuts(text, r.shape)
+    let c = r.cuts_of(d, line)
     if k >= c.rows.len() { return start }
     let in_by = if k > 0 { c.indent } else { 0 }
     let o = at_visual(text, c.rows[k].col + if col > in_by { col - in_by } else { 0 }, r.shape.tab)
@@ -284,7 +349,7 @@ pub fn Doc.row_ends(d: Doc, r: Rows, at: u64) -> (Option<u64>, Option<u64>) {
     if r.shape.wrap == 0 { return (.None, .None) }
     let line = d.buf.line_of(at)
     let start = d.buf.line_start(line)
-    let c = cuts(d.row_text(line), r.shape)
+    let c = r.cuts_of(d, line)
     let k = row_in(c, at - start)
     (if k > 0 { .Some(start + c.rows[k].at) } else { .None }, if k + 1 < c.rows.len() { .Some(d.prev_pos(start + c.rows[k + 1].at)) } else { .None })
 }

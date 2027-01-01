@@ -118,7 +118,12 @@ pub struct InlineValue { pub at: Range, pub kind: u8, pub text: str, pub case_se
 
 /// A colour written in the text; `alpha` in thousandths.
 @derive(Eq, Show)
-pub struct Colored { pub at: Pos, pub rgb: u32, pub alpha: u32 }
+pub struct Colored { pub at: Pos, pub end: Pos = Pos {}, pub rgb: u32, pub alpha: u32 }
+
+/// A way of writing a colour: what it's called, what it puts over the colour (without an edit of its
+/// own, the label) and what else it changes.
+@derive(Eq, Show)
+pub struct Presented { pub label: str, pub edit: Option<(Range, str)> = .None, pub also: Vec<(Range, str)> = [] }
 
 @derive(Copy, Eq, Show)
 pub enum FileKind { Make, Move, Drop }
@@ -170,6 +175,7 @@ pub enum Event {
     /// The server's folding ranges are to be asked for again.
     Refold
     Colors { id: u64, items: Vec<Colored> }
+    Presentations { id: u64, items: Vec<Presented> }
     DocLinks { id: u64, items: Vec<DocLink> }
     DocLink { id: u64, item: DocLink }
     /// Where the name asked about is read or written; none when the server doesn't say.
@@ -191,7 +197,7 @@ pub enum Event {
 pub enum Phase { Starting, Ready, Closing, Down }
 
 @derive(Copy, Eq)
-priv enum Ask { Start, Hover, Places, Symbols, Folds, Tokens, Signatures, Actions, Resolve, Execute, Choices, Prepare, Rename, Format, Stop, Linked, Lenses, Lens, Hints, Colors, Highlights, Inline, Links, LinkResolve, Files, ChoiceResolve }
+priv enum Ask { Start, Hover, Places, Symbols, Folds, Tokens, Signatures, Actions, Resolve, Execute, Choices, Prepare, Rename, Format, Stop, Linked, Lenses, Lens, Hints, Colors, Presentations, Highlights, Inline, Links, LinkResolve, Files, ChoiceResolve }
 
 /// What upstream's client says it knows.
 priv const KINDS: str = "\"namespace\",\"type\",\"class\",\"enum\",\"interface\",\"struct\",\"typeParameter\",\"parameter\",\"variable\",\"property\",\"enumMember\",\"event\",\"function\",\"method\",\"macro\",\"keyword\",\"modifier\",\"comment\",\"string\",\"number\",\"regexp\",\"operator\",\"decorator\",\"label\""
@@ -403,6 +409,14 @@ pub fn Session.inlay_hints(mut s: Session, path: str, lines: u64) -> u64 { s.ask
 pub fn Session.links(mut s: Session, path: str) -> u64 { s.ask(.Links, "textDocument/documentLink", "{\"textDocument\":{\"uri\":${quote(to_uri(path))}}}") }
 pub fn Session.resolve_link(mut s: Session, raw: str) -> u64 { s.ask(.LinkResolve, "documentLink/resolve", raw) }
 pub fn Session.colors(mut s: Session, path: str) -> u64 { s.ask(.Colors, "textDocument/documentColor", "{\"textDocument\":{\"uri\":${quote(to_uri(path))}}}") }
+priv fn thousandths(n: u64) -> str { if n >= 1000 { "1" } else { "0.${if n < 10 { "00" } else if n < 100 { "0" } else { "" }}$n" } }
+
+/// How the colour over `range` can be written; the parts of it are in thousandths.
+pub fn Session.presentations(mut s: Session, path: str, range: Range, rgb: u32, alpha: u32) -> u64 {
+    let place = "{\"start\":{\"line\":${range.start.line},\"character\":${range.start.ch}},\"end\":{\"line\":${range.end.line},\"character\":${range.end.ch}}}"
+    s.ask(.Presentations, "textDocument/colorPresentation", "{\"textDocument\":{\"uri\":${quote(to_uri(path))}},\"color\":{\"red\":${thousandths(((rgb >> 16u32) & 255u32).to_u64() * 1000 / 255)},\"green\":${thousandths(((rgb >> 8u32) & 255u32).to_u64() * 1000 / 255)},\"blue\":${thousandths((rgb & 255u32).to_u64() * 1000 / 255)},\"alpha\":${thousandths(alpha.to_u64())}},\"range\":$place}")
+}
+
 pub fn Session.highlights(mut s: Session, path: str, p: Pos) -> u64 { let place = at(path, p); s.ask(.Highlights, "textDocument/documentHighlight", place) }
 /// Asks what a rename here would be of.
 pub fn Session.prepare(mut s: Session, path: str, p: Pos) -> u64 { let place = at(path, p); s.ask(.Prepare, "textDocument/prepareRename", place) }
@@ -590,10 +604,25 @@ priv fn Session.take(mut s: Session, body: str) {
                     let .Some(x) = r.at_view(i) else { continue }
                     let .Some(c) = x.get_view("color") else { continue }
                     let rgb = part_of(c, "red", 255.0) * 65536 + part_of(c, "green", 255.0) * 256 + part_of(c, "blue", 255.0)
-                    items.push(Colored { at: range_of(x, "range").start, rgb, alpha: part_of(c, "alpha", 1000.0) })
+                    let place = range_of(x, "range")
+                    items.push(Colored { at: place.start, end: place.end, rgb, alpha: part_of(c, "alpha", 1000.0) })
                 }
             }
             s.events.push(.Colors { id: n, items: move items })
+        }
+        .Presentations => {
+            let items: Vec<Presented> = []
+            if v.get_view("result") is .Some(r) && r.is_array() {
+                for i in 0..r.len() {
+                    let .Some(x) = r.at_view(i) else { continue }
+                    let label = text_of(x, "label")
+                    if label.is_empty() { continue }
+                    let put: Option<(Range, str)> = match x.get_view("textEdit") { .Some(e) => if e.is_object() { .Some((range_of(e, "range"), text_of(e, "newText"))) } else { .None }, .None => .None }
+                    let also = match x.get_view("additionalTextEdits") { .Some(e) => edits_of(e), .None => [] }
+                    items.push(Presented { label, edit: put, also: move also })
+                }
+            }
+            s.events.push(.Presentations { id: n, items: move items })
         }
         .Highlights => {
             let ranges: Option<Vec<Range>> = .None
