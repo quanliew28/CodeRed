@@ -12,7 +12,7 @@ namespace codered.core
 /// The most bytes one piece covers.
 pub const PIECE_MAX: u64 = 65536
 /// Both stores are counted up to every multiple of this, so no scan inside a piece is longer.
-priv const TICK: u64 = 1024
+priv const TICK: u64 = 256
 
 /// Bytes, line feeds and UTF-16 units in some text.
 @derive(Copy, Eq, Show)
@@ -322,6 +322,75 @@ pub fn Buffer.delete(mut b: Buffer, from: u64, to: u64) requires from <= to && t
 pub fn Buffer.replace(mut b: Buffer, from: u64, to: u64, text: [u8]) requires from <= to && to <= b.len() {
     b.delete(from, to)
     b.insert(from, text)
+}
+
+/// Fewer changes than this go in one by one.
+priv const MANY: u64 = 64
+
+/// Puts many texts in place of others at once: `(from, to, text)`, sorted, apart, and in terms of
+/// the text before any of them. Takes about as long as reading that part, not a walk for each.
+pub fn Buffer.replace_all(mut b: Buffer, all: Vec<(u64, u64, Vec<u8>)>) {
+    if all.len() < MANY {
+        for k in 0..all.len() { let n = all.len() - 1 - k; b.replace(all[n].0, all[n].1, all[n].2) }
+        return
+    }
+    let first = all[0].0
+    let last = all[all.len() - 1].1
+    let come: u64 = 0
+    for x in all { come += x.2.len() }
+    // Close together, the text between them is less than the pieces it would be cut into.
+    if last - first + come <= all.len() * 128 {
+        let was = b.read(first, last)
+        let out: Vec<u8> = Vec.with_capacity(was.len() + come)
+        let at = first
+        for (from, to, text) in all { out.push_bytes(was[at - first..from - first]); out.push_bytes(text); at = to }
+        b.replace(first, last, out)
+        return
+    }
+    let old: Vec<Piece> = []
+    b.list(b.root, mut old)
+    let pieces: Vec<Piece> = Vec.with_capacity(old.len() + all.len() * 2)
+    // Where `old[k]` starts, and how much of it has been used.
+    let k: u64 = 0
+    let used: u64 = 0
+    let at: u64 = 0
+    for (from, to, text) in all {
+        for keep in [true, false] {
+            let end = if keep { from } else { to }
+            while at < end {
+                let left = old[k].size.bytes - used
+                let n = std.num.min(left, end - at)
+                if keep { b.add_piece(mut pieces, old[k], used, used + n) }
+                at += n
+                used += n
+                if used == old[k].size.bytes { k += 1; used = 0 }
+            }
+        }
+        let base = b.added.len()
+        b.added.push_bytes(text)
+        tick(b.added, mut b.added_ticks)
+        let x: u64 = 0
+        while x < text.len() { let end = chunk_end(text, x); pieces.push(Piece { added: true, start: base + x, size: measure(text[x..end]) }); x = end }
+    }
+    while k < old.len() { b.add_piece(mut pieces, old[k], used, old[k].size.bytes); k += 1; used = 0 }
+    b.nodes.truncate(1)
+    b.free.clear()
+    let n = pieces.len()
+    b.root = b.build(pieces, 0, n)
+}
+
+/// Part of a piece, or all of it.
+priv fn Buffer.add_piece(b: Buffer, mut out: Vec<Piece>, p: Piece, from: u64, to: u64) {
+    if from >= to { return }
+    out.push(if from == 0 && to == p.size.bytes { p } else { Piece { added: p.added, start: p.start + from, size: b.span(p.added, p.start + from, p.start + to) } })
+}
+
+priv fn Buffer.list(b: Buffer, t: u32, mut out: Vec<Piece>) {
+    if t == 0 { return }
+    let n = b.nodes[t.to_u64()]
+    b.list(n.left, mut out)
+    out.push(n.piece)
+    b.list(n.right, mut out)
 }
 
 /// Appends bytes `from..to` to `out`.

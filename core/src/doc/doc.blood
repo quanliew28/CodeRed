@@ -221,25 +221,60 @@ pub fn through(changes: Vec<Change>, at: u64, stick_after: bool) -> u64 {
     at + grown - shrunk
 }
 
+/// `through` for many places: it finds each by halving, so that a cursor on every line of a long file
+/// doesn't walk every change.
+pub struct Shifts { priv ends: Vec<(u64, u64, u64)>, priv grown: Vec<u64>, priv shrunk: Vec<u64> }
+
+pub fn Shifts.of(changes: Vec<Change>) -> Shifts {
+    let s = Shifts { ends: Vec.with_capacity(changes.len()), grown: Vec.with_capacity(changes.len() + 1), shrunk: Vec.with_capacity(changes.len() + 1) }
+    let grown: u64 = 0
+    let shrunk: u64 = 0
+    for c in changes { s.ends.push((c.from, c.to, c.text.len())); s.grown.push(grown); s.shrunk.push(shrunk); grown += c.text.len(); shrunk += c.to - c.from }
+    s.grown.push(grown)
+    s.shrunk.push(shrunk)
+    s
+}
+
+/// How many changes lie wholly before `at`.
+priv fn Shifts.before(s: Shifts, at: u64, stick_after: bool) -> u64 {
+    let lo: u64 = 0
+    let hi = s.ends.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let (from, to, _) = s.ends[mid]
+        if at >= to && (at > from || stick_after) { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+pub fn Shifts.at(s: Shifts, at: u64, stick_after: bool) -> u64 {
+    let k = s.before(at, stick_after)
+    if k < s.ends.len() {
+        let (from, _, come) = s.ends[k]
+        if at > from || (at == from && stick_after) { return from + s.grown[k] - s.shrunk[k] + if stick_after { come } else { 0 } }
+    }
+    at + s.grown[k] - s.shrunk[k]
+}
+
+priv fn Shifts.touch(s: Shifts, at: u64) -> bool { let k = s.before(at, true); k < s.ends.len() && at >= s.ends[k].0 }
+
 /// Makes `changes`, which are sorted, apart, and in terms of the text before any of them, and
 /// selects `after`, in terms of the text after all of them. False when nothing was done.
 pub fn Doc.apply(mut d: Doc, move changes: Vec<Change>, move after: Vec<Sel>, main: u64, op: Op) -> bool {
     if d.read_only || changes.is_empty() { return false }
     let first = changes[0].from
     let tail = d.buf.len() - changes[changes.len() - 1].to
-    d.closers = [through(changes, at, true) for at in d.closers if !touched(changes, at)]
+    if !d.closers.is_empty() { let s = Shifts.of(changes); d.closers = [s.at(at, true) for at in d.closers if !s.touch(at)] }
     let before = d.sels.clone()
     let edits: Vec<Edit> = Vec.with_capacity(changes.len())
     let grown: u64 = 0
     let shrunk: u64 = 0
-    for c in move changes {
-        let at = c.from + grown - shrunk
-        let removed = d.buf.read(at, at + (c.to - c.from))
-        d.buf.replace(at, at + (c.to - c.from), c.text)
+    for c in changes {
+        edits.push(Edit { at: c.from + grown - shrunk, removed: d.buf.read(c.from, c.to), added: c.text.clone() })
         grown += c.text.len()
         shrunk += c.to - c.from
-        edits.push(Edit { at, removed: move removed, added: c.text.clone() })
     }
+    d.buf.replace_all([(c.from, c.to, c.text.clone()) for c in changes])
     d.moved = [Moved { at: e.at, gone: e.removed.len(), come: e.added.len() } for e in edits]
     d.select(move after, main)
     d.trail.clear()
@@ -250,10 +285,8 @@ pub fn Doc.apply(mut d: Doc, move changes: Vec<Change>, move after: Vec<Sel>, ma
     let joins = !d.sealed && d.undos.len() > 0 && !splits(d.last, op) && d.state != d.saved
     if joins {
         let top = d.undos.len() - 1
-        // One cursor typing is one growing edit, not an edit for each key.
-        let grows = edits.len() == 1 && edits[0].removed.is_empty() && d.undos[top].edits.len() == 1 && edits[0].at == d.undos[top].edits[0].at + d.undos[top].edits[0].added.len()
-        if grows { d.undos[top].edits[0].added.push_bytes(edits[0].added) }
-        else { for e in move edits { d.undos[top].edits.push(move e) } }
+        // Typing and deleting make each cursor's edit grow, rather than add one for each key.
+        if !d.undos[top].grow(edits) { for e in move edits { d.undos[top].edits.push(move e) } }
         d.undos[top].after = d.sels.clone()
         d.undos[top].id_after = d.states
     } else {
@@ -268,11 +301,6 @@ pub fn Doc.apply(mut d: Doc, move changes: Vec<Change>, move after: Vec<Sel>, ma
     true
 }
 
-priv fn touched(changes: Vec<Change>, at: u64) -> bool {
-    for c in changes { if c.from <= at && at < c.to { return true } }
-    false
-}
-
 /// Whether a new undo starts between two edits: typing joins typing and deleting joins deleting the
 /// same way, but a word and the space before it don't go together with the word before.
 priv fn splits(prev: Op, next: Op) -> bool {
@@ -285,20 +313,57 @@ priv fn splits(prev: Op, next: Op) -> bool {
     }
 }
 
+/// Takes in `new` where each of them carries on the edit in the same place. False when they don't.
+priv fn Step.grow(mut s: Step, new: Vec<Edit>) -> bool {
+    if s.edits.len() != new.len() { return false }
+    let typed: u64 = 0
+    let gone: u64 = 0
+    for k in 0..new.len() {
+        // Where the edit stands now that the ones before it have grown.
+        if s.edits[k].at + typed < gone { return false }
+        let at = s.edits[k].at + typed - gone
+        let on = if new[k].removed.is_empty() { new[k].at == at + s.edits[k].added.len() } else { new[k].added.is_empty() && s.edits[k].added.is_empty() && new[k].at + new[k].removed.len() == at }
+        if !on { return false }
+        typed += new[k].added.len()
+        gone += new[k].removed.len()
+    }
+    for k in 0..new.len() {
+        if new[k].removed.is_empty() { s.edits[k].at = new[k].at - s.edits[k].added.len(); s.edits[k].added.push_bytes(new[k].added); continue }
+        let all = new[k].removed.clone()
+        all.push_bytes(s.edits[k].removed)
+        s.edits[k].at = new[k].at
+        s.edits[k].removed = move all
+    }
+    true
+}
+
+/// How many edits from `from` on were made together: each behind the one before.
+priv fn together(edits: Vec<Edit>, from: u64) -> u64 {
+    let n = from + 1
+    while n < edits.len() && edits[n].at >= edits[n - 1].at + edits[n - 1].added.len() { n += 1 }
+    n
+}
+
 pub fn Doc.undo(mut d: Doc) -> bool {
     if d.read_only { return false }
     let s = d.undos.pop() catch { std.NotFound => return false }
     let first = std.u64.MAX
     let tail = std.u64.MAX
     let moved: Vec<Moved> = []
-    let i = s.edits.len()
-    while i > 0 {
-        i -= 1
-        let e = s.edits[i]
-        d.buf.replace(e.at, e.at + e.added.len(), e.removed)
-        moved.push(Moved { at: e.at, gone: e.added.len(), come: e.removed.len() })
-        first = std.num.min(first, e.at)
-        tail = std.num.min(tail, d.buf.len() - e.at - e.removed.len())
+    let lots: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    while from < s.edits.len() { let to = together(s.edits, from); lots.push((from, to)); from = to }
+    for n in 0..lots.len() {
+        let (lo, hi) = lots[lots.len() - 1 - n]
+        // Each stands in the text as it is now where it says, since only ones before it move it.
+        d.buf.replace_all([(s.edits[k].at, s.edits[k].at + s.edits[k].added.len(), s.edits[k].removed.clone()) for k in lo..hi])
+        for m in 0..hi - lo { let e = s.edits[hi - 1 - m]; moved.push(Moved { at: e.at, gone: e.added.len(), come: e.removed.len() }) }
+        first = std.num.min(first, s.edits[lo].at)
+        let (added, removed) = (0u64, 0u64)
+        for k in lo..hi { added += s.edits[k].added.len(); removed += s.edits[k].removed.len() }
+        // The last one's place now that those before it are back.
+        let e = s.edits[hi - 1]
+        tail = std.num.min(tail, d.buf.len() - (e.at + e.added.len() + removed - added))
     }
     d.state = s.id_before
     d.moved = move moved
@@ -313,11 +378,23 @@ pub fn Doc.redo(mut d: Doc) -> bool {
     let first = std.u64.MAX
     let tail = std.u64.MAX
     let moved: Vec<Moved> = []
-    for e in s.edits {
-        d.buf.replace(e.at, e.at + e.removed.len(), e.added)
-        moved.push(Moved { at: e.at, gone: e.removed.len(), come: e.added.len() })
-        first = std.num.min(first, e.at)
-        tail = std.num.min(tail, d.buf.len() - e.at - e.added.len())
+    let lo: u64 = 0
+    while lo < s.edits.len() {
+        let hi = together(s.edits, lo)
+        let changes: Vec<(u64, u64, Vec<u8>)> = []
+        let (added, removed) = (0u64, 0u64)
+        for k in lo..hi {
+            let e = s.edits[k]
+            let from = e.at + removed - added
+            changes.push((from, from + e.removed.len(), e.added.clone()))
+            moved.push(Moved { at: e.at, gone: e.removed.len(), come: e.added.len() })
+            added += e.added.len()
+            removed += e.removed.len()
+        }
+        d.buf.replace_all(changes)
+        first = std.num.min(first, s.edits[lo].at)
+        tail = std.num.min(tail, d.buf.len() - s.edits[hi - 1].at - s.edits[hi - 1].added.len())
+        lo = hi
     }
     d.state = s.id_after
     d.moved = move moved
@@ -434,7 +511,8 @@ priv fn Doc.apply_after(mut d: Doc, move changes: Vec<Change>, op: Op) -> bool {
 
 /// `apply` with every selection carried along.
 pub fn Doc.apply_keeping(mut d: Doc, move changes: Vec<Change>, op: Op) -> bool {
-    let after = [Sel { anchor: through(changes, s.anchor, true), head: through(changes, s.head, true) } for s in d.sels]
+    let moved = Shifts.of(changes)
+    let after = [Sel { anchor: moved.at(s.anchor, true), head: moved.at(s.head, true) } for s in d.sels]
     let main = d.main
     d.apply(move changes, move after, main, op)
 }
@@ -618,7 +696,8 @@ priv fn Doc.delete_by(mut d: Doc, op: Op, reach: Reach) -> bool {
         floor = to
     }
     if changes.is_empty() { return false }
-    let after = [Sel.at(through(changes, s.from(), true)) for s in d.sels]
+    let moved = Shifts.of(changes)
+    let after = [Sel.at(moved.at(s.from(), true)) for s in d.sels]
     let main = d.main
     d.apply(move changes, move after, main, if any { Op.Other } else { op })
 }

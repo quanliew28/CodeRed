@@ -87,4 +87,23 @@ No other editor was measured, so nothing here says CodeRed is faster than one.
 
 Finding stops at 19,999 matches, as VS Code does, so in large files it didn't read to the end. The minimap is part of every repaint; its colours are worked out between frames and aren't in these figures.
 
-Not measured: time to a visible window, scrolling on screen, key to screen, files over 100 MB and many cursors.
+## Many cursors
+
+One on every line, measured 1 January 2027 while the machine ran about half as fast as for the tables above. Before edits went into the text all at once, typing and repainting with 10,000 took 36 ms, deleting 137 ms and undoing thirty deletions 737 ms.
+
+| Cursors | Work | Median ms | p95 ms | p99 ms | Worst ms |
+|---|---|---|---|---|---|
+| 1,000 cursors | Type a character | 0.382 | 0.490 | 0.494 | 0.494 |
+| 1,000 cursors | Type a character and repaint | 1.856 | 2.418 | 2.724 | 2.724 |
+| 1,000 cursors | Move every cursor and repaint | 1.553 | 1.792 | 2.034 | 2.034 |
+| 1,000 cursors | Delete a character and repaint | 2.315 | 2.574 | 2.580 | 2.580 |
+| 1,000 cursors | Undo and repaint | 0.987 | 1.441 | 1.441 | 1.441 |
+| 10,000 cursors | Type a character | 3.523 | 4.477 | 4.985 | 4.985 |
+| 10,000 cursors | Type a character and repaint | 8.506 | 11.749 | 12.054 | 12.054 |
+| 10,000 cursors | Move every cursor and repaint | 13.794 | 15.931 | 16.894 | 16.894 |
+| 10,000 cursors | Delete a character and repaint | 18.416 | 24.869 | 25.602 | 25.602 |
+| 10,000 cursors | Undo and repaint | 4.579 | 7.235 | 7.235 | 7.235 |
+
+`CODERED_BENCH=cursors scripts/dev bench` measures only these. The same change made lines quicker to find. Measured right after one another, old and new, typing and repainting in a 1 MB file went from 0.72 to 0.31 ms and in a 100 MB file from 1.12 to 0.63 ms. Opening 100 MB went from 153 to 166 ms. The tables above are from before it.
+
+Not measured: time to a visible window, scrolling on screen, key to screen and files over 100 MB.
