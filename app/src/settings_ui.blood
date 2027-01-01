@@ -43,7 +43,7 @@ pub fn catalog_rows() -> Vec<PrefRow> {
 }
 
 /// "panelShowLabels" as "Panel Show Labels".
-priv fn spaced(word: str) -> str {
+fn spaced(word: str) -> str {
     let out = ""
     let first = true
     let low = false
@@ -55,12 +55,6 @@ priv fn spaced(word: str) -> str {
         low = !up
     }
     out
-}
-
-/// The part of the table of contents a setting is under.
-pub fn pref_group(name: str) -> str {
-    let head = name.split(".")[0].clone()
-    match head { "editor" => "Text Editor", "scm" => "Source Control", "git" => "Source Control", _ => spaced(head) }
 }
 
 /// "workbench.panel.showLabels" as ("Workbench › Panel", "Show Labels").
@@ -113,8 +107,8 @@ pub fn App.prefs_filter(mut a: App) {
         if w.is_empty() { continue }
         if w == "@modified" { modified = true } else if w == "@tag:advanced" { advanced = true } else if w.starts_with("@id:") { ids.push(w[4..].clone()) } else { words.push(w.clone()) }
     }
-    let shown: Vec<u64> = []
-    let groups: Vec<(str, u64)> = []
+    let fit: Vec<u64> = []
+    let leaves: Vec<str> = []
     for r in 0..p.rows.len() {
         let name = std.text.ascii_lower_str(p.rows[r].name)
         if !ids.is_empty() && !ids.any({ (x: str) -> bool => x == name }) { continue }
@@ -125,11 +119,15 @@ pub fn App.prefs_filter(mut a: App) {
         let (place, label) = pref_title(p.rows[r].name)
         let text = std.text.ascii_lower_str("${p.rows[r].name} $place $label ${p.rows[r].about}")
         if !words.all({ (w: str) -> bool => text.contains(w) }) { continue }
-        let g = pref_group(p.rows[r].name)
-        let found = false
-        for k in 0..groups.len() { if groups[k].0 == g { let n = groups[k].1 + 1; groups[k] = (g.clone(), n); found = true; break } }
-        if !found { groups.push((g.clone(), 1)) }
-        if p.group.is_empty() || p.group == g { shown.push(r) }
+        fit.push(r)
+        leaves.push(pref_group(p.rows[r].name))
+    }
+    let groups = pref_toc(leaves, p.group)
+    // The rows go in the order of the table of contents.
+    let shown: Vec<u64> = []
+    for path in pref_toc_order(leaves) {
+        if !p.group.is_empty() && !pref_under(path, p.group) { continue }
+        for k in 0..fit.len() { if leaves[k] == path { shown.push(fit[k]) } }
     }
     // Commonly Used stands first while nothing is searched for, in upstream's order.
     if query.trim().is_empty() {
@@ -171,13 +169,21 @@ pub fn App.prefs_read(mut a: App) needs { std.sys.Fs } {
 /// `workbench.action.openSettings`: the editor, or with `workbench.settings.editor` on "json" the file.
 pub fn App.open_prefs(mut a: App) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
     if a.settings.shell.json_editor { a.run(.Settings); return }
-    a.prefs = .Some(PrefsView { search: codered.core.Doc.from_str(""), rows: catalog_rows() })
+    a.open_prefs_view(a.settings.shell.modal == "off" || a.prefs_tabbed())
+}
+
+/// Puts the editor up, as a tab or over the window.
+pub fn App.open_prefs_view(mut a: App, tab: bool) needs { std.sys.Fs } {
+    if a.prefs is .None { a.prefs = .Some(PrefsView { search: codered.core.Doc.from_str(""), rows: catalog_rows() }) }
+    if tab { a.open_page("settings", "Settings") }
     a.focus = .In { field: .Prefs }
     a.prefs_read()
     a.prefs_filter()
 }
 
 pub fn App.close_prefs(mut a: App) {
+    // A page closes as its tab does.
+    if a.prefs_tabbed() { return }
     a.prefs = .None
     if a.focus == (Focus.In { field: .Prefs }) { a.focus = .Editor }
     a.stale = true
@@ -185,6 +191,7 @@ pub fn App.close_prefs(mut a: App) {
 
 /// The keys belong to the search box while nothing is over the settings editor.
 pub fn App.follow_prefs(mut a: App) {
+    if a.prefs_tabbed() { a.follow_page(); return }
     if a.prefs is .Some(_) && a.picker is .None && a.question is .None && a.menu is .None { a.focus = .In { field: .Prefs } }
 }
 
@@ -214,8 +221,10 @@ priv fn App.prefs_move(mut a: App, at: u64) {
 /// True when the key was the settings editor's.
 pub fn App.prefs_key(mut a: App, c: str) -> bool needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
     let (at, page) = match a.prefs { .Some(p) => (p.at, p.fit), .None => return false }
+    let tab = a.prefs_tabbed()
+    if tab && a.focus != (Focus.In { field: .Prefs }) { return false }
     match c {
-        "escape" => if a.prefs is .Some(p) && !p.search.buf.all().is_empty() { a.prefs_edit { mut d => { d.select_all(); let _ = d.cut() } } } else { a.close_prefs() }
+        "escape" => if a.prefs is .Some(p) && !p.search.buf.all().is_empty() { a.prefs_edit { mut d => { d.select_all(); let _ = d.cut() } } } else if tab { return false } else { a.close_prefs() }
         "up" => a.prefs_move(if at == 0 { 0 } else { at - 1 })
         "down" => a.prefs_move(at + 1)
         "pageup" => a.prefs_move(if at > page { at - page } else { 0 })
@@ -241,12 +250,18 @@ pub fn App.prefs_wheel(mut a: App, dy: f32) {
 }
 
 pub fn App.prefs_click(mut a: App, hit: PrefHit) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    // A click on the page gives it the keyboard.
+    if a.prefs_tabbed() {
+        if a.page_here() != "settings" { a.open_page("settings", "Settings") }
+        a.focus = .In { field: .Prefs }
+    }
     match hit {
         .Close => a.close_prefs()
         .Inside => ()
         .Json => {
             let folder = a.prefs is .Some(p) && p.folder
             a.close_prefs()
+            a.focus = .Editor
             if folder { let path = join(a.root, ".vscode/settings.json"); a.start_folder_settings(); let _ = a.open(path) } else { a.run(.Settings) }
         }
         .User | .Folder => {
@@ -347,16 +362,24 @@ priv fn App.pref_button(mut a: App, x: f32, y: f32, label: str, hit: PrefHit, on
     bw + 6.0
 }
 
-pub fn App.paint_prefs(mut a: App) {
+/// `page` is where its tab has it; without one it lies over the window.
+pub fn App.paint_prefs(mut a: App, page: Option<ui.Rect> = .None) {
     let t = a.skin(.Quick)
     let held = std.mem.take(mut a.prefs)
     let .Some(old) = move held else { return }
     let p = move old
-    a.canvas.sheet(rect(0.0, 0.0, a.w, a.h), .Some(ui.Color.from_rgb(0x000000, 0.45)))
-    let _ = a.canvas.spot(rect(0.0, 0.0, a.w, a.h), .Pref { hit: .Close }, .Arrow)
-    let w = std.f32.min(960.0, std.f32.max(a.w - 60.0, 300.0))
-    let at = rect((a.w - w) / 2.0, a.title_h() + 10.0, w, std.f32.max(a.h - a.title_h() - 50.0, 200.0))
-    a.canvas.float(at, t.panel)
+    let over = page is .None
+    let at = match page {
+        .Some(r) => r
+        .None => {
+            a.canvas.sheet(rect(0.0, 0.0, a.w, a.h), .Some(ui.Color.from_rgb(0x000000, 0.45)))
+            let _ = a.canvas.spot(rect(0.0, 0.0, a.w, a.h), .Pref { hit: .Close }, .Arrow)
+            let w = std.f32.min(960.0, std.f32.max(a.w - 60.0, 300.0))
+            rect((a.w - w) / 2.0, a.title_h() + 10.0, w, std.f32.max(a.h - a.title_h() - 50.0, 200.0))
+        }
+    }
+    let w = at.w
+    if over { a.canvas.float(at, t.panel) } else { a.canvas.fill(at, t.panel) }
     let _ = a.canvas.spot(at, .Pref { hit: .Inside }, .Arrow)
     let _ = a.canvas.label(rect(at.x + 16.0, at.y + 10.0, 120.0, 22.0), "Settings", T_BOLD, t.text)
     let x = at.x + 12.0
@@ -365,8 +388,10 @@ pub fn App.paint_prefs(mut a: App) {
     let json_w = a.canvas.width("Open Settings (JSON)", T_UI) + 16.0
     let _ = a.pref_button(at.x + at.w - json_w - 12.0, at.y + 74.0, "Open Settings (JSON)", .Json, false)
     let close = rect(at.x + at.w - 34.0, at.y + 8.0, 26.0, 26.0)
-    if a.canvas.spot(close, .Pref { hit: .Close }, .Hand) { a.canvas.fill(close, t.hover, 4.0) }
-    let _ = a.canvas.label(rect(close.x + 8.0, close.y, 18.0, 26.0), "✕", T_UI, t.dim)
+    if over {
+        if a.canvas.spot(close, .Pref { hit: .Close }, .Hand) { a.canvas.fill(close, t.hover, 4.0) }
+        let _ = a.canvas.label(rect(close.x + 8.0, close.y, 18.0, 26.0), "✕", T_UI, t.dim)
+    }
     let count = "${p.shown.len()} settings"
     let _ = a.canvas.label(rect(x + 10.0, at.y + 74.0, 140.0, 24.0), count, T_SMALL, t.dim)
     // While searching, "hide" puts the table of contents away.
@@ -380,11 +405,15 @@ pub fn App.paint_prefs(mut a: App) {
             if y + 22.0 > at.y + at.h { break }
             let (label, on) = if k == 0 { ("All Settings", p.group.is_empty()) } else { (p.groups[k - 1].0.clone(), p.group == p.groups[k - 1].0) }
             let searching = !p.search.buf.all().trim().is_empty()
-            let shown = if searching && k > 0 { "$label (${p.groups[k - 1].1})" } else { label }
+            // A group inside another is named by its own name, further in.
+            let deep = label.contains("/")
+            let name = if deep { label.split("/")[1].clone() } else { label }
+            let shown = if searching && k > 0 { "$name (${p.groups[k - 1].1})" } else { name }
+            let inset: f32 = if deep { 20.0 } else { 8.0 }
             let r = rect(at.x + 6.0, y, left - 12.0, 22.0)
             let hot = a.canvas.spot(r, .Pref { hit: .Group { at: k } }, .Hand)
             if on { a.canvas.fill(r, t.select, 4.0) } else if hot { a.canvas.fill(r, t.hover, 4.0) }
-            let _ = a.canvas.label(rect(r.x + 8.0, y, r.w - 12.0, 22.0), shown, T_UI, if on { t.on_select ?? t.text } else { t.dim })
+            let _ = a.canvas.label(rect(r.x + inset, y, r.w - inset - 4.0, 22.0), shown, T_UI, if on { t.on_select ?? t.text } else { t.dim })
         }
     }
     p.fit = std.num.max(std.f32.max((at.y + at.h - y0 - 4.0) / PREF_ROW, 1.0).to_u64(), 1)

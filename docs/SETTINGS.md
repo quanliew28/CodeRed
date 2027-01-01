@@ -18,9 +18,9 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `scm` | 25 | 5 | 2 | 0 |
 | `search` | 30 | 1 | 4 | 0 |
 | `window` | 17 | 7 | 5 | 4 |
-| `workbench` | 90 | 39 | 57 | 0 |
+| `workbench` | 94 | 36 | 56 | 0 |
 | `zenMode` | 9 | 0 | 0 | 0 |
-| All | 600 | 96 | 92 | 39 |
+| All | 604 | 93 | 91 | 39 |
 
 ## Partly
 
@@ -83,12 +83,11 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `window.newWindowDimensions` | default | Only the Mac tells where a window is, so elsewhere "inherit" and "offset" give the size alone, and "maximized" sizes the window to the free screen rather than maximizing it. |
 | `window.systemColorTheme` | default | What the system is set to is looked up when the window gets the keyboard or within 30 seconds of a change. |
 | `window.title` | by platform | `${folderLocation}` is empty: upstream fills it from a label that a remote or an extension provides |
-| `workbench.activityBar.location` | default | "top" and "bottom" show the bar at the side, as "default" does. |
 | `workbench.commandPalette.showAskInChat` | true | Offered whenever an agent is configured, not only with natural language search; what is half written in the Chat view is kept. |
 | `workbench.editor.autoLockGroups` | defaultAutoLockGroupConfiguration | Only the text editor (`default`) and the notebook editor exist to be listed. |
 | `workbench.editor.decorations.badges` | true | Only Git status and problem marks decorate tabs; there are no extension decorations. |
 | `workbench.editor.decorations.colors` | true | Only Git status and problem marks decorate tabs; there are no extension decorations. |
-| `workbench.editor.defaultBinaryEditor` | "" | Only `default` and `jupyter-notebook` open a binary file without asking, and the question is a dialog, not a page in the editor. |
+| `workbench.editor.defaultBinaryEditor` | "" | Only `default` and `jupyter-notebook` can open a binary file without asking. |
 | `workbench.editor.dragToOpenWindow` | true | Only a saved file can be dragged out, and it opens in a new window, not where it is dropped or in a window under the pointer. |
 | `workbench.editor.editorActionsLocation` | default | The actions are Split, Unlock and a More Actions menu (Close All, Close Saved, Lock Group), and in the title bar they are missing where no title bar shows. |
 | `workbench.editor.experimental.emptyEditorHintActions` | true | The list has no New Chat Editor entry. |
@@ -98,8 +97,9 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `workbench.editor.newTabButton` | false | Its menu has the text file and Markdown entries; CodeRed has no chat editor or integrated browser. |
 | `workbench.editor.newWindowDimensions` | default | Maximized windows on macOS only, and only a saved file can be moved or copied into a new window. |
 | `workbench.editor.preferHistoryBasedLanguageDetection` | false | The guesser is not upstream's model, and history is one list for all folders. |
+| `workbench.editor.useModal` | some | `all` behaves as `some`: only Settings lies over the window, and with `off` it is a tab; no other editor is ever modal. |
 | `workbench.editorAssociations` |  | Only the text editor (`default`) and the notebook editor can be named. |
-| `workbench.editorLargeFileConfirmation` | see source | The question is a dialog, not a page in the editor, and comparisons and remote files do not ask. |
+| `workbench.editorLargeFileConfirmation` | see source | Comparisons and remote files do not ask. |
 | `workbench.externalBrowser` |  | Taken from the user's settings only, never a workspace's, trusted or not; a browser that starts and then fails is not noticed, so the system's does not take over. |
 | `workbench.layoutControl.type` | both | The layout button opens a list of the layout commands in the command box, not upstream's dropdown or Customize Layout picker with its toggles. |
 | `workbench.list.defaultFindMatchType` | fuzzy | Only the explorer has find in the list, and it looks at the rows that show, not inside closed folders. |
@@ -112,15 +112,12 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `workbench.navigationControl.enabled` | true | Where Linux and Windows have no painted menu strip (a compact or hidden menu bar) there are no arrows. |
 | `workbench.reduceMotion` | auto | On Windows the system's choice is not read, and a change elsewhere takes up to 30 seconds to be noticed. |
 | `workbench.secondarySideBar.defaultVisibility` | visibleInWorkspace | The secondary side bar holds the Chat view only; while the setting is not set and no agent is configured it stays closed, and a new installation does not show it in an empty window. |
-| `workbench.secondarySideBar.forceMaximized` | false | The secondary side bar holds the Chat view only, and the setting takes effect at startup and when the last editor closes, not the moment it is changed. |
-| `workbench.secondarySideBar.showLabels` | true | The secondary side bar holds the Chat view only, so only its title changes, and the picture has no hover that names it. |
 | `workbench.settings.alwaysShowAdvancedSettings` | product.quality !== 'stable' | Off by default, as in upstream's stable build; only the settings CodeRed reads are listed. |
-| `workbench.settings.editor` | ui | The settings editor lists only the settings CodeRed reads, and is not an editor tab; there is no language filter or gear button (the row menu opens by right-click or Shift+F9); objects and lists are changed in the file; a workspace file has no tab of its own. |
+| `workbench.settings.editor` | ui | The settings editor lists only the settings CodeRed reads, and is an editor tab only with `workbench.editor.useModal` off; there is no language filter or gear button (the row menu opens by right-click or Shift+F9); objects and lists are changed in the file; a workspace file has no tab of its own. |
 | `workbench.settings.openDefaultKeybindings` | false | The default shortcuts file lists CodeRed's own commands and keys, without `when` conditions or the list of unbound commands. |
 | `workbench.settings.openDefaultSettings` | false | The defaults and the user's file are two editor groups, not one split editor, and list only the settings CodeRed reads; defaults that differ between systems or are made by code are left out. |
-| `workbench.settings.settingsSearchTocBehavior` | filter | The table of contents is CodeRed's own, one level of groups by name. |
 | `workbench.settings.useSplitJSON` | false | The defaults and the user's file are two editor groups, not one split editor, and list only the settings CodeRed reads. |
-| `workbench.startupEditor` | welcomePage | The Welcome page is the start screen, not an editor tab, so the first file opened takes its place; `readme` opens the file as text, not a preview; `terminal` opens in the panel, not in the editor area, and only in a trusted folder. |
+| `workbench.startupEditor` | welcomePage | `readme` opens the file as text, not a preview; `terminal` opens in the panel, not in the editor area, and only in a trusted folder. |
 | `workbench.tree.indent` | 8 | the explorer only; its folder marks take the room they always did |
 
 ## Doesn't apply
@@ -726,6 +723,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 |---|---|
 | `workbench.activityBar.compact` | false |
 | `workbench.activityBar.iconClickBehavior` | toggle |
+| `workbench.activityBar.location` | default |
 | `workbench.colorCustomizations` | {} |
 | `workbench.colorTheme` | the dark theme |
 | `workbench.commandPalette.history` | 50 |
@@ -802,7 +800,10 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `workbench.quickOpen.preserveInput` | false |
 | `workbench.sash.hoverDelay` | 300 |
 | `workbench.sash.size` | isIOS ? 20: 4 |
+| `workbench.secondarySideBar.forceMaximized` | false |
+| `workbench.secondarySideBar.showLabels` | true |
 | `workbench.settings.applyToAllProfiles` | [] |
+| `workbench.settings.settingsSearchTocBehavior` | filter |
 | `workbench.shadows` | true |
 | `workbench.sideBar.location` | left |
 | `workbench.statusBar.visible` | true |
@@ -930,7 +931,6 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `workbench.editor.openLinksInModalOnMiddleClick` | false |
 | `workbench.editor.splitInGroupLayout` | horizontal |
 | `workbench.editor.tabActionReserveSpace` | true |
-| `workbench.editor.useModal` | some |
 | `workbench.enableExperiments` | true |
 | `workbench.experimental.cloudChanges.autoStore` | off |
 | `workbench.experimental.cloudChanges.partialMatches.enabled` | false |

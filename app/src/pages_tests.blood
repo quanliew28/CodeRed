@@ -1,0 +1,155 @@
+/// Pages as tabs, and the settings editor's table of contents.
+namespace codered
+
+priv fn pages_settings_tabs(a: App) -> u64 {
+    let n: u64 = 0
+    for g in a.groups { for t in g.tabs { if a.index(t.file) is .Some(i) && a.files[i].page == "settings" { n += 1 } } }
+    n
+}
+
+test "with useModal off the settings editor is a tab: it splits, closes and never asks to save" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        shell_work("{\"workbench.editor.useModal\": \"off\"}") { mut a, dir =>
+            a.keys("cmd+,")
+            assert a.prefs is .Some(_) && a.page_here() == "settings" && pages_settings_tabs(a) == 1 && a.files.len() == 1
+            // Typing goes to its search box, and nothing of it can be saved or lost.
+            a.keys("cmd+a")
+            a.keys("=workbench.tips.enabled")
+            a.keys("enter")
+            assert !a.settings.shell.tips && !a.files[0].doc.dirty()
+            a.keys("cmd+s")
+            assert a.wants.is_empty()
+            a.keys("escape")
+            a.keys("escape")
+            assert a.page_here() == "settings"
+            // Opening it again shows the same tab.
+            a.keys("cmd+,")
+            assert pages_settings_tabs(a) == 1
+            a.run(.SplitRight)
+            assert a.groups.len() == 2 && pages_settings_tabs(a) == 2 && a.files.len() == 1
+            a.keys("cmd+w")
+            assert a.prefs is .Some(_) && pages_settings_tabs(a) == 1
+            a.keys("cmd+w")
+            assert a.prefs is .None && a.files.is_empty() && a.question is .None && a.focus is .Editor
+        }?
+        // By default it lies over the window, as upstream's "some" has it; a bad value is the default.
+        for text in ["", "{\"workbench.editor.useModal\": \"some\"}", "{\"workbench.editor.useModal\": false}"] {
+            shell_work(text) { mut a, dir =>
+                a.keys("cmd+,")
+                assert a.prefs is .Some(_) && a.files.is_empty() && !a.prefs_tabbed()
+                a.keys("escape")
+                assert a.prefs is .None
+            }?
+        }
+        assert unused_settings("{\"workbench.editor.useModal\": \"off\"}", true).is_empty()
+    }
+}
+
+priv fn pages_next_run(dir: str, owner: str) -> App needs { std.sys.Fs, std.sys.Process } {
+    let a = App.new("${parent_of(dir)}/home")
+    a.now = 1000 * MS
+    a.kept.owner = owner.clone()
+    a.set_root(dir)
+    a.take_up(true)
+    a
+}
+
+test "a settings tab comes back with the window" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        shell_work("{\"workbench.editor.useModal\": \"off\"}") { mut a, dir =>
+            a.set_root(dir)
+            a.kept.owner = "one"
+            a.keys("cmd+,")
+            assert a.keep(true)
+            let b = pages_next_run(dir, "two")
+            assert b.page_here() == "settings" && b.prefs is .Some(_) && b.files.len() == 1
+        }?
+    }
+}
+
+test "the page for a binary file comes back with the window, and a look at it is a preview" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        shell_work("") { mut a, dir =>
+            assert (try shell_write("$dir/a.bin", "ab\u{0}\u{0}cd\n")).is_ok()
+            assert !a.peek("$dir/a.bin") && a.groups[0].tabs[0].preview
+            a.set_root(dir)
+            a.kept.owner = "one"
+            assert a.keep(true)
+            let b = pages_next_run(dir, "two")
+            assert b.page_here().starts_with("binary:") && b.files.len() == 1 && b.question is .None
+        }?
+    }
+}
+
+test "the table of contents is upstream's: groups inside groups, opened by picking one" {
+    assert pref_group("editor.tabSize") == "Text Editor" && pref_group("editor.cursorStyle") == "Text Editor/Cursor"
+    assert pref_group("editor.quickSuggestions") == "Text Editor/Suggestions" && pref_group("files.eol") == "Text Editor/Files"
+    assert pref_group("workbench.editor.showTabs") == "Workbench/Editor Management" && pref_group("workbench.colorTheme") == "Workbench/Appearance"
+    assert pref_group("window.newWindowDimensions") == "Window/New Window" && pref_group("window.title") == "Window"
+    assert pref_group("git.autofetch") == "Extensions/Git" && pref_group("codered.agents") == "Codered"
+    let leaves: Vec<str> = ["Text Editor", "Text Editor/Cursor", "Workbench/Zen Mode"]
+    let closed = [g.clone() for (g, _) in pref_toc(leaves, "")]
+    assert closed.len() == 2 && closed[0] == "Text Editor" && closed[1] == "Workbench"
+    let open = pref_toc(leaves, "Text Editor")
+    assert open.len() == 3 && open[0].1 == 2 && open[1].0 == "Text Editor/Cursor"
+    assert pref_under("Text Editor/Cursor", "Text Editor") && !pref_under("Text Editor", "Text Editor/Cursor")
+}
+
+priv fn views_spot(a: App, cmd: Cmd) -> Option<ui.Rect> {
+    let found: Option<ui.Rect> = .None
+    for s in a.canvas.spots { if s.act == (Act.Run { cmd }) && s.at.y >= a.title_h() { found = .Some(s.at) } }
+    found
+}
+
+test "workbench.activityBar.location top and bottom make the views a row of the side bar" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        for (text, row) in [("", ""), ("top", "top"), ("bottom", "bottom"), ("sideways", "")] {
+            shell_work(if text.is_empty() { "".clone() } else { "{\"workbench.activityBar.location\": \"$text\"}" }) { mut a, dir =>
+                a.w = 1100.0
+                a.h = 700.0
+                a.side_open = true
+                a.paint()
+                let f = a.frame()
+                let .Some(search) = views_spot(a, .SearchView) else { assert false; return }
+                assert a.activity_row() == row
+                if row.is_empty() {
+                    assert f.activity.w == ACTIVITY_W && f.side.x == ACTIVITY_W && search.x < ACTIVITY_W
+                } else {
+                    assert a.activity_w() == 0.0 && f.side.x == 0.0 && f.activity.w == f.side.w && f.activity.h == VIEW_ROW_H
+                    assert search.y >= f.activity.y && search.y < f.activity.y + f.activity.h && search.x > 0.0
+                    assert if row == "top" { f.activity.y < f.side.y } else { f.activity.y > f.side.y }
+                    // The gear that stood below them is in the title bar.
+                    assert a.canvas.spots.any({ (s: Spot) -> bool => s.act == (Act.Run { cmd: .SettingsUi }) && s.at.y < a.title_h() })
+                }
+                // The side bar put away takes the row with it.
+                a.side_open = false
+                let shut = a.frame()
+                assert row.is_empty() || shut.activity.h == 0.0 || shut.activity.w == 0.0
+            }?
+        }
+        assert unused_settings("{\"workbench.activityBar.location\": \"top\"}", true).is_empty()
+    }
+}
+
+test "secondarySideBar.forceMaximized counts when changed, and showLabels off names its picture on hover" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        shell_work("") { mut a, dir =>
+            a.w = 1100.0
+            a.h = 700.0
+            a.paint()
+            assert !a.aux.max
+            assert a.set_setting("workbench.secondarySideBar.forceMaximized", "true")
+            assert a.aux.max && a.chat.open
+            assert a.set_setting("workbench.secondarySideBar.forceMaximized", "false")
+            assert !a.aux.max
+            // With an editor open it waits for the last one to close.
+            a.new_file()
+            assert a.set_setting("workbench.secondarySideBar.forceMaximized", "true")
+            assert !a.aux.max
+            assert a.set_setting("workbench.secondarySideBar.showLabels", "false")
+            a.show_chat()
+            a.paint()
+            assert a.canvas.spots.any({ (s: Spot) -> bool => s.act == Act.ChatTitle })
+        }?
+    }
+}
