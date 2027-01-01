@@ -278,7 +278,6 @@ PARTLY = {
     'workbench.settings.alwaysShowAdvancedSettings': "Off by default, as in upstream's stable build; only the settings CodeRed reads are listed.",
     'workbench.settings.openDefaultSettings': "The defaults and the user's file are two editor groups, not one split editor, and list only the settings CodeRed reads; defaults that differ between systems or are made by code are left out.",
     'workbench.settings.useSplitJSON': "The defaults and the user's file are two editor groups, not one split editor, and list only the settings CodeRed reads.",
-    'workbench.settings.applyToAllProfiles': 'Language blocks are not shared.',
     'workbench.settings.openDefaultKeybindings': "The default shortcuts file lists CodeRed's own commands and keys, without `when` conditions or the list of unbound commands.",
     'files.simpleDialog.enable': 'The picker has no OK button, and saving does not start with the file name selected.',
     'files.autoGuessEncoding': "CodeRed guesses with its own detector, not upstream's jschardet, so the two can differ on short or unusual text.",
