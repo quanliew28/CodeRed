@@ -1,0 +1,266 @@
+/// Dragging a tab: along its bar, into another group, to the side of one, or out of the window.
+/// As upstream's editorDropTarget.ts and editorTabsControl.ts.
+namespace codered
+
+/// A tab held by the pointer since it was pressed at (`x`, `y`); `on` once it has moved.
+pub struct TabDrag { pub group: u64, pub file: u64, pub x: f32, pub y: f32, pub on: bool = false }
+
+/// What letting go would do.
+@derive(Copy, Eq)
+pub enum TabDrop { Nothing, Bar { group: u64, at: u64 }, Merge { group: u64 }, Split { group: u64, way: Way }, Outside }
+
+/// How far the pointer has to go before a press is a drag.
+priv const TAB_SLACK: f32 = 5.0
+
+pub fn App.lift_tab(mut a: App, g: u64, at: u64, x: f32, y: f32) {
+    if g >= a.groups.len() || at >= a.groups[g].tabs.len() { return }
+    let file = a.groups[g].tabs[at].file
+    let group = a.group_id(g)
+    a.tab_drag = .Some(TabDrag { group, file, x, y })
+}
+
+pub fn App.move_tab_drag(mut a: App, x: f32, y: f32) {
+    let held = std.mem.take(mut a.tab_drag)
+    let .Some(d) = move held else { return }
+    let q = move d
+    if !q.on && std.f32.max(std.f32.abs(x - q.x), std.f32.abs(y - q.y)) > TAB_SLACK { q.on = true }
+    if q.on { a.stale = true }
+    a.tab_drag = .Some(move q)
+}
+
+/// The key that copies instead of moving.
+priv fn drag_copies(m: ui.Mods) -> bool { if std.os.target() is .MacOs { m.opt } else { m.ctrl } }
+
+/// The key that turns `splitOnDragAndDrop` the other way round.
+priv fn drag_toggles_split(m: ui.Mods) -> bool { if std.os.target() is .MacOs { m.shift } else { m.opt } }
+
+/// Where in a group `w` by `h` the pointer at (`x`, `y`) asks for a split, or `.None` for the
+/// group itself. `beside` is whether `openSideBySideDirection` is to the right.
+pub fn split_way(x: f32, y: f32, w: f32, h: f32, beside: bool) -> Option<Way> {
+    if x > w * 0.1 && x < w * 0.9 && y > h * 0.1 && y < h * 0.9 { return .None }
+    if beside {
+        if x < w / 3.0 { return .Some(.Left) }
+        if x > w / 3.0 * 2.0 { return .Some(.Right) }
+        return .Some(if y < h / 2.0 { Way.Up } else { Way.Down })
+    }
+    if y < h / 3.0 { return .Some(.Up) }
+    if y > h / 3.0 * 2.0 { return .Some(.Down) }
+    .Some(if x < w / 2.0 { Way.Left } else { Way.Right })
+}
+
+/// What letting go at (`x`, `y`) would do.
+pub fn App.tab_drop_at(a: App, x: f32, y: f32, mods: ui.Mods) -> TabDrop {
+    if x < 0.0 || y < 0.0 || x >= a.w || y >= a.h { return .Outside }
+    let frame = a.frame()
+    for g in 0..a.groups.len() {
+        if g >= frame.groups.len() { break }
+        let all = frame.groups[g].all
+        if !inside(all, x, y) { continue }
+        let bar = a.tab_bar(g, all)
+        if y < all.y + bar.h {
+            for s in bar.strips {
+                if y >= s.at.y + s.at.h { continue }
+                for p in s.places { if x < p.r.x + p.r.w && y >= p.r.y && y < p.r.y + p.r.h { return .Bar { group: g, at: if x < p.r.x + p.r.w / 2.0 { p.k } else { p.k + 1 } } } }
+            }
+            return .Bar { group: g, at: a.groups[g].tabs.len() }
+        }
+        let splits = a.settings.parts.split_on_drop != drag_toggles_split(mods)
+        if !splits { return .Merge { group: g } }
+        let top = all.y + bar.h
+        return match split_way(x - all.x, y - top, all.w, all.h - bar.h, a.settings.tabbing.side != "down") { .Some(way) => .Split { group: g, way }, .None => .Merge { group: g } }
+    }
+    .Nothing
+}
+
+pub fn App.drop_tab_drag(mut a: App, x: f32, y: f32, mods: ui.Mods) {
+    let held = std.mem.take(mut a.tab_drag)
+    let .Some(d) = move held else { return }
+    if !d.on { return }
+    a.stale = true
+    // The group it came from is found again, as drops can close others.
+    let from: Option<u64> = .None
+    for g in 0..a.groups.len() { if a.groups[g].id == d.group { from = .Some(g) } }
+    let .Some(g) = from else { return }
+    let found: Option<u64> = .None
+    for k in 0..a.groups[g].tabs.len() { if a.groups[g].tabs[k].file == d.file { found = .Some(k) } }
+    let .Some(k) = found else { return }
+    a.take_view()
+    let copy = drag_copies(mods)
+    match a.tab_drop_at(x, y, mods) {
+        .Nothing => ()
+        .Outside => a.tab_to_window(g, k, mods.opt, copy)
+        .Bar { group, at } => a.place_tab(g, k, group, .Some(at), copy)
+        .Merge { group } => if group != g { a.place_tab(g, k, group, .None, copy) }
+        .Split { group, way } => a.split_tab(g, k, group, way, copy)
+    }
+}
+
+/// Makes a group on side `way` of group `to` and puts the tab there.
+priv fn App.split_tab(mut a: App, from: u64, k: u64, to: u64, way: Way, copy: bool) {
+    // The only editor of a group has nowhere to go from it.
+    if from == to && a.groups[from].tabs.len() == 1 && !copy { return }
+    let .Some(new) = a.empty_beside(to, way) else { return }
+    let from = if from >= new { from + 1 } else { from }
+    a.place_tab(from, k, new, .None, copy)
+}
+
+/// Puts an empty group on side `way` of group `to`, and says which it is. The group in front
+/// stays the one it was.
+priv fn App.empty_beside(mut a: App, to: u64, way: Way) -> Option<u64> {
+    let all = a.frame().groups[to].all
+    let down = way is .Up | .Down
+    if a.groups.len() >= GROUPS_MOST || (if down { all.h < GROUP_H * 2.0 } else { all.w < GROUP_W * 2.0 }) { a.say("There's no room for another editor here."); return .None }
+    let before = way is .Left | .Up
+    if a.grid.count() != a.groups.len() { a.grid = even_row(a.groups.len()) }
+    let sizing = a.settings.tabbing.split_sizing.clone()
+    a.grid = a.grid.split(to, down, before, sizing)
+    let new = if before { to } else { to + 1 }
+    let _ = try a.groups.insert(new, Group {})
+    if a.group >= new { a.group += 1 }
+    a.maximized = .None
+    a.crowded = true
+    .Some(new)
+}
+
+/// Files dragged from the explorer and let go at a side of a group open in a new one there, by
+/// `splitOnDragAndDrop`. Says whether they were dropped on an editor at all, having made that
+/// group and brought it to the front if so.
+pub fn App.beside_for_drop(mut a: App, x: f32, y: f32, mods: ui.Mods) -> bool {
+    match a.tab_drop_at(x, y, mods) {
+        .Split { group, way } => {
+            if a.groups[group].tabs.is_empty() { a.to_group(group); return true }
+            let .Some(new) = a.empty_beside(group, way) else { return false }
+            a.take_view()
+            a.to_group(new)
+            true
+        }
+        .Merge { group } | .Bar { group, .. } => { a.to_group(group); true }
+        .Nothing | .Outside => false
+    }
+}
+
+/// Moves (or copies) tab `k` of group `from` to group `to`, before tab `at` of it or, without one,
+/// after the editor in front there.
+pub fn App.place_tab(mut a: App, from: u64, k: u64, to: u64, at: Option<u64>, copy: bool) {
+    let tab = a.groups[from].tabs[k]
+    let known: Option<u64> = .None
+    for j in 0..a.groups[to].tabs.len() { if a.groups[to].tabs[j].file == tab.file { known = .Some(j) } }
+    let same = from == to
+    if same {
+        let .Some(place) = at else { return }
+        let place = std.num.min(place, a.groups[to].tabs.len())
+        let place = if place > k { place - 1 } else { place }
+        let _ = try a.groups[to].tabs.remove(k)
+        a.put_tab(to, place, tab)
+        a.group = to
+        a.take_view()
+        a.focus = .Editor
+        return
+    }
+    let was_empty = a.groups[to].tabs.is_empty()
+    if !copy { a.move_places(tab.file, from, to) }
+    let moved = tab
+    if copy {
+        a.views += 1
+        moved.view = a.views
+        moved.preview = false
+        if a.index(moved.file) is .Some(i) { a.files[i].doc.put_aside(moved.view) }
+    }
+    match known {
+        // Already there: that one comes to the front.
+        .Some(j) => a.groups[to].at = j
+        .None => {
+            let place = match at { .Some(x) => x, .None => if a.groups[to].tabs.is_empty() { 0 } else { a.groups[to].at + 1 } }
+            let place = if at is .None { std.num.max(place, a.pinned_count(to) + 0) } else { place }
+            a.put_tab(to, std.num.min(place, a.groups[to].tabs.len()), moved)
+        }
+    }
+    a.group = to
+    let gone = a.group_id(to)
+    if !copy {
+        let front = a.groups[from].at
+        let _ = try a.groups[from].tabs.remove(k)
+        a.groups[from].at = if k < front { front - 1 } else if k == front || front >= a.groups[from].tabs.len() { a.next_front(from, k) } else { front }
+        if a.groups[from].tabs.is_empty() && a.groups.len() > 1 && a.settings.tabbing.close_empty { a.drop_group(from) }
+    }
+    for g in 0..a.groups.len() { if a.groups[g].id == gone { a.group = g } }
+    if was_empty { a.auto_lock(a.group) }
+    a.crowded = true
+    a.focus = .Editor
+    a.take_view()
+}
+
+/// Puts `tab` at `place` of group `g`, pinned if that's among the pinned ones and not if it isn't.
+priv fn App.put_tab(mut a: App, g: u64, place: u64, tab: Tab) {
+    let t = tab
+    let pinned = a.pinned_count(g)
+    if t.sticky && place > pinned { t.sticky = false } else if !t.sticky && place < pinned { t.sticky = true }
+    let _ = try a.groups[g].tabs.insert(place, t)
+    a.groups[g].at = place
+}
+
+// --- into a window of its own ------------------------------------------------------------------------------------------
+
+/// Whether tab `k` of group `g` can be handed to another window: that reads the file from disk, so
+/// it has to be a file with nothing unsaved.
+priv fn App.leavable(mut a: App, g: u64, k: u64) -> Option<str> {
+    let .Some(i) = a.index(a.groups[g].tabs[k].file) else { return .None }
+    if a.files[i].path.is_empty() || !a.files[i].view.is_empty() || a.remote.connected() { a.say("Only a file on this computer can go to another window."); return .None }
+    if a.files[i].doc.dirty() { let name = a.files[i].name.clone(); a.say("Save $name before moving it to another window."); return .None }
+    .Some(a.files[i].path.clone())
+}
+
+/// `dragToOpenWindow`, which Alt turns the other way round.
+priv fn App.tab_to_window(mut a: App, g: u64, k: u64, alt: bool, copy: bool) {
+    if a.settings.parts.drag_window == alt { return }
+    let .Some(path) = a.leavable(g, k) else { return }
+    a.wants.push(.Window { path })
+    if !copy { a.drop_tab(g, k) }
+}
+
+/// Move (or Copy) Editor into New Window, sized by `newWindowDimensions`.
+pub fn App.editor_to_window(mut a: App, copy: bool) {
+    let g = a.group
+    if a.groups[g].tabs.is_empty() { return }
+    let k = a.groups[g].at
+    let .Some(path) = a.leavable(g, k) else { return }
+    a.wants.push(.Window { path, maximized: a.settings.parts.window_maximized })
+    if !copy { a.drop_tab(g, k) }
+}
+
+// --- what is seen while dragging ----------------------------------------------------------------------------------------
+
+/// The part of the window a drop would fill.
+pub fn App.tab_drop_place(a: App, drop: TabDrop) -> Option<ui.Rect> {
+    let frame = a.frame()
+    match drop {
+        .Nothing | .Outside => .None
+        .Bar { group, at } => {
+            let bar = a.tab_bar(group, frame.groups[group].all)
+            let found: Option<ui.Rect> = .None
+            for s in bar.strips { for p in s.places { if p.k == at { found = .Some(rect(p.r.x - 1.0, p.r.y, 2.0, p.r.h)) } else if p.k + 1 == at && found is .None { found = .Some(rect(p.r.x + p.r.w - 1.0, p.r.y, 2.0, p.r.h)) } } }
+            found
+        }
+        .Merge { group } => .Some(frame.groups[group].all)
+        .Split { group, way } => {
+            let r = frame.groups[group].all
+            .Some(match way {
+                .Left => rect(r.x, r.y, r.w / 2.0, r.h)
+                .Right => rect(r.x + r.w / 2.0, r.y, r.w / 2.0, r.h)
+                .Up => rect(r.x, r.y, r.w, r.h / 2.0)
+                .Down => rect(r.x, r.y + r.h / 2.0, r.w, r.h / 2.0)
+            })
+        }
+    }
+}
+
+pub fn App.paint_tab_drag(mut a: App) {
+    let .Some(d) = a.tab_drag else { return }
+    if !d.on { return }
+    let (x, y) = (a.canvas.mouse_x, a.canvas.mouse_y)
+    let drop = a.tab_drop_at(x, y, a.held_mods)
+    let .Some(r) = a.tab_drop_place(drop) else { return }
+    let t = a.skin(.Tabs)
+    a.canvas.sheet(rect(0.0, 0.0, a.w, a.h), .None)
+    a.canvas.fill(r, if drop is .Bar { .. } { t.accent } else { ui.Color.from_rgb(0x808080u32, 0.25) })
+}

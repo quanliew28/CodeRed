@@ -1,0 +1,189 @@
+/// Dragging tabs, and moving editors into windows of their own.
+namespace codered
+
+priv fn App.tdg_set(mut a: App, body: str) { a.settings = Settings.parse("{ $body }") }
+priv fn App.tdg_room(mut a: App, dir: str) needs { std.sys.Fs } {
+    a.w = 1200.0
+    a.h = 700.0
+    for n in ["a.txt", "b.txt", "c.txt"] { assert (try write("$dir/$n", "text $n\n")).is_ok() }
+}
+priv fn App.tdg_all(mut a: App, dir: str) needs { std.sys.Fs, std.sys.Process } { for n in ["a.txt", "b.txt", "c.txt"] { assert a.open("$dir/$n") }; a.paint() }
+/// The names in each group, in order, with a star on a pinned one.
+priv fn App.tdg_names(a: App) -> str {
+    std.text.join([std.text.join([match a.index(t.file) { .Some(i) => "${a.files[i].name}${if t.sticky { "*" } else { "" }}", .None => "?" } for t in g.tabs], " ") for g in a.groups], " | ")
+}
+priv fn App.tdg_tab(mut a: App, g: u64, k: u64) -> (f32, f32) {
+    a.paint()
+    for s in a.canvas.spots { if s.act == (Act.Tab { group: g, at: k }) { return (s.at.x + 12.0, s.at.y + s.at.h / 2.0) } }
+    assert false
+    (0.0, 0.0)
+}
+/// The point `fx`, `fy` of the way across and down the text of group `g`.
+priv fn App.tdg_spot(mut a: App, g: u64, fx: f32, fy: f32) -> (f32, f32) {
+    a.paint()
+    let r = a.frame().groups[g].all
+    let bar = a.tab_bar(g, r).h
+    (r.x + r.w * fx, r.y + bar + (r.h - bar) * fy)
+}
+priv fn App.tdg_event(mut a: App, move kind: ui.InputKind, at: (f32, f32), mods: ui.Mods) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    a.input(ui.InputEvent { kind, x: at.0, y: at.1, rect: rect(0.0, 0.0, 0.0, 0.0), mods, time_ns: 0 })
+}
+priv fn App.tdg_drag(mut a: App, from: (f32, f32), to: (f32, f32), mods: ui.Mods = ui.Mods {}) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    a.tdg_event(.Down { button: .Left, clicks: 1 }, from, ui.Mods {})
+    a.tdg_event(.Move, to, mods)
+    a.paint()
+    a.tdg_event(.Up { button: .Left }, to, mods)
+    a.paint()
+}
+priv fn App.tdg_reset(mut a: App) needs { std.sys.Fs, std.os.Libc, std.sys.Process } { for _ in 0..12 { a.run(.CloseThis); if a.question is .Some(_) { a.answer(1) } }; assert a.files.is_empty() && a.groups.len() == 1 }
+priv fn tdg_copy() -> ui.Mods { if std.os.target() is .MacOs { ui.Mods { opt: true } } else { ui.Mods { ctrl: true } } }
+priv fn tdg_toggle() -> ui.Mods { if std.os.target() is .MacOs { ui.Mods { shift: true } } else { ui.Mods { opt: true } } }
+
+test "where a dragged tab splits, by which way editors go beside each other" {
+    assert split_way(500.0, 300.0, 1000.0, 600.0, true) is .None
+    assert split_way(50.0, 300.0, 1000.0, 600.0, true) == Option<Way>.Some(.Left)
+    assert split_way(950.0, 300.0, 1000.0, 600.0, true) == Option<Way>.Some(.Right)
+    assert split_way(500.0, 30.0, 1000.0, 600.0, true) == Option<Way>.Some(.Up)
+    assert split_way(500.0, 580.0, 1000.0, 600.0, true) == Option<Way>.Some(.Down)
+    assert split_way(200.0, 30.0, 1000.0, 600.0, false) == Option<Way>.Some(.Up)
+    assert split_way(50.0, 300.0, 1000.0, 600.0, false) == Option<Way>.Some(.Left)
+}
+
+test "a tab dragged along its bar changes places, and pins or unpins by where it lands" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.tdg_room(dir)
+            a.tdg_all(dir)
+            let first = a.tdg_tab(0, 0)
+            let last = a.tdg_tab(0, 2)
+            // A press that barely moves is only a press.
+            a.tdg_drag(last, (last.0 + 2.0, last.1))
+            assert a.tdg_names() == "a.txt b.txt c.txt"
+            a.tdg_drag(last, first)
+            assert a.tdg_names() == "c.txt a.txt b.txt" && a.groups[0].at == 0
+            a.run(.PinTab)
+            assert a.tdg_names() == "c.txt* a.txt b.txt"
+            let two = a.tdg_tab(0, 2)
+            a.tdg_drag(a.tdg_tab(0, 0), (two.0 + 80.0, two.1))
+            assert a.tdg_names() == "a.txt b.txt c.txt"
+            // Escape lets go of it.
+            a.tdg_event(.Down { button: .Left, clicks: 1 }, a.tdg_tab(0, 2), ui.Mods {})
+            a.tdg_event(.Move, a.tdg_tab(0, 0), ui.Mods {})
+            a.keys("escape")
+            a.tdg_event(.Up { button: .Left }, a.tdg_tab(0, 0), ui.Mods {})
+            assert a.tdg_names() == "a.txt b.txt c.txt"
+        }?
+    }
+}
+
+test "workbench.editor.splitOnDragAndDrop: a tab dropped at a side of a group splits it, or only moves" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.tdg_room(dir)
+            for (value, mods, split) in [("true", ui.Mods {}, true), ("false", ui.Mods {}, false), ("true", tdg_toggle(), false), ("false", tdg_toggle(), true), ("\"no\"", ui.Mods {}, true)] {
+                a.tdg_set("\"workbench.editor.splitOnDragAndDrop\": $value")
+                a.tdg_all(dir)
+                a.tdg_drag(a.tdg_tab(0, 2), a.tdg_spot(0, 0.95, 0.5), mods)
+                if split { assert a.tdg_names() == "a.txt b.txt | c.txt" && a.group == 1 } else { assert a.tdg_names() == "a.txt b.txt c.txt" }
+                a.tdg_reset()
+            }
+        }?
+    }
+}
+
+test "a tab dragged to another group moves there, or is copied with the key for that" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.tdg_room(dir)
+            a.tdg_all(dir)
+            a.tdg_drag(a.tdg_tab(0, 2), a.tdg_spot(0, 0.95, 0.5))
+            assert a.tdg_names() == "a.txt b.txt | c.txt"
+            a.tdg_drag(a.tdg_tab(0, 0), a.tdg_spot(1, 0.5, 0.5))
+            assert a.tdg_names() == "b.txt | c.txt a.txt" && a.group == 1
+            a.tdg_drag(a.tdg_tab(1, 1), a.tdg_spot(0, 0.5, 0.5), tdg_copy())
+            assert a.tdg_names() == "b.txt a.txt | c.txt a.txt" && a.files.len() == 3
+            // The last one leaving takes its group with it, unsaved text and all.
+            a.types("x")
+            a.tdg_drag(a.tdg_tab(0, 0), a.tdg_spot(1, 0.5, 0.5))
+            a.tdg_drag(a.tdg_tab(0, 0), a.tdg_spot(1, 0.5, 0.5))
+            assert a.groups.len() == 1 && a.files.len() == 3
+            assert a.files.any({ (f: File) -> bool => f.name == "a.txt" && f.doc.dirty() })
+        }?
+    }
+}
+
+test "workbench.editor.dragToOpenWindow opens a window for a tab dragged out, unless it has unsaved text" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.tdg_room(dir)
+            let out = (-30.0f32, 100.0f32)
+            let alt = ui.Mods { opt: true }
+            for (value, mods, opens) in [("true", ui.Mods {}, true), ("true", alt, false), ("false", ui.Mods {}, false), ("false", alt, true)] {
+                a.tdg_set("\"workbench.editor.dragToOpenWindow\": $value")
+                a.tdg_all(dir)
+                a.wants.clear()
+                a.tdg_drag(a.tdg_tab(0, 0), out, mods)
+                assert a.wants.any({ (w: Want) -> bool => w is .Window { .. } }) == opens
+                // With the key that copies, as Option is on a Mac, the tab stays here too.
+                let copied = std.os.target() is .MacOs && mods.opt
+                assert a.groups[0].tabs.len() == if opens && !copied { 2u64 } else { 3u64 }
+                a.tdg_reset()
+            }
+            a.tdg_set("")
+            a.tdg_all(dir)
+            a.types("unsaved ")
+            a.wants.clear()
+            a.tdg_drag(a.tdg_tab(0, 2), out)
+            assert !a.wants.any({ (w: Want) -> bool => w is .Window { .. } }) && a.tdg_names() == "a.txt b.txt c.txt"
+            assert a.text().starts_with("unsaved ")
+        }?
+    }
+}
+
+test "workbench.editor.newWindowDimensions sizes the window an editor is moved into" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.tdg_room(dir)
+            for (value, big) in [("\"default\"", false), ("\"maximized\"", true), ("\"huge\"", false)] {
+                a.tdg_set("\"workbench.editor.newWindowDimensions\": $value")
+                a.tdg_all(dir)
+                a.wants.clear()
+                a.run(.CopyToWindow)
+                assert a.groups[0].tabs.len() == 3
+                a.run(.MoveToWindow)
+                assert a.groups[0].tabs.len() == 2
+                let asked = 0u64
+                for w in a.wants { if w is .Window { path, maximized, .. } { assert maximized == big && path.ends_with("c.txt"); asked += 1 } }
+                assert asked == 2
+                a.tdg_reset()
+            }
+            a.tdg_all(dir)
+            a.types("x")
+            a.wants.clear()
+            a.run(.MoveToWindow)
+            assert a.wants.is_empty() && a.groups[0].tabs.len() == 3
+        }?
+    }
+}
+
+test "a file dragged from the explorer to the side of an editor opens beside it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.tdg_room(dir)
+            a.load_tree()
+            for (value, names) in [("true", "a.txt | b.txt"), ("false", "a.txt b.txt")] {
+                a.tdg_set("\"workbench.editor.splitOnDragAndDrop\": $value")
+                assert a.open("$dir/a.txt")
+                a.paint()
+                let at: Option<u64> = .None
+                for i in 0..a.rows.len() { if a.rows[i].name == "b.txt" { at = .Some(i) } }
+                let row = at ?? 0
+                let from: (f32, f32) = (0.0, 0.0)
+                for s in a.canvas.spots { if s.act == (Act.Row { at: row }) { from = (s.at.x + 30.0, s.at.y + s.at.h / 2.0) } }
+                a.tdg_drag(from, a.tdg_spot(0, 0.95, 0.5))
+                assert a.tdg_names() == names
+                a.tdg_reset()
+            }
+        }?
+    }
+}

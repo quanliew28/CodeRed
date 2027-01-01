@@ -119,6 +119,17 @@ int32_t codered_menubar_raise(void) {
     return 0;
 }
 
+// Maximizes the window, once there is one.
+int32_t codered_menubar_zoom(void) {
+    if (![NSThread isMainThread]) return 0;
+    for (NSWindow *w in NSApp.orderedWindows) {
+        if (!w.canBecomeKeyWindow || !w.visible) continue;
+        if (!w.zoomed) [w zoom:nil];
+        return 1;
+    }
+    return 0;
+}
+
 // Mouse buttons 4 and 5 and three-finger swipes, which the toolkit doesn't pass on, come out of
 // `take` as numbers of their own (NAV_* in app/src/nav_history.blood).
 static void note_pointer(uint32_t code) {
