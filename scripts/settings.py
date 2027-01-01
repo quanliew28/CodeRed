@@ -199,7 +199,6 @@ PARTLY = {
     'editor.codeLens': 'A lens takes a whole line of its own; only server commands and showing references can be run from one.',
     'editor.codeLensFontSize': 'The row stays a line high, so large letters overlap the text.',
     'editor.codeLensFontFamily': 'One family for the window, not one per language.',
-    'editor.definitionLinkOpensInPeek': 'The word is not underlined while the key is held.',
     'editor.peekWidgetDefaultFocus': 'The code in a peek has no cursor of its own: with "editor" the arrows scroll it.',
     'scm.workingSets.enabled': "A branch's set is its open files and the one in front, not the arrangement of editor groups.",
     'scm.graph.badges': 'The graph has no picker of refs and no base branch, so "filter" shows the checked out branch and the one it follows.',
