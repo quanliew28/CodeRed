@@ -277,6 +277,10 @@ PARTLY = {
     'workbench.quickOpen.closeOnFocusLost': 'With it off, the box stays open, but the rest of the window cannot be used until it is closed.',
     'workbench.localHistory.enabled': 'Remote files are not kept, and there is no Timeline view: entries are reached from the Local History commands.',
     'workbench.externalBrowser': "Taken from the user's settings only, never a workspace's, trusted or not; a browser that starts and then fails is not noticed, so the system's does not take over.",
+    'workbench.panel.showLabels': 'With it off, the pictures have no hover that names them.',
+    'workbench.secondarySideBar.showLabels': 'The secondary side bar holds the Chat view only, so only its title changes, and the picture has no hover that names it.',
+    'workbench.view.alwaysShowHeaderActions': "Only the explorer's folder header hides its buttons; other views' header buttons always show.",
+    'workbench.layoutControl.type': "The layout button opens a list of the layout commands in the command box, not upstream's dropdown or Customize Layout picker with its toggles.",
 }
 # Where CodeRed has nothing for the setting to act on: a name or a prefix ending in a dot, and why.
 NA = [
