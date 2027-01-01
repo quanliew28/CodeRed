@@ -91,7 +91,7 @@ python3 scripts/install-extension.py enkia.tokyo-night --version 1.1.2
 
 Add `--keybindings` only for a keymap you trust. Manually installed manifests can also supply shortcuts. They can invoke built-in commands without arguments, and your own `keybindings.json` takes precedence.
 
-Set `workbench.iconTheme` to a contributed icon theme ID for Explorer and tab icons. Only single characters available in the UI font are supported. Themes that depend on SVG files or custom fonts will be missing icons.
+Set `workbench.iconTheme` to a contributed icon theme ID for Explorer and tab icons. Icons can be SVG files or letters of a WOFF, TrueType or OpenType font that comes with the theme. WOFF2 fonts and bitmap pictures aren't read.
 
 ## From a terminal
 

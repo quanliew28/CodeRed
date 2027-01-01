@@ -63,6 +63,53 @@ def download(identifier, version):
     return blob, meta["version"]
 
 
+def resolve(base, path):
+    """An archive's name for `path`, seen from the folder `base`. None when it leads outside."""
+    if not isinstance(path, str) or not path or path.startswith("/") or "\\" in path or ":" in path:
+        return None
+    parts = []
+    for part in (base.split("/") if base else []) + path.split("/"):
+        if part == "..":
+            if not parts:
+                return None
+            parts.pop()
+        elif part not in ("", "."):
+            parts.append(part)
+    return "/".join(parts)
+
+
+def icon_assets(folder, theme, base, read, number):
+    """Copies the pictures and fonts an icon theme names, and points it at the copies."""
+    copied = {}
+
+    def copy(path, kinds):
+        name = resolve(base, path)
+        if name is None or not name.lower().endswith(kinds):
+            return None
+        if name not in copied:
+            if len(copied) >= 8192:
+                raise ValueError("Too many icons")
+            try:
+                data = read(name)
+            except KeyError:
+                return None
+            copied[name] = f"asset-{number}-{len(copied)}.{name.rsplit('.', 1)[1].lower()}"
+            (folder / copied[name]).write_bytes(data)
+        return copied[name]
+
+    definitions = theme.get("iconDefinitions", {})
+    for key, entry in list(definitions.items()):
+        if isinstance(entry, dict) and "iconPath" in entry:
+            target = copy(entry["iconPath"], (".svg",))
+            if target:
+                entry["iconPath"] = target
+            else:
+                del definitions[key]
+    for font in theme.get("fonts", []):
+        sources = [(copy(s.get("path"), (".woff", ".ttf", ".otf")), s) for s in font.get("src", [])]
+        font["src"] = [{**s, "path": target} for target, s in sources if target]
+
+
 def stage(archive, folder, identifier, version, keybindings=False):
     remaining = 16_000_000
 
@@ -95,6 +142,11 @@ def stage(archive, folder, identifier, version, keybindings=False):
             # Archive names never become filesystem paths.
             suffix = ".code-snippets" if path.endswith(".code-snippets") else ".json"
             target = f"asset-{count}{suffix}"
+            if kind == "iconThemes":
+                theme = json.loads(data)
+                name = path.removeprefix("./")
+                icon_assets(folder, theme, name.rpartition("/")[0], read, count)
+                data = json.dumps(theme).encode()
             (folder / target).write_bytes(data)
             item = {key: entry[key] for key in fields if isinstance(entry.get(key), str)}
             item["path"] = target

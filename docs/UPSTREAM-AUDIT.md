@@ -20,7 +20,7 @@ Positions in VS Code are 1-based `(lineNumber, column)` where column counts **UT
 
 ## Declarative extensions
 
-`workbench/services/themes/browser/fileIconThemeData.ts` maps named icon definitions to files, extensions, folders and expanded folders. CodeRed handles glyphs and colours in the current UI font, with exact names before suffixes and light overrides after defaults.
+`workbench/services/themes/browser/fileIconThemeData.ts` maps named icon definitions to files, extensions, folders, expanded folders, the workspace's own folders and languages, and `editor/common/services/getIconClasses.ts` says what a name can match. CodeRed takes the most particular: a name with its folder, a name, the longest suffix, the language, then the default. Light and high-contrast overrides come after. Icons are SVG files, letters of a font the theme brings, or letters of the window's font. Nothing outside the extension's folder is read. On 1 January 2027 every picture of Material Icon Theme 5.41.0 (1,261) and vscode-icons 13.0.0 (1,664) drew something; three with a round gradient the library can't draw get one colour instead. Seti, upstream's own theme, was looked at too. Product icon themes aren't supported.
 
 `workbench/services/keybinding/browser/keybindingService.ts` accepts a single keybinding or an array. CodeRed applies the platform key (`mac`, `linux` or `win`) over `key` and gives user shortcuts precedence. Only existing commands without arguments are supported.
 

@@ -60,6 +60,31 @@ class InstallTests(unittest.TestCase):
         data = json.loads((self.home / "extensions/local.test/package.json").read_text())
         self.assertEqual(data["contributes"]["keybindings"], [{"command": "undo", "key": "ctrl+1"}])
 
+    def test_icon_theme_brings_its_pictures(self):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            z.writestr("extension/package.json", json.dumps({
+                "name": "test", "publisher": "local", "version": "1",
+                "contributes": {"iconThemes": [{"id": "i", "path": "./dist/theme.json"}]}}))
+            z.writestr("extension/dist/theme.json", json.dumps({
+                "fonts": [{"id": "f", "src": [{"path": "../f.woff", "format": "woff"}, {"path": "../f.woff2"}]}],
+                "iconDefinitions": {"a": {"iconPath": "../icons/a.svg"}, "b": {"iconPath": "../../../b.svg"},
+                                    "c": {"iconPath": "../icons/none.svg"}, "d": {"iconPath": "../run.js"},
+                                    "e": {"fontCharacter": "E"}},
+                "file": "a"}))
+            z.writestr("extension/icons/a.svg", "<svg/>")
+            z.writestr("extension/f.woff", "font")
+            z.writestr("extension/run.js", "throw Error()")
+        with patch.object(client, "download", return_value=(buf.getvalue(), "1")):
+            client.install("local.test", "1", self.home)
+        folder = self.home / "extensions/local.test"
+        theme = json.loads((folder / "asset-0.json").read_text())
+        self.assertEqual(sorted(theme["iconDefinitions"]), ["a", "e"])
+        self.assertEqual((folder / theme["iconDefinitions"]["a"]["iconPath"]).read_text(), "<svg/>")
+        self.assertEqual((folder / theme["fonts"][0]["src"][0]["path"]).read_text(), "font")
+        self.assertEqual(len(theme["fonts"][0]["src"]), 1)
+        self.assertEqual(len(list(folder.iterdir())), 4)
+
     def test_checksum(self):
         meta = b'{"version":"1","files":{"download":"test","sha256":"checksum"}}'
         blob = archive()

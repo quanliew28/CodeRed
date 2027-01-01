@@ -1,64 +1,339 @@
-/// Icon themes using printable glyphs in the UI font.
+/// File icon themes. Which icon something gets follows upstream's fileIconThemeData.ts and
+/// getIconClasses.ts. Painting only says which picture goes where; `App.fetch_art`, which the
+/// window's loop calls, reads and draws those that came into view.
 namespace codered
 
-pub struct FileGlyph { pub text: str, pub ink: Option<ui.Color> }
-pub struct FileIcons { pub names: Map<str, str>, pub glyphs: Map<str, FileGlyph> }
+/// The size upstream gives icons, and the letters a font's size in percent goes by.
+priv const ICON: f32 = 16.0
+priv const LETTER: f32 = 13.0
+/// Themes list every icon they have in one file.
+priv const THEME_MOST: u64 = 8_000_000
+/// No more new pictures than this in one turn of the loop.
+priv const ART_TURN: u64 = 24
+priv const ART_FILE_MOST: u64 = 1_000_000
 
-pub fn FileIcons.empty() -> FileIcons { FileIcons { names: Map.new(), glyphs: Map.new() } }
+/// A letter of the window's own font, or a picture from a file: all of it, or one letter of a font.
+pub struct FileGlyph { pub text: str = "", pub ink: Option<ui.Color> = .None, pub file: str = "", pub letter: u32 = 0, pub em: f32 = 0.0 }
+
+pub struct FileIcons {
+    pub names: Map<str, str>
+    pub glyphs: Map<str, FileGlyph>
+    /// Pictures take the colour of the text.
+    pub plain: bool = false
+    pub no_arrows: bool = false
+    /// The extension's folder. Nothing outside it is read.
+    pub root: str = ""
+    /// The language of names met so far, if the theme goes by languages.
+    languages: bool = false
+    spoken: Map<str, str>
+}
+
+/// A picture on the canvas.
+pub struct Art { pub key: str, pub file: str, pub root: str, pub letter: u32, pub em: f32, pub ink: Option<ui.Color>, pub at: ui.Rect }
+
+pub fn FileIcons.empty() -> FileIcons { FileIcons { names: Map.new(), glyphs: Map.new(), spoken: Map.new() } }
 
 priv fn FileIcons.associate(mut icons: FileIcons, v: std.json.Value) {
-    for key in ["file", "folder", "folderExpanded"] {
+    for key in ["file", "folder", "folderExpanded", "rootFolder", "rootFolderExpanded"] {
         let id = json_s(v, key)
         if icons.glyphs.contains(id) { icons.names.insert(key.clone(), id) }
     }
-    for kind in ["fileNames", "fileExtensions", "folderNames", "folderNamesExpanded"] {
-        if v.get_view(kind) is .Some(table) {
+    for kind in ["fileNames", "fileExtensions", "folderNames", "folderNamesExpanded", "rootFolderNames", "rootFolderNamesExpanded", "languageIds"] {
+        if v.get_view(kind) is .Some(table) && table.is_object() {
             let obj = table.to_owned()
             for key in names(obj) {
                 let id = json_s(obj, key)
-                if icons.glyphs.contains(id) { icons.names.insert("$kind/${std.text.ascii_lower_str(key)}", id) }
+                if icons.glyphs.contains(id) { icons.names.insert("$kind/${std.text.ascii_lower_str(key)}", id); if kind == "languageIds" { icons.languages = true } }
             }
         }
     }
 }
 
-pub fn FileIcons.load(path: str, dark: bool) -> FileIcons needs { std.sys.Fs } {
+/// `path` from the folder `dir`, if that stays inside `root`.
+pub fn inner_path(root: str, dir: str, path: str) -> Option<str> {
+    if path.is_empty() || path.starts_with("/") || path.contains("\\") || path.contains(":") || path.contains("\0") { return .None }
+    let at = dir.clone()
+    for part in path.split("/") {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." { if !within(at, root) { return .None }; at = parent_of(at) } else { at = join(at, part) }
+    }
+    if within(at, root) { .Some(at) } else { .None }
+}
+
+/// What a `fontCharacter` stands for: the letter itself, or its number after a backslash as in CSS.
+pub fn letter_of(text: str) -> Option<u32> {
+    if text.starts_with("\\") {
+        let n: u32 = 0
+        let hex = text[1..].trim()
+        if hex.is_empty() || hex.len() > 6 { return .None }
+        for c in std.bytes.of_str(hex) {
+            let d = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { return .None }
+            n = n * 16 + d.to_u32()
+        }
+        return if n == 0 || n > 0x10FFFF || (n >= 0xD800 && n < 0xE000) { .None } else { .Some(n) }
+    }
+    let first: Option<u32> = .None
+    for ch in text.chars() { if first is .Some(_) { return .None }; let u: u32 = ch; first = .Some(u) }
+    first
+}
+
+/// "150%" or "18px" in points.
+priv fn letter_size(text: str, usual: f32) -> f32 {
+    let (digits, by): (str, f32) = if text.ends_with("%") { (text[..text.len() - 1].clone(), LETTER / 100.0) } else if text.ends_with("px") { (text[..text.len() - 2].clone(), 1.0) } else if text.ends_with("em") && !text.ends_with("rem") { (text[..text.len() - 2].clone(), LETTER) } else { return usual }
+    match try std.num.parse_f64(digits) { .Ok(n) => if n > 0.0 && n <= 1000.0 { std.f32.clamp(n.to_f32() * by, 4.0, 40.0) } else { usual }, .Err(_) => usual }
+}
+
+pub fn FileIcons.load(path: str, dark: bool, within_root: str = "", high: bool = false) -> FileIcons needs { std.sys.Fs } {
     let icons = FileIcons.empty()
     if path.is_empty() { return icons }
-    let .Some(v) = read(small_text(path)) else { return icons }
+    let dir = parent_of(path)
+    let root = if within_root.is_empty() { dir.clone() } else { within_root.clone() }
+    let big = match try std.sys.Fs.stat(path) { .Ok(s) => !(s.kind is .File) || s.len > THEME_MOST, .Err(_) => true }
+    if big { return icons }
+    let .Some(v) = read((try std.sys.Fs.read_text(path)).ok() ?? "") else { return icons }
     let .Some(defs) = v.get_view("iconDefinitions") else { return icons }
+    icons.root = root.clone()
+    icons.plain = v.get_view("usesCurrentColor") is .Some(b) && (b.as_bool() ?? false)
+    icons.no_arrows = v.get_view("hidesExplorerArrows") is .Some(b) && (b.as_bool() ?? false)
+    // The fonts we can read: their name, file and size.
+    let fonts: Vec<(str, str, f32)> = []
+    if v.get_view("fonts") is .Some(all) && all.is_array() {
+        for k in 0..all.len() {
+            let .Some(f) = all.at_view(k) else { continue }
+            let .Some(src) = f.get_view("src") else { continue }
+            if !src.is_array() { continue }
+            for n in 0..src.len() {
+                let .Some(s) = src.at_view(n) else { continue }
+                let file = json_s(s, "path")
+                let lower = std.text.ascii_lower_str(file)
+                if !(lower.ends_with(".woff") || lower.ends_with(".ttf") || lower.ends_with(".otf")) { continue }
+                if inner_path(root, dir, file) is .Some(full) { fonts.push((json_s(f, "id"), full, letter_size(json_s(f, "size"), LETTER * 1.5))); break }
+            }
+        }
+    }
     let obj = defs.to_owned()
     for id in names(obj) {
         let .Some(item) = obj.get_view(id) else { continue }
+        let ink = hex_colour(json_s(item, "fontColor"))
+        let picture = json_s(item, "iconPath")
+        if !picture.is_empty() {
+            if std.text.ascii_lower_str(picture).ends_with(".svg") && inner_path(root, dir, picture) is .Some(full) { icons.glyphs.insert(id.clone(), FileGlyph { file: full }) }
+            continue
+        }
         let text = json_s(item, "fontCharacter")
-        if text.is_empty() || text.len() > 16 || text.starts_with("\\") || std.text.next_grapheme(text, 0) != text.len() { continue }
-        icons.glyphs.insert(id.clone(), FileGlyph { text, ink: hex_colour(json_s(item, "fontColor")) })
+        if text.is_empty() || text.len() > 16 { continue }
+        let want = json_s(item, "fontId")
+        let font: Option<u64> = .None
+        for k in 0..fonts.len() { if font is .None && (want.is_empty() || fonts[k].0 == want) { font = .Some(k) } }
+        if font is .Some(k) {
+            if letter_of(text) is .Some(letter) { icons.glyphs.insert(id.clone(), FileGlyph { ink, file: fonts[k].1.clone(), letter, em: letter_size(json_s(item, "fontSize"), fonts[k].2) }) }
+            continue
+        }
+        // Without a font it's a letter of ours.
+        if text.starts_with("\\") || v.get_view("fonts") is .Some(_) || std.text.next_grapheme(text, 0) != text.len() { continue }
+        icons.glyphs.insert(id.clone(), FileGlyph { text, ink })
     }
     icons.associate(v)
-    if !dark && v.get_view("light") is .Some(light) { icons.associate(light.to_owned()) }
+    if high { if v.get_view("highContrast") is .Some(more) { icons.associate(more.to_owned()) } }
+    else if !dark && v.get_view("light") is .Some(light) { icons.associate(light.to_owned()) }
     icons
 }
 
-pub fn FileIcons.for_name(icons: FileIcons, name: str, dir: bool, open: bool) -> Option<FileGlyph> {
+/// The most particular icon there is. `parent` is the name of the folder it's in.
+pub fn FileIcons.for_name(icons: FileIcons, name: str, dir: bool, open: bool, parent: str = "", top: bool = false, language: str = "") -> Option<FileGlyph> {
     if icons.glyphs.len() == 0 { return .None }
     let lower = std.text.ascii_lower_str(name)
+    let above = if parent.is_empty() { "" } else { "${std.text.ascii_lower_str(parent)}/" }
     let keys: Vec<str> = []
     if dir {
-        if open { keys.push("folderNamesExpanded/$lower") }
-        keys.push("folderNames/$lower")
+        if top {
+            if open { keys.push("rootFolderNamesExpanded/$lower") }
+            keys.push("rootFolderNames/$lower")
+            if open { keys.push("rootFolderExpanded"); if !icons.names.contains("rootFolderExpanded") { keys.push("folderExpanded") } }
+            keys.push("rootFolder")
+        } else {
+            if open { if !above.is_empty() { keys.push("folderNamesExpanded/$above$lower") }; keys.push("folderNamesExpanded/$lower") }
+            if !above.is_empty() { keys.push("folderNames/$above$lower") }
+            keys.push("folderNames/$lower")
+        }
         if open { keys.push("folderExpanded") }
         keys.push("folder")
     } else {
+        if !above.is_empty() { keys.push("fileNames/$above$lower") }
         keys.push("fileNames/$lower")
-        for i in 0..lower.len() { if lower.byte(i) == 46 { keys.push("fileExtensions/${lower[i + 1..]}") } }
+        if lower.len() <= 255 {
+            for i in 0..lower.len() {
+                if lower.byte(i) != 46 { continue }
+                if !above.is_empty() { keys.push("fileExtensions/$above${lower[i + 1..]}") }
+                keys.push("fileExtensions/${lower[i + 1..]}")
+            }
+        }
+        if !language.is_empty() { keys.push("languageIds/$language"); if language == "jsonc" { keys.push("languageIds/json") } }
         keys.push("file")
     }
     for key in keys { if icons.names.lookup(key) is .Some(id) { return icons.glyphs.lookup(id) } }
     .None
 }
 
-pub fn App.file_glyph(mut a: App, name: str, dir: bool, open: bool, x: f32, y: f32, h: f32) -> f32 {
-    let .Some(g) = a.file_icons.for_name(name, dir, open) else { return 0.0 }
-    let _ = a.canvas.label(rect(x, y, 16.0, h), g.text, T_UI, g.ink ?? a.theme.dim)
-    18.0
+/// Puts the icon for something in front of its name. Returns the room it took.
+pub fn App.file_glyph(mut a: App, path: str, name: str, dir: bool, open: bool, x: f32, y: f32, h: f32, top: bool = false) -> f32 {
+    if a.file_icons.glyphs.len() == 0 { return 0.0 }
+    let language = ""
+    if !dir && a.file_icons.languages {
+        language = match a.file_icons.spoken.lookup(path) {
+            .Some(l) => l
+            .None => { let l = language_id(a.highlighter(name, path, "").language); if l == "plaintext" { l = "" }; a.file_icons.spoken.insert(path.clone(), l.clone()); l }
+        }
+    }
+    let .Some(g) = a.file_icons.for_name(name, dir, open, if path.contains("/") { base_name(parent_of(path)) } else { "" }, top, language) else { return 0.0 }
+    if g.file.is_empty() { let _ = a.canvas.label(rect(x, y, 16.0, h), g.text, T_UI, g.ink ?? a.theme.dim); return 18.0 }
+    let ink: Option<ui.Color> = if g.letter > 0 { .Some(g.ink ?? a.theme.property) } else if a.file_icons.plain { .Some(a.theme.property) } else { .None }
+    // Letters can reach past their own square.
+    let side = if g.letter > 0 { g.em * 1.25 } else { ICON }
+    let tone = match ink { .Some(c) => "${byte_of(c.r)},${byte_of(c.g)},${byte_of(c.b)},${c.a}", .None => "" }
+    a.canvas.picture(Art { key: "${g.file}|${g.letter}|${g.em}|$tone", file: g.file, root: a.file_icons.root.clone(), letter: g.letter, em: g.em, ink, at: rect(x + (ICON - side) / 2.0, y + (h - side) / 2.0, side, side) })
+    20.0
+}
+
+// --- drawing them -------------------------------------------------------------------------------------------
+
+priv struct Pen { path: svg.PathBuf }
+impl text.font.OutlineSink for Pen {
+    fn move_to(mut sink: Pen, x: f32, y: f32) { sink.path.move_to(x.to_f64(), y.to_f64()) }
+    fn line_to(mut sink: Pen, x: f32, y: f32) { sink.path.line_to(x.to_f64(), y.to_f64()) }
+    fn quad_to(mut sink: Pen, cx: f32, cy: f32, x: f32, y: f32) { sink.path.quad_to(cx.to_f64(), cy.to_f64(), x.to_f64(), y.to_f64()) }
+    fn cubic_to(mut sink: Pen, c1x: f32, c1y: f32, c2x: f32, c2y: f32, x: f32, y: f32) { sink.path.cubic_to(c1x.to_f64(), c1y.to_f64(), c2x.to_f64(), c2y.to_f64(), x.to_f64(), y.to_f64()) }
+    fn close(mut sink: Pen) { sink.path.close() }
+}
+
+/// Colours are kept as amounts of light, pictures as sRGB.
+priv fn byte_of(x: f32) -> u8 { color.to_srgb_u8(std.f32.clamp(x, 0.0, 1.0)) }
+
+/// An SVG with the last colour of its last gradient wherever it had one.
+priv fn plain_fills(text: str) -> Option<str> {
+    let stops = text.split("stop-color")
+    if stops.len() < 2 { return .None }
+    let after = stops[stops.len() - 1].split("#")
+    if after.len() < 2 || after[1].len() < 6 { return .None }
+    let tone = "#${std.text.from_utf8_lossy(std.bytes.of_str(after[1])[..6])}"
+    if hex_colour(tone) is .None { return .None }
+    let parts = text.split("url(#")
+    let out = parts[0].clone()
+    for k in 1..parts.len() {
+        let rest = parts[k].split(")")
+        out.push(tone)
+        for n in 1..rest.len() { if n > 1 { out.push(")") }; out.push(rest[n]) }
+    }
+    .Some(out)
+}
+
+/// A picture as RGBA, `px` on a side.
+pub fn svg_pixels(data: [u8], px: u64, ink: Option<ui.Color>) -> Option<Vec<u8>> {
+    let .Ok(s) = try svg.render(data, px, px) else { return .None }
+    let out = s.pixels.clone()
+    // The library leaves out shapes with some round gradients. They get its last colour instead.
+    let blank = true
+    for i in 0..px * px { if out[i * 4 + 3] > 0 { blank = false; break } }
+    if blank && plain_fills(std.text.from_utf8_lossy(data)) is .Some(text) {
+        match try svg.render(std.bytes.of_str(text), px, px) { .Ok(again) => { out = again.pixels.clone() }, .Err(_) => () }
+    }
+    if ink is .Some(c) {
+        let (r, g, b) = (byte_of(c.r), byte_of(c.g), byte_of(c.b))
+        for i in 0..px * px { out[i * 4] = r; out[i * 4 + 1] = g; out[i * 4 + 2] = b }
+    }
+    .Some(out)
+}
+
+/// One letter of a font as RGBA, in the middle of `px` on a side. `em` is its size in those.
+pub fn letter_pixels(font: [u8], letter: u32, px: u64, em: f64, ink: ui.Color) -> Option<Vec<u8>> {
+    let .Ok(face) = try text.font.Face.from_bytes(font) else { return .None }
+    let .Some(glyph) = face.glyph_id(letter) else { return .None }
+    let pen = Pen { path: svg.path_buf_new(64) }
+    let scratch = text.font.Scratch.new()
+    if (try face.outline_into(glyph, mut scratch, mut pen)).is_err() { return .None }
+    let m = face.metrics()
+    if m.units_per_em == 0 { return .None }
+    let by = em / m.units_per_em.to_f64()
+    let half = px.to_f64() / 2.0
+    let tf = svg.Transform { a: by, b: 0.0, c: 0.0, d: 0.0 - by, e: half - face.advance_width(glyph).to_f64() * by / 2.0, f: half + (m.ascent.to_f64() + m.descent.to_f64()) * by / 2.0 }
+    let .Ok(canvas) = try svg.canvas_try_new(px, px) else { return .None }
+    let sc = svg.raster_scratch_new(px, px)
+    svg.raster_fill_solid(mut canvas, pen.path, tf, .NonZero, svg.pack_premul_rgba(svg.rgba(byte_of(ink.r), byte_of(ink.g), byte_of(ink.b), (std.f32.clamp(ink.a, 0.0, 1.0) * 255.0 + 0.5).to_u8())), mut sc)
+    let out: Vec<u8> = []
+    svg.canvas_to_rgba8(canvas, mut out)
+    .Some(out)
+}
+
+priv fn be16(d: [u8], at: u64) -> u64 { d[at].to_u64() * 256 + d[at + 1].to_u64() }
+priv fn be32(d: [u8], at: u64) -> u64 { be16(d, at) * 65536 + be16(d, at + 2) }
+priv fn put_be(mut out: Vec<u8>, n: u64, bytes: u64) { let k = bytes; while k > 0 { k -= 1; out.push((n >> (k * 8) & 255).to_u8()) } }
+
+/// The font inside a WOFF, or the font itself. https://www.w3.org/TR/WOFF/
+pub fn font_in(d: [u8]) -> Option<Vec<u8>> {
+    if d.len() < 44 || be32(d, 0) != 0x774F4646 { return .Some(d.to_vec()) }
+    let count = be16(d, 12)
+    if count == 0 || count > 64 || 44 + count * 20 > d.len() { return .None }
+    let out: Vec<u8> = []
+    let power: u64 = 1
+    let log: u64 = 0
+    while power * 2 <= count { power *= 2; log += 1 }
+    put_be(mut out, be32(d, 4), 4)
+    put_be(mut out, count, 2)
+    put_be(mut out, power * 16, 2)
+    put_be(mut out, log, 2)
+    put_be(mut out, count * 16 - power * 16, 2)
+    let body: Vec<u8> = []
+    for t in 0..count {
+        let e = 44 + t * 20
+        let (from, packed, whole) = (be32(d, e + 4), be32(d, e + 8), be32(d, e + 12))
+        if packed > whole || whole > 8_000_000 || from + packed > d.len() || body.len() + whole > 16_000_000 { return .None }
+        put_be(mut out, be32(d, e), 4)
+        put_be(mut out, be32(d, e + 16), 4)
+        put_be(mut out, 12 + count * 16 + body.len(), 4)
+        put_be(mut out, whole, 4)
+        if packed == whole { body.push_bytes(d[from..from + packed]) } else {
+            // zlib: two bytes before and a checksum after.
+            if packed < 6 { return .None }
+            let .Ok(bytes) = try std.compress.deflate.inflate(d[from + 2..from + packed - 4], std.compress.deflate.Options { max_out: whole, size_hint: whole }) else { return .None }
+            if bytes.len() != whole { return .None }
+            body.push_bytes(bytes[..])
+        }
+        while body.len() % 4 != 0 { body.push(0) }
+    }
+    out.push_bytes(body[..])
+    .Some(out)
+}
+
+/// The bytes of an icon's file, when it really is inside the extension.
+priv fn art_bytes(root: str, file: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let real = real_path(file)
+    if !within(real, real_path(root)) { return .None }
+    match try std.sys.Fs.stat(real) { .Ok(s) => if s.kind is .File && s.len <= ART_FILE_MOST { (try std.sys.Fs.read(real)).ok() } else { .None }, .Err(_) => .None }
+}
+
+/// Fonts that were read, for the letters after the first.
+pub struct Fonts { files: Map<str, Vec<u8>> }
+pub fn Fonts.new() -> Fonts { Fonts { files: Map.new() } }
+
+/// A picture drawn for a screen with `z` pixels to a point: its side and its pixels. None when it can't be.
+pub fn draw_art(art: Art, z: f32, mut fonts: Fonts) -> Option<(u64, Vec<u8>)> needs { std.sys.Fs } {
+    let px = std.num.min(std.num.max((art.at.w * z + 0.5).to_u64(), 1), 512)
+    if art.letter == 0 {
+        let .Some(data) = art_bytes(art.root, art.file) else { return .None }
+        return match svg_pixels(data[..], px, art.ink) { .Some(p) => .Some((px, p)), .None => .None }
+    }
+    if !fonts.files.contains(art.file) {
+        let font: Vec<u8> = []
+        if art_bytes(art.root, art.file) is .Some(d) && font_in(d[..]) is .Some(f) { font = f }
+        fonts.files.insert(art.file.clone(), move font)
+    }
+    let .Some(font) = fonts.files.lookup(art.file) else { return .None }
+    match letter_pixels(font[..], art.letter, px, (art.em * z).to_f64(), art.ink ?? ui.Color.from_rgb(0x808080, 1.0)) { .Some(p) => .Some((px, p)), .None => .None }
+}
+
+/// What's on the canvas without a picture yet, each once.
+pub fn App.art_wanted(a: App) -> Vec<Art> {
+    let out: Vec<Art> = []
+    for l in a.canvas.layers { for p in l.pictures { if out.len() < ART_TURN && !a.drawn.contains(p.key) && !out.any({ (o: Art) -> bool => o.key == p.key }) { out.push(p.clone()) } } }
+    out
 }
