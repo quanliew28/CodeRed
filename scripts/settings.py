@@ -159,6 +159,10 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # Read, but not all of it does what upstream does.
 PARTLY = {
+    'git.branchRandomName.enable': "The word lists are CodeRed's own, and shorter; a new name is asked for with a row of the list.",
+    'git.branchRandomName.dictionary': "The word lists are CodeRed's own, and shorter.",
+    'git.defaultCloneDirectory': 'Fills in the folder typed in a box; there is no folder dialog.',
+    'git.worktreeSymlinkFolders': 'On Windows a symbolic link is made, not a junction, so it needs the right to make one.',
     'git.useEditorAsCommitInput': 'Git fills the editor and CodeRed commits the file once it is closed, so a pre-commit hook runs then and prepare-commit-msg runs twice.',
     'git.showActionButton': 'The button has no Continue form during a merge or rebase, and its menu has no Commit (Amend).',
     'git.closeDiffOnOperation': 'A comparison with the file itself on the right turns back into the file rather than closing.',
@@ -168,7 +172,6 @@ PARTLY = {
     'git.inputValidationSubjectLength': 'As git.inputValidation: only the line with the cursor is reported.',
     'git.path': 'Relative paths are always ignored, and a file is not asked for its version before it is used.',
     'git.branchProtection': 'Patterns are matched by the CodeRed glob matcher, which has no extglobs, and no extension can add protected branches.',
-    'git.checkoutType': 'Remote branches with a local branch of the same name are left out, and the list has no commands of its own.',
     'explorer.autoRevealExclude': 'Uses the CodeRed glob matcher, which supports a subset of VS Code patterns.',
     'zenMode.silentNotifications': 'Hides non-prompt messages including errors because notifications lack severity.',
     'breadcrumbs.showEditorType': 'The picker covers built-in editors only and lacks default and open-to-side choices.',

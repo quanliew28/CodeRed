@@ -20,12 +20,20 @@ pub struct Status {
     pub cut: bool = false
 }
 
+/// The lists asked for, to fill a new worktree.
+@derive(Copy, Eq)
+pub enum WorktreeList { Ignored, Dirs, Included, Linked }
+
+/// What a list of branches is for.
+@derive(Copy, Eq)
+pub enum ListFor { Checkout, From, Detach, Worktree }
+
 /// A `Try` may fail without a word. A `Pull` may fail over tags that would be overwritten.
 @derive(Copy, Eq)
-pub enum GitJob { Root, Status, Remotes, Branches, Command, Push, Commit, Pull { rebase: bool, sync: bool }, Try, Resume, AutoFetch, Original { file: u64 }, Was, Now, Template, Version, Rebased { rebase: bool, sync: bool } }
+pub enum GitJob { Root, Status, Remotes, Branches { what: ListFor }, Command, Push, Commit, Pull { rebase: bool, sync: bool }, Try, Resume, AutoFetch, Original { file: u64 }, Was, Now, Clone, WorktreeAdd, WorktreeFiles { list: WorktreeList }, Template, Version, Rebased { rebase: bool, sync: bool } }
 
 /// Whether it changes the repository, so that others wait for it.
-fn GitJob.changes(j: GitJob) -> bool { j is .Command | .Push | .Commit | .Pull { .. } | .Try | .Resume | .Template | .Rebased { .. } }
+fn GitJob.changes(j: GitJob) -> bool { j is .Command | .Push | .Commit | .Pull { .. } | .Try | .Resume | .Template | .Rebased { .. } | .Clone | .WorktreeAdd }
 
 /// What's been said about the commit that's being asked about.
 @derive(std.Default)
@@ -46,7 +54,7 @@ pub struct CommitAsk {
 
 /// The answers to Git's own questions.
 @derive(Copy, Eq)
-pub enum GitPick { SaveAll, CommitUnsaved, SmartYes, SmartAlways, SmartNever, CreateEmpty, EmptyYes, EmptyAlways, NoVerify, NoVerifyAlways, NewBranch, CommitAnyway, ForcePush, ForceAlways, ReplaceTags, ReplaceAlways, DiagAnyway, DiagView, SaveStash, UnsavedStash, LimitIgnore, LimitAdd, MissingIgnore, MissingGet, LegacyIgnore, Win27Ignore, PullAnyway, PullAlways }
+pub enum GitPick { SaveAll, CommitUnsaved, SmartYes, SmartAlways, SmartNever, CreateEmpty, EmptyYes, EmptyAlways, NoVerify, NoVerifyAlways, NewBranch, CommitAnyway, ForcePush, ForceAlways, ReplaceTags, ReplaceAlways, DiagAnyway, DiagView, SaveStash, UnsavedStash, LimitIgnore, LimitAdd, MissingIgnore, MissingGet, LegacyIgnore, Win27Ignore, PullAnyway, PullAlways, CloneOpen, CloneWindow, CloneAdd }
 
 pub struct Git {
     /// The repository's top folder; empty when there's none or it isn't known.
@@ -76,6 +84,12 @@ pub struct Git {
     pub closing: Vec<str> = []
     pub cancel: bool = false
     pub hopes: Vec<Hope> = []
+    /// The ref something is made from, and what's being cloned.
+    pub from_ref: str = ""
+    pub clone_url: str = ""
+    pub cloned: str = ""
+    pub tree: Worktree = Worktree {}
+    pub rolls: u64 = 0
     /// The ids of the commands whose output `git.commandsToLog` wants.
     pub logged: Vec<u64> = []
     pub warned_limit: bool = false
@@ -156,7 +170,7 @@ pub fn Status.head(s: Status) -> str {
 
 // --- asking ------------------------------------------------------------------------------------------
 
-pub fn App.git(mut a: App, job: GitJob, args: Vec<str>, move input: Vec<u8> = [], lane: str = "git") -> u64 {
+pub fn App.git(mut a: App, job: GitJob, args: Vec<str>, move input: Vec<u8> = [], lane: str = "git", at: str = "") -> u64 {
     a.errand_ids += 1
     let argv: Vec<str> = [if a.git_program.is_empty() { "git" } else { a.git_program.clone() }]
     for w in args { argv.push(w.clone()) }
@@ -166,7 +180,7 @@ pub fn App.git(mut a: App, job: GitJob, args: Vec<str>, move input: Vec<u8> = []
     for (k, v) in a.git_env { env.push((k.clone(), v.clone())) }
     // Only so that Git writes what the editor begins with.
     if job is .Template { env = [e.clone() for e in env if e.0 != "GIT_EDITOR"]; env.push(("GIT_EDITOR", "false")) }
-    let dir = if a.git.root.is_empty() { a.git.from.clone() } else { a.git.root.clone() }
+    let dir = if !at.is_empty() { at.clone() } else if a.git.root.is_empty() { a.git.from.clone() } else { a.git.root.clone() }
     a.log("Git", "> git ${std.text.join(args, " ").replace("\n", " ")}\n")
     a.errands.push(Errand { id: a.errand_ids, lane: lane.clone(), argv: move argv, dir, env: move env, input: move input })
     a.git.jobs.push((a.errand_ids, job))
@@ -312,7 +326,10 @@ pub fn App.errand_done(mut a: App, d: Done) needs { std.sys.Fs, std.os.Libc, std
                 if a.git.has_remotes != any { a.git.has_remotes = any; a.stale = true }
             }
         }
-        .Branches => if d.code == 0 { a.pick_branch(std.text.from_utf8_lossy(d.out)) } else { a.say(complaint(d.err)) }
+        .Branches { what } => if d.code == 0 { a.pick_branch(std.text.from_utf8_lossy(d.out), what) } else { a.say(complaint(d.err)) }
+        .Clone => { a.stale = true; if d.code == 0 { a.after_clone() } else { a.say("Git: ${complaint(d.err)}") } }
+        .WorktreeAdd => { a.git.busy = ""; if !a.git.root.is_empty() { a.git.due = a.now }; if d.code == 0 { a.worktree_made() } else { a.say("Git: ${complaint(d.err)}") } }
+        .WorktreeFiles { list } => a.take_worktree_list(list, d.out)
         .Resume => {
             a.git.busy = ""
             if d.code != 0 { a.say("Git: ${complaint(d.err)}"); return }
@@ -686,6 +703,9 @@ pub fn App.git_answer(mut a: App, pick: GitPick) needs { std.sys.Fs, std.os.Libc
         .DiagView => a.open_dock(.Problems)
         .SaveStash => a.save_and_stash()
         .UnsavedStash => { let kind = a.git.stash_kind.clone(); a.git_stash(kind, true) }
+        .CloneOpen => a.open_folder(a.git.cloned.clone())
+        .CloneWindow => a.wants.push(.Window { path: a.git.cloned.clone() })
+        .CloneAdd => a.add_folders([a.git.cloned.clone()])
         .LimitIgnore | .LimitAdd | .MissingIgnore | .MissingGet | .LegacyIgnore | .Win27Ignore | .PullAnyway | .PullAlways => ()
         .SaveAll => a.save_and_commit(move ask)
         .CommitUnsaved => { ask.unsaved_ok = true; a.commit_with(move ask) }
@@ -812,47 +832,13 @@ pub fn App.git_init(mut a: App) {
 /// `git.branchSortOrder`.
 pub fn App.git_branches(mut a: App) {
     if !a.git_ready() { return }
-    let args: Vec<str> = ["for-each-ref"]
-    if a.settings.git_opts.sort == "committerdate" { args.push("--sort=-committerdate") }
-    for w in ["--format=%(refname) %(upstream:remotename) %(upstream:remoteref)", "refs/heads", "refs/remotes", "refs/tags"] { args.push(w.clone()) }
-    let _ = a.git(.Branches, args)
-}
-
-/// `git.checkoutType`: what's listed, in the order named.
-priv fn App.pick_branch(mut a: App, text: str) {
-    if a.question is .Some(_) { return }
-    let picks: Vec<Pick> = []
-    let own: Vec<str> = []
-    let types = a.settings.git_opts.checkout_types.clone()
-    a.git.upstreams.clear()
-    let refs: Vec<str> = []
-    for l in text.lines() {
-        let words = [w.clone() for w in l.split(" ")]
-        refs.push(words[0].clone())
-        if words.len() == 3 && words[0].starts_with("refs/heads/") { a.git.upstreams.push((words[0][11..].clone(), words[1].clone(), words[2].clone())) }
-    }
-    for kind in types {
-        if kind == "local" {
-            for l in refs { if l.starts_with("refs/heads/") { let n = l[11..].clone(); own.push(n.clone()); picks.push(Pick { label: n.clone(), detail: if n == a.git.now.branch { "current" } else { "" }, choice: .Branch { name: n, remote: false } }) } }
-        } else if kind == "remote" {
-            for l in refs {
-                if !l.starts_with("refs/remotes/") || l.ends_with("/HEAD") { continue }
-                let n = l[13..].clone()
-                let short = if (try n.find("/")) is .Ok(k) { n[k + 1..].clone() } else { n.clone() }
-                if !own.contains(short) { picks.push(Pick { label: n.clone(), detail: "on the server", choice: .Branch { name: n, remote: true } }) }
-            }
-        } else {
-            for l in refs { if l.starts_with("refs/tags/") { picks.push(Pick { label: l[10..].clone(), detail: "tag", choice: .Branch { name: l.clone(), remote: false } }) } }
-        }
-    }
-    a.picker = .Some(Picker { field: field(""), given: move picks, fixed: true, new_branch: true, hint: "Choose a branch or tag, or type a name for a new branch" })
-    a.focus = .In { field: .Palette }
-    a.refill()
+    let _ = a.git(.Branches { what: .Checkout }, a.ref_args())
 }
 
 /// The box for a new branch's name, begun with `git.branchPrefix`.
-priv fn App.ask_branch(mut a: App, what: str) {
-    let begun = codered.core.Doc.from_str(a.settings.git_opts.prefix)
+fn App.ask_branch(mut a: App, what: str) {
+    let made = a.random_branch_name()
+    let begun = codered.core.Doc.from_str(made ?? a.settings.git_opts.prefix)
     let end = begun.buf.len()
     begun.set_cursor(end)
     a.picker = .Some(Picker { field: move begun, fixed: true, asking: what.clone(), hint: "Please provide a new branch name" })
@@ -884,11 +870,18 @@ pub fn App.git_typed(mut a: App, what: str, text: str) needs { std.sys.Fs, std.o
         a.commit_step()
         return
     }
+    match what {
+        "git:clone" => { a.ask_clone_into(text); return }
+        "git:clone-into" => { a.clone_into(text); return }
+        "git:worktree" => { a.add_worktree(text); return }
+        _ => ()
+    }
     if what.starts_with("git:stash:") { a.stash_now(what[10..].clone(), text.trim().clone()); return }
     let name = branch_name(text, a.settings.git_opts.whitespace)
     if name.is_empty() { a.git.commit_ask = CommitAsk {}; return }
     if !a.name_allowed(name) { a.say("Branch name needs to match regex: ${a.settings.git_opts.name_rule}"); a.ask_branch(what); return }
     if what == "git:branch" { a.create_branch(name); return }
+    if what == "git:branch-from" { let from = a.git.from_ref.clone(); if !from.starts_with("-") { a.git_do("creating a branch", ["checkout", "-q", "-b", name.clone(), "--no-track", from]) }; return }
     let ask = std.mem.take(mut a.git.commit_ask)
     ask.branch = name
     ask.protected_ok = true
