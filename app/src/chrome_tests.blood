@@ -1,0 +1,508 @@
+/// The window's looks and the settings about them.
+namespace codered
+
+/// Writes the user's settings and reads them, as saving settings.json does.
+priv fn App.chrome_set(mut a: App, json: str) needs { std.sys.Fs, std.sys.Process } {
+    let _ = try std.sys.Fs.make_dir_all(a.home)
+    assert (try std.sys.Fs.write_atomic(join(a.home, "settings.json"), std.bytes.of_str(json))).is_ok()
+    a.load_config()
+}
+
+test "the themes that follow the system: defaults, detection, high contrast and bad values" {
+    let plain = Settings.parse("{}")
+    let c = plain.chrome
+    assert !c.detect_scheme && c.detect_contrast && c.system_theme == "default" && c.reduce_motion == "auto"
+    let light = SystemLook { known: true, dark: false }
+    let dark = SystemLook { known: true, dark: true }
+    // Nothing follows until it's asked for, but high contrast does by default.
+    assert c.theme_for("Mine", light) == "Mine" && c.theme_for("Mine", dark) == "Mine"
+    assert c.theme_for("Mine", SystemLook { known: true, dark: true, contrast: true }) == "CodeRed High Contrast"
+    assert c.theme_for("Mine", SystemLook { known: true, dark: false, contrast: true }) == "CodeRed High Contrast Light"
+    let on = Settings.parse("{\"window.autoDetectColorScheme\": true, \"workbench.preferredDarkColorTheme\": \"D\", \"workbench.preferredLightColorTheme\": \"L\", \"workbench.preferredHighContrastColorTheme\": \"HD\", \"workbench.preferredHighContrastLightColorTheme\": \"HL\"}").chrome
+    assert on.theme_for("Mine", dark) == "D" && on.theme_for("Mine", light) == "L" && on.theme_for("Mine", SystemLook {}) == "Mine"
+    assert on.theme_for("Mine", SystemLook { known: true, dark: true, contrast: true }) == "HD" && on.theme_for("Mine", SystemLook { known: true, dark: false, contrast: true }) == "HL"
+    let off = Settings.parse("{\"window.autoDetectHighContrast\": false}").chrome
+    assert off.theme_for("Mine", SystemLook { known: true, dark: true, contrast: true }) == "Mine"
+    let bad = Settings.parse("{\"window.autoDetectColorScheme\": \"yes\", \"window.autoDetectHighContrast\": 0, \"window.systemColorTheme\": \"blue\", \"workbench.preferredDarkColorTheme\": \"  \", \"workbench.reduceMotion\": true}").chrome
+    assert !bad.detect_scheme && bad.detect_contrast && bad.system_theme == "default" && bad.dark_theme == "CodeRed Dark" && bad.reduce_motion == "auto"
+    // A folder's settings don't say what only the user's may.
+    let folder = Settings.parse("{}", "{\"window.autoDetectHighContrast\": false, \"window.systemColorTheme\": \"light\"}").chrome
+    assert folder.detect_contrast && folder.system_theme == "default"
+    assert !built_theme("CodeRed High Contrast Light").dark && built_theme("CodeRed High Contrast").dark && built_theme("Default High Contrast").dark
+}
+
+test "the colours change with the system, and the theme list writes the setting that's in force" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.chrome_set("{\"window.autoDetectColorScheme\": true}")
+            assert a.settings.theme == "CodeRed Dark" && a.theme.dark && a.theme_key() == "workbench.colorTheme"
+            a.system_is(SystemLook { known: true, dark: false })
+            assert a.settings.theme == "CodeRed Light" && !a.theme.dark && a.theme_key() == "workbench.preferredLightColorTheme"
+            // Reading the settings again keeps to the system.
+            a.load_config()
+            assert !a.theme.dark
+            a.take_look_of(.Theme { name: "CodeRed High Contrast Light" })
+            let written = (try got(join(a.home, "settings.json"))).ok() ?? ""
+            assert written.contains("workbench.preferredLightColorTheme") && !written.contains("workbench.colorTheme")
+            assert a.settings.theme == "CodeRed High Contrast Light"
+            a.system_is(SystemLook { known: true, dark: true })
+            assert a.settings.theme == "CodeRed Dark" && a.theme.dark
+            a.system_is(SystemLook { known: true, dark: true, contrast: true })
+            assert a.settings.theme == "CodeRed High Contrast" && a.theme_key() == "workbench.preferredHighContrastColorTheme"
+            // Without the settings the system changes nothing but the contrast.
+            a.chrome_set("{\"window.autoDetectHighContrast\": false}")
+            assert a.settings.theme == "CodeRed Dark" && a.theme_key() == "workbench.colorTheme"
+            // What was seen is there at the next start.
+            a.keep_look()
+            let b = App.new(a.home)
+            b.recall_look()
+            assert b.look_watch.seen == a.look_watch.seen
+        }?
+    }
+}
+
+test "the system's widgets and motion follow the settings or the system" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.look_watch.seen = SystemLook { known: true, dark: false, still: true }
+            a.chrome_set("{}")
+            // "default" is the system's, though the theme is dark.
+            assert a.theme.dark && !a.widgets_dark() && a.motion_reduced()
+            a.chrome_set("{\"window.systemColorTheme\": \"auto\", \"workbench.reduceMotion\": \"off\"}")
+            assert a.widgets_dark() == !(std.os.target() is .Linux) && !a.motion_reduced()
+            a.chrome_set("{\"window.systemColorTheme\": \"light\", \"workbench.reduceMotion\": \"on\"}")
+            a.look_watch.seen = SystemLook { known: true, dark: true }
+            assert a.widgets_dark() == (std.os.target() is .Linux) && a.motion_reduced()
+        }?
+    }
+}
+
+test "what the system's programs print is understood on each system" {
+    let mac = SystemLook {}
+    mac.answer(.MacOs, .Scheme, false, "")
+    assert mac.known && !mac.dark
+    mac.answer(.MacOs, .Scheme, true, "Dark\n")
+    mac.answer(.MacOs, .Contrast, true, "0\n")
+    mac.answer(.MacOs, .Invert, true, "1\n")
+    mac.answer(.MacOs, .Motion, true, "1\n")
+    assert mac.dark && mac.contrast && mac.still
+    let win = SystemLook {}
+    win.answer(.Windows, .Scheme, true, "\r\nHKEY_CURRENT_USER\\x\r\n    AppsUseLightTheme    REG_DWORD    0x0\r\n")
+    win.answer(.Windows, .Contrast, true, "    Flags    REG_SZ    127\r\n")
+    assert win.known && win.dark && win.contrast
+    let bad = SystemLook {}
+    bad.answer(.Windows, .Scheme, true, "ERROR")
+    bad.answer(.Windows, .Scheme, false, "0x0")
+    assert !bad.known
+    let linux = SystemLook {}
+    linux.answer(.Linux, .Scheme, true, "'prefer-dark'\n")
+    linux.answer(.Linux, .Motion, true, "false\n")
+    linux.answer(.Linux, .Contrast, true, "true\n")
+    assert linux.known && linux.dark && linux.still && linux.contrast
+    for (_, argv) in look_questions(std.os.target()) { assert argv[0].starts_with("/") || argv[0].starts_with("C:/") }
+}
+
+test "the system is asked now and then, and its answers change the colours" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.chrome_set("{\"window.autoDetectColorScheme\": true}")
+            // Git's questions are not these.
+            a.errands.clear()
+            a.ask_system_look()
+            let n = look_questions(std.os.target()).len()
+            assert a.errands.len() == n && a.look_watch.asked.len() == n
+            // Not again while one round is out, nor right after it.
+            a.ask_system_look()
+            assert a.errands.len() == n
+            let light = match std.os.target() { .MacOs => "", .Windows => "0x1", _ => "'default'" }
+            let first = !(std.os.target() is .MacOs)
+            for (id, ask) in a.look_watch.asked.clone() {
+                let scheme = ask is .Scheme
+                a.errand_done(Done { id, code: if scheme && first { 0u8 } else { 1u8 }, out: std.bytes.of_str(if scheme { light } else { "" }), err: "" })
+            }
+            a.errands.clear()
+            assert a.look_watch.asked.is_empty() && !a.theme.dark
+            a.ask_system_look()
+            assert a.errands.is_empty()
+            a.ask_look_soon()
+            a.ask_system_look()
+            assert a.errands.len() == n
+        }?
+    }
+}
+
+/// A window with no folder, and one file open in it.
+priv fn App.chrome_bare(mut a: App, dir: str) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    a.set_root("")
+    assert (try std.sys.Fs.write_atomic("$dir/n.txt", std.bytes.of_str("one\n"))).is_ok()
+    assert a.open("$dir/n.txt")
+}
+
+test "the window's settings about closing and new windows are read with their defaults and bad values" {
+    let c = Settings.parse("{}").chrome
+    assert c.confirm_close == "never" && !c.close_when_empty && c.ask_untitled && c.new_size == "default" && !c.restore_full && c.click_through && c.title_bar == "auto"
+    let n = Settings.parse("{\"window.confirmBeforeClose\": \"always\", \"window.closeWhenEmpty\": true, \"window.confirmSaveUntitledWorkspace\": false, \"window.newWindowDimensions\": \"inherit\", \"window.restoreFullscreen\": true, \"window.clickThroughInactive\": false, \"window.customTitleBarVisibility\": \"windowed\"}").chrome
+    assert n.confirm_close == "always" && n.close_when_empty && !n.ask_untitled && n.new_size == "inherit" && n.restore_full && !n.click_through && n.title_bar == "windowed"
+    let bad = Settings.parse("{\"window.confirmBeforeClose\": \"sometimes\", \"window.closeWhenEmpty\": \"yes\", \"window.newWindowDimensions\": 3, \"window.restoreFullscreen\": null, \"window.customTitleBarVisibility\": \"hidden\"}").chrome
+    assert bad.confirm_close == "never" && !bad.close_when_empty && bad.new_size == "default" && !bad.restore_full && bad.title_bar == "auto"
+    let folder = Settings.parse("{}", "{\"window.restoreFullscreen\": true, \"window.newWindowDimensions\": \"maximized\"}").chrome
+    assert !folder.restore_full && folder.new_size == "default"
+}
+
+test "confirmBeforeClose asks before the window goes, and unsaved text is still asked about" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.chrome_set("{\"files.hotExit\": \"off\"}")
+            a.close_window()
+            assert a.quitting && a.question is .None
+            a.quitting = false
+            a.chrome_set("{\"files.hotExit\": \"off\", \"window.confirmBeforeClose\": \"always\"}")
+            a.chrome_bare(dir)
+            a.types("x")
+            a.quit_app(false)
+            assert !a.quitting && a.question is .Some(q) && q.title.contains("sure you want to") && q.answers[1].1 is .Cancel
+            a.answer(1)
+            assert !a.quitting && a.question is .None
+            a.quit_app(false)
+            a.answer(0)
+            // Saying yes to leaving doesn't throw the text away.
+            assert !a.quitting && a.question is .Some(q) && q.title.contains("save the changes")
+            a.answer(2)
+            assert !a.quitting && a.text() == "xone\n"
+            a.chrome_set("{\"window.confirmBeforeClose\": \"keyboardOnly\", \"files.hotExit\": \"off\"}")
+            a.quit_app(false)
+            assert a.question is .Some(q) && q.title.contains("save the changes")
+            a.answer(2)
+            a.quit_app(true)
+            assert a.question is .Some(q) && q.title.contains("sure you want to")
+            a.answer(1)
+            a.held_mods = ui.Mods { opt: true }
+            a.close_window()
+            assert a.question is .Some(q) && q.title.contains("sure you want to")
+            a.answer(1)
+            a.held_mods = ui.Mods {}
+            a.close_window()
+            assert a.question is .Some(q) && q.title.contains("save the changes")
+        }?
+    }
+}
+
+test "closeWhenEmpty closes a window with no folder once its last editor has gone" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.chrome_bare(dir)
+            a.keys("cmd+w")
+            assert !a.quitting && a.groups[0].tabs.is_empty()
+            a.chrome_set("{\"window.closeWhenEmpty\": true}")
+            a.chrome_bare(dir)
+            a.types("y")
+            a.keys("cmd+w")
+            // The text isn't lost: it's asked about first.
+            assert !a.quitting && a.question is .Some(q) && q.title.contains("save the changes")
+            a.answer(2)
+            assert !a.quitting && a.groups[0].tabs.len() == 1
+            a.keys("cmd+w")
+            a.answer(1)
+            assert a.quitting
+            a.quitting = false
+            // A folder keeps the window open.
+            a.set_root(dir)
+            assert a.open("$dir/n.txt")
+            a.keys("cmd+w")
+            assert !a.quitting && a.groups[0].tabs.is_empty()
+        }?
+    }
+}
+
+/// An untitled workspace of one folder, as adding a second folder makes.
+priv fn App.chrome_untitled(mut a: App, dir: str) -> str needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let path = a.make_space([dir.clone()])
+    assert !path.is_empty()
+    a.set_root(path)
+    assert a.unnamed_space()
+    path
+}
+
+test "confirmSaveUntitledWorkspace asks, or discards the untitled workspace" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.chrome_set("{}")
+            let space = a.chrome_untitled(dir)
+            a.open_folder("$dir/sub")
+            assert a.question is .Some(q) && q.title.contains("workspace configuration")
+            a.answer(2)
+            assert a.unnamed_space() && (try std.sys.Fs.exists(space)).ok() == Option<bool>.Some(true)
+            // On the Mac closing the window asks too, and quitting doesn't.
+            a.first_mouse = true
+            a.quit_app(true)
+            assert a.quitting && a.question is .None
+            a.quitting = false
+            a.close_window()
+            assert !a.quitting && a.question is .Some(q) && q.title.contains("workspace configuration")
+            a.answer(1)
+            assert a.quitting && a.space.is_empty() && (try std.sys.Fs.exists(space)).ok() == Option<bool>.Some(false)
+            a.quitting = false
+            a.chrome_set("{\"window.confirmSaveUntitledWorkspace\": false}")
+            let second = a.chrome_untitled(dir)
+            a.close_window()
+            assert a.quitting && a.question is .None && (try std.sys.Fs.exists(second)).ok() == Option<bool>.Some(false)
+            a.quitting = false
+            let third = a.chrome_untitled(dir)
+            a.open_folder("$dir/sub")
+            assert a.question is .None && a.root == "$dir/sub" && (try std.sys.Fs.exists(third)).ok() == Option<bool>.Some(false)
+        }?
+    }
+}
+
+test "new windows are told where to open by newWindowDimensions" {
+    let f = WindowFacts { w: 900.0, h: 700.0, origin: .Some((100.0, 200.0)), screen_w: 1728.0, screen_h: 1117.0, free_x: 0.0, free_y: 25.0, free_w: 1728.0, free_h: 1055.0 }
+    assert new_window_args("default", false, f).is_empty()
+    assert new_window_args("inherit", false, f) == ["--size", "900x700", "--origin", "100,200"]
+    assert new_window_args("offset", false, f) == ["--size", "900x700", "--origin", "130,230"]
+    // Where the system's y grows upwards, down is less.
+    let up = WindowFacts { up: true, ..f }
+    assert new_window_args("offset", false, up) == ["--size", "900x700", "--origin", "130,170"]
+    assert new_window_args("inherit", true, f) == ["--full-screen"] && new_window_args("fullscreen", false, f) == ["--full-screen"]
+    assert new_window_args("maximized", false, f) == ["--size", "1728x1055", "--origin", "0,25"]
+    assert new_window_args("inherit", false, WindowFacts {}).is_empty() && new_window_args("maximized", false, WindowFacts {}).is_empty()
+    assert origin_of("-30,40") == Option<(f32, f32)>.Some((-30.0, 40.0)) && origin_of("1") is .None && origin_of("a,b") is .None && origin_of("1,9999999") is .None
+}
+
+test "full screen is noticed, kept and restored, and the title bar can leave with it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.chrome_set("{}")
+            a.bar_here = false
+            let f = WindowFacts { w: 1728.0, h: 1085.0, screen_w: 1728.0, screen_h: 1117.0, notch: 32.0 }
+            a.window_facts_are(f)
+            assert a.is_full && a.title_h() > 0.0
+            a.kept.owner = "me"
+            a.keep_full_screen()
+            a.window_facts_are(WindowFacts { w: 900.0, h: 700.0, ..f })
+            assert !a.is_full
+            // Off by default.
+            a.restore_full_screen()
+            assert !a.is_full && a.wants.all({ (w: Want) -> bool => !(w is .FullScreen) })
+            a.chrome_set("{\"window.restoreFullscreen\": true, \"window.customTitleBarVisibility\": \"windowed\"}")
+            a.restore_full_screen()
+            assert a.is_full && a.wants.any({ (w: Want) -> bool => w is .FullScreen }) && a.title_h() == 0.0
+            a.chrome_set("{\"window.customTitleBarVisibility\": \"never\"}")
+            assert a.title_h() > 0.0
+        }?
+    }
+}
+
+test "without clickThroughInactive the click that brings the window forward does nothing else" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.txt", "one\n")).is_ok() && (try write("$dir/b.txt", "two\n")).is_ok()
+            assert a.open("$dir/a.txt") && a.open("$dir/b.txt")
+            a.chrome_set("{\"window.clickThroughInactive\": false}")
+            a.first_mouse = true
+            a.chrome_wake()
+            assert a.press_on(.Tab { group: 0, at: 0 }) && a.groups[0].at == 1
+            // The next one works.
+            assert a.press_on(.Tab { group: 0, at: 0 }) && a.groups[0].at == 0
+            // With the setting on, or off the Mac, the first click counts.
+            a.chrome_set("{}")
+            a.chrome_wake()
+            assert a.press_on(.Tab { group: 0, at: 1 }) && a.groups[0].at == 1
+            a.chrome_set("{\"window.clickThroughInactive\": false}")
+            a.first_mouse = false
+            a.chrome_wake()
+            assert a.press_on(.Tab { group: 0, at: 0 }) && a.groups[0].at == 0
+        }?
+    }
+}
+
+/// The window gets the keyboard from elsewhere.
+priv fn App.chrome_wake(mut a: App) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    a.now += 1000 * MS
+    a.input(ui.InputEvent { kind: .Blur, x: 0.0, y: 0.0, rect: rect(0.0, 0.0, a.w, a.h), mods: ui.Mods {}, time_ns: 0 })
+    a.input(ui.InputEvent { kind: .Focus, x: 0.0, y: 0.0, rect: rect(0.0, 0.0, a.w, a.h), mods: ui.Mods {}, time_ns: 0 })
+}
+
+test "the command center is in the title bar unless turned off, names what's open and opens Quick Open" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.chrome_set("{}")
+            a.bar_here = false
+            assert a.settings.chrome.command_center && a.command_center_label() == base_name(dir)
+            assert a.press_on(.Run { cmd: .QuickOpen }) && a.picker is .Some(_)
+            a.cancel_picker()
+            assert (try write("$dir/a.txt", "x\n")).is_ok() && a.open("$dir/a.txt")
+            a.chrome_set("{\"workbench.editor.showTabs\": \"none\"}")
+            assert a.command_center_label() == "a.txt"
+            a.chrome_set("{\"window.title\": \"mine\"}")
+            assert a.command_center_label() == "mine"
+            a.chrome_set("{\"window.commandCenter\": false}")
+            assert !a.press_on(.Run { cmd: .QuickOpen })
+            a.chrome_set("{\"window.commandCenter\": \"no\"}")
+            assert a.settings.chrome.command_center
+            a.set_root("")
+            a.groups[0].tabs.clear()
+            assert a.command_center_label() == "Search"
+        }?
+    }
+}
+
+priv fn App.chrome_mods(mut a: App, m: ui.Mods) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    a.input(ui.InputEvent { kind: .Mods, x: 0.0, y: 0.0, rect: rect(0.0, 0.0, a.w, a.h), mods: m, time_ns: 0 })
+}
+
+priv fn App.chrome_alt(mut a: App) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    a.chrome_mods(ui.Mods { opt: true })
+    a.chrome_mods(ui.Mods {})
+}
+
+test "Alt on its own gives the painted menu bar the keyboard, unless customMenuBarAltFocus is off" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.chrome_set("{}")
+            a.bar_here = true
+            a.chrome_alt()
+            assert a.alt.lit == Option<u64>.Some(0) && a.menu is .None
+            a.keys("right")
+            assert a.alt.lit == Option<u64>.Some(1)
+            a.keys("left left")
+            assert a.alt.lit == Option<u64>.Some(a.bar_menus().len() - 1)
+            a.keys("escape")
+            assert a.alt.lit is .None
+            // Alt once more lets go.
+            a.chrome_alt()
+            a.chrome_alt()
+            assert a.alt.lit is .None
+            a.chrome_alt()
+            a.keys("enter")
+            assert a.alt.lit is .None && a.in_bar()
+            a.keys("escape")
+            a.chrome_alt()
+            a.types("e")
+            assert a.menu is .Some(m) && m.bar == Option<u64>.Some(1)
+            a.keys("escape")
+            // Alt with another key is a shortcut, not a tap.
+            a.chrome_mods(ui.Mods { opt: true })
+            a.keys("down")
+            a.chrome_mods(ui.Mods {})
+            assert a.alt.lit is .None
+            a.chrome_mods(ui.Mods { opt: true, shift: true })
+            a.chrome_mods(ui.Mods {})
+            assert a.alt.lit is .None
+            a.chrome_set("{\"window.customMenuBarAltFocus\": false}")
+            a.chrome_alt()
+            assert a.alt.lit is .None
+            // A bar hidden until asked for is still shown.
+            a.chrome_set("{\"window.customMenuBarAltFocus\": false, \"window.menuBarVisibility\": \"toggle\"}")
+            a.chrome_alt()
+            assert a.alt.lit == Option<u64>.Some(0) && a.title_h() > 0.0
+            a.keys("escape")
+            a.chrome_set("{}")
+            a.bar_here = false
+            a.chrome_alt()
+            assert a.alt.lit is .None
+        }?
+    }
+}
+
+/// Where a thing that can be pressed lies in the window.
+priv fn App.chrome_spot(mut a: App, act: Act) -> ui.Rect {
+    a.canvas.mouse_x = -1.0
+    a.paint()
+    for s in a.canvas.spots { if s.act == act { return s.at } }
+    rect(0.0, 0.0, 0.0, 0.0)
+}
+
+/// How many filled rectangles are as wide as this across the whole of the side bar's edge.
+priv fn App.chrome_marks(a: App, wide: f32) -> u64 {
+    let n: u64 = 0
+    for l in a.canvas.layers { for r in l.rects { if r.at.w == wide && r.fill == a.theme.accent && r.at.h > 200.0 { n += 1 } } }
+    n
+}
+
+test "the lines that are dragged are as wide as sash.size says and show after sash.hoverDelay" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.chrome_set("{}")
+            assert a.chrome_spot(.SideEdge).w == 4.0
+            a.chrome_set("{\"workbench.sash.size\": 12}")
+            assert a.chrome_spot(.SideEdge).w == 12.0
+            a.chrome_set("{\"workbench.sash.size\": 500}")
+            assert a.chrome_spot(.SideEdge).w == 20.0
+            a.chrome_set("{\"workbench.sash.size\": 1}")
+            let at = a.chrome_spot(.SideEdge)
+            assert at.w == 4.0
+            a.canvas.mouse_x = at.x + 2.0
+            a.canvas.mouse_y = at.y + 100.0
+            a.now = 1000 * MS
+            a.paint()
+            // Not at once, and the window knows when to look again.
+            assert a.chrome_marks(1.0) == 0 && a.sash_nap() == Option<u64>.Some(301)
+            a.now = 1300 * MS
+            a.paint()
+            assert a.chrome_marks(1.0) == 1 && a.sash_nap() is .None
+            a.chrome_set("{\"workbench.sash.hoverDelay\": 0, \"workbench.sash.size\": 30}")
+            a.sash_hover = SashHover {}
+            a.paint()
+            assert a.chrome_marks(8.0) == 1
+            a.canvas.mouse_x = -1.0
+            a.paint()
+            assert a.chrome_marks(8.0) == 0 && a.sash_hover.over is .None
+            let bad = Settings.parse("{\"workbench.sash.size\": \"big\", \"workbench.sash.hoverDelay\": -5}").chrome
+            assert bad.sash_size == 4.0 && bad.sash_delay == 0
+            assert Settings.parse("{\"workbench.sash.hoverDelay\": 9000}").chrome.sash_delay == 2000
+        }?
+    }
+}
+
+test "the title bar and activity bar cast shadows unless workbench.shadows is off" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.chrome_set("{}")
+            let f = a.frame()
+            let both = a.part_shadows(f)
+            assert both.len() == 2 && both[0].1 is .Down && both[0].0.y == f.title.h && both[1].1 is .Right && both[1].0.x == f.activity.w
+            a.chrome_set("{\"workbench.sideBar.location\": \"right\"}")
+            assert a.part_shadows(a.frame())[1].1 is .Left
+            a.chrome_set("{\"workbench.shadows\": false}")
+            assert a.part_shadows(a.frame()).is_empty()
+            a.chrome_set("{\"workbench.shadows\": 0}")
+            assert a.part_shadows(a.frame()).len() == 2
+        }?
+    }
+}
+
+test "editor tabs are lower when window.density.editorTabHeight is compact" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.chrome_set("{}")
+            assert (try write("$dir/a.txt", "x\n")).is_ok() && a.open("$dir/a.txt")
+            assert a.tabs_h() == 35.0 && a.chrome_spot(.Tab { group: 0, at: 0 }).h == 35.0
+            a.chrome_set("{\"window.density.editorTabHeight\": \"compact\"}")
+            assert a.tabs_h() == 22.0 && a.chrome_spot(.Tab { group: 0, at: 0 }).h == 22.0
+            a.chrome_set("{\"window.density.editorTabHeight\": \"tiny\"}")
+            assert a.tabs_h() == 35.0
+        }?
+    }
+}
+
+test "do not disturb, as zen mode turns it on, still shows errors" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.chrome_set("{}")
+            a.run(.Zen)
+            assert a.quiet
+            a.say("Saved the chosen layout.")
+            a.say("Could not write the chosen file.")
+            a.paint()
+            assert !a.canvas.words().contains("Saved the chosen layout.") && a.canvas.words().contains("Could not write the chosen file.")
+            a.run(.ZenLeave)
+            a.chrome_set("{\"zenMode.silentNotifications\": false}")
+            a.run(.Zen)
+            assert !a.quiet
+            a.say("Saved again.")
+            a.paint()
+            assert a.canvas.words().contains("Saved again.")
+        }?
+    }
+    assert error_note("fatal: not a git repository") && error_note("Push FAILED.") && !error_note("2 files formatted.")
+}

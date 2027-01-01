@@ -1,0 +1,129 @@
+/// Where windows go and when they close: `window.newWindowDimensions`, `restoreFullscreen`,
+/// `confirmBeforeClose`, `closeWhenEmpty` and `clickThroughInactive`. As upstream's
+/// windowsStateHandler.ts, window.ts and menubar.ts.
+namespace codered
+
+/// What the window's loop knows of the window and the screen it's on, in the system's points.
+/// `origin` is where the system says the window is, and `up` that its y grows upwards.
+@derive(Copy, Eq)
+pub struct WindowFacts {
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+    pub origin: Option<(f32, f32)> = .None
+    pub screen_w: f32 = 0.0
+    pub screen_h: f32 = 0.0
+    pub free_x: f32 = 0.0
+    pub free_y: f32 = 0.0
+    pub free_w: f32 = 0.0
+    pub free_h: f32 = 0.0
+    /// The notch and what else the screen keeps at its top.
+    pub notch: f32 = 0.0
+    pub up: bool = false
+}
+
+/// What a window to be opened is told, over its command line.
+pub fn new_window_args(how: str, full: bool, f: WindowFacts) -> Vec<str> {
+    match how {
+        "fullscreen" => ["--full-screen"]
+        "maximized" => if f.free_w > 0.0 && f.free_h > 0.0 { ["--size", size_text(f.free_w, f.free_h), "--origin", "${whole_place(f.free_x)},${whole_place(f.free_y)}"] } else { [] }
+        "inherit" | "offset" => {
+            // One in full screen only gives that it is.
+            if full { return ["--full-screen"] }
+            if f.w <= 0.0 || f.h <= 0.0 { return [] }
+            let out: Vec<str> = ["--size", size_text(f.w, f.h)]
+            if f.origin is .Some((x, y)) {
+                let by: f32 = if how == "offset" { 30.0 } else { 0.0 }
+                out.push("--origin")
+                out.push("${whole_place(x + by)},${whole_place(if f.up { y - by } else { y + by })}")
+            }
+            out
+        }
+        _ => []
+    }
+}
+
+priv fn size_text(w: f32, h: f32) -> str { "${whole_points(w)}x${whole_points(h)}" }
+priv fn whole_points(x: f32) -> u64 { std.f32.clamp(std.f32.round(x), 0.0, 100_000.0).to_u64() }
+priv fn whole_place(x: f32) -> str { let n = std.f32.clamp(std.f32.round(x), -100_000.0, 100_000.0); if n < 0.0 { "-${(-n).to_u64()}" } else { "${n.to_u64()}" } }
+
+priv fn one_place(s: str) -> Option<f32> {
+    let below = s.starts_with("-")
+    let n: Option<u64> = try std.num.parse_u64(if below { s[1..].clone() } else { s.clone() })
+    let .Some(n) = n else { return .None }
+    if n > 100_000 { return .None }
+    .Some(if below { -n.to_f32() } else { n.to_f32() })
+}
+
+/// "X,Y" as `--origin` gives it.
+pub fn origin_of(text: str) -> Option<(f32, f32)> {
+    let p = text.split(",")
+    if p.len() != 2 { return .None }
+    match (one_place(p[0]), one_place(p[1])) { (.Some(x), .Some(y)) => .Some((x, y)), _ => .None }
+}
+
+/// The size and place changed: whether the window now covers its screen, which is how full screen
+/// shows when it was entered by the window's own button.
+pub fn App.window_facts_are(mut a: App, f: WindowFacts) {
+    let resized = f.w != a.facts.w || f.h != a.facts.h
+    a.facts = f
+    if !resized || f.screen_w <= 0.0 { return }
+    let full = f.w >= f.screen_w && f.h >= f.screen_h - f.notch
+    if full != a.is_full { a.is_full = full; a.stale = true }
+}
+
+/// `window.restoreFullscreen`: whether the window was left in full screen.
+pub fn App.keep_full_screen(a: App) needs { std.sys.Fs } {
+    if a.shared().is_empty() || a.kept.owner.is_empty() { return }
+    let _ = try std.sys.Fs.write_atomic(join(a.shared(), "full-screen"), std.bytes.of_str(if a.is_full { "true\n" } else { "false\n" }))
+}
+
+/// At the start of a window that wasn't asked for as a new one.
+pub fn App.restore_full_screen(mut a: App) needs { std.sys.Fs } {
+    if !a.settings.chrome.restore_full || a.is_full || a.shared().is_empty() { return }
+    if ((try std.sys.Fs.read_text(join(a.shared(), "full-screen"))).ok() ?? "").trim() == "true" { a.flip_full() }
+}
+
+/// `window.clickThroughInactive`, on the Mac: with it off, the click that brought the window to the
+/// front does nothing else. True when this press is that click.
+pub fn App.click_swallowed(mut a: App) -> bool {
+    let at = std.mem.take(mut a.woken_at)
+    !a.settings.chrome.click_through && a.first_mouse && at > 0 && a.now < at + 100 * MS
+}
+
+/// The window's close button, or what the system sends for it.
+pub fn App.close_window(mut a: App) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let keys = a.held_mods.cmd || a.held_mods.ctrl || a.held_mods.opt
+    a.asked_close = CloseAsk { window: true, by_keys: keys }
+    a.quit()
+}
+
+/// The Quit command, and the system's.
+pub fn App.quit_app(mut a: App, by_keys: bool) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    a.asked_close = CloseAsk { window: false, by_keys }
+    a.quit()
+}
+
+/// How the window was asked to go.
+@derive(Copy, Eq)
+pub struct CloseAsk { pub window: bool = false, pub by_keys: bool = false }
+
+/// `window.confirmBeforeClose`, and then leaving.
+pub fn App.confirm_close_or_quit(mut a: App) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let how = a.settings.chrome.confirm_close.clone()
+    if how != "always" && !(how == "keyboardOnly" && a.asked_close.by_keys) { a.quit_now(); return }
+    // Off the Mac, closing the last window is quitting.
+    let closing = a.asked_close.window && (a.first_mouse || (!a.shared().is_empty() && other_windows(a.shared()).any({ (o: Other) -> bool => o.owner != a.kept.owner })))
+    let mac = a.first_mouse
+    let title = if closing { "Are you sure you want to close the window?" } else if mac { "Are you sure you want to quit?" } else { "Are you sure you want to exit?" }
+    let yes = if closing { "Close Window" } else if mac { "Quit" } else { "Exit" }
+    a.question = .Some(Question { file: 0, title, detail: "", answers: [(yes, .LeaveSure), ("Cancel", .Cancel)] })
+    a.stale = true
+}
+
+/// `window.closeWhenEmpty`: upstream's `maybeCloseWindow`, after an editor closed.
+pub fn App.close_if_empty(mut a: App) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    if !a.settings.chrome.close_when_empty || !a.bare() || a.quitting || a.question is .Some(_) { return }
+    for g in a.groups { if !g.tabs.is_empty() { return } }
+    a.asked_close = CloseAsk { window: true }
+    a.quit()
+}

@@ -1,0 +1,204 @@
+/// What the system is set to look like, and the themes that follow it. There's no window host call
+/// for it, so the system's own programs are asked, by their full paths, and nothing of a workspace's
+/// has a say in what runs.
+namespace codered
+
+/// How often it's asked again while the window has the keyboard.
+priv const LOOK_EVERY: u64 = 30_000 * MS
+
+/// What the system is set to. Nothing is known until `known`.
+@derive(Copy, Eq)
+pub struct SystemLook {
+    pub known: bool = false
+    pub dark: bool = true
+    pub contrast: bool = false
+    pub still: bool = false
+}
+
+/// One question to the system, and what its answer is about.
+@derive(Eq)
+pub enum LookAsk { Scheme, Contrast, Invert, Motion }
+
+/// Where the asking stands.
+pub struct LookWatch {
+    pub seen: SystemLook = SystemLook {}
+    /// Errands out, and what's been answered of this round.
+    pub asked: Vec<(u64, LookAsk)> = []
+    pub next: SystemLook = SystemLook {}
+    /// When the system is next asked; 0 is at once.
+    pub due: u64 = 0
+}
+
+/// The programs that answer, on each system.
+pub fn look_questions(os: std.os.Os) -> Vec<(LookAsk, Vec<str>)> {
+    match os {
+        .MacOs => {
+            let read: Vec<str> = ["/usr/bin/defaults", "read"]
+            [
+                (.Scheme, ["/usr/bin/defaults", "read", "-g", "AppleInterfaceStyle"])
+                (.Contrast, ["/usr/bin/defaults", "read", "com.apple.universalaccess", "increaseContrast"])
+                (.Invert, ["/usr/bin/defaults", "read", "com.apple.universalaccess", "whiteOnBlack"])
+                (.Motion, ["/usr/bin/defaults", "read", "com.apple.universalaccess", "reduceMotion"])
+            ]
+        }
+        .Windows => {
+            let reg = "C:/Windows/System32/reg.exe"
+            let themes = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"
+            [
+                (.Scheme, [reg.clone(), "query", themes.clone(), "/v", "AppsUseLightTheme"])
+                (.Contrast, [reg.clone(), "query", "HKCU\\Control Panel\\Accessibility\\HighContrast", "/v", "Flags"])
+            ]
+        }
+        _ => {
+            let gsettings = "/usr/bin/gsettings"
+            [
+                (.Scheme, [gsettings.clone(), "get", "org.gnome.desktop.interface", "color-scheme"])
+                (.Contrast, [gsettings.clone(), "get", "org.gnome.desktop.a11y.interface", "high-contrast"])
+                (.Motion, [gsettings.clone(), "get", "org.gnome.desktop.interface", "enable-animations"])
+            ]
+        }
+    }
+}
+
+/// The number at the end of `reg query`'s line for a value.
+priv fn reg_number(said: str) -> Option<u64> {
+    for word in said.split(" ") {
+        let w = word.trim()
+        if !w.starts_with("0x") && !all_digits(w) { continue }
+        let hex = w.starts_with("0x")
+        let n: u64 = 0
+        let good = false
+        for b in std.bytes.of_str(if hex { w[2..].clone() } else { w.clone() }) {
+            let d: u64 = if b >= '0' && b <= '9' { (b - '0').to_u64() } else if hex && b >= 'a' && b <= 'f' { (b - 'a').to_u64() + 10 } else if hex && b >= 'A' && b <= 'F' { (b - 'A').to_u64() + 10 } else { return .None }
+            if n > 0xffff_ffff { return .None }
+            n = n * (if hex { 16 } else { 10 }) + d
+            good = true
+        }
+        if good { return .Some(n) }
+    }
+    .None
+}
+
+priv fn all_digits(s: str) -> bool { !s.is_empty() && std.bytes.of_str(s).all({ (b: u8) -> bool => b >= '0' && b <= '9' }) }
+
+/// Takes one answer into what this round knows. `said` is what the program printed, and `ok` whether
+/// it found what it was asked for: on a Mac a setting that was never set isn't there.
+pub fn SystemLook.answer(mut l: SystemLook, os: std.os.Os, ask: LookAsk, ok: bool, said: str) {
+    let word = said.trim().clone()
+    match os {
+        .MacOs => {
+            let on = ok && (word == "1" || word == "true")
+            match ask {
+                .Scheme => { l.known = true; l.dark = ok && word == "Dark" }
+                .Contrast | .Invert => l.contrast = l.contrast || on
+                .Motion => l.still = on
+            }
+        }
+        .Windows => {
+            let .Some(n) = (if ok { reg_number(word) } else { Option<u64>.None }) else { return }
+            match ask {
+                .Scheme => { l.known = true; l.dark = n == 0 }
+                .Contrast | .Invert => l.contrast = n % 2 == 1
+                .Motion => ()
+            }
+        }
+        _ => {
+            if !ok { return }
+            match ask {
+                .Scheme => { l.known = true; l.dark = word.contains("dark") }
+                .Contrast | .Invert => l.contrast = word == "true"
+                .Motion => l.still = word == "false"
+            }
+        }
+    }
+}
+
+/// The theme these settings come to on such a system: upstream's `getPreferredColorScheme`.
+pub fn ChromeSettings.theme_for(c: ChromeSettings, chosen: str, sys: SystemLook) -> str {
+    // Upstream has high contrast dark on Linux.
+    if c.detect_contrast && sys.contrast { return if sys.dark { c.contrast_theme.clone() } else { c.contrast_light_theme.clone() } }
+    if c.detect_scheme && sys.known { return if sys.dark { c.dark_theme.clone() } else { c.light_theme.clone() } }
+    chosen.clone()
+}
+
+/// The setting the theme picker writes: upstream's `getColorThemeSettingId`.
+pub fn App.theme_key(a: App) -> str {
+    let c = a.settings.chrome
+    if c.detect_contrast && a.look_watch.seen.contrast { return if a.look_watch.seen.dark { "workbench.preferredHighContrastColorTheme" } else { "workbench.preferredHighContrastLightColorTheme" } }
+    if c.detect_scheme && a.look_watch.seen.known { return if a.look_watch.seen.dark { "workbench.preferredDarkColorTheme" } else { "workbench.preferredLightColorTheme" } }
+    "workbench.colorTheme"
+}
+
+/// `window.systemColorTheme`: whether the system's own widgets are dark, as upstream's
+/// `updateSystemColorTheme` picks. Linux, and following the system's theme, go by the system.
+pub fn App.widgets_dark(a: App) -> bool {
+    let sys = a.look_watch.seen
+    let system = if sys.known { sys.dark } else { a.theme.dark }
+    if std.os.target() is .Linux || a.settings.chrome.detect_scheme { return system }
+    match a.settings.chrome.system_theme { "dark" => true, "light" => false, "auto" => a.theme.dark, _ => system }
+}
+
+/// `workbench.reduceMotion`, as upstream's `isMotionReduced`.
+pub fn App.motion_reduced(a: App) -> bool { a.settings.chrome.reduce_motion == "on" || (a.settings.chrome.reduce_motion == "auto" && a.look_watch.seen.still) }
+
+/// The system is like this now: the colours follow where the settings say so.
+pub fn App.system_is(mut a: App, now: SystemLook) needs { std.sys.Fs } {
+    if now == a.look_watch.seen { return }
+    a.look_watch.seen = now
+    a.stale = true
+    let want = a.settings.chrome.theme_for(a.settings.chosen_theme, now)
+    if want == a.settings.theme { return }
+    a.settings.theme = want.clone()
+    // A list of themes that's open keeps showing what it has lit.
+    if a.picker is .None { a.wear(want, a.settings.icon_theme) }
+}
+
+/// Keeps what was seen for the next start, so it doesn't begin in the wrong colours.
+pub fn App.keep_look(a: App) needs { std.sys.Fs } {
+    let s = a.look_watch.seen
+    if a.shared().is_empty() || !s.known { return }
+    let _ = try std.sys.Fs.write_atomic(join(a.shared(), "system-look"), std.bytes.of_str("${if s.dark { "dark" } else { "light" }} ${s.contrast} ${s.still}\n"))
+}
+
+pub fn App.recall_look(mut a: App) needs { std.sys.Fs } {
+    if a.shared().is_empty() { return }
+    let .Some(text) = (try std.sys.Fs.read_text(join(a.shared(), "system-look"))).ok() else { return }
+    let w = [x.clone() for x in text.trim().split(" ")]
+    if w.len() != 3 { return }
+    a.look_watch.seen = SystemLook { known: true, dark: w[0] == "dark", contrast: w[1] == "true", still: w[2] == "true" }
+}
+
+/// The window got the keyboard: whatever was changed elsewhere is looked at now.
+pub fn App.ask_look_soon(mut a: App) { a.look_watch.due = 0 }
+
+/// Queues the questions when they're due. The window's loop calls it; tests give the answers.
+pub fn App.ask_system_look(mut a: App) {
+    if !a.look_watch.asked.is_empty() || a.now < a.look_watch.due { return }
+    a.look_watch.due = a.now + LOOK_EVERY
+    a.look_watch.next = SystemLook {}
+    for (ask, argv) in look_questions(std.os.target()) {
+        a.errand_ids += 1
+        a.look_watch.asked.push((a.errand_ids, ask))
+        let dir = parent_of(argv[0])
+        a.errands.push(Errand { id: a.errand_ids, lane: "look".clone(), argv: argv.clone(), dir, env: [], input: [] })
+    }
+}
+
+/// An answer. True when the errand was one of these.
+pub fn App.take_system_look(mut a: App, d: Done) -> bool needs { std.sys.Fs } {
+    let ask: Option<LookAsk> = .None
+    for (id, what) in a.look_watch.asked { if id == d.id { ask = .Some(what) } }
+    let .Some(what) = ask else { return false }
+    a.look_watch.asked = [(i, w) for (i, w) in a.look_watch.asked if i != d.id]
+    a.look_watch.next.answer(std.os.target(), what, d.code == 0, std.text.from_utf8_lossy(d.out))
+    if a.look_watch.asked.is_empty() {
+        let now = a.look_watch.next
+        // A system that couldn't be asked says nothing, and what was seen before stays.
+        if now.known || now.contrast || now.still {
+            let changed = now != a.look_watch.seen
+            a.system_is(now)
+            if changed { a.keep_look() }
+        }
+    }
+    true
+}

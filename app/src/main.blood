@@ -2,7 +2,7 @@
 namespace codered
 
 @derive(Eq)
-pub enum Msg { In(ui.InputEvent), Press { act: Act }, Sized(ui.WindowInfo), Quit }
+pub enum Msg { In(ui.InputEvent), Press { act: Act }, Sized(ui.WindowInfo), Closed, Quit }
 
 priv fn take(move e: ui.InputEvent) -> ui.Reply<Msg> { match e.kind { .KeyUp { .. } => .Pass, _ => .Send(.In(e)) } }
 
@@ -73,7 +73,7 @@ priv fn replay_layer(mut v: ui.View<Msg>, c: Canvas, drawn: Map<str, ui.ImageId>
     }
 }
 
-priv struct Args { paths: Vec<str>, call: Call = Call {}, goto: bool = false, add: bool = false, remove: bool = false, stay: bool = false, tell: str = "", cant: str = "", profile: Option<str> = .None, shot: str = "", w: f32 = 1280.0, h: f32 = 820.0, wait: u64 = 0, script: str = "" }
+priv struct Args { full: bool = false, origin: Option<(f32, f32)> = .None, paths: Vec<str>, call: Call = Call {}, goto: bool = false, add: bool = false, remove: bool = false, stay: bool = false, tell: str = "", cant: str = "", profile: Option<str> = .None, shot: str = "", w: f32 = 1280.0, h: f32 = 820.0, wait: u64 = 0, script: str = "" }
 
 priv fn read_args(given: Vec<str>) -> Args {
     let out = Args { paths: [] }
@@ -95,6 +95,9 @@ priv fn read_args(given: Vec<str>) -> Args {
             "--stay" => out.stay = true
             "--profile" => { out.profile = .Some(next); i += 1 }
             "--shot" => { out.shot = next; i += 1 }
+            // What a window opened from another is told of its place.
+            "--full-screen" => out.full = true
+            "--origin" => { out.origin = origin_of(next); i += 1 }
             "--keys" => { out.script = next; i += 1 }
             "--settle" => { out.wait = (try std.num.parse_u64(next)).ok() ?? 0; i += 1 }
             "--size" => {
@@ -173,6 +176,7 @@ pub fn main() -> u8 {
         let all: Vec<Other> = if args.shot.is_empty() && !base.is_empty() { other_windows(base) } else { [] }
         let own = Settings.parse((try std.sys.Fs.read_text(join(base, "settings.json"))).ok() ?? "")
         let _ = a.wear_profile(if args.profile is .Some(_) { asked } else { profile_to_use(base, args.call.folder, own.new_profile, all) })
+        a.recall_look()
         a.load_config()
         if args.profile is .Some(_) && args.shot.is_empty() && !a.home.is_empty() {
             let _ = try std.sys.Fs.make_dir_all(a.home)
@@ -202,7 +206,9 @@ pub fn main() -> u8 {
         a.take_up(a.settings.restore && !args.call.fresh && (args.call.files.is_empty() || !folder.is_empty()))
         a.note_root()
         a.take_call(args.call)
+        if args.shot.is_empty() { if args.full { a.flip_full() } else if !args.call.fresh { a.restore_full_screen() } }
         a.window(mut args)
+        a.keep_full_screen()
         a.save_recent()
         a.leave_windows()
         if move lock is .Some(l) { std.sys.Fs.Lock.release(move l) }
@@ -250,7 +256,7 @@ priv fn App.window(mut a: App, mut args: Args) needs { std.sys.Fs, std.sys.Env, 
     let fonts = Fonts.new()
     let drawn_for = ""
     while true {
-        if !quiet { a.look_around(mut eyes) }
+        if !quiet { a.look_around(mut eyes); a.ask_system_look() }
         a.read_clock()
         a.tick(std.sys.Clock.now())
         a.pump(mut live)
@@ -260,6 +266,7 @@ priv fn App.window(mut a: App, mut args: Args) needs { std.sys.Fs, std.sys.Env, 
         a.pump_chat(mut agents)
         a.pump_kernels(mut kernels)
         a.pump_tests(mut test_jobs)
+        if a.emptied { a.emptied = false; a.close_if_empty() }
         a.seek()
         a.seek_quick_text()
         a.seek_search_editor()
@@ -267,20 +274,23 @@ priv fn App.window(mut a: App, mut args: Args) needs { std.sys.Fs, std.sys.Env, 
         a.quick()
         a.colour_maps()
         a.hear_calls()
+        if !quiet { a.see_window(mut r) }
         a.serve(mut r)
         if a.stale { a.paint(); r.invalidate(ui.app.MAIN); r.wake_now() }
         if a.quitting { break }
         a.fetch_art(mut r, mut fonts, mut drawn_for, if quiet { 1_000_000_000 } else { 6_000_000 })
         r.set_idle_wait_ms(if quiet { 5 } else { a.nap() })
         let name = a.title()
-        let dark = a.theme.dark
+        let dark = a.widgets_dark()
+        let motion: ui.MotionPref = if a.motion_reduced() { .Reduced } else { .Full }
         let alive = r.next(mut a, { _s, mut sh =>
             sh.window_with(ui.app.MAIN, name, ui.app.WindowSpec {
-                kind: .Standard { initial_size: ui.Size { w: args.w, h: args.h }, min: .Some(ui.Size { w: 520.0, h: 320.0 }), close: .Ask, tabbed: true }
+                kind: .Standard { initial_size: ui.Size { w: args.w, h: args.h }, initial_origin: (match args.origin { .Some((x, y)) => .Some(ui.app.Point.new(x, y)), .None => .None }), min: .Some(ui.Size { w: 520.0, h: 320.0 }), close: .Ask, tabbed: true }
                 theme: if dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
+                motion
                 capacity: 1024
             })
-            sh.on_close(.Quit)
+            sh.on_close(.Closed)
             sh.on_quit(.Quit)
             sh.on_change { i => .Sized(i) }
         }, { _w, s, mut v => show(mut v, s) }, { mut s, move m, mut c =>
@@ -296,8 +306,9 @@ priv fn App.window(mut a: App, mut args: Args) needs { std.sys.Fs, std.sys.Env, 
                     _ => s.input(shrunk(move e, s.scale))
                 }
                 .Press { act } => s.press_act(act)
-                .Sized(i) => { s.sized(i.w, i.h); if i.scale > 0.0 { s.dots = i.scale } }
-                .Quit => s.quit()
+                .Sized(i) => { s.sized(i.w, i.h); if i.scale > 0.0 { s.dots = i.scale }; if i.focused { s.ask_look_soon() } }
+                .Closed => s.close_window()
+                .Quit => s.quit_app(true)
             }
             if s.full_screen() { c.fullscreen() }
             if s.stale { s.paint() }
@@ -405,6 +416,24 @@ priv fn App.full_screen(mut a: App) -> bool {
     false
 }
 
+/// Looks at where the window is and how big its screen is.
+priv fn App.see_window(mut a: App, mut r: ui.app.Runner<ui.app.Main, Msg>) needs { ui.WindowHost } {
+    let f = WindowFacts { w: a.w * a.scale, h: a.h * a.scale }
+    let _ = r.with_window(ui.app.MAIN) { mut w =>
+        if w.window_display() is .Some(d) {
+            let all = std.simd.f32x4.to_array(d.frame)
+            let free = std.simd.f32x4.to_array(d.visible)
+            f.screen_w = all[2]; f.screen_h = all[3]
+            f.free_x = free[0]; f.free_y = free[1]; f.free_w = free[2]; f.free_h = free[3]
+            f.notch = std.simd.f32x4.to_array(d.safe_insets)[1]
+            f.up = (d.flags & ui.DISPLAY_TOP_LEFT_ORIGIN) == 0
+        }
+    }
+    let xy: [f32; 2] = [0.0, 0.0]
+    if ui.WindowHost.panel_origin(r.window_handle(ui.app.MAIN), mut xy[..]) != 0 { f.origin = .Some((xy[0], xy[1])) }
+    a.window_facts_are(f)
+}
+
 /// Does what the workbench asked of the system since the last turn.
 priv fn App.serve(mut a: App, mut r: ui.app.Runner<ui.app.Main, Msg>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, ui.WindowHost, ui.desktop.Host, codered.menubar.Bar } {
     let later: Vec<Want> = []
@@ -458,6 +487,7 @@ priv fn App.serve(mut a: App, mut r: ui.app.Runner<ui.app.Main, Msg>) needs { st
             }
             .Window { path, profile } => {
                 let argv: Vec<str> = ["--new-window"]
+                for x in new_window_args(a.settings.chrome.new_size, a.is_full, a.facts) { argv.push(x.clone()) }
                 if profile is .Some(p) { argv.push("--profile"); argv.push(if p.is_empty() { PLAIN_PROFILE.clone() } else { p.clone() }) }
                 if !path.is_empty() { argv.push("--"); argv.push(path.clone()) }
                 if !start_apart(argv) { a.say("Couldn't open another window.") }
