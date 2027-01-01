@@ -159,8 +159,6 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # Read, but not all of it does what upstream does.
 PARTLY = {
-    'scm.graph.showIncomingChanges': 'Its row lists the changed files flat and opens one comparison at a time, not all of them together.',
-    'scm.graph.showOutgoingChanges': 'Its row lists the changed files flat and opens one comparison at a time, not all of them together.',
     'window.commandCenter': 'No hover; where Linux and Windows have no painted menu strip (a compact or hidden menu bar) there is no command center.',
     'window.newWindowDimensions': 'Only the Mac tells where a window is, so elsewhere "inherit" and "offset" give the size alone, and "maximized" sizes the window to the free screen rather than maximizing it.',
     'window.clickThroughInactive': 'The click is told apart by coming within 100 ms of the window getting the keyboard; not tried on a real window.',
@@ -203,10 +201,9 @@ PARTLY = {
     'editor.definitionLinkOpensInPeek': 'The word is not underlined while the key is held.',
     'editor.peekWidgetDefaultFocus': 'The code in a peek has no cursor of its own: with "editor" the arrows scroll it.',
     'scm.graph.badges': 'The graph has no picker of refs and no base branch, so "filter" shows the checked out branch and the one it follows.',
-    'git.blame.editorDecoration.enabled': "Only the focused editor's working file; staged and compared texts have no blame, and the hover has no avatar, statistics actions or links.",
-    'git.blame.editorDecoration.template': 'Emoji shortcodes in a subject are left as written, and dates are written year-month-day rather than by locale.',
-    'git.blame.statusBarItem.enabled': "Clicking the item doesn't open the commit.",
-    'git.blame.statusBarItem.template': 'Emoji shortcodes in a subject are left as written, and dates are written year-month-day rather than by locale.',
+    'git.blame.editorDecoration.enabled': "The hover has no avatar and no link to the commit on the web, which upstream's GitHub extension adds.",
+    'git.blame.editorDecoration.template': "Dates are written as the system's locale does for about a dozen languages, and year-month-day for others.",
+    'git.blame.statusBarItem.template': "Dates are written as the system's locale does for about a dozen languages, and year-month-day for others.",
     'scm.repositories.selectionMode': 'There is one message box and commit button, for the chosen repository; a line of another one switches to it.',
     'scm.repositories.explorer': 'Lists branches, tags and the latest stash of the chosen repository; no worktrees or remote branches, and only checkout and pop act on them.',
     'git.openRepositoryInParentFolders': 'A parent repository whose folder is not trusted is not offered; open and trust that folder instead.',

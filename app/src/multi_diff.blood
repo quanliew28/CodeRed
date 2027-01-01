@@ -1,0 +1,401 @@
+/// Every file a commit changed, or a row of the graph, in one scrolling tab (upstream's
+/// multiDiffEditor). Each has a head that folds it away. A file's two texts are asked of Git when
+/// it comes into view, and only the rows in view are painted.
+namespace codered
+
+/// Lines kept round a change, and the fewest worth hiding (upstream's `hideUnchangedRegions`).
+priv const MULTI_ROUND: u64 = 3
+priv const MULTI_HEAD: f32 = 30.0
+
+/// A row of one file: a line of the old text, of the new one, both, or a count of lines left out.
+pub struct MultiRow { pub old: Option<u64> = .None, pub new: Option<u64> = .None, pub changed: bool = false, pub hidden: u64 = 0 }
+
+pub struct MultiPart {
+    pub letter: str
+    pub path: str
+    pub from: str
+    pub folded: bool = false
+    /// The unchanged lines show too, after a click on a count of them.
+    pub whole: bool = false
+    /// It has been in view, so its texts are to be asked for.
+    pub wanted: bool = false
+    /// The two errands, 0 before they're asked.
+    pub asked_old: u64 = 0
+    pub asked_new: u64 = 0
+    pub got_old: Option<Vec<u8>> = .None
+    pub got_new: Option<Vec<u8>> = .None
+    pub ready: bool = false
+    pub rows: Vec<MultiRow> = []
+    /// Said in place of rows.
+    pub note: str = ""
+    pub old: Option<File> = .None
+    pub new: Option<File> = .None
+}
+
+/// One such tab. `file` is the id of the empty document that stands for it.
+pub struct MultiDiff {
+    pub file: u64
+    pub key: str
+    /// The two revisions; none before for the first commit of all.
+    pub before: str = ""
+    pub after: str = ""
+    /// The errand that lists the files, and whether it has answered.
+    pub asked: u64 = 0
+    pub listed: bool = false
+    pub parts: Vec<MultiPart> = []
+    pub top: f32 = 0.0
+    /// How high it was all painted, and the room it had.
+    pub high: f32 = 0.0
+    pub room: f32 = 0.0
+}
+
+pub fn App.multi_of(a: App, file: u64) -> Option<u64> {
+    for k in 0..a.multis.len() { if a.multis[k].file == file { return .Some(k) } }
+    .None
+}
+
+/// The tab in front, when it's one of these.
+pub fn App.multi_here(a: App) -> Option<u64> {
+    let .Some(i) = a.here() else { return .None }
+    a.multi_of(a.files[i].id)
+}
+
+/// Shows the tab for `key`, making it when there's none; none when it was already there.
+priv fn App.multi_tab(mut a: App, key: str, title: str) -> Option<u64> {
+    let view = "multi $key"
+    for f in a.files { if f.view == view { let id = f.id; a.show(id); return .None } }
+    let doc = codered.core.Doc.from_str("")
+    doc.read_only = true
+    let i = a.add("", title, move doc)
+    a.files[i].view = move view
+    let id = a.files[i].id
+    a.multis.push(MultiDiff { file: id, key: key.clone() })
+    a.show(id)
+    .Some(a.multis.len() - 1)
+}
+
+/// `git.viewCommit`: what a commit changed against its first parent.
+pub fn App.open_commit(mut a: App, hash: str) needs { std.sys.Fs, std.sys.Process } {
+    if a.git.root.is_empty() || hash.is_empty() { return }
+    let .Some(k) = a.multi_tab("commit $hash", a.short_hash(hash)) else { return }
+    let file = a.multis[k].file
+    a.multis[k].after = hash.clone()
+    a.multis[k].asked = a.git(.MultiCommit { file }, ["--literal-pathspecs", "-c", "i18n.logOutputEncoding=UTF-8", "log", "-1", "-z", "--format=%P%x00%s", "--name-status", "-M", "--diff-merges=first-parent", "--root", hash.clone(), "--"], [], "multi")
+}
+
+/// Two revisions compared, as the rows of the graph for what comes in and goes out are.
+pub fn App.open_range(mut a: App, before: str, after: str, title: str) needs { std.sys.Fs, std.sys.Process } {
+    if a.git.root.is_empty() { return }
+    let .Some(k) = a.multi_tab("range $before $after", title) else { return }
+    let file = a.multis[k].file
+    a.multis[k].before = before.clone()
+    a.multis[k].after = after.clone()
+    let args: Vec<str> = ["diff-tree", "-r", "-z", "--no-commit-id", "--name-status", "-M"]
+    if before.is_empty() { args.push("--root") } else { args.push(before.clone()) }
+    args.push(after.clone())
+    args.push("--")
+    a.multis[k].asked = a.git(.MultiRange { file }, args, [], "multi")
+}
+
+/// "Open Changes" on a row of the graph.
+pub fn App.open_graph_changes(mut a: App, at: u64) needs { std.sys.Fs, std.sys.Process } {
+    if at >= a.graph.rows.len() { return }
+    let id = a.graph.rows[at].item.id.clone()
+    let subject = a.graph.rows[at].item.subject.clone()
+    let upstream = a.git.now.upstream.clone()
+    let branch = a.git.now.branch.clone()
+    if id == GRAPH_INCOMING { a.open_range(a.graph.base.clone(), "refs/remotes/$upstream", "$subject - $branch \u{2194} $upstream"); return }
+    if id == GRAPH_OUTGOING { a.open_range(a.graph.base.clone(), a.git.now.commit.clone(), "$subject - $upstream \u{2194} $branch"); return }
+    a.open_commit(id)
+}
+
+priv fn multi_files(parts: [str]) -> Vec<MultiPart> {
+    let out: Vec<MultiPart> = []
+    let k: u64 = 0
+    while k + 1 < parts.len() {
+        let word = parts[k].trim().clone()
+        if word.is_empty() { k += 1; continue }
+        let letter = word[..1].clone()
+        // A rename or a copy names both.
+        if (letter == "R" || letter == "C") && k + 2 < parts.len() { out.push(MultiPart { letter, from: parts[k + 1].clone(), path: parts[k + 2].clone() }); k += 3 }
+        else { out.push(MultiPart { letter, from: parts[k + 1].clone(), path: parts[k + 1].clone() }); k += 2 }
+    }
+    out
+}
+
+/// The parents and subject of a commit, then its files.
+pub fn App.take_multi_commit(mut a: App, file: u64, ok: bool, text: str) {
+    let .Some(k) = a.multi_of(file) else { return }
+    a.multis[k].listed = true
+    a.stale = true
+    if !ok { return }
+    let parts = [p.clone() for p in text.split("\x00")]
+    if parts.len() < 2 { return }
+    let parents = [p.clone() for p in parts[0].split(" ") if !p.is_empty()]
+    a.multis[k].before = if parents.is_empty() { "" } else { parents[0].clone() }
+    let rest = [parts[n].clone() for n in 2..parts.len()]
+    a.multis[k].parts = multi_files(rest)
+    let title = "${a.short_hash(a.multis[k].after)} - ${parts[1]}"
+    if a.index(file) is .Some(i) { a.files[i].name = title }
+}
+
+pub fn App.take_multi_range(mut a: App, file: u64, ok: bool, text: str) {
+    let .Some(k) = a.multi_of(file) else { return }
+    a.multis[k].listed = true
+    a.stale = true
+    if !ok { return }
+    a.multis[k].parts = multi_files([p.clone() for p in text.split("\x00")])
+}
+
+/// Asks for the texts of the files that have come into view.
+pub fn App.multi_tick(mut a: App) {
+    if a.multis.is_empty() { return }
+    let open = [f.id for f in a.files]
+    a.multis.retain({ (m: MultiDiff) -> bool => open.contains(m.file) })
+    for k in 0..a.multis.len() {
+        let file = a.multis[k].file
+        for p in 0..a.multis[k].parts.len() {
+            if !a.multis[k].parts[p].wanted || a.multis[k].parts[p].asked_old != 0 { continue }
+            let letter = a.multis[k].parts[p].letter.clone()
+            let old = if a.multis[k].before.is_empty() || letter == "A" { "" } else { "${a.multis[k].before}:${a.multis[k].parts[p].from}" }
+            let new = if letter == "D" { "" } else { "${a.multis[k].after}:${a.multis[k].parts[p].path}" }
+            a.multis[k].parts[p].asked_old = a.git(.MultiText { file }, ["cat-file", "blob", old], [], "multi")
+            a.multis[k].parts[p].asked_new = a.git(.MultiText { file }, ["cat-file", "blob", new], [], "multi")
+        }
+    }
+}
+
+/// One of a file's two texts. One that Git doesn't have counts as empty.
+pub fn App.take_multi_text(mut a: App, file: u64, id: u64, ok: bool, text: Vec<u8>) {
+    let .Some(k) = a.multi_of(file) else { return }
+    for p in 0..a.multis[k].parts.len() {
+        let old = a.multis[k].parts[p].asked_old == id
+        if !old && a.multis[k].parts[p].asked_new != id { continue }
+        let full = join(a.git.root, a.multis[k].parts[p].path)
+        let d: Vec<u8> = if ok { without_cr(a.readable(full, text.clone())) } else { [] }
+        if old { a.multis[k].parts[p].got_old = .Some(move d) } else { a.multis[k].parts[p].got_new = .Some(move d) }
+        if a.multis[k].parts[p].got_old is .Some(_) && a.multis[k].parts[p].got_new is .Some(_) { a.multi_lay(k, p) }
+        a.stale = true
+        return
+    }
+}
+
+priv fn line_count_of(text: [u8]) -> u64 {
+    let n: u64 = 0
+    for b in text { if b == 10 { n += 1 } }
+    if !text.is_empty() && text[text.len() - 1] != 10 { n += 1 }
+    n
+}
+
+/// The rows of a file, from its two texts.
+fn multi_rows(was: [u8], now: [u8], whole: bool) -> Vec<MultiRow> {
+    let lines = line_count_of(now)
+    let out: Vec<MultiRow> = []
+    // Where the lines both have begin, on each side.
+    let (old, new) = (0u64, 0u64)
+    let marks = marks_of(was, now)
+    for n in 0..=marks.len() {
+        let to = if n < marks.len() { marks[n].from } else { lines }
+        let same = if to > new { to - new } else { 0 }
+        let head = if n == 0 { 0 } else { std.num.min(same, MULTI_ROUND) }
+        let tail = if n == marks.len() { 0 } else { std.num.min(same - head, MULTI_ROUND) }
+        let cut = same - head - tail
+        for l in 0..same {
+            if !whole && cut >= MULTI_ROUND && l >= head && l < head + cut {
+                if l == head { out.push(MultiRow { hidden: cut }) }
+                continue
+            }
+            out.push(MultiRow { old: .Some(old + l), new: .Some(new + l) })
+        }
+        if n == marks.len() { break }
+        let m = marks[n]
+        old += same
+        new += same
+        let come = m.to - m.from
+        for l in 0..std.num.max(m.gone, come) {
+            out.push(MultiRow { old: if l < m.gone { .Some(old + l) } else { .None }, new: if l < come { .Some(new + l) } else { .None }, changed: true })
+        }
+        old += m.gone
+        new += come
+    }
+    out
+}
+
+priv fn App.multi_lay(mut a: App, k: u64, p: u64) {
+    let was: Vec<u8> = match a.multis[k].parts[p].got_old { .Some(x) => x.clone(), .None => [] }
+    let now: Vec<u8> = match a.multis[k].parts[p].got_new { .Some(x) => x.clone(), .None => [] }
+    let path = a.multis[k].parts[p].path.clone()
+    a.multis[k].parts[p].ready = true
+    if was.len() > MARKS_MAX || now.len() > MARKS_MAX { a.multis[k].parts[p].note = "The file is too large to compare."; return }
+    if was.contains(0) || now.contains(0) { a.multis[k].parts[p].note = "The file is not displayed because it isn't text."; return }
+    a.multis[k].parts[p].rows = multi_rows(was, now, a.multis[k].parts[p].whole)
+    if a.multis[k].parts[p].rows.is_empty() { a.multis[k].parts[p].note = "The file has no lines." }
+    let name = base_name(path)
+    let full = join(a.git.root, path)
+    for old in [true, false] {
+        let text = if old { was.clone() } else { now.clone() }
+        let doc = codered.core.Doc.from_str(std.text.from_utf8_lossy(text))
+        let paint = a.highlighter(name, full, first_line(doc.buf))
+        let f = File { id: 0, path: "", name: name.clone(), doc: move doc, paint: move paint }
+        if old { a.multis[k].parts[p].old = .Some(move f) } else { a.multis[k].parts[p].new = .Some(move f) }
+    }
+}
+
+pub fn App.multi_fold(mut a: App, at: u64) {
+    let .Some(k) = a.multi_here() else { return }
+    if at >= a.multis[k].parts.len() { return }
+    a.multis[k].parts[at].folded = !a.multis[k].parts[at].folded
+    a.stale = true
+}
+
+/// Shows the unchanged lines of a file.
+pub fn App.multi_widen(mut a: App, at: u64) {
+    let .Some(k) = a.multi_here() else { return }
+    if at >= a.multis[k].parts.len() || !a.multis[k].parts[at].ready || !a.multis[k].parts[at].note.is_empty() { return }
+    a.multis[k].parts[at].whole = true
+    let was: Vec<u8> = match a.multis[k].parts[at].got_old { .Some(x) => x.clone(), .None => [] }
+    let now: Vec<u8> = match a.multis[k].parts[at].got_new { .Some(x) => x.clone(), .None => [] }
+    a.multis[k].parts[at].rows = multi_rows(was, now, true)
+    a.stale = true
+}
+
+pub fn App.multi_scroll(mut a: App, k: u64, by: f32) {
+    let most = std.f32.max(a.multis[k].high - a.multis[k].room, 0.0)
+    let to = std.f32.clamp(a.multis[k].top + by, 0.0, most)
+    if to != a.multis[k].top { a.multis[k].top = to; a.stale = true }
+}
+
+priv fn App.multi_part_high(a: App, k: u64, p: u64) -> f32 {
+    if a.multis[k].parts[p].folded { return MULTI_HEAD }
+    let lh = a.line_h()
+    if !a.multis[k].parts[p].ready { return MULTI_HEAD + lh * 3.0 }
+    MULTI_HEAD + lh * std.num.max(a.multis[k].parts[p].rows.len(), 1).to_f32()
+}
+
+pub fn App.paint_multi(mut a: App, g: u64, k: u64, f: GroupFrame) {
+    let t = a.theme
+    let all = rect(f.all.x, f.text.y, f.all.w, f.text.h)
+    a.canvas.sheet(all, .Some(t.bg))
+    let high: f32 = 0.0
+    for p in 0..a.multis[k].parts.len() { high += a.multi_part_high(k, p) }
+    a.multis[k].high = high
+    a.multis[k].room = all.h
+    let most = std.f32.max(high - all.h, 0.0)
+    if a.multis[k].top > most { a.multis[k].top = most }
+    if a.multis[k].parts.is_empty() {
+        let words = if a.multis[k].listed { "No changes" } else { "Loading..." }
+        let _ = a.canvas.label(rect(all.x + 16.0, all.y + 8.0, all.w - 20.0, 20.0), words, T_UI, t.dim)
+        return
+    }
+    let y = all.y - a.multis[k].top
+    // One file at a time: how high it is tells whether the next is in view at all.
+    let waiting = false
+    for p in 0..a.multis[k].parts.len() {
+        let h = a.multi_part_high(k, p)
+        if y >= all.y + all.h { break }
+        if y + h > all.y {
+            if !a.multis[k].parts[p].folded && !waiting { a.multis[k].parts[p].wanted = true }
+            if !a.multis[k].parts[p].folded && !a.multis[k].parts[p].ready { waiting = true }
+            a.paint_multi_part(k, p, all, y)
+        }
+        y += h
+    }
+    a.canvas.sheet(all, .None)
+}
+
+priv fn App.paint_multi_part(mut a: App, k: u64, p: u64, all: ui.Rect, y: f32) {
+    let t = a.theme
+    let lh = a.line_h()
+    let folded = a.multis[k].parts[p].folded
+    // The head stays at the top while its rows pass under it.
+    let end = y + a.multi_part_high(k, p)
+    let head_y = std.f32.min(std.f32.max(y, all.y), end - MULTI_HEAD)
+    if !folded {
+        let body = y + MULTI_HEAD
+        if !a.multis[k].parts[p].ready { let _ = a.canvas.label(rect(all.x + 40.0, body + 4.0, all.w - 48.0, lh), "Loading...", T_UI, t.dim) }
+        else if !a.multis[k].parts[p].note.is_empty() { let _ = a.canvas.label(rect(all.x + 40.0, body, all.w - 48.0, lh), a.multis[k].parts[p].note, T_UI, t.dim) }
+        else {
+            let first = (std.f32.max(all.y - body, 0.0) / lh).to_u64()
+            let last = std.num.min(a.multis[k].parts[p].rows.len(), (std.f32.max(all.y + all.h - body, 0.0) / lh).to_u64() + 1)
+            let half = all.w / 2.0
+            a.paint_multi_side(k, p, true, rect(all.x, body, half, all.h), first, last)
+            a.paint_multi_side(k, p, false, rect(all.x + half, body, all.w - half, all.h), first, last)
+            for n in first..last {
+                let hidden = a.multis[k].parts[p].rows[n].hidden
+                if hidden == 0 { continue }
+                let r = rect(all.x, body + n.to_f32() * lh, all.w, lh)
+                if a.canvas.spot(r, .MultiMore { at: p }, .Hand) { a.canvas.fill(r, t.hover) } else { a.canvas.fill(r, t.side) }
+                let _ = a.canvas.label(rect(r.x + 40.0, r.y, r.w - 48.0, lh), "$hidden hidden lines", T_SMALL, t.dim)
+            }
+            a.canvas.fill(rect(all.x + half, body, 1.0, lh * a.multis[k].parts[p].rows.len().to_f32()), t.line)
+        }
+    }
+    let head = rect(all.x, head_y, all.w, MULTI_HEAD)
+    a.canvas.sheet(rect(all.x, std.f32.max(head_y, all.y), all.w, MULTI_HEAD), .None)
+    a.canvas.fill(head, t.panel)
+    if a.canvas.spot(head, .MultiHead { at: p }, .Hand) { a.canvas.fill(head, t.hover) }
+    a.canvas.fill(rect(all.x, head_y, all.w, 1.0), t.line)
+    a.canvas.icon(rect(head.x + 10.0, head.y, 14.0, MULTI_HEAD), if folded { "chevron.right" } else { "chevron.down" }, 9.0, t.dim)
+    let path = a.multis[k].parts[p].path.clone()
+    let from = a.multis[k].parts[p].from.clone()
+    let name = base_name(path)
+    let used = a.canvas.label(rect(head.x + 30.0, head.y, head.w - 70.0, MULTI_HEAD), name, T_BOLD, t.text)
+    let folder = if path.len() > name.len() { path[..path.len() - name.len() - 1].clone() } else { "" }
+    let under = if from != path { "$folder \u{2190} $from" } else { folder }
+    if !under.is_empty() && head.w - 80.0 - used > 30.0 { let _ = a.canvas.label(rect(head.x + 38.0 + used, head.y, head.w - 70.0 - used, MULTI_HEAD), under, T_SMALL, t.dim) }
+    let _ = a.canvas.label(rect(head.x + head.w - 24.0, head.y, 14.0, MULTI_HEAD), a.multis[k].parts[p].letter, T_SMALL, t.dim)
+    a.canvas.sheet(all, .None)
+}
+
+/// The rows `first..last` of one side of a file, the old one or the new.
+priv fn App.paint_multi_side(mut a: App, k: u64, p: u64, old: bool, at: ui.Rect, first: u64, last: u64) {
+    if last <= first { return }
+    let t = a.theme
+    let lh = a.line_h()
+    let ty = Type { face: a.code_face(), pt: a.settings.font_size }
+    let drop = (lh - line_box(ty)) / 2.0
+    let gutter = a.cell * 6.0
+    let text = rect(at.x + gutter, at.y + first.to_f32() * lh, at.w - gutter - 1.0, (last - first).to_f32() * lh)
+    let lines: Vec<(f32, u64, bool)> = []
+    for n in first..last {
+        let y = at.y + n.to_f32() * lh
+        let row = a.multis[k].parts[p].rows[n]
+        if row.hidden > 0 { continue }
+        let line = if old { row.old } else { row.new }
+        if line is .Some(l) {
+            if row.changed { a.canvas.fill(rect(at.x, y, at.w, lh), ui.Color.mix_srgb(t.bg, if old { t.git_gone } else { t.git_new }, 0.18)) }
+            lines.push((y, l, row.changed))
+        } else { a.canvas.fill(rect(at.x, y, at.w, lh), t.side) }
+    }
+    if lines.is_empty() { return }
+    let low = lines[0].1
+    let high = lines[lines.len() - 1].1
+    let to_col = (text.w / a.cell).to_u64() + 2
+    // The side's text is lent out while it's painted.
+    let held = if old { std.mem.take(mut a.multis[k].parts[p].old) } else { std.mem.take(mut a.multis[k].parts[p].new) }
+    let .Some(x) = move held else { return }
+    let file = move x
+    let count = file.doc.buf.line_count()
+    let spans = file.colours(low, std.num.min(high + 1, count))
+    let scoped = std.mem.take(mut file.paint.scoped)
+    for (y, l, _) in lines {
+        let n = "${l + 1}"
+        a.canvas.text(at.x + gutter - n.len().to_f32() * a.cell - a.cell, y + drop, n, ty, t.faint)
+    }
+    a.canvas.sheet(text, .None)
+    for (y, l, _) in lines {
+        if l >= count || l - low >= spans.len() { continue }
+        let line = file.doc.row_text(l)
+        let r = Strip { line: l, y, start: 0, lo: 0, hi: line.len(), col: 0, indent: 0, first: true, last: true }
+        a.paint_line(line, spans[l - low], [], r, text.x, y + drop, 0, to_col, file.doc.indent.size, ty, [], if l - low < scoped.len() { file.paint.dress(a.tokens, a.dressed, scoped[l - low]) } else { [] })
+    }
+    file.paint.scoped = move scoped
+    if old { a.multis[k].parts[p].old = .Some(move file) } else { a.multis[k].parts[p].new = .Some(move file) }
+    a.canvas.sheet(rect(at.x, text.y, at.w, text.h), .None)
+}
+
+pub fn App.say_multi(a: App, at: u64) -> str {
+    let .Some(k) = a.multi_here() else { return "Changes" }
+    if at >= a.multis[k].parts.len() { return "Changes" }
+    "${a.multis[k].parts[at].letter} ${a.multis[k].parts[at].path}, ${if a.multis[k].parts[at].folded { "collapsed" } else { "expanded" }}"
+}

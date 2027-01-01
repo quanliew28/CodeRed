@@ -1,0 +1,86 @@
+/// All of a commit's files, or of a row of the graph, in one tab.
+namespace codered
+
+priv fn App.md_row(a: App, subject: str) -> u64 {
+    for i in 0..a.graph.rows.len() { if a.graph.rows[i].item.subject == subject { return i } }
+    assert subject.is_empty()
+    0
+}
+
+priv fn App.md_paths(a: App) -> str {
+    let .Some(k) = a.multi_here() else { return "none" }
+    std.text.join(["${p.letter} ${p.path}" for p in a.multis[k].parts], ", ")
+}
+
+test "multi diff: the rows that show a change, with lines far from one hidden" {
+    let was = std.text.join(["line $n" for n in 0..40], "\n")
+    let now = was.replace("line 20\n", "changed\nadded\n")
+    let rows = multi_rows(std.bytes.of_str(was), std.bytes.of_str(now), false)
+    assert rows[0].hidden == 17 && rows[1].new == Option<u64>.Some(17)
+    assert rows.any({ (r: MultiRow) -> bool => r.changed && r.old == Option<u64>.Some(20) && r.new == Option<u64>.Some(20) })
+    assert rows.any({ (r: MultiRow) -> bool => r.changed && r.old is .None && r.new == Option<u64>.Some(21) })
+    assert rows[rows.len() - 1].hidden == 16
+    let all = multi_rows(std.bytes.of_str(was), std.bytes.of_str(now), true)
+    assert all.len() == 41 && all.all({ (r: MultiRow) -> bool => r.hidden == 0 })
+}
+
+test "scm.graph.showIncomingChanges and showOutgoingChanges: Open Changes has every file of the row, asked for as it comes into view" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.gg_diverge(dir)
+            a.gg_seen("")
+            for (subject, file) in [("Incoming Changes", "theirs.txt"), ("Outgoing Changes", "mine.txt"), ("base", "base.txt")] {
+                let at = a.md_row(subject)
+                a.do_act(.GraphOpen { at }, 1)
+                a.gt_calm()
+                assert a.md_paths().contains("A $file")
+                let k = a.multi_here() ?? 0
+                assert !a.multis[k].parts[0].ready && a.multis[k].parts[0].asked_old == 0
+                a.paint()
+                a.gt_calm()
+                assert a.multis[k].parts[0].ready && a.multis[k].parts[0].rows.len() == 1
+            }
+            // Without the setting there's no such row to open.
+            a.gg_seen("{ \"scm.graph.showIncomingChanges\": false, \"scm.graph.showOutgoingChanges\": false }")
+            assert !a.graph.rows.any({ (r: GraphRow) -> bool => r.item.id == GRAPH_INCOMING || r.item.id == GRAPH_OUTGOING })
+        }?
+    }
+}
+
+test "multi diff: a commit's files fold, and only those in view are asked of Git" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.gt_repo(dir)
+            let long = std.text.join(["x$n" for n in 0..60], "\n")
+            for f in ["m1.txt", "m2.txt", "m3.txt"] { assert (try write("$dir/$f", long)).is_ok() }
+            let _ = sh(dir, ["add", "-A"])
+            let _ = sh(dir, ["commit", "-q", "-m", "three long files"])
+            let hash = sh(dir, ["rev-parse", "HEAD"])
+            a.open_commit(hash)
+            a.gt_calm()
+            assert a.md_paths() == "A m1.txt, A m2.txt, A m3.txt"
+            assert a.here() is .Some(i) && a.files[i].name == "${hash[..7]} - three long files"
+            a.paint()
+            a.gt_calm()
+            let k = a.multi_here() ?? 0
+            assert a.multis[k].parts[0].ready && a.multis[k].parts[1].asked_old == 0
+            // The head folds the file, and what's below it comes into view.
+            a.paint()
+            a.do_act(.MultiHead { at: 0 }, 1)
+            assert a.multis[k].parts[0].folded
+            a.paint()
+            a.gt_calm()
+            assert a.multis[k].parts[1].ready && a.multis[k].parts[2].asked_old == 0
+            a.paint()
+            a.multi_scroll(k, 100_000.0)
+            a.paint()
+            a.gt_calm()
+            a.paint()
+            assert a.multis[k].parts[2].ready
+            // Asked again, the tab that is there comes forward.
+            let tabs = a.files.len()
+            a.open_commit(hash)
+            assert a.files.len() == tabs && a.multis.len() == 1
+        }?
+    }
+}
