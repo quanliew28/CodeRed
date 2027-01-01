@@ -32,6 +32,8 @@ pub fn HistorySettings.take(mut h: HistorySettings, v: std.json.Value) {
 pub struct PastFiles {
     /// Which version of which file, by its number, last got an entry.
     priv seen: Vec<(u64, u64)> = []
+    /// The entry that "Delete" is asking about.
+    priv doomed: Option<(str, str)> = .None
     /// The source of the next entry, when it isn't a plain save.
     pub source: str = ""
     /// Counts what was added or taken away, for what lists the entries.
@@ -44,7 +46,17 @@ priv struct Ledger { path: str, entries: Vec<Entry> = [] }
 pub const SAVED_SOURCE: str = "File Saved"
 
 priv fn App.history_home(a: App) -> str { join(a.shared(), "history") }
-priv fn App.history_dir(a: App, path: str) -> str { join(a.history_home(), "p${std.hash.fnv1a(std.bytes.of_str(path))}") }
+/// What a file's history is filed under: a remote file's says which host, so it never shares
+/// with a local one of the same path.
+priv fn App.past_file_key(a: App, path: str) -> str { if a.remote_file(path) { "ssh://${a.remote.target}$path" } else { path.clone() } }
+
+priv fn App.history_dir(a: App, path: str) -> str { join(a.history_home(), "p${std.hash.fnv1a(std.bytes.of_str(a.past_file_key(path)))}") }
+
+/// The file as it is now, wherever it lives.
+priv fn App.history_current(a: App, path: str) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Process } {
+    if !a.remote_file(path) { return (try std.sys.Fs.read(path)).ok() }
+    match a.remote_read(a.remote.target.clone(), path) { .Ok((bytes, _, _)) => .Some(bytes.clone()), .Err(_) => .None }
+}
 
 pub fn App.history_settings(a: App, path: str) -> HistorySettings { match a.root_at(path) { .Some(k) => a.folders[k].own.history.clone(), .None => a.settings.history.clone() } }
 
@@ -132,9 +144,10 @@ priv fn App.add_history(mut a: App, path: str, bytes: [u8], source: str) -> bool
     if a.shared().is_empty() { return false }
     let h = a.history_settings(path)
     let dir = a.history_dir(path)
-    let b = read_ledger(dir) ?? Ledger { path: path.clone() }
+    let key = a.past_file_key(path)
+    let b = read_ledger(dir) ?? Ledger { path: key.clone() }
     // Two paths with one hash share nothing.
-    if b.path != path { b = Ledger { path: path.clone() } }
+    if b.path != key { b = Ledger { path: key.clone() } }
     let now = a.stamp_ms()
     let over = !b.entries.is_empty() && b.entries[b.entries.len() - 1].source == source && now <= b.entries[b.entries.len() - 1].at + h.merge * 1000
     a.make_history_dir(dir)
@@ -158,7 +171,7 @@ priv fn App.add_history(mut a: App, path: str, bytes: [u8], source: str) -> bool
 pub fn App.keep_history(mut a: App, i: u64, bytes: [u8]) needs { std.sys.Fs } {
     let source = std.mem.take(mut a.past.source)
     let path = a.files[i].path.clone()
-    if path.is_empty() || a.remote_file(path) || within(path, a.history_home()) { return }
+    if path.is_empty() || within(path, a.history_home()) { return }
     let h = a.history_settings(path)
     if !h.on || bytes.len() > h.most_kb * 1024 || a.history_left_out(h, path) { return }
     // A save that changed nothing adds nothing.
@@ -173,7 +186,7 @@ pub fn App.keep_history(mut a: App, i: u64, bytes: [u8]) needs { std.sys.Fs } {
 /// A file's entries, the oldest first, no more than `maxFileEntries`.
 pub fn App.history_of(a: App, path: str) -> Vec<Entry> needs { std.sys.Fs } {
     let .Some(b) = read_ledger(a.history_dir(path)) else { return [] }
-    if b.path != path { return [] }
+    if b.path != a.past_file_key(path) { return [] }
     let most = a.history_settings(path).most
     let from = b.entries.len() - std.num.min(b.entries.len(), most)
     [Entry { id: b.entries[k].id.clone(), at: b.entries[k].at, source: b.entries[k].source.clone() } for k in from..b.entries.len()]
@@ -186,7 +199,12 @@ priv fn App.history_files(a: App) -> Vec<str> needs { std.sys.Fs } {
     let out: Vec<str> = []
     for e in (try std.sys.Fs.list(a.history_home())).ok() ?? [] {
         if !(e.kind is .Dir) { continue }
-        if read_ledger(join(a.history_home(), e.name)) is .Some(b) && !b.entries.is_empty() { out.push(b.path.clone()) }
+        let .Some(b) = read_ledger(join(a.history_home(), e.name)) else { continue }
+        if b.entries.is_empty() { continue }
+        // Remote files are listed only while their host is the one connected.
+        if !b.path.starts_with("ssh://") { out.push(b.path.clone()); continue }
+        let head = "ssh://${a.remote.target}"
+        if a.remote.connected() && b.path.starts_with(head) && a.remote_file(b.path[head.len()..].clone()) { out.push(b.path[head.len()..].clone()) }
     }
     out.sort()
     out
@@ -222,28 +240,42 @@ pub fn App.history_date(a: App, at: u64) -> str {
 }
 
 /// "Create Entry": the file as it is on disk, under a name.
-pub fn App.history_create(mut a: App, name: str) needs { std.sys.Fs } {
+pub fn App.history_create(mut a: App, name: str) needs { std.sys.Fs, std.sys.Process } {
     let .Some(i) = a.here() else { return }
     let path = a.files[i].path.clone()
     if name.trim().is_empty() || path.is_empty() { return }
     let h = a.history_settings(path)
-    let bytes = (try std.sys.Fs.read(path)).ok() ?? Vec.new<u8>()
+    let bytes = a.history_current(path) ?? Vec.new<u8>()
     if !h.on || bytes.len() > h.most_kb * 1024 || a.history_left_out(h, path) || !a.add_history(path, bytes, name.trim()) { a.say("No entry was kept of ${base_name(path)}: local history is off for it.") }
 }
 
 // --- the commands ------------------------------------------------------------------------------------
 
 @derive(Copy, Eq, Show)
-pub enum PastDo { Find, Create, Restore, DeleteAll }
+pub enum PastDo { Find, Create, Restore, DeleteAll, Rename, Delete }
 
 priv fn kept(act: PastDo, id: str, title: str) -> Command { Command { cmd: .History { act }, id: id.clone(), title: title.clone(), key: "" } }
 
 pub fn history_commands() -> Vec<Command> {
-    [kept(.Find, "workbench.action.localHistory.restoreViaPicker", "Local History: Find Entry to Restore..."), kept(.Create, "workbench.action.localHistory.create", "Local History: Create Entry"), kept(.Restore, "workbench.action.localHistory.restoreViaEditor", "Local History: Restore Contents"), kept(.DeleteAll, "workbench.action.localHistory.deleteAll", "Local History: Delete All")]
+    [kept(.Find, "workbench.action.localHistory.restoreViaPicker", "Local History: Find Entry to Restore..."), kept(.Create, "workbench.action.localHistory.create", "Local History: Create Entry"), kept(.Restore, "workbench.action.localHistory.restoreViaEditor", "Local History: Restore Contents"), kept(.DeleteAll, "workbench.action.localHistory.deleteAll", "Local History: Delete All"), kept(.Rename, "workbench.action.localHistory.rename", "Local History: Rename"), kept(.Delete, "workbench.action.localHistory.delete", "Local History: Delete")]
 }
 
 pub fn App.history_do(mut a: App, act: PastDo) needs { std.sys.Fs } {
     match act {
+        .Rename => {
+            let .Some((path, e)) = a.past_chosen() else { a.say("Choose an entry of the local history in the Timeline first."); return }
+            let d = field(e.source)
+            d.select_all()
+            a.naming = .Some(NameField { field: move d, what: .Past { path, id: e.id.clone() } })
+            a.focus = .In { field: .Name }
+            a.stale = true
+        }
+        .Delete => {
+            let .Some((path, e)) = a.past_chosen() else { a.say("Choose an entry of the local history in the Timeline first."); return }
+            a.past.doomed = .Some((path.clone(), e.id.clone()))
+            a.question = .Some(Question { file: 0, title: "Do you want to delete the local history entry of '${base_name(path)}' from ${a.history_date(e.at)}?", detail: "This action is irreversible!", answers: [("Delete", .PastDelete), ("Cancel", .Cancel)] })
+            a.stale = true
+        }
         .Find => a.pick_history_file()
         .Create => {
             let .Some(i) = a.here() else { return }
@@ -272,6 +304,43 @@ pub fn App.history_delete_all(mut a: App) needs { std.sys.Fs } {
     let _ = try std.sys.Fs.remove_tree(a.history_home())
     a.past.seen.clear()
     a.past.changes += 1
+}
+
+/// The entry of local history on the Timeline's chosen line.
+priv fn App.past_chosen(a: App) -> Option<(str, Entry)> {
+    let .Some(at) = a.timeline.at else { return .None }
+    let items = a.timeline_items()
+    if at >= items.len() || items[at].past.is_empty() { return .None }
+    for e in a.timeline.pasts {
+        if e.id == items[at].past { return .Some((a.timeline.past_path.clone(), Entry { id: e.id.clone(), at: e.at, source: e.source.clone() })) }
+    }
+    .None
+}
+
+/// A new name for an entry; an empty one leaves it as it was.
+pub fn App.history_rename(mut a: App, path: str, id: str, name: str) needs { std.sys.Fs } {
+    let dir = a.history_dir(path)
+    let .Some(b) = read_ledger(dir) else { return }
+    if b.path != a.past_file_key(path) || name.is_empty() { return }
+    for k in 0..b.entries.len() { if b.entries[k].id == id { b.entries[k].source = name.clone() } }
+    let _ = write_ledger(dir, b)
+    a.past.changes += 1
+}
+
+/// Takes the entry the question was about, and closes what shows it.
+pub fn App.history_delete(mut a: App) needs { std.sys.Fs } {
+    let .Some((path, id)) = std.mem.take(mut a.past.doomed) else { return }
+    let dir = a.history_dir(path)
+    let .Some(b) = read_ledger(dir) else { return }
+    if b.path != a.past_file_key(path) { return }
+    b.entries.retain({ (e: Entry) -> bool => e.id != id })
+    let _ = try std.sys.Fs.remove(join(dir, id))
+    if b.entries.is_empty() { let _ = try std.sys.Fs.remove_tree(dir) } else { let _ = write_ledger(dir, b) }
+    a.past.changes += 1
+    let view = "history $path\n$id"
+    let shown: Option<u64> = .None
+    for f in a.files { if f.view == view { shown = .Some(f.id) } }
+    if shown is .Some(f) { a.forget(f) }
 }
 
 /// The path and entry that the view in front shows.
@@ -323,7 +392,7 @@ fn App.show_past(mut a: App, path: str, id: str) needs { std.sys.Fs, std.sys.Pro
     if old.len() > MARKS_MAX || old.contains(0) { a.say("That entry can't be compared: it's too large or isn't text."); return }
     let open: Option<u64> = .None
     for i in 0..a.files.len() { if a.files[i].view.is_empty() && a.files[i].path == path { open = .Some(i) } }
-    let now: Option<Vec<u8>> = if open is .Some(i) { .Some(a.files[i].doc.buf.read(0, a.files[i].doc.buf.len())) } else { match try std.sys.Fs.read(path) { .Ok(d) => .Some(a.readable(path, move d)), .Err(_) => .None } }
+    let now: Option<Vec<u8>> = if open is .Some(i) { .Some(a.files[i].doc.buf.read(0, a.files[i].doc.buf.len())) } else { match a.history_current(path) { .Some(d) => .Some(a.readable(path, d.clone())), .None => .None } }
     let gone = now is .None
     let new = without_cr(now ?? old.clone())
     let view = "history $path\n$id"
@@ -359,7 +428,7 @@ pub fn App.history_restore(mut a: App, view_id: u64) needs { std.sys.Fs, std.os.
     let parts = rest.split("\n")
     let (path, id) = ("${parts[0]}", "${parts[1]}")
     let .Some(raw) = a.history_text(path, id) else { a.say_error("Unable to restore '${base_name(path)}'."); return }
-    if !(try std.sys.Fs.stat(path)).is_ok() {
+    if !a.remote_file(path) && !(try std.sys.Fs.stat(path)).is_ok() {
         // The file is gone, so it's made again.
         if (try std.sys.Fs.make_dir_all(parent_of(path))).is_err() || (try std.sys.Fs.write(path, raw.clone())).is_err() { a.say_error("Unable to restore '${base_name(path)}'."); return }
         let _ = a.open(path)
