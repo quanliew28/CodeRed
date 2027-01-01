@@ -197,6 +197,8 @@ PARTLY = {
     'files.readonlyFromPermissions': 'Remote files are not covered.',
     'files.trimTrailingWhitespaceInRegexAndStrings': "Goes by what's coloured as a string; regular expressions coloured otherwise are trimmed.",
     'editor.snippets.codeActions.enabled': 'The light bulb does not show where snippets are all there is.',
+    'editor.linkedEditing': 'Only a language server gives the ranges; there is no Start Linked Editing command and the mark keeps its own red whatever the theme says.',
+    'editor.renameOnType': 'As editor.linkedEditing.',
     'editor.links': 'Only web and file addresses written in the text; servers\' document links are not asked for, and nothing says so on hover.',
     'editor.suggest.insertMode': 'No Shift+Enter or Shift+Tab to accept the other way once.',
     'editor.suggest.localityBonus': 'Brackets in strings and comments count.',

@@ -1,0 +1,129 @@
+/// `editor.linkedEditing` (and the older `editor.renameOnType`): the server says which ranges read
+/// the same, such as a tag's two names, and typing in one changes them all. As linkedEditing.ts.
+namespace codered
+
+/// The cursor rests this long before the server is asked.
+priv const LINKED_WAIT: u64 = 200
+
+pub struct Linked {
+    pub file: u64 = 0
+    /// The one with the cursor first, each from byte to byte.
+    pub ranges: Vec<(u64, u64)> = []
+    /// The version of the text they fit.
+    pub version: u64 = 0
+    /// What a name may be, when the server says.
+    pub pattern: str = ""
+    /// The question: its language and number, and the version and cursor asked about.
+    pub language: str = ""
+    pub id: u64 = 0
+    pub asked: Vec<u64> = []
+    pub since: u64 = 0
+}
+
+priv fn App.linked_on(a: App, i: u64) -> bool { let f = a.format_of(i).lang; f.linked_editing || f.rename_on_type }
+
+/// Asks about the cursor once it rests outside what's already linked.
+pub fn App.linked_tick(mut a: App) {
+    let .Some(i) = a.here() else { return }
+    if !a.linked_on(i) || a.files[i].doc.sels.len() > 1 { a.linked.ranges.clear(); return }
+    let head = a.files[i].doc.cursor().head
+    let now: Vec<u64> = [a.files[i].id, a.files[i].doc.version, head]
+    if a.linked.asked == now {
+        if a.linked.since == 0 || a.now < a.linked.since + LINKED_WAIT * MS { return }
+    } else {
+        a.linked.asked = now.clone()
+        a.linked.since = a.now
+        if a.linked.file == a.files[i].id && a.linked.version == a.files[i].doc.version && !a.linked.ranges.is_empty() && head >= a.linked.ranges[0].0 && head <= a.linked.ranges[0].1 { a.linked.since = 0 } else { if !a.linked.ranges.is_empty() { a.linked.ranges.clear(); a.stale = true } }
+        return
+    }
+    a.linked.since = 0
+    let .Some(t) = a.talk_of(i) else { return }
+    if !a.talks[t].session.can.contains("linkedEditingRangeProvider") { return }
+    a.send_now()
+    let path = a.files[i].path.clone()
+    let p = a.files[i].place()
+    a.linked.language = a.talks[t].language.clone()
+    a.linked.id = a.talks[t].session.linked(path, p)
+    a.asked_at = a.now
+}
+
+/// How many milliseconds until there's something to ask.
+pub fn App.linked_nap(a: App) -> Option<u64> {
+    if a.linked.since == 0 { return .None }
+    let due = a.linked.since + LINKED_WAIT * MS
+    .Some((due - std.num.min(due, a.now)) / MS + 1)
+}
+
+/// The server's answer. It counts only while the text and the cursor are as they were.
+pub fn App.take_linked(mut a: App, language: str, id: u64, ranges: Vec<codered.lsp.Range>, pattern: str) {
+    if language != a.linked.language || id != a.linked.id { return }
+    let .Some(i) = a.here() else { return }
+    let head = a.files[i].doc.cursor().head
+    if a.linked.asked != [a.files[i].id, a.files[i].doc.version, head] { return }
+    let spots: Vec<(u64, u64)> = [(a.files[i].offset(r.start), a.files[i].offset(r.end)) for r in ranges]
+    let first: Option<u64> = .None
+    for k in 0..spots.len() { if first is .None && head >= spots[k].0 && head <= spots[k].1 { first = .Some(k) } }
+    let .Some(k) = first else { a.linked.ranges.clear(); return }
+    let all: Vec<(u64, u64)> = [spots[k]]
+    for n in 0..spots.len() { if n != k { all.push(spots[n]) } }
+    a.linked.ranges = move all
+    a.linked.pattern = pattern.clone()
+    a.linked.file = a.files[i].id
+    a.linked.version = a.files[i].doc.version
+}
+
+/// After a change to file `i`: one inside the range with the cursor is made in the others too.
+pub fn App.linked_edited(mut a: App, i: u64) {
+    if a.linked.file != a.files[i].id || a.linked.ranges.is_empty() { return }
+    if a.linked.version + 1 != a.files[i].doc.version || !a.linked_on(i) { a.linked.ranges.clear(); return }
+    let (from, to) = a.linked.ranges[0]
+    let end = to
+    for m in a.files[i].doc.moved {
+        if m.at < from || m.at + m.gone > end { a.linked.ranges.clear(); return }
+        end = end + m.come - m.gone
+    }
+    let text = a.files[i].doc.buf.text(from, end)
+    if !name_fits(text, a.linked.pattern) { a.linked.ranges.clear(); return }
+    let (come, gone) = (end - from, to - from)
+    let moved: Vec<(u64, u64)> = [(from, end)]
+    let changes: Vec<codered.core.Change> = []
+    let later: Vec<u64> = []
+    for n in 1..a.linked.ranges.len() { later.push(n) }
+    later.sort_by({ (x: u64, y: u64) -> Ordering => a.linked.ranges[x].0.cmp(a.linked.ranges[y].0) })
+    // How much the changes before each one move it.
+    let (grown, shrunk) = (0u64, 0u64)
+    for n in later {
+        let (s, e) = a.linked.ranges[n]
+        let (s2, e2) = if s >= to { (s + come - gone, e + come - gone) } else { (s, e) }
+        if a.files[i].doc.buf.text(s2, e2) != text { changes.push(codered.core.Change { from: s2, to: e2, text: std.bytes.of_str(text) }) }
+        let at = s2 + grown - shrunk
+        moved.push((at, at + come))
+        grown += come
+        shrunk += e2 - s2
+    }
+    // The first range moves too, by the changes in front of it.
+    let (ahead, behind) = (0u64, 0u64)
+    for c in changes { if c.from < from { ahead += c.text.len(); behind += c.to - c.from } }
+    moved[0] = (from + ahead - behind, end + ahead - behind)
+    let any = !changes.is_empty()
+    // Set first: applying comes back here.
+    a.linked.ranges = []
+    if any && a.files[i].doc.apply_joined(move changes) { a.edited(i) }
+    a.linked.ranges = move moved
+    a.linked.version = a.files[i].doc.version
+    a.linked.asked = [a.files[i].id, a.files[i].doc.version, a.files[i].doc.cursor().head]
+    a.linked.since = 0
+}
+
+/// Whether what was typed is still one name: the server's pattern, or a word as editors take it.
+priv fn name_fits(text: str, pattern: str) -> bool {
+    if !pattern.is_empty() {
+        let made = try regex.compile_pcre("^(?:$pattern)$$")
+        match move made { .Ok(m) => return m.is_match(std.bytes.of_str(text)), .Err(_) => () }
+    }
+    for b in std.bytes.of_str(text) {
+        // upstream's USUAL_WORD_SEPARATORS, less the dash that tag names have, and blanks.
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' || "`~!@#$$%^&*()=+[{]}\\|;'\",<>/?".contains(std.text.from_scalar(b.to_u32())) { return false }
+    }
+    true
+}
