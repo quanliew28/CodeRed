@@ -34,7 +34,7 @@ pub fn App.run_commit(mut a: App, all: bool, tracked: bool, empty: bool, no_veri
     for w in a.commit_flags(empty, no_verify) { args.push(w.clone()) }
     let _ = a.git(.Commit, args, std.bytes.of_str(words))
     a.git_hopes_commit(all, tracked)
-    a.git_closes("*")
+    a.git_closes("*", CLOSES_WORKING | CLOSES_INDEX)
 }
 
 /// `git.useEditorAsCommitInput`: Git writes what the editor begins with, `git.verboseCommit`'s
@@ -234,7 +234,7 @@ pub fn App.stash_now(mut a: App, kind: str, message: str) {
     if kind == "untracked" { args.push("--include-untracked") }
     if kind == "staged" { args.push("--staged") }
     if !message.is_empty() { args.push("-m"); args.push(message.clone()) }
-    a.git_closes("*")
+    a.git_closes("*", CLOSES_WORKING | CLOSES_INDEX)
     a.git_do("stashing", args)
 }
 
@@ -242,28 +242,42 @@ pub fn App.stash_pop(mut a: App) { a.git_do("popping the stash", ["stash", "pop"
 
 // --- before Git answers ------------------------------------------------------------------------------
 
+/// Which comparisons a command closes: those of the file on disk, or those of what's staged.
+pub const CLOSES_WORKING: u64 = 1
+pub const CLOSES_INDEX: u64 = 2
+
 /// `git.closeDiffOnOperation`: the comparisons of these files close once the command has worked;
 /// "*" for all of them.
-pub fn App.git_closes(mut a: App, path: str) { if a.settings.git_opts.more.close_diff && !a.git.closing.contains(path) { a.git.closing.push(path.clone()) } }
+pub fn App.git_closes(mut a: App, path: str, which: u64) { if a.settings.git_opts.more.close_diff { a.git.closing.push((path.clone(), which)) } }
 
-/// Closes them. A comparison of Git's own texts goes; one with a file on the right stops being one,
-/// so that nothing unsaved is lost.
-pub fn App.close_compared(mut a: App) {
+/// Closes them. A file with unsaved changes that no other tab shows is asked about first.
+pub fn App.close_compared(mut a: App) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
     let which = std.mem.take(mut a.git.closing)
     if which.is_empty() { return }
-    for g in 0..a.groups.len() {
-        let k: u64 = 0
-        while k < a.groups[g].tabs.len() {
+    let unsaved: Vec<u64> = []
+    // From the last, so that a tab or a group that goes doesn't move those still to be looked at.
+    let g = a.groups.len()
+    while g > 0 {
+        g -= 1
+        let k = a.groups[g].tabs.len()
+        while k > 0 && g < a.groups.len() {
+            k -= 1
             let t = a.groups[g].tabs[k]
-            let i = a.index(t.file)
-            let path = match i { .Some(i) => if a.files[i].view.is_empty() { a.files[i].path.clone() } else { join(a.git.root, a.files[i].view[if a.files[i].view.starts_with("gone ") { 5 } else { 6 }..].clone()) }, .None => "" }
-            if !t.diff || !(which.contains("*") || which.contains(path)) { k += 1; continue }
-            if i is .Some(i) && !a.files[i].view.is_empty() {
-                let _ = try a.groups[g].tabs.remove(k)
-                if a.groups[g].at >= k && a.groups[g].at > 0 { a.groups[g].at -= 1 }
-            } else { a.groups[g].tabs[k].diff = false; k += 1 }
+            if !t.diff { continue }
+            let .Some(i) = a.index(t.file) else { continue }
+            let view = a.files[i].view.clone()
+            let (path, kind) = if view.is_empty() { (a.files[i].path.clone(), CLOSES_WORKING) }
+                else if view.starts_with("index ") { (join(a.git.root, view[6..].clone()), CLOSES_INDEX) }
+                else if view.starts_with("gone ") { (join(a.git.root, view[5..].clone()), CLOSES_WORKING | CLOSES_INDEX) }
+                else { continue }
+            if !which.any({ (w: (str, u64)) -> bool => (w.0 == "*" || w.0 == path) && w.1 & kind != 0 }) { continue }
+            let shown: u64 = 0
+            for x in a.groups { for other in x.tabs { if other.file == t.file { shown += 1 } } }
+            if a.files[i].view.is_empty() && a.files[i].doc.dirty() && shown < 2 { if !unsaved.contains(t.file) { unsaved.push(t.file) } }
+            else { a.drop_tab(g, k) }
         }
     }
+    if !unsaved.is_empty() && a.leaving is .None { a.leaving = .Some(Leaving { files: move unsaved, then: .Close }); a.go_on() }
     a.stale = true
 }
 
