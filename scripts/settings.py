@@ -198,7 +198,6 @@ PARTLY = {
     'git.detectWorktrees': "A worktree outside the window's folders is listed only if its folder is trusted.",
     'git.branchRandomName.enable': "The word lists are CodeRed's own, and shorter; a new name is asked for with a row of the list.",
     'git.branchRandomName.dictionary': "The word lists are CodeRed's own, and shorter.",
-    'git.defaultCloneDirectory': 'Fills in the folder typed in a box; there is no folder dialog.',
     'git.worktreeSymlinkFolders': 'On Windows a symbolic link is made, not a junction, so it needs the right to make one.',
     'git.useEditorAsCommitInput': 'Git fills the editor and CodeRed commits the file once it is closed, so a pre-commit hook runs then and prepare-commit-msg runs twice.',
     'problems.defaultViewMode': 'The table has no quick-fix light bulb, code links or column resizing, and does not interleave two servers problems for one file by place.',
