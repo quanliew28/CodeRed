@@ -132,3 +132,194 @@ test "the system is asked now and then, and its answers change the colours" {
         }?
     }
 }
+
+/// A window with no folder, and one file open in it.
+priv fn App.chrome_bare(mut a: App, dir: str) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    a.set_root("")
+    assert (try std.sys.Fs.write_atomic("$dir/n.txt", std.bytes.of_str("one\n"))).is_ok()
+    assert a.open("$dir/n.txt")
+}
+
+test "the window's settings about closing and new windows are read with their defaults and bad values" {
+    let c = Settings.parse("{}").chrome
+    assert c.confirm_close == "never" && !c.close_when_empty && c.ask_untitled && c.new_size == "default" && !c.restore_full && c.click_through && c.title_bar == "auto"
+    let n = Settings.parse("{\"window.confirmBeforeClose\": \"always\", \"window.closeWhenEmpty\": true, \"window.confirmSaveUntitledWorkspace\": false, \"window.newWindowDimensions\": \"inherit\", \"window.restoreFullscreen\": true, \"window.clickThroughInactive\": false, \"window.customTitleBarVisibility\": \"windowed\"}").chrome
+    assert n.confirm_close == "always" && n.close_when_empty && !n.ask_untitled && n.new_size == "inherit" && n.restore_full && !n.click_through && n.title_bar == "windowed"
+    let bad = Settings.parse("{\"window.confirmBeforeClose\": \"sometimes\", \"window.closeWhenEmpty\": \"yes\", \"window.newWindowDimensions\": 3, \"window.restoreFullscreen\": null, \"window.customTitleBarVisibility\": \"hidden\"}").chrome
+    assert bad.confirm_close == "never" && !bad.close_when_empty && bad.new_size == "default" && !bad.restore_full && bad.title_bar == "auto"
+    let folder = Settings.parse("{}", "{\"window.restoreFullscreen\": true, \"window.newWindowDimensions\": \"maximized\"}").chrome
+    assert !folder.restore_full && folder.new_size == "default"
+}
+
+test "confirmBeforeClose asks before the window goes, and unsaved text is still asked about" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.chrome_set("{\"files.hotExit\": \"off\"}")
+            a.close_window()
+            assert a.quitting && a.question is .None
+            a.quitting = false
+            a.chrome_set("{\"files.hotExit\": \"off\", \"window.confirmBeforeClose\": \"always\"}")
+            a.chrome_bare(dir)
+            a.types("x")
+            a.quit_app(false)
+            assert !a.quitting && a.question is .Some(q) && q.title.contains("sure you want to") && q.answers[1].1 is .Cancel
+            a.answer(1)
+            assert !a.quitting && a.question is .None
+            a.quit_app(false)
+            a.answer(0)
+            // Saying yes to leaving doesn't throw the text away.
+            assert !a.quitting && a.question is .Some(q) && q.title.contains("save the changes")
+            a.answer(2)
+            assert !a.quitting && a.text() == "xone\n"
+            a.chrome_set("{\"window.confirmBeforeClose\": \"keyboardOnly\", \"files.hotExit\": \"off\"}")
+            a.quit_app(false)
+            assert a.question is .Some(q) && q.title.contains("save the changes")
+            a.answer(2)
+            a.quit_app(true)
+            assert a.question is .Some(q) && q.title.contains("sure you want to")
+            a.answer(1)
+            a.held_mods = ui.Mods { opt: true }
+            a.close_window()
+            assert a.question is .Some(q) && q.title.contains("sure you want to")
+            a.answer(1)
+            a.held_mods = ui.Mods {}
+            a.close_window()
+            assert a.question is .Some(q) && q.title.contains("save the changes")
+        }?
+    }
+}
+
+test "closeWhenEmpty closes a window with no folder once its last editor has gone" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.chrome_bare(dir)
+            a.keys("cmd+w")
+            assert !a.quitting && a.groups[0].tabs.is_empty()
+            a.chrome_set("{\"window.closeWhenEmpty\": true}")
+            a.chrome_bare(dir)
+            a.types("y")
+            a.keys("cmd+w")
+            // The text isn't lost: it's asked about first.
+            assert !a.quitting && a.question is .Some(q) && q.title.contains("save the changes")
+            a.answer(2)
+            assert !a.quitting && a.groups[0].tabs.len() == 1
+            a.keys("cmd+w")
+            a.answer(1)
+            assert a.quitting
+            a.quitting = false
+            // A folder keeps the window open.
+            a.set_root(dir)
+            assert a.open("$dir/n.txt")
+            a.keys("cmd+w")
+            assert !a.quitting && a.groups[0].tabs.is_empty()
+        }?
+    }
+}
+
+/// An untitled workspace of one folder, as adding a second folder makes.
+priv fn App.chrome_untitled(mut a: App, dir: str) -> str needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let path = a.make_space([dir.clone()])
+    assert !path.is_empty()
+    a.set_root(path)
+    assert a.unnamed_space()
+    path
+}
+
+test "confirmSaveUntitledWorkspace asks, or discards the untitled workspace" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.chrome_set("{}")
+            let space = a.chrome_untitled(dir)
+            a.open_folder("$dir/sub")
+            assert a.question is .Some(q) && q.title.contains("workspace configuration")
+            a.answer(2)
+            assert a.unnamed_space() && (try std.sys.Fs.exists(space)).ok() == Option<bool>.Some(true)
+            // On the Mac closing the window asks too, and quitting doesn't.
+            a.first_mouse = true
+            a.quit_app(true)
+            assert a.quitting && a.question is .None
+            a.quitting = false
+            a.close_window()
+            assert !a.quitting && a.question is .Some(q) && q.title.contains("workspace configuration")
+            a.answer(1)
+            assert a.quitting && a.space.is_empty() && (try std.sys.Fs.exists(space)).ok() == Option<bool>.Some(false)
+            a.quitting = false
+            a.chrome_set("{\"window.confirmSaveUntitledWorkspace\": false}")
+            let second = a.chrome_untitled(dir)
+            a.close_window()
+            assert a.quitting && a.question is .None && (try std.sys.Fs.exists(second)).ok() == Option<bool>.Some(false)
+            a.quitting = false
+            let third = a.chrome_untitled(dir)
+            a.open_folder("$dir/sub")
+            assert a.question is .None && a.root == "$dir/sub" && (try std.sys.Fs.exists(third)).ok() == Option<bool>.Some(false)
+        }?
+    }
+}
+
+test "new windows are told where to open by newWindowDimensions" {
+    let f = WindowFacts { w: 900.0, h: 700.0, origin: .Some((100.0, 200.0)), screen_w: 1728.0, screen_h: 1117.0, free_x: 0.0, free_y: 25.0, free_w: 1728.0, free_h: 1055.0 }
+    assert new_window_args("default", false, f).is_empty()
+    assert new_window_args("inherit", false, f) == ["--size", "900x700", "--origin", "100,200"]
+    assert new_window_args("offset", false, f) == ["--size", "900x700", "--origin", "130,230"]
+    // Where the system's y grows upwards, down is less.
+    let up = WindowFacts { up: true, ..f }
+    assert new_window_args("offset", false, up) == ["--size", "900x700", "--origin", "130,170"]
+    assert new_window_args("inherit", true, f) == ["--full-screen"] && new_window_args("fullscreen", false, f) == ["--full-screen"]
+    assert new_window_args("maximized", false, f) == ["--size", "1728x1055", "--origin", "0,25"]
+    assert new_window_args("inherit", false, WindowFacts {}).is_empty() && new_window_args("maximized", false, WindowFacts {}).is_empty()
+    assert origin_of("-30,40") == Option<(f32, f32)>.Some((-30.0, 40.0)) && origin_of("1") is .None && origin_of("a,b") is .None && origin_of("1,9999999") is .None
+}
+
+test "full screen is noticed, kept and restored, and the title bar can leave with it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.chrome_set("{}")
+            a.bar_here = false
+            let f = WindowFacts { w: 1728.0, h: 1085.0, screen_w: 1728.0, screen_h: 1117.0, notch: 32.0 }
+            a.window_facts_are(f)
+            assert a.is_full && a.title_h() > 0.0
+            a.kept.owner = "me"
+            a.keep_full_screen()
+            a.window_facts_are(WindowFacts { w: 900.0, h: 700.0, ..f })
+            assert !a.is_full
+            // Off by default.
+            a.restore_full_screen()
+            assert !a.is_full && a.wants.all({ (w: Want) -> bool => !(w is .FullScreen) })
+            a.chrome_set("{\"window.restoreFullscreen\": true, \"window.customTitleBarVisibility\": \"windowed\"}")
+            a.restore_full_screen()
+            assert a.is_full && a.wants.any({ (w: Want) -> bool => w is .FullScreen }) && a.title_h() == 0.0
+            a.chrome_set("{\"window.customTitleBarVisibility\": \"never\"}")
+            assert a.title_h() > 0.0
+        }?
+    }
+}
+
+test "without clickThroughInactive the click that brings the window forward does nothing else" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.txt", "one\n")).is_ok() && (try write("$dir/b.txt", "two\n")).is_ok()
+            assert a.open("$dir/a.txt") && a.open("$dir/b.txt")
+            a.chrome_set("{\"window.clickThroughInactive\": false}")
+            a.first_mouse = true
+            a.chrome_wake()
+            assert a.press_on(.Tab { group: 0, at: 0 }) && a.groups[0].at == 1
+            // The next one works.
+            assert a.press_on(.Tab { group: 0, at: 0 }) && a.groups[0].at == 0
+            // With the setting on, or off the Mac, the first click counts.
+            a.chrome_set("{}")
+            a.chrome_wake()
+            assert a.press_on(.Tab { group: 0, at: 1 }) && a.groups[0].at == 1
+            a.chrome_set("{\"window.clickThroughInactive\": false}")
+            a.first_mouse = false
+            a.chrome_wake()
+            assert a.press_on(.Tab { group: 0, at: 0 }) && a.groups[0].at == 0
+        }?
+    }
+}
+
+/// The window gets the keyboard from elsewhere.
+priv fn App.chrome_wake(mut a: App) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    a.now += 1000 * MS
+    a.input(ui.InputEvent { kind: .Blur, x: 0.0, y: 0.0, rect: rect(0.0, 0.0, a.w, a.h), mods: ui.Mods {}, time_ns: 0 })
+    a.input(ui.InputEvent { kind: .Focus, x: 0.0, y: 0.0, rect: rect(0.0, 0.0, a.w, a.h), mods: ui.Mods {}, time_ns: 0 })
+}

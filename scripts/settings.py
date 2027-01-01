@@ -159,6 +159,11 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # Read, but not all of it does what upstream does.
 PARTLY = {
+    'window.confirmBeforeClose': "The question has no \"Do not ask me again\" box.",
+    'window.confirmSaveUntitledWorkspace': "The question has no \"Always discard untitled workspaces\" box.",
+    'window.newWindowDimensions': "Only the Mac tells where a window is, so elsewhere \"inherit\" and \"offset\" give the size alone; \"maximized\" sizes the window to the free screen rather than maximizing it.",
+    'window.restoreFullscreen': "One choice for all windows, that of the last one closed, and not kept when the window is killed.",
+    'window.clickThroughInactive': "The click is told apart by coming within 100 ms of the window getting the keyboard; not tried on a real window.",
     'window.autoDetectColorScheme': "A change of the system's colours is noticed when the window gets the keyboard or within 30 seconds, not at once.",
     'window.autoDetectHighContrast': "A change is noticed when the window gets the keyboard or within 30 seconds; on Windows, light or dark goes by the apps' theme.",
     'window.systemColorTheme': "What the system is set to is looked up when the window gets the keyboard or within 30 seconds of a change.",
