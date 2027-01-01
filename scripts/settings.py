@@ -159,6 +159,8 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # Read, but not all of it does what upstream does.
 PARTLY = {
+    'explorer.compactFolders': 'Folders merged into one row cannot be chosen one by one, and they stay merged when a screen reader is in use.',
+    'explorer.openEditors.visible': 'The Open Editors view cannot be resized by dragging to show more.',
     'workbench.quickOpen.closeOnFocusLost': 'With it off, the box stays open, but the rest of the window cannot be used until it is closed.',
     'workbench.localHistory.enabled': 'Remote files are not kept, and there is no Timeline view: entries are reached from the Local History commands.',
     'git.inputValidation': 'Warns in one line under the commit message, about the line with the cursor; no underlines in the box and no quick fix to wrap lines.',
@@ -167,7 +169,7 @@ PARTLY = {
     'git.path': 'Relative paths are always ignored, and a file is not asked for its version before it is used.',
     'git.branchProtection': 'Patterns are matched by the CodeRed glob matcher, which has no extglobs, and no extension can add protected branches.',
     'git.checkoutType': 'Remote branches with a local branch of the same name are left out, and the list has no commands of its own.',
-    'explorer.autoRevealExclude': 'Uses the CodeRed glob matcher, which supports a subset of VS Code patterns.',
+    'explorer.autoRevealExclude': 'A [set] in a pattern matches ASCII characters only, and braces expand to at most 64 patterns.',
     'zenMode.silentNotifications': 'Hides non-prompt messages including errors because notifications lack severity.',
     'breadcrumbs.showEditorType': 'The picker covers built-in editors only and lacks default and open-to-side choices.',
     'editor.suggest.showInlineDetails': 'There is no separate details pane, so turning inline details off hides details altogether.',

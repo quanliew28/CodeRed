@@ -1,0 +1,237 @@
+/// The explorer's `explorer.*` view settings, and the Open Editors view above its tree.
+namespace codered
+
+pub struct ExplorerViews {
+    /// `explorer.compactFolders`: folders with nothing but one folder in them share its row.
+    pub compact: bool = true
+    /// `explorer.expandSingleFolderWorkspaces`.
+    pub unfold_one: bool = true
+    /// `explorer.focusEditorOnSingleClick`.
+    pub click_focuses: bool = false
+    /// `explorer.openEditors.visible`, `minVisible` and `sortOrder`.
+    pub open_visible: u64 = 9
+    pub open_min: u64 = 0
+    pub open_order: str = "editorOrder"
+}
+
+pub fn ExplorerViews.take(mut e: ExplorerViews, v: std.json.Value) {
+    if v.get_view("explorer.compactFolders") is .Some(x) && x.as_bool() is .Some(b) { e.compact = b }
+    if v.get_view("explorer.expandSingleFolderWorkspaces") is .Some(x) && x.as_bool() is .Some(b) { e.unfold_one = b }
+    if v.get_view("explorer.focusEditorOnSingleClick") is .Some(x) && x.as_bool() is .Some(b) { e.click_focuses = b }
+    if v.get_view("explorer.openEditors.visible") is .Some(x) && x.as_u64() is .Some(n) { e.open_visible = std.num.min(std.num.max(n, 1), 10_000) }
+    if v.get_view("explorer.openEditors.minVisible") is .Some(x) && x.as_u64() is .Some(n) { e.open_min = std.num.min(n, 10_000) }
+    if v.get_view("explorer.openEditors.sortOrder") is .Some(x) && x.as_str() is .Some(s) && (s == "editorOrder" || s == "alphabetical" || s == "fullPath") { e.open_order = s.clone() }
+}
+
+// --- compact folders ---------------------------------------------------------------------------------
+
+/// What a compacted row puts between the names, as the system writes paths.
+pub fn path_slash() -> str { if std.os.target() is .Windows { "\\" } else { "/" } }
+
+/// The row's folder and those merged into it, the deepest first.
+pub fn Row.folders(r: Row) -> Vec<str> {
+    let out: Vec<str> = [r.path.clone()]
+    let p = r.path.clone()
+    for _ in 0..r.joined { p = parent_of(p); out.push(p.clone()) }
+    out
+}
+
+/// Where the folder `dir` leads, as long as there is nothing in it but one folder: that folder,
+/// its name after `name`, and how many were merged. Every entry counts, hidden or not.
+pub fn App.compacted(a: App, dir: str, name: str, top: str) -> (str, str, u64) needs { std.sys.Fs } {
+    let (path, said, joined) = (dir.clone(), name.clone(), 0u64)
+    while a.settings.views.compact && joined < 40 {
+        let items = (try std.sys.Fs.list(path)).ok() ?? Vec.new<std.sys.DirEntry>()
+        if items.len() != 1 { break }
+        let only = items[0].name.clone()
+        let next = join(path, only)
+        // A link is not followed into: it could lead back up.
+        if !(items[0].kind is .Dir) { break }
+        if a.left_out(top, below_dir(next, top), [only.clone()]) { break }
+        path = next
+        said = "$said${path_slash()}$only"
+        joined += 1
+    }
+    (path, said, joined)
+}
+
+/// Opens or shuts the folder on row `i`, and with it those that share the row, so that they stay
+/// as they were when something more appears in one of them.
+pub fn App.fold_row(mut a: App, i: u64) {
+    let open = a.rows[i].open
+    for d in a.rows[i].folders() { if open { let _ = a.opened.remove(d) } else { let _ = a.opened.insert(d.clone()) } }
+}
+
+// --- open editors ------------------------------------------------------------------------------------
+
+@derive(std.Default)
+pub struct OpenView {
+    pub shown: bool = false
+    pub collapsed: bool = false
+    pub top: f32 = 0.0
+    /// The row the keyboard is on, and whether the keys go to this view and not the tree.
+    pub at: u64 = 0
+    pub keys: bool = false
+}
+
+/// A group's heading, or one of its editors.
+pub struct OpenRow { pub group: u64, pub tab: Option<u64> }
+
+/// The view's rows: editors group by group, under a heading when there are several groups.
+pub fn App.open_rows(a: App) -> Vec<OpenRow> {
+    let out: Vec<OpenRow> = []
+    let order = a.settings.views.open_order.clone()
+    for g in 0..a.groups.len() {
+        if a.groups.len() > 1 { out.push(OpenRow { group: g, tab: .None }) }
+        let keyed: Vec<(bool, str, u64)> = []
+        for k in 0..a.groups[g].tabs.len() {
+            let name = a.tab_name(g, k)
+            let path = match a.index(a.groups[g].tabs[k].file) { .Some(i) => a.files[i].path.clone(), .None => "" }
+            // What has no file comes first when ordering by path.
+            let key = if order == "fullPath" && !path.is_empty() { std.text.ascii_lower_str(path) } else { name.clone() }
+            keyed.push((order == "fullPath" && !path.is_empty(), key, k))
+        }
+        if order != "editorOrder" {
+            keyed.sort_by({ (x: (bool, str, u64), y: (bool, str, u64)) -> Ordering =>
+                if x.0 != y.0 { x.0.cmp(y.0) }
+                else if x.0 { x.1.cmp(y.1) }
+                else { codered.core.name_order(x.1, y.1, .Mixed) }
+            })
+        }
+        for x in keyed { out.push(OpenRow { group: g, tab: .Some(x.2) }) }
+    }
+    out
+}
+
+/// How many rows of height the view's list takes: as many as there are up to `visible`, and never
+/// fewer than `minVisible`.
+pub fn App.open_slots(a: App) -> u64 {
+    if !a.open_view.shown || a.open_view.collapsed { return 0 }
+    std.num.max(std.num.min(a.open_rows().len(), a.settings.views.open_visible), a.settings.views.open_min)
+}
+
+/// The height the whole view takes from the top of the tree, leaving the tree a few rows.
+pub fn App.open_h(a: App) -> f32 {
+    if !a.open_view.shown { return 0.0 }
+    let room = std.f32.max(a.frame().side.h - TABS_H - 5.0 * ROW_H, ROW_H)
+    ROW_H + std.f32.min(a.open_slots().to_f32() * ROW_H, room)
+}
+
+pub fn App.read_open_view(mut a: App) needs { std.sys.Fs } {
+    if a.home.is_empty() { return }
+    let text: Option<str> = try std.sys.Fs.read_text(a.config("openEditorsView"))
+    if text is .Some(t) { a.open_view.shown = t.trim() == "shown" }
+}
+
+/// `workbench.explorer.openEditorsView.toggleVisibility` and `focusOpenEditorsView`.
+pub fn App.open_editors_do(mut a: App, focus: bool) needs { std.sys.Fs, std.sys.Process } {
+    a.stale = true
+    if focus {
+        a.side_open = true
+        a.panel = .Files
+        a.open_view.shown = true
+        a.open_view.collapsed = false
+        a.open_view.keys = true
+        a.focus = .Tree
+        let rows = a.open_rows()
+        for k in 0..rows.len() { if rows[k].group == a.group && rows[k].tab == .Some(a.groups[a.group].at) { a.open_view.at = k } }
+        a.show_open_row()
+    } else {
+        a.open_view.shown = !a.open_view.shown
+        if !a.open_view.shown { a.open_view.keys = false }
+    }
+    if a.home.is_empty() { return }
+    let _ = try std.sys.Fs.make_dir_all(a.home)
+    let _ = try std.sys.Fs.write_atomic(a.config("openEditorsView"), std.bytes.of_str(if a.open_view.shown { "shown" } else { "hidden" }))
+}
+
+priv fn App.show_open_row(mut a: App) {
+    let y = a.open_view.at.to_f32() * ROW_H
+    let h = std.f32.max(a.open_h() - ROW_H, ROW_H)
+    if y < a.open_view.top { a.open_view.top = y } else if y + ROW_H > a.open_view.top + h { a.open_view.top = y + ROW_H - h }
+}
+
+/// Shows the editor on row `k`; `pin` keeps it from being replaced, and `stay` leaves the keys here.
+pub fn App.take_open(mut a: App, k: u64, pin: bool, stay: bool) {
+    let rows = a.open_rows()
+    if k >= rows.len() { return }
+    let g = rows[k].group
+    a.open_view.at = k
+    a.stale = true
+    let .Some(t) = rows[k].tab else { a.to_group(g); a.focus = .Editor; a.open_view.keys = false; return }
+    a.group = g
+    a.groups[g].at = t
+    a.take_view()
+    if pin { a.pin() }
+    a.focus = if stay { .Tree } else { .Editor }
+    a.open_view.keys = stay
+}
+
+pub fn App.open_key(mut a: App, c: str) -> bool needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let rows = a.open_rows()
+    let n = rows.len()
+    if c == "escape" { a.focus = .Editor; a.open_view.keys = false; return true }
+    if n == 0 { return false }
+    let at = std.num.min(a.open_view.at, n - 1)
+    let to = match c {
+        "down" => std.num.min(at + 1, n - 1)
+        "up" => if at > 0 { at - 1 } else { 0 }
+        "home" => 0
+        "end" => n - 1
+        "enter" => { a.take_open(at, true, false); return true }
+        "space" => { a.take_open(at, false, true); return true }
+        "cmd+backspace" | "delete" => { if rows[at].tab is .Some(t) { a.close_tab(rows[at].group, t) }; return true }
+        _ => return false
+    }
+    a.open_view.at = to
+    a.show_open_row()
+    a.stale = true
+    true
+}
+
+/// Draws the view at `at`, and says how high it is.
+pub fn App.paint_open_editors(mut a: App, at: ui.Rect) -> f32 {
+    if !a.open_view.shown { return 0.0 }
+    let t = a.skin(.Side)
+    let h = a.open_h()
+    let head = rect(at.x, at.y, at.w - 1.0, ROW_H)
+    let hot = a.canvas.spot(head, .OpenHead, .Hand)
+    if hot { a.canvas.fill(head, t.hover) }
+    a.canvas.icon(rect(head.x + 2.0, head.y, 14.0, ROW_H), if a.open_view.collapsed { "chevron.right" } else { "chevron.down" }, 9.0, t.dim)
+    let _ = a.canvas.label(rect(head.x + 18.0, head.y, head.w - 20.0, ROW_H), "OPEN EDITORS", T_HEAD, t.dim)
+    let list = rect(at.x, at.y + ROW_H, at.w - 1.0, std.f32.max(h - ROW_H, 0.0))
+    if list.h <= 0.0 { return h }
+    let rows = a.open_rows()
+    a.open_view.top = std.f32.clamp(a.open_view.top, 0.0, std.f32.max(rows.len().to_f32() * ROW_H - list.h, 0.0))
+    a.canvas.sheet(list, .None)
+    let first = (a.open_view.top / ROW_H).to_u64()
+    for k in first..std.num.min(rows.len(), first + (list.h / ROW_H).to_u64() + 2) {
+        let r = rect(list.x, list.y + k.to_f32() * ROW_H - a.open_view.top, list.w, ROW_H)
+        let over = a.canvas.spot(r, .OpenLine { at: k }, .Hand)
+        let g = rows[k].group
+        let keyed = a.focus is .Tree && a.open_view.keys && a.open_view.at == k
+        let .Some(tab) = rows[k].tab else {
+            if keyed { a.canvas.outline(r, t.active, t.accent, 0.0) } else if over { a.canvas.fill(r, t.hover) }
+            let _ = a.canvas.label(rect(r.x + 14.0, r.y, r.w - 16.0, ROW_H), "GROUP ${g + 1}", T_SMALL, t.dim)
+            continue
+        }
+        let front = g == a.group && tab == a.groups[g].at
+        if keyed { a.canvas.outline(r, t.active, t.accent, 0.0) } else if front { a.canvas.fill(r, t.active) } else if over { a.canvas.fill(r, t.hover) }
+        let one = a.groups[g].tabs[tab]
+        let name = a.tab_name(g, tab)
+        let (path, dirty) = match a.index(one.file) { .Some(i) => (a.files[i].path.clone(), a.files[i].doc.dirty()), .None => ("", false) }
+        // The button that closes it, which is the dot of an unsaved file until pointed at.
+        let shut = rect(r.x + 4.0, r.y + 2.0, 18.0, ROW_H - 4.0)
+        let on_shut = a.canvas.spot(shut, .OpenClose { at: k }, .Hand)
+        if on_shut { a.canvas.fill(shut, t.active, 4.0) }
+        if dirty && !on_shut { a.canvas.fill(rect(shut.x + 5.0, r.y + 7.0, 8.0, 8.0), t.text, 4.0) } else if over || on_shut || front { a.canvas.icon(shut, "xmark", 8.0, t.dim) }
+        let x = r.x + 26.0
+        let pad = a.file_glyph(path.clone(), name, false, false, x, r.y, ROW_H, false)
+        let used = a.canvas.label(rect(x + pad, r.y, std.f32.max(r.x + r.w - x - pad - 6.0, 0.0), ROW_H), name, if one.preview { T_UI } else { T_UI }, t.property)
+        if !path.is_empty() {
+            let dir = a.dir_label(parent_of(path))
+            let _ = a.canvas.label(rect(x + pad + used + 6.0, r.y, std.f32.max(r.x + r.w - x - pad - used - 10.0, 0.0), ROW_H), dir, T_SMALL, t.dim)
+        }
+    }
+    h
+}
