@@ -1,0 +1,183 @@
+/// `editor.codeLens`: what a server says of the lines of a file, in a row of its own above each,
+/// and what a click on it does. Its letters are `editor.codeLensFontSize` and `codeLensFontFamily`.
+namespace codered
+
+/// The face for `editor.codeLensFontFamily`, beside the console's.
+pub const FACE_LENS: u8 = 19u8
+/// Lenses are asked for again once typing has paused this long.
+priv const LENS_WAIT: u64 = 300
+priv const LENS_MOST: u64 = 300
+
+pub struct Lens { pub line: u64, pub item: codered.lsp.Lens, pub asked: u64 = 0 }
+
+/// The lenses of one file: the version they were asked about, and the question that's open.
+pub struct Lenses {
+    pub file: u64
+    pub version: u64 = 0
+    pub lines: u64 = 0
+    pub id: u64 = 0
+    pub language: str = ""
+    pub items: Vec<Lens> = []
+}
+
+priv fn App.lens_slot(a: App, file: u64) -> Option<u64> { for k in 0..a.lenses.len() { if a.lenses[k].file == file { return .Some(k) } }; .None }
+
+/// Asks about the files in view.
+pub fn App.lens_tick(mut a: App) {
+    for g in 0..a.groups.len() {
+        if a.groups[g].tabs.is_empty() { continue }
+        let .Some(i) = a.index(a.groups[g].tabs[a.groups[g].at].file) else { continue }
+        let file = a.files[i].id
+        if !a.format_of(i).lang.code_lens { if a.lens_slot(file) is .Some(k) { let _ = try a.lenses.remove(k); a.stale = true }; continue }
+        let .Some(t) = a.talk_of(i) else { continue }
+        if !(a.talks[t].session.phase is .Ready) || !a.talks[t].session.can.contains("codeLensProvider") { continue }
+        let slot = a.lens_slot(file)
+        if slot is .Some(k) {
+            if a.lenses[k].version == a.files[i].doc.version || a.now < a.typed_at + LENS_WAIT * MS { continue }
+        }
+        a.send_now()
+        let path = a.files[i].path.clone()
+        let id = a.talks[t].session.lenses(path)
+        let language = a.talks[t].language.clone()
+        let k = slot ?? a.lenses.len()
+        if slot is .None { a.lenses.push(Lenses { file, lines: a.files[i].doc.buf.line_count() }) }
+        a.lenses[k].id = id
+        a.lenses[k].language = language
+        a.lenses[k].version = a.files[i].doc.version
+        a.asked_at = a.now
+    }
+}
+
+/// Lines added or taken away above a lens move it along.
+pub fn App.lens_edited(mut a: App, i: u64) {
+    let .Some(k) = a.lens_slot(a.files[i].id) else { return }
+    let now = a.files[i].doc.buf.line_count()
+    let was = a.lenses[k].lines
+    a.lenses[k].lines = now
+    if now == was { return }
+    let from = a.files[i].doc.buf.line_of(std.num.min(a.files[i].doc.changed_from, a.files[i].doc.buf.len()))
+    for n in 0..a.lenses[k].items.len() {
+        let line = a.lenses[k].items[n].line
+        if line > from { a.lenses[k].items[n].line = if now > was { line + now - was } else if line > from + (was - now) { line - (was - now) } else { from } }
+    }
+}
+
+pub fn App.take_lenses(mut a: App, language: str, id: u64, items: Vec<codered.lsp.Lens>) {
+    for k in 0..a.lenses.len() {
+        if a.lenses[k].id != id || a.lenses[k].language != language { continue }
+        a.lenses[k].id = 0
+        let all: Vec<Lens> = [Lens { line: x.range.start.line, item: x.clone() } for x in items]
+        all.sort_by({ (x: Lens, y: Lens) -> Ordering => match x.line.cmp(y.line) { .Equal => x.item.range.start.ch.cmp(y.item.range.start.ch), o => o } })
+        while all.len() > LENS_MOST { let _ = try all.pop() }
+        // Those without words yet are asked about one by one.
+        for t in 0..a.talks.len() {
+            if a.talks[t].language != language || !a.talks[t].session.can.contains("codeLensResolve") { continue }
+            for n in 0..all.len() { if all[n].item.title.is_empty() && !all[n].item.raw.is_empty() { all[n].asked = a.talks[t].session.resolve_lens(all[n].item.raw) } }
+        }
+        a.lenses[k].items = move all
+        a.stale = true
+        return
+    }
+}
+
+pub fn App.take_lens(mut a: App, language: str, id: u64, item: codered.lsp.Lens) {
+    for k in 0..a.lenses.len() {
+        if a.lenses[k].language != language { continue }
+        for n in 0..a.lenses[k].items.len() { if a.lenses[k].items[n].asked == id { a.lenses[k].items[n].item = item.clone(); a.lenses[k].items[n].asked = 0; a.stale = true; return } }
+    }
+}
+
+/// The server says its lenses have changed, or it's gone and they go with it.
+pub fn App.lens_again(mut a: App, language: str, gone: bool) {
+    if gone { a.lenses.retain({ (l: Lenses) -> bool => l.language != language }) }
+    for k in 0..a.lenses.len() { if a.lenses[k].language == language { a.lenses[k].version = 0 } }
+    a.stale = true
+}
+
+/// An empty row above each line that has a lens, in group `g`. A peek or a test's message there
+/// already takes the place.
+pub fn App.lens_gaps(a: App, g: u64, taken: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    if g >= a.groups.len() || a.groups[g].tabs.is_empty() { return out }
+    let .Some(k) = a.lens_slot(a.groups[g].tabs[a.groups[g].at].file) else { return out }
+    for x in a.lenses[k].items {
+        if (!out.is_empty() && out[out.len() - 1].0 == x.line) || taken.any({ (t: (u64, u64)) -> bool => t.0 == x.line }) { continue }
+        out.push((x.line, 1))
+    }
+    out
+}
+
+/// The type lenses are written in: 90% of the editor's unless a size of 5 or more is set.
+pub fn App.lens_type(a: App, f: Format) -> Type {
+    let size = f.lang.lens_size
+    let pt = if size >= 5 { size.to_f32() } else { std.f32.floor(a.settings.font_size * 0.9) }
+    Type { face: if a.settings.base.lang.lens_family.is_empty() { a.code_face() } else { FACE_LENS }, pt }
+}
+
+pub fn App.paint_lenses(mut a: App, g: u64, i: u64) {
+    let file = a.files[i].id
+    let .Some(k) = a.lens_slot(file) else { return }
+    let .Some((_, lk)) = a.lay(g) else { return }
+    let tab = a.groups[g].tabs[a.groups[g].at]
+    let f = a.frame().groups[g]
+    let lh = a.line_h()
+    let ty = a.lens_type(a.format_of(i))
+    // upstream's editorCodeLens.foreground.
+    let ink = ui.Color.from_rgb(0x999999, 1.0)
+    let bar = a.canvas.width(" | ", ty)
+    let n: u64 = 0
+    while n < a.lenses[k].items.len() {
+        let line = a.lenses[k].items[n].line
+        let end = n
+        while end < a.lenses[k].items.len() && a.lenses[k].items[end].line == line { end += 1 }
+        let first = n
+        n = end
+        if line >= a.files[i].doc.buf.line_count() { continue }
+        let row = a.groups[g].laid[lk].rows.of_line(line)
+        if row == 0 || !a.groups[g].laid[lk].rows.is_gap(a.files[i].doc, row - 1) { continue }
+        let y = f.text.y + ((row - 1).to_f64() * lh.to_f64() + a.pads(g).0 - tab.top).to_f32()
+        if y < f.text.y || y + lh > f.text.y + f.text.h { continue }
+        let text = a.files[i].doc.buf.text(a.files[i].doc.buf.line_start(line), std.num.min(a.files[i].doc.buf.line_end(line), a.files[i].doc.buf.line_start(line) + 500))
+        let indent = text[..text.len() - text.trim_start().len()]
+        let x = f.text.x - tab.left + codered.core.visual_len(indent, a.files[i].doc.indent.size).to_f32() * a.cell
+        let shown = false
+        for m in first..end {
+            let title = a.lenses[k].items[m].item.title.clone()
+            if title.is_empty() { continue }
+            if shown { a.canvas.text(x, y + (lh - ty.pt) / 2.0, " | ", ty, ink); x += bar }
+            let w = a.canvas.width(title, ty)
+            let acts = !a.lenses[k].items[m].item.command.is_empty()
+            let hot = acts && a.canvas.spot(rect(x, y, w, lh), .Lens { file, at: m }, .Hand)
+            let _ = a.canvas.label(rect(x, y, w + 1.0, lh), title, ty, if hot { a.theme.accent } else { ink })
+            x += w
+            shown = true
+        }
+    }
+}
+
+/// A click: the server's command, or the list of places it has in mind.
+pub fn App.run_lens(mut a: App, file: u64, at: u64) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let .Some(k) = a.lens_slot(file) else { return }
+    let .Some(i) = a.index(file) else { return }
+    if at >= a.lenses[k].items.len() { return }
+    let x = a.lenses[k].items[at].item.clone()
+    let .Some(t) = a.talk_of(i) else { return }
+    if !a.trusted() { a.ask_trust(true); return }
+    if x.command == "editor.action.showReferences" {
+        a.files[i].doc.set_cursor(a.files[i].offset(x.range.start))
+        let found = a.found_places(x.places)
+        if found.is_empty() { a.say("No references were found.") } else { a.open_peek(x.title.clone(), found, false) }
+        return
+    }
+    // Many are for the editor's extension to carry out, and mean nothing to the server.
+    if !a.talks[t].session.commands.contains(x.command) { a.say("\"${x.title}\" needs an extension's own command, ${x.command}, which CodeRed doesn't have."); return }
+    a.send_now()
+    let id = a.talks[t].session.execute(x.command, x.arguments)
+    a.begin(t, id, .Fix, file, 0)
+}
+
+/// The words of a lens, for a screen reader.
+pub fn App.lens_title(a: App, file: u64, at: u64) -> str {
+    let .Some(k) = a.lens_slot(file) else { return "" }
+    if at < a.lenses[k].items.len() { a.lenses[k].items[at].item.title.clone() } else { "" }
+}
