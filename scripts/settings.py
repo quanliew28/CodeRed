@@ -161,7 +161,7 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PARTLY = {
     'workbench.navigationControl.enabled': 'Where Linux and Windows have no painted menu strip (a compact or hidden menu bar) there are no arrows.',
     'window.commandCenter': 'No hover; where Linux and Windows have no painted menu strip (a compact or hidden menu bar) there is no command center.',
-    'window.newWindowDimensions': 'Only the Mac tells where a window is, so elsewhere "inherit" and "offset" give the size alone; "maximized" sizes the window to the free screen rather than maximizing it.',
+    'window.newWindowDimensions': 'Only the Mac tells where a window is, so elsewhere "inherit" and "offset" give the size alone, and "maximized" sizes the window to the free screen rather than maximizing it.',
     'window.clickThroughInactive': 'The click is told apart by coming within 100 ms of the window getting the keyboard; not tried on a real window.',
     'window.autoDetectColorScheme': "A change of the system's colours is noticed when the window gets the keyboard or within 30 seconds, not at once.",
     'window.autoDetectHighContrast': "A change is noticed when the window gets the keyboard or within 30 seconds; on Windows, light or dark goes by the apps' theme.",
@@ -199,7 +199,7 @@ PARTLY = {
     'editor.suggest.showStatusBar': 'Shows the Insert, Replace or Select action only; there is no details pane, so no Show More or Show Less.',
     'editor.cursorBlinking': '`smooth`, `phase` and `expand` blink as `blink` does',
     'workbench.tree.indent': 'the explorer only; its folder marks take the room they always did',
-    'window.title': '`${remoteName}` and `${folderLocation}` are empty',
+    'window.title': '`${folderLocation}` is empty: upstream fills it from a label that a remote or an extension provides',
     'search.useIgnoreFilesInFindFiles': 'CodeRed has no extension host or `workspace.findFiles` API; the name is read and scoped and `App.find_files_heeds_ignores` mirrors the policy, but no API call uses it',
     'editor.foldingMaximumRegions': 'Nothing says that the limit was reached.',
     'workbench.editor.decorations.badges': 'Only Git status and problem marks decorate tabs; there are no extension decorations.',
