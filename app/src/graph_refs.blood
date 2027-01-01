@@ -1,0 +1,121 @@
+/// Which refs the graph is of (upstream's history item ref picker: Auto, All, or ones chosen), and
+/// the branch the checked out one was made from, which Auto shows too.
+namespace codered
+
+/// The branch's base, then the chain of questions that finds it.
+@derive(Copy, Eq)
+pub enum BaseStep { Config, Reflog, Default }
+
+pub struct GraphRefs {
+    /// "" for Auto, "all", or "chosen" with the refs in `chosen`.
+    pub mode: str = ""
+    pub chosen: Vec<str> = []
+    /// The base branch as a full ref; "" when there's none or it isn't known.
+    pub base: str = ""
+    /// The repository and branch the base was asked for.
+    pub of: str = ""
+}
+
+priv const BASE_COLOR: u8 = 7
+
+/// `refs/remotes/...` of a name as Git's config keeps it, "origin/main".
+priv fn remote_ref(name: str) -> str { if name.starts_with("refs/remotes/") { name.clone() } else if name.is_empty() || name.starts_with("refs/") || name.starts_with("-") || !name.contains("/") { "" } else { "refs/remotes/$name" } }
+
+/// Asks for the base branch when the branch or the repository is another one: what the config
+/// says, else what the reflog says it was made from, else the remote's own default.
+pub fn App.ask_graph_base_ref(mut a: App) {
+    let branch = a.git.now.branch.clone()
+    let of = "${a.git.root}\n$branch"
+    if a.refs_shown.of == of { return }
+    if !a.refs_shown.of.starts_with("${a.git.root}\n") { a.refs_shown.mode = ""; a.refs_shown.chosen = [] }
+    a.refs_shown.of = of
+    a.refs_shown.base = ""
+    if !branch.is_empty() { let _ = a.git(.GraphBaseRef { step: .Config }, ["config", "--get", "branch.$branch.vscode-merge-base"], [], "graph") }
+}
+
+pub fn App.take_graph_base_ref(mut a: App, step: BaseStep, ok: bool, text: str) {
+    let said = if ok { text.trim().clone() } else { "" }
+    let branch = a.git.now.branch.clone()
+    let found = match step {
+        .Config => remote_ref(said)
+        .Reflog => { let line = if said.lines().len() == 1 { said.clone() } else { "" }; let words = "branch: Created from "; if line.starts_with(words) { remote_ref(line[words.len()..].clone()) } else { "" } }
+        .Default => if said.starts_with("refs/remotes/") { said.clone() } else { "" }
+    }
+    if found.is_empty() {
+        if step is .Config { let _ = a.git(.GraphBaseRef { step: .Reflog }, ["reflog", "show", "--format=%gs", "--grep-reflog=branch: Created from", "refs/heads/$branch", "--"], [], "graph") }
+        else if step is .Reflog {
+            let upstream = a.git.now.upstream.clone()
+            let remote = if (try upstream.find("/")) is .Ok(k) { upstream[..k].clone() } else { "origin" }
+            let _ = a.git(.GraphBaseRef { step: .Default }, ["symbolic-ref", "refs/remotes/$remote/HEAD"], [], "graph")
+        }
+        return
+    }
+    // The one followed has its own colour already.
+    if found == "refs/remotes/${a.git.now.upstream}" { return }
+    a.refs_shown.base = found
+    // Asked again, with the base among the refs.
+    a.graph.key = ""
+}
+
+/// The colour of the base branch's own ref.
+pub fn App.base_color(a: App, name: str) -> Option<u8> { if !a.refs_shown.base.is_empty() && name == a.refs_shown.base { .Some(BASE_COLOR) } else { .None } }
+
+/// What `git log` starts from.
+pub fn App.graph_from(a: App) -> Vec<str> {
+    if a.refs_shown.mode == "all" { return ["--branches", "--remotes", "--tags", "HEAD"] }
+    if a.refs_shown.mode == "chosen" { return [r.clone() for r in a.refs_shown.chosen] }
+    let out: Vec<str> = [a.git.now.commit.clone()]
+    // Gone from the remote, the branch followed has nothing to show.
+    if !a.git.now.upstream.is_empty() && (a.git.now.ahead > 0 || a.git.now.behind > 0) { out.push("refs/remotes/${a.git.now.upstream}") }
+    if !a.refs_shown.base.is_empty() { out.push(a.refs_shown.base.clone()) }
+    out
+}
+
+/// What the picker's button says.
+pub fn App.graph_filter_name(a: App) -> str {
+    if a.refs_shown.mode == "all" { return "All" }
+    if a.refs_shown.mode != "chosen" { return "Auto" }
+    if a.refs_shown.chosen.len() == 1 { short_ref(a.refs_shown.chosen[0]) } else { "${a.refs_shown.chosen.len()} Items" }
+}
+
+priv fn short_ref(r: str) -> str { for lead in ["refs/heads/", "refs/remotes/", "refs/tags/"] { if r.starts_with(lead) { return r[lead.len()..].clone() } }; r.clone() }
+
+/// The list to choose the refs from.
+pub fn App.pick_graph_refs(mut a: App) { if a.git_ready() { let _ = a.git(.Branches { what: .Graph }, a.ref_args()) } }
+
+pub fn App.list_graph_refs(mut a: App, text: str) {
+    let mark: fn(bool) -> str = { (on: bool) -> str => if on { "\u{2713} " } else { "" } }
+    let picks: Vec<Pick> = [
+        Pick { label: "${mark(a.refs_shown.mode.is_empty())}Auto", detail: "Current history item reference(s)", choice: .Refs { what: "graph-ref", name: "auto" } }
+        Pick { label: "${mark(a.refs_shown.mode == "all")}All", detail: "All history item references", choice: .Refs { what: "graph-ref", name: "all" } }
+    ]
+    for l in text.lines() {
+        let parts = [p.clone() for p in l.split("\x00")]
+        let words = [w.clone() for w in parts[0].split(" ")]
+        let full = words[0].clone()
+        if full.ends_with("/HEAD") || !(full.starts_with("refs/")) { continue }
+        let on = a.refs_shown.mode == "chosen" && a.refs_shown.chosen.contains(full)
+        picks.push(Pick { label: "${mark(on)}${short_ref(full)}", detail: "", choice: .Refs { what: "graph-ref", name: full.clone() } })
+    }
+    a.picker = .Some(Picker { field: field(""), given: move picks, fixed: true, hint: "Select history item references to view; choose one again to leave it out" })
+    a.focus = .In { field: .Palette }
+    a.refill()
+}
+
+/// One chosen in the list: "auto", "all", or a ref to add or take out.
+pub fn App.choose_graph_ref(mut a: App, name: str) {
+    if name == "auto" || name == "all" {
+        a.refs_shown.mode = if name == "auto" { "" } else { "all" }
+        a.refs_shown.chosen = []
+    } else if a.refs_shown.mode == "chosen" && a.refs_shown.chosen.contains(name) {
+        a.refs_shown.chosen = [r.clone() for r in a.refs_shown.chosen if r != name]
+        if a.refs_shown.chosen.is_empty() { a.refs_shown.mode = "" }
+    } else {
+        if a.refs_shown.mode != "chosen" { a.refs_shown.chosen = [] }
+        a.refs_shown.mode = "chosen"
+        a.refs_shown.chosen.push(name.clone())
+    }
+    a.graph.key = ""
+    a.git.due = a.now
+    a.stale = true
+}

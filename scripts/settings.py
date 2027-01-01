@@ -189,7 +189,6 @@ PARTLY = {
     'editor.codeLens': 'A lens takes a whole line of its own; only server commands and showing references can be run from one.',
     'editor.codeLensFontSize': 'The row stays a line high, so large letters overlap the text.',
     'editor.peekWidgetDefaultFocus': 'The code in a peek has no cursor of its own: with "editor" the arrows scroll it.',
-    'scm.graph.badges': 'The graph has no picker of refs and no base branch, so "filter" shows the checked out branch and the one it follows.',
     'git.blame.editorDecoration.enabled': "The hover has no avatar and no link to the commit on the web, which upstream's GitHub extension adds.",
     'git.blame.editorDecoration.template': "Dates are written as the system's locale does for about a dozen languages, and year-month-day for others.",
     'git.blame.statusBarItem.template': "Dates are written as the system's locale does for about a dozen languages, and year-month-day for others.",
