@@ -35,7 +35,7 @@ PY
 |---|---|---|---|
 | core | 61 | 58 | 95% |
 | ui | 22 | 18 | 81% |
-| workbench | 59 | 53 | 89% |
+| workbench | 62 | 54 | 87% |
 | extensions | 6 | 0 | 0% |
 | platform | 12 | 3 | 25% |
 | performance | 11 | 11 | 100% |
@@ -156,7 +156,7 @@ PY
 | `workbench.command.registry` | P0 | TESTED | Command registry |  |
 | `workbench.command.keybindings` | P0 | VERIFIED | Keybinding resolution and chords |  |
 | `workbench.command.user-keybindings` | P2 | TESTED | User keybindings.json with removals | Bindings for commands CodeRed doesn't have are ignored |
-| `workbench.command.context-keys` | P1 | TESTED | When-clause context keys | Names for features CodeRed doesn't have, such as notebooks and chat, are never set; config. knows the defaults of 44 common settings; for the rest, only what's written in a settings file; 'in' doesn't see the names in a setting's defaults, such as those of files.exclude |
+| `workbench.command.context-keys` | P1 | TESTED | When-clause context keys | Names for features CodeRed doesn't have are never set; of the notebook's, only the focus and cell type ones; config. knows the defaults of 44 common settings; for the rest, only what's written in a settings file; 'in' doesn't see the names in a setting's defaults, such as those of files.exclude |
 | `workbench.command.menus` | P1 | TESTED | Menu bar and context menus | No menus from settings or extensions; Off the Mac, pressing Alt alone doesn't go to the menu bar; Alt with a menu's letter and Alt+F10 do; window.menuBarVisibility: compact shows the bar as classic does |
 | `workbench.config.layers` | P1 | PARTIAL | Default, user, workspace, folder settings | User, workspace, folder and language layers with a subset of settings |
 | `workbench.config.profiles` | P2 | TESTED | Profiles: switch, create, copy, rename, delete, remembered by folder | No Profiles editor, icons, templates, export or import; No temporary profiles, and no parts shared with the default profile; Language servers that run already keep their settings; A window without a folder forgets its profile |
@@ -197,6 +197,9 @@ PY
 | `workbench.settings.search` | P1 | TESTED | Smart case, searching while typing, how many results, folding, order, line numbers and the word at the cursor | search.sortOrder is applied when the search has finished |
 | `workbench.settings.window-and-tabs` | P1 | TESTED | window.title, titleSeparator and the tabs' place, icons and close button; closing what's deleted | window.title: remoteName, focusedView, folderLocation, activeEditorState and the repository's variables are empty |
 | `workbench.settings.scm-and-problems` | P1 | TESTED | scm.diffDecorations, problems.sortOrder, git.enableSmartCommit, smartCommitChanges and confirmSync | The sync question has no "don't ask again"; problems.sortOrder applies when a server next sends its list |
+| `notebooks.format` | P1 | TESTED | Notebooks (.ipynb, nbformat 4) read and written without losing anything | nbformat 2 and 3 open as read-only text; VS Code upgrades them; Saving an untouched notebook gives back the same bytes. Cells that are changed are written as upstream writes them |
+| `notebooks.editor` | P1 | PARTIAL | Notebook editor: code, Markdown and raw cells, outputs, cell commands and their keys, undo, hot exit | No Find, Replace, Go to Line, folding, selecting several cells, dragging cells, outline or notebook diff; No suggestions, hover or problems from a language server in cells; Undo is one list for the whole notebook; HTML output is shown as its plain text; JavaScript, widgets, LaTeX and JPEG outputs aren't shown; Markdown cells don't show pictures or tables as VS Code does; A picture partly scrolled past the top isn't drawn; Long output shows its first 30 lines with no way to see the rest; Every keystroke copies the file's text once, so very large notebooks type slower; Seen only on macOS, in pictures without a window |
+| `notebooks.execution` | P1 | PARTIAL | Running notebook cells on a Python kernel: run, run all, above, below, interrupt, restart | Run on a real kernel (ipykernel 6.31.0) only on macOS, with one small notebook; the tests use fake helpers; Python only, and no kernel picker: python3 on the PATH or python.defaultInterpreterPath from the user's own settings; input() isn't answered; update_display_data is ignored; What a running cell has put out goes into the file when it ends, and is lost if CodeRed quits first; No running-time or success marks, no variables view |
 
 ## extensions
 

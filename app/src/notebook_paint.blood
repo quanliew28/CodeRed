@@ -1,0 +1,401 @@
+/// Paints a notebook: a bar of actions, then its cells in a column, each with what it put out. Only
+/// the cells in view are laid out and painted; the others count with the height they had, or a guess.
+namespace codered
+
+priv const NB_BAR_H: f32 = 30.0
+priv const NB_GAP: f32 = 14.0
+priv const NB_PAD: f32 = 7.0
+priv const NB_MARGIN: f32 = 62.0
+priv const NB_PICTURE_TALL: f32 = 600.0
+priv const NB_NOTE_H: f32 = 20.0
+priv const NB_PROSE_EMPTY: str = "Empty markdown cell, double click or press enter to edit."
+/// A cell longer than this isn't wrapped, so that only the rows in view are worked out.
+priv const NB_WRAP_LINES: u64 = 2000
+
+/// A key the window keeps a cell's picture under.
+priv const NB_PIC_KEY: str = "nb:"
+
+/// Whether the cell's text is shown, and not its Markdown.
+priv fn App.as_text(a: App, k: u64, c: u64) -> bool { !(a.books[k].nb.cells[c].kind is .Markdown) || (a.books[k].editing && a.books[k].at == c) }
+
+/// The rows of a cell's text, from row `first` to `last`, its top at 0; and how many rows there are.
+priv fn App.cell_rows(a: App, k: u64, c: u64, width: f32, first: u64, last: u64) -> (Vec<Strip>, u64) {
+    let lh = a.line_h()
+    let lines = a.books[k].cells[c].doc.buf.line_count()
+    let tab = a.books[k].cells[c].doc.indent.size
+    let out: Vec<Strip> = []
+    if lines > NB_WRAP_LINES {
+        for line in std.num.min(first, lines)..std.num.min(last, lines) {
+            let len = std.num.min(a.books[k].cells[c].doc.buf.line_end(line) - a.books[k].cells[c].doc.buf.line_start(line), codered.core.LINE_MAX)
+            out.push(Strip { line, y: line.to_f32() * lh, start: a.books[k].cells[c].doc.buf.line_start(line), lo: 0, hi: len, col: 0, indent: 0, first: true, last: true })
+        }
+        return (move out, lines)
+    }
+    let shape = codered.core.Shape { wrap: std.num.max((width / a.cell).to_u64(), 8), tab, indent: .Same }
+    let n: u64 = 0
+    for line in 0..lines {
+        let text = a.books[k].cells[c].doc.row_text(line)
+        let cut = codered.core.cuts(text, shape)
+        let start = a.books[k].cells[c].doc.buf.line_start(line)
+        for r in 0..cut.rows.len() {
+            if n >= first && n < last {
+                let end = r + 1 == cut.rows.len()
+                out.push(Strip { line, y: n.to_f32() * lh, start, lo: cut.rows[r].at, hi: if end { text.len() } else { cut.rows[r + 1].at }, col: cut.rows[r].col, indent: if r > 0 { cut.indent } else { 0 }, first: r == 0, last: end })
+            }
+            n += 1
+        }
+    }
+    (move out, n)
+}
+
+priv fn App.prose_page(a: App, k: u64, c: u64, width: f32) -> Page {
+    let page = Page {}
+    let source = a.books[k].nb.cells[c].source.clone()
+    if source.trim().is_empty() { a.flow(mut page, [Said { text: NB_PROSE_EMPTY }], 0.0, width, false); return move page }
+    for one in prose_of(source) {
+        if !page.rows.is_empty() { page.h += 8.0 }
+        if one.kind is .Head {
+            // Headings stand out by their size.
+            let x: f32 = 0.0
+            let inks: Vec<Inked> = []
+            for s in one.said { let ty = Type { face: 2, pt: 18.0 }; let w = a.canvas.width(s.text, ty); inks.push(Inked { x, w, said: s.clone(), ty }); x += w }
+            page.add(28.0, .Inks { all: move inks })
+        } else { a.flow_all(mut page, [one.clone()], width) }
+    }
+    move page
+}
+
+priv fn App.pic_size(a: App, p: Pic, width: f32) -> (f32, f32) {
+    let w = std.f32.min(p.w.to_f32(), width)
+    let h = w * p.h.to_f32() / p.w.to_f32()
+    if h <= NB_PICTURE_TALL { (w, h) } else { (NB_PICTURE_TALL * w / h, NB_PICTURE_TALL) }
+}
+
+priv fn App.block_h(a: App, k: u64, c: u64, b: Block, width: f32) -> f32 {
+    match b {
+        .Note { .. } => NB_NOTE_H
+        .Lines { lines, more, .. } => lines.len().to_f32() * a.line_h() + if more > 0 { NB_NOTE_H } else { 0.0 } + 4.0
+        .Picture { output } => { for p in a.books[k].cells[c].pics { if p.output == output { return a.pic_size(p, width).1 + 8.0 } }; 0.0 }
+    }
+}
+
+priv fn App.cell_blocks(a: App, k: u64, c: u64) -> Vec<Block> {
+    let out: Vec<Block> = []
+    if a.books[k].cells[c].live is .Some(all) { blocks_for(all, a.books[k].cells[c].pics, mut out) } else { blocks_for(a.books[k].nb.cells[c].outputs, a.books[k].cells[c].pics, mut out) }
+    out
+}
+
+priv fn blocks_for(outputs: Vec<codered.core.NbOutput>, pics: Vec<Pic>, mut out: Vec<Block>) {
+    for o in 0..outputs.len() {
+        if out.len() >= 200 { out.push(.Note { text: "More outputs aren't shown." }); break }
+        blocks_of(outputs[o], o, pics, mut out)
+    }
+}
+
+/// How high the cell is, worked out in full.
+priv fn App.measure_cell(a: App, k: u64, c: u64, width: f32) -> f32 {
+    let h = if a.as_text(k, c) {
+        let (_, n) = a.cell_rows(k, c, width - NB_PAD * 2.0, 0, 0)
+        n.to_f32() * a.line_h() + NB_PAD * 2.0
+    } else { a.prose_page(k, c, width - NB_PAD * 2.0).h + NB_PAD * 2.0 }
+    for b in a.cell_blocks(k, c) { h += a.block_h(k, c, b, width) }
+    h
+}
+
+/// A guess at a cell's height from its numbers of lines alone.
+priv fn App.guess_cell(a: App, k: u64, c: u64) -> f32 {
+    let lines = a.books[k].cells[c].doc.buf.line_count()
+    let h = lines.to_f32() * a.line_h() + NB_PAD * 2.0
+    // The pictures were found when the cell was read: their data isn't looked at again here.
+    h += a.books[k].cells[c].pics.len().to_f32() * 240.0 + (a.books[k].nb.cells[c].outputs.len() - std.num.min(a.books[k].cells[c].pics.len(), a.books[k].nb.cells[c].outputs.len())).to_f32() * a.line_h() * 2.0
+    h
+}
+
+priv fn App.high(a: App, k: u64, c: u64) -> f32 { if a.books[k].cells[c].h > 0.0 { a.books[k].cells[c].h } else { a.guess_cell(k, c) } }
+
+/// The top of cell `c`, from the top of the column.
+priv fn App.cell_top(a: App, k: u64, c: u64) -> f32 {
+    let y: f32 = NB_GAP
+    for i in 0..c { y += a.high(k, i) + NB_GAP }
+    y
+}
+
+/// Scrolls so that the cell, or the cursor in it, is in view.
+priv fn App.nb_reveal(mut a: App, g: u64, k: u64, width: f32, tall: f32) {
+    let c = a.books[k].at
+    if c >= a.books[k].cells.len() { return }
+    a.books[k].cells[c].h = a.measure_cell(k, c, width)
+    let top = a.cell_top(k, c)
+    let (from, to) = if a.books[k].editing {
+        let head = a.books[k].cells[c].doc.cursor().head
+        let line = a.books[k].cells[c].doc.buf.line_of(head)
+        let lh = a.line_h()
+        // The row of the cursor, and a little around it.
+        let row: u64 = 0
+        if a.books[k].cells[c].doc.buf.line_count() > NB_WRAP_LINES { row = line } else {
+            let (rows, _) = a.cell_rows(k, c, width - NB_PAD * 2.0, 0, std.u64.MAX)
+            for i in 0..rows.len() { if rows[i].line == line && rows[i].start + rows[i].lo <= head { row = i } }
+        }
+        let y = top + NB_PAD + row.to_f32() * lh
+        (y - lh, y + lh * 2.0)
+    } else { (top - 4.0, top + std.f32.min(a.high(k, c), tall) + 4.0) }
+    let n = a.groups[g].at
+    let now = a.groups[g].tabs[n].top.to_f32()
+    let to = std.f32.min(to, from + tall)
+    let want = if from < now { from } else if to > now + tall { to - tall } else { now }
+    a.groups[g].tabs[n].top = std.f32.max(want, 0.0).to_f64()
+}
+
+pub fn App.paint_book(mut a: App, g: u64, k: u64, f: GroupFrame) {
+    let t = a.theme
+    a.nb_follow(k)
+    let area = rect(f.all.x, f.tabs.y + f.tabs.h, f.all.w, f.all.y + f.all.h - f.tabs.y - f.tabs.h)
+    let view = rect(area.x, area.y + NB_BAR_H, area.w, std.f32.max(area.h - NB_BAR_H, 0.0))
+    let width = std.f32.max(area.w - NB_MARGIN - 24.0, a.cell * 12.0)
+    let active = g == a.group && a.focus is .Editor
+    a.canvas.sheet(area, .Some(t.bg))
+    a.paint_book_bar(g, k, rect(area.x, area.y, area.w, NB_BAR_H))
+    if a.books[k].reveal && g == a.group { a.books[k].reveal = false; a.nb_reveal(g, k, width, view.h) }
+    let n = a.books[k].cells.len()
+    let all = a.cell_top(k, n) + 40.0
+    let at = a.groups[g].at
+    let top = std.f32.clamp(a.groups[g].tabs[at].top.to_f32(), 0.0, std.f32.max(all - 60.0, 0.0))
+    a.groups[g].tabs[at].top = top.to_f64()
+    a.canvas.sheet(view, .None)
+    let _ = a.canvas.spot(view, .Nb { hit: .Bar }, .Arrow)
+    let y = view.y - top + NB_GAP
+    for c in 0..n {
+        let high = a.high(k, c)
+        if y + high >= view.y && y <= view.y + view.h {
+            let real = a.measure_cell(k, c, width)
+            a.books[k].cells[c].h = real
+            a.paint_cell(g, k, c, rect(view.x + NB_MARGIN, y, width, real), view, active)
+            y += real + NB_GAP
+        } else { y += high + NB_GAP }
+    }
+    if y < view.y + view.h {
+        let x = view.x + NB_MARGIN
+        if n == 0 { a.canvas.text(x, y, "This notebook has no cells.", T_UI, t.dim); y += 24.0 }
+        for (label, markdown) in [("+ Code", false), ("+ Markdown", true)] {
+            let w = a.canvas.width(label, T_UI) + 24.0
+            a.button(rect(x, y, w, 24.0), label, .Nb { hit: .Do { act: .InsertBelow { markdown }, at: std.num.max(n, 1) - 1 } }, false)
+            x += w + 8.0
+        }
+    }
+    // Where this is in the whole.
+    if all > view.h {
+        let h = std.f32.max(view.h * view.h / all, 24.0)
+        let y = view.y + (view.h - h) * std.f32.min(top / std.f32.max(all - 60.0, 1.0), 1.0)
+        a.canvas.fill(rect(view.x + view.w - 9.0, y, 7.0, h), t.faint.with_alpha(0.5), 3.5)
+    }
+}
+
+priv fn App.paint_book_bar(mut a: App, g: u64, k: u64, at: ui.Rect) {
+    let t = a.theme
+    a.canvas.sheet(at, .Some(t.bg))
+    a.canvas.fill(rect(at.x, at.y + at.h - 1.0, at.w, 1.0), t.line)
+    let c = a.books[k].at
+    let x = at.x + 12.0
+    let busy = a.kernel_words(a.books[k].file)
+    let acts: Vec<(str, NbDo)> = [("+ Code", .InsertBelow { markdown: false }), ("+ Markdown", .InsertBelow { markdown: true }), ("Run All", .RunAll)]
+    if busy == "Busy" || busy == "Starting" { acts.push(("Interrupt", .Interrupt)) }
+    if !busy.is_empty() { acts.push(("Restart", .Restart)) }
+    acts.push(("Clear All Outputs", .ClearAll))
+    for (label, act) in acts {
+        let w = a.canvas.width(label, T_UI) + 20.0
+        a.button(rect(x, at.y + 4.0, w, 22.0), label, .Nb { hit: .Do { act, at: c } }, false)
+        x += w + 8.0
+    }
+    let said = if busy.is_empty() { a.books[k].nb.language.clone() } else { "${a.books[k].nb.language} \u{b7} $busy" }
+    let w = a.canvas.width(said, T_UI)
+    if x + w + 20.0 < at.x + at.w { let _ = a.canvas.label(rect(at.x + at.w - w - 14.0, at.y, w + 2.0, at.h), said, T_UI, t.dim) }
+}
+
+priv fn App.paint_cell(mut a: App, g: u64, k: u64, c: u64, box: ui.Rect, view: ui.Rect, active: bool) {
+    let t = a.theme
+    let focused = a.books[k].at == c
+    let editing = focused && a.books[k].editing
+    let kind = a.books[k].nb.cells[c].kind
+    let text = a.as_text(k, c)
+    // The whole of it, outputs and margin, can be pressed to have the keyboard.
+    let _ = a.canvas.spot(rect(view.x, box.y - 4.0, view.w, box.h + 8.0), .Nb { hit: .Cell { at: c } }, .Arrow)
+    if focused { a.canvas.fill(rect(view.x + 6.0, box.y, 3.0, box.h), if active { t.accent } else { t.faint }, 1.5) }
+    let lh = a.line_h()
+    let ty = Type { face: a.code_face(), pt: a.settings.font_size }
+    let drop = (lh - line_box(ty)) / 2.0
+    let body: f32 = 0.0
+    if text {
+        let first = (std.f32.max(view.y - box.y - NB_PAD, 0.0) / lh).to_u64()
+        let last = first + (view.h / lh).to_u64() + 3
+        let (rows, count) = a.cell_rows(k, c, box.w - NB_PAD * 2.0, first, last)
+        body = count.to_f32() * lh + NB_PAD * 2.0
+        let code = rect(box.x, box.y, box.w, body)
+        a.canvas.outline(code, t.side, if editing && active { t.accent } else { t.line }, 4.0)
+        let _ = a.canvas.spot(code, .Nb { hit: .Text { at: c } }, .Beam)
+        if !rows.is_empty() {
+            let left = box.x + NB_PAD
+            let top = box.y + NB_PAD
+            let buf = a.books[k].cells[c].doc.buf.clone()
+            if a.books[k].cells[c].paint.behind() && a.books[k].cells[c].paint.catch_up(buf) { a.stale = true }
+            let from = rows[0].line
+            let to = rows[rows.len() - 1].line + 1
+            let shown = a.books[k].cells[c].doc.buf.clone()
+            let spans = a.books[k].cells[c].paint.spans(shown, from, to)
+            let size = a.books[k].cells[c].doc.indent.size
+            let sels = a.books[k].cells[c].doc.sels.clone()
+            let head = a.books[k].cells[c].doc.cursor().head
+            let placed: Vec<Strip> = []
+            for r0 in rows {
+                let r = Strip { y: top + r0.y, ..r0 }
+                let line = a.books[k].cells[c].doc.row_text(r.line)
+                let x0 = left + (r.indent.to_f32() - r.col.to_f32()) * a.cell
+                let (lo, hi) = (r.start + r.lo, r.start + r.hi)
+                if editing && active {
+                    for s in sels {
+                        if s.is_empty() || s.from() > hi || s.to() < lo || (s.to() == lo && s.from() < lo) || (s.from() == hi && !r.last) { continue }
+                        let (x, w) = a.stretch(line, r, s.from(), s.to(), size)
+                        a.canvas.fill(rect(x0 + x, r.y, std.f32.min(w, box.x + box.w - x0 - x), lh), t.select)
+                    }
+                }
+                let most = r.col + ((box.x + box.w - left) / a.cell).to_u64()
+                a.paint_line(line, if r.line - from < spans.len() { spans[r.line - from].clone() } else { [] }, [], r, x0, r.y + drop, r.col, most, size, ty)
+                if editing && active {
+                    for s in sels {
+                        if s.head < lo || s.head > hi || (s.head == hi && !r.last) { continue }
+                        let x = x0 + codered.core.visual_len(line[..std.num.min(s.head - r.start, line.len())], size).to_f32() * a.cell
+                        if s.head == head { a.canvas.caret = rect(x, r.y, 1.0, lh) }
+                        if s.head == head && !a.preedit.is_empty() {
+                            let w = codered.core.visual_len(a.preedit, size).to_f32() * a.cell
+                            a.canvas.outline(rect(x, r.y, w + 2.0, lh), t.panel, t.accent, 2.0)
+                            let making = a.preedit.clone()
+                            a.canvas.text(x + 1.0, r.y + drop, making, ty, t.text)
+                        } else if a.caret_on() { a.canvas.fill(rect(x, r.y, 2.0, lh), t.caret) }
+                    }
+                }
+                placed.push(r)
+            }
+            a.books[k].laid.push(CellLaid { cell: c, at: rect(left, top, box.w - NB_PAD, body), rows: move placed })
+        }
+    } else {
+        let page = a.prose_page(k, c, box.w - NB_PAD * 2.0)
+        body = page.h + NB_PAD * 2.0
+        a.paint_prose(page, box.x + NB_PAD, box.y + NB_PAD, view, if a.books[k].nb.cells[c].source.trim().is_empty() { t.dim } else { t.text })
+    }
+    if !(kind is .Markdown) {
+        // Beside the code: how to run it and the number it ran as.
+        let run = a.books[k].cells[c].run
+        let label = if kind is .Raw { "raw" } else if !(run is .Idle) { "[*]" } else { match a.books[k].nb.cells[c].count { .Some(n) => "[$n]", .None => "[ ]" } }
+        if kind is .Code {
+            let r = rect(box.x - 34.0, box.y + 3.0, 24.0, 22.0)
+            let act: NbDo = if run is .Idle { .Run } else { .Stop }
+            if a.canvas.spot(r, .Nb { hit: .Do { act, at: c } }, .Hand) { a.canvas.fill(r, t.active, 4.0) }
+            a.canvas.icon(r, if run is .Idle { "play" } else { "stop" }, 11.0, t.dim)
+        }
+        let w = a.canvas.width(label, T_SMALL)
+        a.canvas.text(box.x - w - 10.0, box.y + body - 16.0, label, T_SMALL, t.dim)
+    }
+    let y = box.y + body
+    for b in a.cell_blocks(k, c) {
+        let h = a.block_h(k, c, b, box.w)
+        if y + h >= view.y && y <= view.y + view.h { a.paint_block(k, c, b, rect(box.x + NB_PAD, y, box.w - NB_PAD, h), view) }
+        y += h
+    }
+}
+
+priv fn App.paint_prose(mut a: App, page: Page, x: f32, y: f32, view: ui.Rect, ink: ui.Color) {
+    let t = a.theme
+    let lh = a.line_h()
+    for (top, high, one) in page.rows {
+        let z = y + top
+        if z + high < view.y || z > view.y + view.h { continue }
+        match one {
+            .Rule => a.canvas.fill(rect(x, z, page.w, 1.0), t.line)
+            .Acts => ()
+            .Code { text, spans, looks, part } => { let ty = Type { face: a.code_face(), pt: a.settings.font_size }; a.paint_line(text, spans, [], part, x, z + (lh - line_box(ty)) / 2.0, 0, 10_000, 4, ty, [], looks) }
+            .Inks { all: inks } => for s in inks {
+                let r = rect(x + s.x, z, s.w + 1.0, high)
+                if s.said.code { a.canvas.fill(rect(r.x - 1.0, z + 1.0, s.w + 2.0, high - 2.0), t.hover, 3.0) }
+                a.canvas.text(r.x, z + (high - line_box(s.ty)) / 2.0, s.said.text, s.ty, if s.said.link.is_empty() { ink } else { t.accent })
+            }
+        }
+    }
+}
+
+priv fn App.paint_block(mut a: App, k: u64, c: u64, b: Block, at: ui.Rect, view: ui.Rect) {
+    let t = a.theme
+    let lh = a.line_h()
+    match b {
+        .Note { text } => { let _ = a.canvas.label(rect(at.x, at.y, at.w, NB_NOTE_H), text, T_SMALL, t.dim) }
+        .Lines { lines, more, error } => {
+            let ty = Type { face: a.code_face(), pt: a.settings.font_size }
+            if error { a.canvas.fill(rect(at.x - NB_PAD, at.y + 2.0, 2.0, at.h - 4.0), t.bad) }
+            let y = at.y + 2.0
+            let cols = (at.w / a.cell).to_u64()
+            for line in lines {
+                if y + lh >= view.y && y <= view.y + view.h {
+                    let col: u64 = 0
+                    for run in line {
+                        if col >= cols { break }
+                        let s = clipped(run.text, cols - col)
+                        let wide = codered.core.visual_len(s, 8)
+                        a.canvas.text(at.x + col.to_f32() * a.cell, y + (lh - line_box(ty)) / 2.0, s, if run.bold { Type { face: a.face_of(BOLD, ty.face), pt: ty.pt } } else { ty }, a.ansi_ink(run.ink))
+                        col += wide
+                    }
+                }
+                y += lh
+            }
+            if more > 0 { let _ = a.canvas.label(rect(at.x, y, at.w, NB_NOTE_H), "\u{2026} $more more lines not shown", T_SMALL, t.dim) }
+        }
+        .Picture { output } => for p in a.books[k].cells[c].pics {
+            if p.output != output { continue }
+            let (w, h) = a.pic_size(p, at.w)
+            let r = rect(at.x, at.y + 4.0, w, h)
+            // Wholly in view, or not at all: a picture isn't clipped to the column.
+            if r.y >= view.y && r.y + r.h <= view.y + view.h + r.h { a.canvas.picture(Art { key: "$NB_PIC_KEY${p.hash}", file: "", root: "", letter: 0, em: 0.0, ink: .None, at: r }) }
+        }
+    }
+}
+
+/// As much of `s` as fits in `cols` cells.
+priv fn clipped(s: str, cols: u64) -> str {
+    if s.len() <= cols { return s.clone() }
+    let at: u64 = 0
+    let col: u64 = 0
+    while at < s.len() && col < cols { let next = std.text.next_grapheme(s, at); col += std.text.grapheme_width(s[at..next]); at = next }
+    s[..at].clone()
+}
+
+/// Cells' pictures the window holds that no cell has any more, once there are many.
+pub fn App.nb_old_pictures(a: App) -> Vec<str> {
+    if a.drawn.len() < 64 { return [] }
+    let held: Set<str> = Set.new()
+    for b in a.books { for v in b.cells { for p in v.pics { let _ = held.insert("$NB_PIC_KEY${p.hash}") } } }
+    [key.clone() for key in a.drawn.keys() if key.starts_with(NB_PIC_KEY) && !held.contains(key)]
+}
+
+/// The pixels of a cell's picture for the window to keep, drawn `z` pixels to a point: width, height
+/// and RGBA.
+pub fn App.nb_picture(a: App, art: Art, z: f32) -> Option<(u64, u64, Vec<u8>)> {
+    if !art.key.starts_with(NB_PIC_KEY) { return .None }
+    for b in a.books {
+        for c in 0..b.cells.len() {
+            for p in b.cells[c].pics {
+                if "$NB_PIC_KEY${p.hash}" != art.key { continue }
+                let found = match b.cells[c].live { .Some(all) => picture_in(all[p.output]), .None => picture_in(b.nb.cells[c].outputs[p.output]) }
+                let .Some((mime, data)) = found else { return .None }
+                if mime == "image/svg+xml" {
+                    let w = std.num.clamp((art.at.w * z + 0.5).to_u64(), 1, 2048)
+                    let h = std.num.clamp((art.at.h * z + 0.5).to_u64(), 1, 2048)
+                    let .Ok(s) = try svg.render(std.bytes.of_str(data), w, h) else { return .None }
+                    return .Some((w, h, s.pixels.clone()))
+                }
+                let .Some(raw) = from_base64(data) else { return .None }
+                let .Ok(img) = try image.png_decode(raw[..], image.Caps { max_pixels: 16_000_000 }, .Libpng) else { return .None }
+                let (w, h) = (img.w.to_u64(), img.h.to_u64())
+                if img.pixels.len() != w * h * 4 { return .None }
+                return .Some((w, h, img.pixels.clone()))
+            }
+        }
+    }
+    .None
+}

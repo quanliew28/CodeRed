@@ -79,14 +79,14 @@ pub enum Then { Close, Quit, Folder { path: str } }
 pub struct Leaving { pub files: Vec<u64>, pub dropped: Vec<u64> = [], pub then: Then, pub space_settled: bool = false }
 
 @derive(Copy, Eq)
-pub enum Answer { Save, Discard, Cancel, Overwrite, Reload, Import, Trash, Replace, Trust, Distrust, GitDiscard, GitSaveAll, GitCommit, GitCommitAll, GitPublish, GitSync, TermPaste, TermLine, TaskRestart, TaskEnd, TaskSave, TaskSkip, LookSwap, PasteFiles, MoveFiles, ReplaceFiles, MergeFiles, UndoFiles, SpaceSave, SpaceDrop, SpaceStay, LinkOpen, LinkCopy, ProfileDrop, ChatWrite, ChatRefuse, ChatHalt, ChatClear, ChatUndo, AutoAllow, AutoDeny, AutoOpen }
+pub enum Answer { Save, Discard, Cancel, Overwrite, Reload, Import, Trash, Replace, Trust, Distrust, GitDiscard, GitSaveAll, GitCommit, GitCommitAll, GitPublish, GitSync, TermPaste, TermLine, TaskRestart, TaskEnd, TaskSave, TaskSkip, LookSwap, PasteFiles, MoveFiles, ReplaceFiles, MergeFiles, UndoFiles, SpaceSave, SpaceDrop, SpaceStay, LinkOpen, LinkCopy, ProfileDrop, ChatWrite, ChatRefuse, ChatHalt, ChatClear, ChatUndo, AutoAllow, AutoDeny, AutoOpen, NbDeleteRunning }
 pub struct Question { pub file: u64, pub title: str, pub detail: str, pub answers: Vec<(str, Answer)> }
 
 /// What only the window can do.
 pub enum Want { ClipSet { text: str }, ClipGet, ClipSee, FilesSet { paths: Vec<str> }, FilesGet, OpenFile, OpenFolder, OpenSpace, AddFolder, SaveSpace, Window { path: str, profile: Option<str> = .None }, SaveAs { file: u64 }, FullScreen, Raise, Font, Trash { path: str }, Reveal { path: str }, Link { url: str } }
 
 @derive(Copy)
-pub enum Grab { None, Text { group: u64, unit: u64, from: u64, to: u64 }, Side, Dock, Thumb { group: u64, by: f32 }, Map { group: u64, y: f32, top: f64 }, Across { group: u64, by: f32 }, Box { group: u64, from: (u64, u64) }, Edge { row: u64, part: u64, down: bool }, Term { unit: u64, line: u64, from: u64, to: u64 }, TermMouse, Chat }
+pub enum Grab { None, Cell, Text { group: u64, unit: u64, from: u64, to: u64 }, Side, Dock, Thumb { group: u64, by: f32 }, Map { group: u64, y: f32, top: f64 }, Across { group: u64, by: f32 }, Box { group: u64, from: (u64, u64) }, Edge { row: u64, part: u64, down: bool }, Term { unit: u64, line: u64, from: u64, to: u64 }, TermMouse, Chat }
 
 pub struct App {
     pub root: str = ""
@@ -160,6 +160,17 @@ pub struct App {
     pub focused: bool = true
     pub preedit: str = ""
     pub grab: Grab = .None
+    /// What's read from the notebooks that are open, and a copied cell. See notebook.blood.
+    pub books: Vec<Book> = []
+    pub cell_clip: str = ""
+    pub untitled_books: u64 = 0
+    pub ids_for_cells: u64 = 0
+    /// The kernels of notebooks whose cells have been run. See kernel.blood.
+    pub kernels: Vec<Kernel> = []
+    /// For tests: a program to run in the helper's place.
+    pub kernel_command: Vec<str> = []
+    /// The running cell the person is asked about deleting.
+    pub nb_doomed: u64 = 0
     /// The Chat view and its agent. See agents.blood.
     pub chat: Chat = Chat.new()
     pub wants: Vec<Want> = []
@@ -331,7 +342,7 @@ pub struct App {
 pub fn field(text: str) -> codered.core.Doc { let d = codered.core.Doc.from_str(text); d.select_all(); d }
 
 pub fn App.new(home: str) -> App {
-    let all = commands()
+    let all = all_commands()
     let keys = bindings(all, "")
     App { home: home.clone(), bar_here: !(std.os.target() is .MacOs), opened: Set.new(), git: Git.new(), debug: Debug.new(), finder: Finder { what: field(""), with: field("") }, term_find: TermFind { what: field("") }, look: Look { what: field(""), with: field(""), only: field(""), but: field("") }, theme: Theme.night(), commands: move all, keys: move keys }
 }
@@ -370,6 +381,7 @@ pub fn App.add(mut a: App, path: str, name: str, move doc: codered.core.Doc) -> 
     let paint = a.highlighter(name, path, first_line(doc.buf))
     a.files.push(File { id: a.ids, path: path.clone(), name: name.clone(), counted, doc: move doc, paint: move paint })
     a.pin_troubles(a.files.len() - 1)
+    a.sync_books()
     a.files.len() - 1
 }
 
@@ -472,6 +484,7 @@ pub fn App.load_file(mut a: App, path: str) -> Option<u64> needs { std.sys.Fs } 
     if doc.buf.len() == 0 { f.start(mut doc) } else if !f.detect_indentation { doc.indent = f.indent() } else if f.indent() != (codered.core.Indent {}) { doc.guess_indent(f.indent()) }
     let i = a.add(path, base_name(path), move doc)
     a.read_grammars()
+    a.sync_books()
     a.files[i].encoding = l.encoding.clone()
     a.files[i].stamp = l.stamp
     a.files[i].damaged = l.damaged
@@ -509,7 +522,9 @@ priv fn App.groom(mut a: App, i: u64, spare: bool) {
 
 /// Saves without being asked. Never puts a question in the way of somebody typing.
 priv fn App.auto_save(mut a: App, i: u64, spare: bool) needs { std.sys.Fs, std.os.Libc } {
-    if a.question is .Some(_) || a.files[i].path.is_empty() || !a.files[i].doc.dirty() || a.files[i].conflict || a.files[i].damaged || a.files[i].doc.read_only { return }
+    // A notebook's text is kept from everything but its cells, so it isn't read-only for that.
+    let kept = a.book_of(a.files[i].id) is .Some(k) && a.books[k].bad.is_empty() && !a.books[k].locked
+    if a.question is .Some(_) || a.files[i].path.is_empty() || !a.files[i].doc.dirty() || a.files[i].conflict || a.files[i].damaged || (a.files[i].doc.read_only && !kept) { return }
     let f = a.format_of(i)
     if (f.auto_save_inside && !a.holds(a.files[i].path)) || (f.auto_save_clean && a.has_errors(a.files[i].path)) { a.files[i].tried = a.files[i].doc.version; return }
     let done = a.put_away(i, false, spare)
@@ -610,6 +625,8 @@ pub fn App.save_to(mut a: App, id: u64, path: Option<str>) needs { std.sys.Fs, s
     if a.save(i, true) {
         a.files[i].paint = a.highlighter(base_name(p), p, first_line(a.files[i].doc.buf))
         a.files[i].doc.read_only = false
+        a.unbook(id)
+        a.sync_books()
         a.remember(p)
         a.load_tree()
         a.go_on()
@@ -632,6 +649,9 @@ pub fn App.reload(mut a: App, i: u64) needs { std.sys.Fs } {
     doc.set_cursor(head)
     doc.keep_asides(a.files[i].doc)
     a.files[i].doc = move doc
+    let id = a.files[i].id
+    a.unbook(id)
+    a.sync_books()
     a.files[i].paint = a.highlighter(base_name(path), path, first_line(a.files[i].doc.buf))
     a.files[i].encoding = l.encoding.clone()
     a.files[i].stamp = l.stamp
@@ -755,6 +775,7 @@ pub fn App.answer(mut a: App, n: u64) needs { std.sys.Fs, std.os.Libc } {
         .SpaceSave | .SpaceDrop | .SpaceStay => { a.space_answer(q.answers[n].1); return }
         .Trust | .Distrust => { a.set_trust(q.answers[n].1 is .Trust); return }
         .ProfileDrop => { a.drop_profile(); return }
+        .NbDeleteRunning => { a.nb_delete_running(q.file); return }
         .LookSwap => { a.start_swap(); return }
         .GitDiscard => { a.discard_now(); return }
         .GitCommit | .GitCommitAll => { a.commit(q.answers[n].1 is .GitCommitAll, true); return }
@@ -776,7 +797,7 @@ pub fn App.answer(mut a: App, n: u64) needs { std.sys.Fs, std.os.Libc } {
     let .Some(i) = a.index(q.file) else { return }
     match q.answers[n].1 {
         .Replace => { let path = a.going.clone(); a.save_to(q.file, .Some(path)) }
-        .Cancel | .Import | .Trash | .Trust | .Distrust | .GitDiscard | .GitCommit | .GitCommitAll | .GitSaveAll | .GitPublish | .GitSync | .TermPaste | .TermLine | .TaskRestart | .TaskEnd | .TaskSave | .TaskSkip | .LookSwap | .PasteFiles | .MoveFiles | .ReplaceFiles | .MergeFiles | .UndoFiles | .LinkOpen | .LinkCopy | .ProfileDrop | .SpaceSave | .SpaceDrop | .SpaceStay | .ChatWrite | .ChatRefuse | .ChatHalt | .ChatClear | .ChatUndo | .AutoAllow | .AutoDeny | .AutoOpen => a.leaving = .None
+        .Cancel | .Import | .Trash | .Trust | .Distrust | .GitDiscard | .GitCommit | .GitCommitAll | .GitSaveAll | .GitPublish | .GitSync | .TermPaste | .TermLine | .TaskRestart | .TaskEnd | .TaskSave | .TaskSkip | .LookSwap | .PasteFiles | .MoveFiles | .ReplaceFiles | .MergeFiles | .UndoFiles | .LinkOpen | .LinkCopy | .ProfileDrop | .SpaceSave | .SpaceDrop | .SpaceStay | .ChatWrite | .ChatRefuse | .ChatHalt | .ChatClear | .ChatUndo | .AutoAllow | .AutoDeny | .AutoOpen | .NbDeleteRunning => a.leaving = .None
         // Only an untitled file, or one with a new question, still has a way on from here. Anything
         // else that couldn't be saved calls the leaving off, or it would happen much later.
         .Save => if a.save(i, false) { a.go_on() } else if !a.files[i].path.is_empty() && a.question is .None { a.leaving = .None }
@@ -1064,6 +1085,7 @@ priv fn App.show_cursor(mut a: App, middle: bool) { if a.here() is .Some(i) { le
 
 pub fn App.show_at(mut a: App, head: u64, middle: bool) {
     a.stale = true
+    if a.book_here() is .Some(k) { a.books[k].reveal = true; return }
     let .Some(i) = a.here() else { return }
     let area = a.frame().groups[a.group].text
     a.uncover(i)
@@ -1099,7 +1121,7 @@ pub fn App.breadth(a: App, g: u64, k: u64) -> f32 {
 
 /// Keeps the view on the document. The last line may scroll up to the top, unless the settings say not.
 pub fn App.clamp(mut a: App, g: u64) {
-    if a.groups[g].tabs.is_empty() { return }
+    if a.groups[g].tabs.is_empty() || a.book_in(g) is .Some(_) { return }
     let n = a.groups[g].at
     let t = a.groups[g].tabs[n]
     let .Some((i, k)) = a.lay(g) else { return }
@@ -1183,6 +1205,7 @@ pub fn App.context(a: App) -> Context {
         facts.push(("resourceFilename", a.files[i].name.clone()))
     }
     a.more_facts(mut facts)
+    a.nb_facts(mut facts)
     Context { facts: move facts, collections: a.settings.collections.clone(), values: a.settings.values.clone() }
 }
 
@@ -1300,6 +1323,7 @@ pub fn App.with_doc(mut a: App, f: (mut codered.core.Doc) -> ()) {
         }
         .Tree | .Dock | .Scm | .Debug | .Term | .Peek => ()
         .Editor => {
+            if a.book_here() is .Some(k) { a.nb_with_doc(k, f); return }
             let .Some(i) = a.here() else { return }
             let v = a.files[i].doc.version
             a.files[i].doc.language = language_id(a.files[i].paint.language)
@@ -1416,6 +1440,7 @@ pub fn App.run(mut a: App, cmd: Cmd) needs { std.sys.Fs, std.os.Libc } {
     a.stale = true
     // Editing keys belong to the picker's own field; any other command leaves it.
     if a.picker is .Some(_) && !(cmd is .Undo | .Redo | .Cut | .Copy | .Paste | .SelectAll) { a.close_picker() }
+    if a.nb_run(cmd) { return }
     match cmd {
         .NewFile => a.new_file()
         .Open => a.wants.push(.OpenFile)
@@ -1473,7 +1498,7 @@ pub fn App.run(mut a: App, cmd: Cmd) needs { std.sys.Fs, std.os.Libc } {
         .DeleteLine => a.edit { mut d => { let _ = d.delete_lines() } }
         .LineBelow => a.edit { mut d => { let _ = d.open_line(true) } }
         .LineAbove => a.edit { mut d => { let _ = d.open_line(false) } }
-        .Comment => if a.here() is .Some(i) { let mark = a.comment_mark_here(i); a.edit { mut d => { let _ = d.toggle_comment(mark) } } }
+        .Comment => if a.here() is .Some(i) { let mark = a.nb_comment_mark() ?? a.comment_mark_here(i); a.edit { mut d => { let _ = d.toggle_comment(mark) } } }
         .SortUp => a.edit { mut d => { let _ = d.sort_lines(false) } }
         .SortDown => a.edit { mut d => { let _ = d.sort_lines(true) } }
         .Unique => a.edit { mut d => { let _ = d.unique_lines() } }
@@ -1586,6 +1611,8 @@ pub fn App.run(mut a: App, cmd: Cmd) needs { std.sys.Fs, std.os.Libc } {
         .GitDiscardAll => a.ask_discard(.None)
         .NextChange | .PrevChange => a.go_change(cmd is .PrevChange)
         .IndentTabs => a.edit { mut d => d.indent.tabs = true }
+        // Taken by nb_run, above.
+        .Nb { .. } => ()
     }
 }
 
@@ -1695,6 +1722,7 @@ pub fn App.caret_on(a: App) -> bool {
 /// How many milliseconds nothing will happen by itself.
 pub fn App.nap(a: App) -> u64 {
     if a.behind() || a.look.busy() || a.lister.busy() || a.maps_due() || !a.carry.todo.is_empty() { return 1 }
+    if a.kernel_nap() is .Some(ms) && ms < 50 { return ms }
     if a.running { return 8 }
     if a.chat_running() { return if a.chat_busy() { 8 } else if a.focused { 30 } else { 100 } }
     if !a.debug.talk.is_empty() { return if a.debug.stopped { 20 } else { 8 } }
@@ -1707,6 +1735,7 @@ pub fn App.nap(a: App) -> u64 {
     wait = std.num.min(wait, std.num.max(a.keep_wait(), 50))
     wait = std.num.min(wait, a.hover_nap() ?? 2000)
     wait = std.num.min(wait, a.bulb_nap() ?? 2000)
+    wait = std.num.min(wait, a.kernel_nap() ?? 2000)
     if a.lift is .Some(d) && !d.over.is_empty() { wait = std.num.min(wait, 50) }
     if a.git.due > 0 { wait = std.num.min(wait, (a.git.due - std.num.min(a.git.due, a.now)) / MS + 1) }
     if a.look.due > 0 { wait = std.num.min(wait, (a.look.due - std.num.min(a.look.due, a.now)) / MS + 1) }

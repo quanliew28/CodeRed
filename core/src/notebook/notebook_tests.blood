@@ -1,0 +1,171 @@
+namespace codered.core
+
+/// As Jupyter writes one: keys in order, one space, a newline at the end.
+priv const PLAIN: str = """
+{
+ "cells": [
+  {
+   "cell_type": "markdown",
+   "id": "aa",
+   "metadata": {},
+   "source": [
+    "# Title\\n",
+    "some é text"
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": 2,
+   "id": "bb",
+   "metadata": {
+    "tags": [
+     "x"
+    ]
+   },
+   "outputs": [
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "1\\n",
+      "2\\n"
+     ]
+    },
+    {
+     "data": {
+      "image/png": "iVBORw0KGgo=\\n",
+      "text/plain": [
+       "<Figure>"
+      ]
+     },
+     "execution_count": 2,
+     "metadata": {},
+     "output_type": "execute_result"
+    }
+   ],
+   "source": [
+    "print(1)"
+   ]
+  }
+ ],
+ "metadata": {
+  "language_info": {
+   "name": "python"
+  },
+  "unheard_of": {"z": 1.50, "a": "\\u00e9"}
+ },
+ "nbformat": 4,
+ "nbformat_minor": 5
+}
+
+"""
+
+priv fn opened(s: str) -> (Doc, Notebook) {
+    let d = Doc.from_str(s)
+    match Notebook.read(d.buf.read(0, d.buf.len())) { .Ok(n) => (move d, move n), .Err(e) => { assert false; (move d, Notebook {}) } }
+}
+
+priv fn all(d: Doc) -> Vec<u8> { d.buf.read(0, d.buf.len()) }
+
+/// Applies, reads again, and gives what came of it.
+priv fn did(mut d: Doc, move changes: Vec<Change>) -> Notebook {
+    d.seal()
+    let _ = d.apply_keeping(move changes, .Other)
+    match Notebook.read(all(d)) { .Ok(n) => move n, .Err(_) => { assert false; Notebook {} } }
+}
+
+test "notebook: reading takes cells, outputs and the language" {
+    let (d, n) = opened(PLAIN)
+    assert n.cells.len() == 2 && n.language == "python" && n.indent == " " && n.minor == 5
+    assert n.cells[0].kind is .Markdown && n.cells[0].source == "# Title\nsome é text" && n.cells[0].id == "aa"
+    assert n.cells[1].kind is .Code && n.cells[1].source == "print(1)" && n.cells[1].count == Option<u64>.Some(2)
+    assert n.cells[1].outputs.len() == 2 && n.cells[1].outputs[0].text == "1\n2\n" && n.cells[1].outputs[1].data.len() == 2
+    assert n.raw_cell(all(d), 0).starts_with("{\n   \"cell_type\": \"markdown\"") && n.raw_cell(all(d), 1).ends_with("\n  }")
+}
+
+test "notebook: what can't be read says why" {
+    for s in ["[1]", "{", "{\"cells\": []}", "{\"nbformat\": 3, \"cells\": []}", "{\"nbformat\": 4}", "{\"nbformat\": 4, \"cells\": {}}", "{\"nbformat\": 4, \"cells\": [1]}", "{\"nbformat\": 4, \"cells\": []} x"] {
+        assert Notebook.read(std.bytes.of_str(s)) is .Err(_)
+    }
+    assert Notebook.read(std.bytes.of_str("")) is .Ok(n) && n.blank && n.cells.is_empty()
+    assert Notebook.read(std.bytes.of_str("{\"nbformat\":4,\"cells\":[],\"nbformat_minor\":4,\"metadata\":{}}")) is .Ok(m) && m.cells.is_empty()
+}
+
+test "notebook: a source changed and changed back gives the same bytes, and only its lines differ" {
+    let (d, n) = opened(PLAIN)
+    let first = n.set_source(all(d), 0, "# Title\nsome é text and \"more\"\n\ttab")
+    assert d.apply_keeping(move first, .Other)
+    let now = d.buf.all()
+    assert now.contains("\"source\": [\n    \"# Title\\n\",\n    \"some é text and \\\"more\\\"\\n\",\n    \"\\ttab\"\n   ]")
+    // What wasn't touched is spelled as it was.
+    assert now.contains("{\"z\": 1.50, \"a\": \"\\u00e9\"}") && now.contains("\"iVBORw0KGgo=\\n\"")
+    assert Notebook.read(all(d)) is .Ok(again) && again.cells[0].source == "# Title\nsome é text and \"more\"\n\ttab" && again.cells[1].from == n.cells[1].from && again.cells[1].to == n.cells[1].to && again.close == n.close
+    let back = n.set_source(all(d), 0, "# Title\nsome é text")
+    assert d.apply_keeping(move back, .Other) && d.buf.all() == PLAIN
+}
+
+test "notebook: an emptied source is an empty list" {
+    let (d, n) = opened(PLAIN)
+    let c = n.set_source(all(d), 1, "")
+    let m = did(mut d, move c)
+    assert d.buf.all().contains("\"source\": []") && m.cells[1].source == ""
+}
+
+test "notebook: cells go in, move and go, and undo gives every byte back" {
+    let (d, n) = opened(PLAIN)
+    // At the end, in the middle and at the start.
+    let m = did(mut d, n.splice(all(d), 2, 0, [n.new_cell(.Code, "a = 1\n", 1)]))
+    assert m.cells.len() == 3 && m.cells[2].source == "a = 1\n" && m.cells[2].id.len() == 8
+    assert d.buf.all().contains("  },\n  {\n   \"cell_type\": \"code\",\n   \"execution_count\": null,\n   \"id\": \"${m.cells[2].id}\",\n   \"metadata\": {},\n   \"outputs\": [],\n   \"source\": [\n    \"a = 1\\n\"\n   ]\n  }\n ],")
+    let k = did(mut d, m.splice(all(d), 0, 0, [m.new_cell(.Markdown, "", 2)]))
+    assert k.cells.len() == 4 && k.cells[0].kind is .Markdown && k.cells[1].id == "aa"
+    let moved = did(mut d, k.splice(all(d), 1, 2, [k.raw_cell(all(d), 2), k.raw_cell(all(d), 1)]))
+    assert moved.cells[1].id == "bb" && moved.cells[2].id == "aa" && moved.cells[1].outputs.len() == 2
+    let less = did(mut d, moved.splice(all(d), 3, 1, []))
+    let fewer = did(mut d, less.splice(all(d), 0, 1, []))
+    assert fewer.cells.len() == 2 && fewer.cells[0].id == "bb"
+    while d.can_undo() { assert d.undo() }
+    assert d.buf.all() == PLAIN
+}
+
+test "notebook: the last cell can go, and one can go into none" {
+    let (d, n) = opened(PLAIN)
+    let none = did(mut d, n.splice(all(d), 0, 2, []))
+    assert none.cells.is_empty() && d.buf.all().contains("\"cells\": [],")
+    let one = did(mut d, none.splice(all(d), 0, 0, [none.new_cell(.Code, "x", 3)]))
+    assert one.cells.len() == 1 && d.buf.all().starts_with("{\n \"cells\": [\n  {\n") && d.buf.all().contains("  }\n ],")
+}
+
+test "notebook: a changed kind loses what only code has, and keeps the rest" {
+    let (d, n) = opened(PLAIN)
+    let m = did(mut d, n.splice(all(d), 1, 1, [n.remade(all(d), 1, Option<str>.None, Option<CellKind>.Some(.Markdown))]))
+    assert m.cells[1].kind is .Markdown && m.cells[1].id == "bb" && !m.raw_cell(all(d), 1).contains("outputs") && m.raw_cell(all(d), 1).contains("\"tags\"")
+    let back = did(mut d, m.splice(all(d), 1, 1, [m.remade(all(d), 1, Option<str>.None, Option<CellKind>.Some(.Code))]))
+    assert back.cells[1].kind is .Code && back.raw_cell(all(d), 1).contains("\"execution_count\": null,\n   \"id\": \"bb\",\n   \"metadata\": {\n    \"tags\"") && back.raw_cell(all(d), 1).contains("\"outputs\": [],\n   \"source\"")
+}
+
+test "notebook: a kernel's outputs are written as the format has them" {
+    let (d, n) = opened(PLAIN)
+    let .Ok(a) = try std.json.Value.parse("{\"output_type\":\"stream\",\"name\":\"stdout\",\"text\":\"a\\nb\\n\"}") else { assert false }
+    let .Ok(b) = try std.json.Value.parse("{\"output_type\":\"display_data\",\"metadata\":{},\"data\":{\"text/plain\":\"p\",\"image/png\":\"AAAA\",\"application/json\":{\"k\":[]}}}") else { assert false }
+    let m = did(mut d, n.splice(all(d), 1, 1, [n.with_outputs(all(d), 1, [a, b], .Some(7))]))
+    let raw = m.raw_cell(all(d), 1)
+    assert m.cells[1].count == Option<u64>.Some(7) && m.cells[1].outputs[0].text == "a\nb\n"
+    assert raw.contains("\"outputs\": [\n    {\n     \"name\": \"stdout\",\n     \"output_type\": \"stream\",\n     \"text\": [\n      \"a\\n\",\n      \"b\\n\"\n     ]\n    },")
+    assert raw.contains("\"image/png\": \"AAAA\"") && raw.contains("\"k\": []")
+}
+
+test "notebook: compact and CRLF files stay so, and an empty file gets a whole document" {
+    let small = "{\"cells\":[{\"cell_type\":\"code\",\"source\":\"x\"}],\"nbformat\":4,\"nbformat_minor\":2}"
+    let (d, n) = opened(small)
+    let m = did(mut d, n.splice(all(d), 1, 0, [n.new_cell(.Code, "y", 1)]))
+    assert m.cells.len() == 2 && !d.buf.all().contains("\n") && !d.buf.all().contains("\"id\"")
+    let c = m.set_source(all(d), 0, "z")
+    assert d.apply_keeping(move c, .Other) && d.buf.all().contains("\"source\":\"z\"")
+    let (e, o) = opened(PLAIN.replace("\n", "\r\n"))
+    let p = did(mut e, o.splice(all(e), 2, 0, [o.new_cell(.Code, "y", 1)]))
+    assert p.cells.len() == 3 && !e.buf.all().replace("\r\n", "").contains("\n")
+    let (f, q) = opened("")
+    let r = did(mut f, q.splice(all(f), 0, 0, [q.new_cell(.Code, "", 1)]))
+    assert r.cells.len() == 1 && r.minor == 5 && f.buf.all().ends_with("\"nbformat_minor\": 5\n}\n")
+}

@@ -308,6 +308,21 @@ Blood replacements are namespace directories as planned (the buffer currently li
 - `workbench/services/search/common/queryBuilder.ts` (smart case), `workbench/contrib/search/browser/searchCompare.ts` and `searchView.ts`: order and folding of results.
 - `base/common/labels.ts` (`template`) and `workbench/browser/parts/titlebar/windowTitle.ts`: `window.title`.
 
+## Notebooks
+
+Read at commit 2b340e8, and the nbformat 4 documentation and schema from nbformat.readthedocs.io.
+
+| Taken | From |
+|---|---|
+| Which fields a cell and an output have, sorted keys, indentation kept, texts split into lines, ids only from 4.5, language from `metadata.language_info` | `extensions/ipynb/src/{serializers,deserializers,notebookSerializer,helper,constants,common}.ts` |
+| Split at the cursors (a point at a line's end moves to the next line), join, move, copy | `contrib/notebook/browser/controller/cellOperations.ts` |
+| Command ids, titles and keys of editing, inserting, joining, moving, running | `controller/{editActions,insertCellActions,cellCommands,executeActions,coreActions,layoutActions}.ts`, `cellOutputActions.ts`, `contrib/navigation/arrow.ts`, `contrib/clipboard/notebookClipboard.ts` |
+| "Cell 1 of 3" in the status bar | `contrib/editorStatusBar/editorStatusBar.ts` |
+| The question before deleting a running cell | `controller/editActions.ts` |
+| 30 lines of a text output | `notebook.contribution.ts` (`notebook.output.textLineLimit`) |
+
+Not upstream's: the editor keeps the file's own text as the document and splices it, so there is one undo list, and what a run puts out is a step in it. "Jupyter: Restart Kernel" is the Jupyter extension's command, which was not read. Upstream's tests were not ported.
+
 ## Upstream tests to port
 
 Paths relative to `src/vs/editor/`. Porting these copies MIT code: keep the notice (see `THIRD_PARTY_NOTICES.md`). Convert columns from UTF-16 to bytes for non-ASCII cases.

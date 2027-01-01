@@ -22,6 +22,9 @@ Blood 0.0.28, pinned in `workspace.blood`. `scripts/dev` lists every command; it
 - `core/src/doc/order.blood` names in upstream's order, for the explorer.
 - `core/src/doc/habits.blood` what Enter and typing do to indentation, by language; `habits_table.blood` is made by `scripts/habits.py`, not by hand.
 - `lsp/` the language server protocol as plain data (`session.blood`) and the process (`server.blood`).
+- `core/src/notebook/` an .ipynb file as plain data; changes are splices of its own text, so what isn't changed stays byte for byte.
+- `app/src/notebook.blood` the notebook editor: the file's `Doc` holds the JSON and is read-only to everything else; each cell has a `Doc` of its own, and its edits go into the file's. `notebook_paint.blood` draws it, `notebook_output.blood` makes outputs safe to draw.
+- `app/src/kernel.blood` running cells; `kernel_helper.blood` the Python program between us and the kernel.
 - `dap/` the debug adapter protocol and child process. `app/src/debug.blood` handles launch configurations, breakpoints, session state, console and debugger views. Check folder trust before starting any adapter.
 - `acp/` the Agent Client Protocol as plain data (`session.blood`) and the agent's process (`agent.blood`).
 - `app/` the workbench. `app.blood` state and commands, `input.blood` keys and mouse, `paint.blood` layout and drawing, `canvas.blood` the display list, `main.blood` the window's loop, `file.blood` loading and saving, `servers.blood` language servers, `symbols.blood` Go to Symbol, `hints.blood` parameter hints, `actions.blood` code actions, `bulb.blood` the light bulb for them, `saves.blood` what runs before a file is written, `refactor.blood` their renames and formatting, `dock.blood` the panel below the text.

@@ -93,6 +93,10 @@ Add `--keybindings` only for a keymap you trust. Manually installed manifests ca
 
 Set `workbench.iconTheme` to a contributed icon theme ID for Explorer and tab icons. Icons can be SVG files or letters of a WOFF, TrueType or OpenType font that comes with the theme. WOFF2 fonts and bitmap pictures aren't read.
 
+## Notebooks
+
+`.ipynb` files open as cells, with Markdown, text, errors and PNG or SVG pictures shown. Running cells needs a trusted folder and a Python 3 with `jupyter_client` and `ipykernel`; CodeRed says so if they're missing and installs nothing. To choose the Python, set `python.defaultInterpreterPath` in your own settings. Only Python runs for now, and widgets, JavaScript and LaTeX aren't shown.
+
 ## Coding agents
 
 The Chat view (Ctrl+Cmd+I, or Ctrl+Alt+I off the Mac) talks to an agent you have installed, if it speaks the [Agent Client Protocol](https://agentclientprotocol.com). Name it in your own `settings.json`; a folder's settings can't:

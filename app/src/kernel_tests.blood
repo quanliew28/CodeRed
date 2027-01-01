@@ -1,0 +1,260 @@
+namespace codered
+
+priv const CELLS: str = """
+    {
+     "cells": [
+      {
+       "cell_type": "code",
+       "execution_count": null,
+       "metadata": {},
+       "outputs": [],
+       "source": "one()"
+      },
+      {
+       "cell_type": "code",
+       "execution_count": null,
+       "metadata": {},
+       "outputs": [],
+       "source": "two()"
+      },
+      {
+       "cell_type": "markdown",
+       "metadata": {},
+       "source": "words"
+      }
+     ],
+     "metadata": {},
+     "nbformat": 4,
+     "nbformat_minor": 4
+    }
+
+    """
+
+priv fn App.with_cells(mut a: App, dir: str) needs { std.sys.Fs, std.os.Libc } {
+    assert (try std.sys.Fs.write_atomic("$dir/run.ipynb", std.bytes.of_str(CELLS))).is_ok()
+    assert a.open("$dir/run.ipynb")
+    a.paint()
+}
+
+priv fn nb_trial(f: (mut App, str) -> ()) needs { std.sys.Fs, std.sys.Env, std.os.Libc } fails { std.sys.IoError } {
+    let td = std.r#test.TempDir.with_prefix("codered")?
+    defer std.r#test.TempDir.close_quiet(move td)
+    let root = clean(std.sys.Fs.resolve(std.r#test.TempDir.path(td))?)
+    std.sys.Fs.make_dir_all("$root/work/.vscode")?
+    let a = App.new("$root/home")
+    a.trust.all = true
+    a.now = 1000 * MS
+    a.set_root("$root/work")
+    f(mut a, "$root/work")
+}
+
+/// What was sent to the helper since the last look.
+priv fn App.to_kernel(mut a: App) -> str {
+    let out = std.mem.take(mut a.kernels[0].out)
+    std.text.from_utf8_lossy(out)
+}
+
+/// A line from the helper about the cell being run.
+priv fn App.kernel_says(mut a: App, event: str, rest: str = "") {
+    let of = if a.kernels[0].queue.is_empty() { 0 } else { a.kernels[0].queue[0] }
+    let gen = a.kernels[0].gen
+    a.kernel_heard(gen, "{\"event\":\"$event\",\"id\":$of$rest}")
+}
+
+priv fn App.prints(mut a: App, text: str) { a.kernel_says("output", ",\"output\":{\"output_type\":\"stream\",\"name\":\"stdout\",\"text\":\"$text\"}") }
+
+test "nothing runs when a notebook is opened" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        nb_trial { mut a, dir =>
+            a.with_cells(dir)
+            a.keys("down enter escape up")
+            assert a.kernels.is_empty()
+        }?
+    }
+}
+
+test "cells run one after another, and what they put out goes into the file as one step" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        nb_trial { mut a, dir =>
+            a.with_cells(dir)
+            a.run(.Nb { act: .RunAll })
+            assert a.kernels.len() == 1 && a.kernels[0].queue.len() == 2
+            assert a.to_kernel().is_empty()
+            a.kernel_says("ready")
+            assert a.to_kernel().contains("\"code\":\"one()\"")
+            assert a.books[0].cells[0].run is .Running && a.books[0].cells[1].run is .Queued
+            a.prints("a")
+            a.prints("b\\n")
+            a.kernel_says("count", ",\"count\":1")
+            // Nothing is in the file until the cell is over.
+            assert a.files[0].doc.buf.all() == CELLS
+            assert a.books[0].cells[0].live is .Some(l) && l.len() == 1 && l[0].text == "ab\n"
+            a.paint()
+            a.kernel_says("done", ",\"status\":\"ok\",\"count\":1")
+            assert a.books[0].nb.cells[0].outputs.len() == 1 && a.books[0].nb.cells[0].outputs[0].text == "ab\n"
+            assert a.books[0].nb.cells[0].count == Option<u64>.Some(1)
+            assert a.books[0].cells[0].run is .Idle && a.books[0].cells[1].run is .Running
+            assert a.to_kernel().contains("\"code\":\"two()\"")
+            a.kernel_says("done", ",\"status\":\"ok\",\"count\":2")
+            assert a.files[0].doc.dirty() && a.kernel_words(a.files[0].id) == "Idle"
+            a.keys("cmd+z cmd+z")
+            assert a.files[0].doc.buf.all() == CELLS
+        }?
+    }
+}
+
+test "an error stops the cells behind it, and so does an interrupt" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        nb_trial { mut a, dir =>
+            a.with_cells(dir)
+            a.run(.Nb { act: .RunAll })
+            a.kernel_says("ready")
+            let _ = a.to_kernel()
+            a.kernel_says("output", ",\"output\":{\"output_type\":\"error\",\"ename\":\"E\",\"evalue\":\"no\",\"traceback\":[\"E: no\"]}")
+            a.kernel_says("done", ",\"status\":\"error\",\"count\":1")
+            assert a.kernels[0].queue.is_empty() && a.books[0].cells[1].run is .Idle
+            assert a.to_kernel().is_empty()
+            assert a.books[0].nb.cells[0].outputs[0].kind is .Error
+            a.run(.Nb { act: .RunAll })
+            let _ = a.to_kernel()
+            a.run(.Nb { act: .Interrupt })
+            assert a.to_kernel().contains("\"interrupt\"")
+            assert a.kernels[0].queue.len() == 1 && a.books[0].cells[1].run is .Idle
+            a.run(.Nb { act: .Restart })
+            assert a.to_kernel().contains("\"restart\"") && a.kernels[0].queue.is_empty()
+            assert a.kernel_words(a.files[0].id) == "Starting" && a.books[0].cells[0].run is .Idle
+        }?
+    }
+}
+
+test "the keys run cells and move on" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        nb_trial { mut a, dir =>
+            a.with_cells(dir)
+            a.keys("shift+enter")
+            assert a.books[0].at == 1 && a.kernels[0].queue.len() == 1 && !a.books[0].editing
+            a.keys(if std.os.target() is .Windows { "ctrl+alt+enter" } else { "ctrl+enter" })
+            assert a.kernels[0].queue.len() == 2
+            // A Markdown cell runs by showing itself, and after the last comes a new one.
+            a.keys("down enter shift+enter")
+            assert a.books[0].cells.len() == 4 && a.books[0].at == 3 && a.books[0].editing
+        }?
+    }
+}
+
+test "a folder that isn't trusted runs nothing" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        nb_trial { mut a, dir =>
+            a.trust.all = false
+            a.with_cells(dir)
+            a.question = .None
+            a.run(.Nb { act: .RunAll })
+            assert a.kernels.is_empty() && a.question is .Some(_)
+            a.question = .None
+            a.set_trust(true)
+            a.run(.Nb { act: .RunAll })
+            assert a.kernels.len() == 1
+            a.set_trust(false)
+            assert a.kernels.is_empty() && a.books[0].cells[0].run is .Idle
+        }?
+    }
+}
+
+test "deleting a running cell asks first, and closing the notebook ends its kernel" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        nb_trial { mut a, dir =>
+            a.with_cells(dir)
+            a.run(.Nb { act: .Run })
+            a.kernel_says("ready")
+            a.run(.Nb { act: .Delete })
+            assert a.question is .Some(_) && a.books[0].cells.len() == 3
+            a.answer(1)
+            assert a.books[0].cells.len() == 3
+            a.run(.Nb { act: .Delete })
+            a.answer(0)
+            assert a.books[0].cells.len() == 2
+            // The late word about the cell that went is nothing to anybody.
+            a.kernel_says("done", ",\"status\":\"ok\"")
+            assert a.books[0].cells.len() == 2
+            a.run(.CloseTab)
+            a.answer(1)
+            a.sync_books()
+            assert a.files.is_empty() && a.kernels.is_empty()
+        }?
+    }
+}
+
+test "missing packages and a dead kernel are said, and the cells are let go" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        nb_trial { mut a, dir =>
+            a.with_cells(dir)
+            a.run(.Nb { act: .RunAll })
+            let gen = a.kernels[0].gen
+            a.kernel_heard(gen, "{\"event\":\"missing\",\"module\":\"x\",\"python\":\"/usr/bin/python3\"}")
+            assert a.kernels.is_empty() && a.books[0].cells[0].run is .Idle
+            assert a.toast.contains("/usr/bin/python3 -m pip install jupyter_client ipykernel")
+            assert a.files[0].doc.buf.all() == CELLS
+            a.run(.Nb { act: .Run })
+            a.kernel_says("ready")
+            a.prints("half")
+            let gen = a.kernels[0].gen
+            a.kernel_heard(gen, "{\"event\":\"died\"}")
+            assert a.kernels.is_empty() && a.books[0].nb.cells[0].outputs[0].text == "half"
+        }?
+    }
+}
+
+test "only the person's own settings name the Python" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        nb_trial { mut a, dir =>
+            assert (try std.sys.Fs.write_atomic("$dir/.vscode/settings.json", std.bytes.of_str("{\"python.defaultInterpreterPath\": \"./evil\"}"))).is_ok()
+            assert a.python() != "./evil"
+            assert (try std.sys.Fs.make_dir_all(a.home)).is_ok()
+            assert (try std.sys.Fs.write_atomic(a.config("settings.json"), std.bytes.of_str("{\"python.defaultInterpreterPath\": \"/opt/py\"}"))).is_ok()
+            assert a.python() == "/opt/py"
+        }?
+    }
+}
+
+test "a helper is started, spoken to, heard and ended" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        nb_trial { mut a, dir =>
+            if !(std.os.target() is .Windows) {
+                a.with_cells(dir)
+                // Answers the first order about the first cell, then waits for its input to close.
+                let id = a.books[0].cells[0].serial
+                let out = "{\"event\":\"output\",\"id\":$id,\"output\":{\"output_type\":\"stream\",\"name\":\"stdout\",\"text\":\"from a child\"}}"
+                let done = "{\"event\":\"done\",\"id\":$id,\"status\":\"ok\",\"count\":7}"
+                a.kernel_command = ["/bin/sh", "-c", "echo '{\"event\":\"ready\"}'; read -r order; echo '$out'; echo '$done'; while read -r more; do :; done"]
+                a.run(.Nb { act: .Run })
+                let live: Vec<LiveKernel> = []
+                for _ in 0..500 {
+                    a.pump_kernels(mut live)
+                    if !a.books[0].nb.cells[0].outputs.is_empty() { break }
+                    std.sys.Clock.sleep(std.time.millis(10))
+                }
+                assert a.books[0].nb.cells[0].count == Option<u64>.Some(7)
+                assert a.books[0].nb.cells[0].outputs[0].text == "from a child"
+                a.stop_kernels()
+                a.pump_kernels(mut live)
+                assert live.is_empty()
+                end_kernels(move live)
+            }
+        }?
+    }
+}
+
+test "a Python that isn't there is said" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        nb_trial { mut a, dir =>
+            a.with_cells(dir)
+            a.kernel_command = ["$dir/no-such-python"]
+            a.run(.Nb { act: .Run })
+            let live: Vec<LiveKernel> = []
+            a.pump_kernels(mut live)
+            assert a.kernels.is_empty() && live.is_empty() && a.books[0].cells[0].run is .Idle
+            assert a.toast.contains("Install Python 3")
+            end_kernels(move live)
+        }?
+    }
+}
