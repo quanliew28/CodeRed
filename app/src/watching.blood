@@ -20,7 +20,29 @@ pub struct Told {
 }
 
 /// The watcher and what it was asked to watch.
-pub struct Eyes { w: watch.Watch, root: str, skip: Vec<str>, id: Option<u32> }
+pub struct Eyes { w: watch.Watch, root: str, skip: Vec<str>, id: Option<u32>, more: Vec<str> = [], also: Vec<(str, str)> = [] }
+
+/// `files.watcherInclude`: the paths asked for besides a folder, as the explorer names them.
+/// Relative ones are in the folder; an absolute one counts only if it is.
+pub fn watch_includes(root: str, includes: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for given in includes {
+        let p = clean(given.clone())
+        if p.is_empty() { continue }
+        let whole = p.starts_with("/") || (p.len() > 1 && p.byte(1) == ':')
+        while p.starts_with("./") { p = p[2..].clone() }
+        while p.len() > 1 && p.ends_with("/") { p = p[..p.len() - 1].clone() }
+        let path = if whole { p } else { join(root, p) }
+        if whole && path != root && !within(path, root) { continue }
+        if !out.contains(path) { out.push(path) }
+    }
+    out
+}
+
+/// Whether `watcherExclude` leaves a path out that an include asks for all the same.
+priv fn App.asked_for(a: App, root: str, path: str) -> bool {
+    watch_includes(root, a.settings.watch_include).any({ (p: str) -> bool => (path == p || within(path, p)) && !hidden(a.settings.unwatched, below_dir(path, p), []) })
+}
 
 /// There's one for each folder that's open.
 pub fn shut_eyes(mut e: Vec<Eyes>) needs { std.sys.Fs, std.os.Libc } {
@@ -47,7 +69,7 @@ pub fn end_eyes(move e: Vec<Eyes>) needs { std.sys.Fs, std.os.Libc } {
 pub fn App.look_around(mut a: App, mut e: Vec<Eyes>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
     let all = [r.clone() for r in a.roots() if may_watch(r)]
     let key = std.text.join(all, "\n")
-    let right = (key == a.unseen || [x.root.clone() for x in e] == all) && e.all({ (x: Eyes) -> bool => x.skip == a.settings.unwatched_text })
+    let right = (key == a.unseen || [x.root.clone() for x in e] == all) && e.all({ (x: Eyes) -> bool => x.skip == a.settings.unwatched_text && x.more == a.settings.watch_include })
     if !right {
         shut_eyes(mut e)
         a.unseen = ""
@@ -57,19 +79,46 @@ pub fn App.look_around(mut a: App, mut e: Vec<Eyes>) needs { std.sys.Fs, std.sys
             c.coalesce_ms = TOGETHER
             c.ignore = [anchored(p) for p in a.settings.unwatched_text]
             match move (try watch.Watch.open(move c)) {
-                .Ok(w) => { let q = move w; let id = q.attach(r); e.push(Eyes { w: move q, root: r.clone(), skip: a.settings.unwatched_text.clone(), id }) }
+                .Ok(w) => {
+                    let q = move w
+                    let id = q.attach(r)
+                    // What the folder's own watch doesn't reach: where a link leads, and what is
+                    // left out otherwise.
+                    let also: Vec<(str, str)> = []
+                    let home = real_path(r)
+                    for path in watch_includes(r, a.settings.watch_include) {
+                        let real = real_path(path)
+                        let covered = (real == home || within(real, home)) && !hidden(a.settings.unwatched, below_dir(real, home), [])
+                        if covered || (try std.sys.Fs.stat(real)).is_err() { continue }
+                        let _ = q.attach(real)
+                        also.push((real.clone(), path.clone()))
+                    }
+                    e.push(Eyes { w: move q, root: r.clone(), skip: a.settings.unwatched_text.clone(), id, more: a.settings.watch_include.clone(), also: move also })
+                }
                 .Err(_) => a.unseen = key.clone()
             }
         }
     }
     let seen: Vec<watch.Event> = []
     let lost: Vec<watch.Overflow> = []
+    let from: Vec<(u64, u64)> = []
     for i in 0..e.len() {
+        let before = seen.len()
         let _ = try e[i].w.next_batch(mut seen, 0)
+        from.push((before, seen.len()))
         if e[i].w.take_overflow(mut lost) > 0 { let _ = e[i].w.rescan() }
     }
     if !lost.is_empty() { a.heard_too_much() }
-    for v in seen { a.heard(clean(v.path), v.kind is .Update) }
+    for i in 0..from.len() {
+        for n in from[i].0..from[i].1 {
+            let path = clean(seen[n].path)
+            let changed = seen[n].kind is .Update
+            for (real, shown) in e[i].also {
+                if path == real { a.heard(shown, changed) } else if within(path, real) { a.heard(join(shown, below_dir(path, real)), changed) }
+            }
+            a.heard(path, changed)
+        }
+    }
 }
 
 /// On Linux every folder below is asked for by itself, which for a whole disk would take minutes.
@@ -81,9 +130,11 @@ pub fn anchored(p: str) -> str { if p.contains("/") { p.clone() } else { "/$p" }
 /// Something at `path` was made, changed or removed.
 pub fn App.heard(mut a: App, path: str, changed: bool) needs { std.sys.Fs } {
     if a.is_root(path) { a.heard_too_much(); return }
+    // An open file is compared wherever it is: one behind a watched link lies outside the folder.
+    for f in a.files { if f.path == path { a.told.files = true } }
     if !a.holds(path) { return }
     let rel = a.inside(path)
-    if hidden(a.settings.unwatched, rel, []) { return }
+    if hidden(a.settings.unwatched, rel, []) && !a.asked_for(a.root_of(path), path) { return }
     for f in a.files { if f.path == path || within(f.path, path) { a.told.files = true } }
     // What's made inside a new folder right away may go unsaid.
     if a.is_config(path) || a.folder_configs().any({ (c: str) -> bool => within(c, path) }) { a.told.settings = true }
