@@ -255,7 +255,7 @@ PARTLY = {
     'workbench.list.defaultFindMatchType': 'Only the explorer has find in the list, and it looks at the rows that show, not inside closed folders.',
     'workbench.list.keyboardNavigation': 'Only the explorer has find in the list, and it looks at the rows that show, not inside closed folders.',
     'workbench.list.typeNavigationMode': 'The search results never have the keys, so typing does not go to names there.',
-    'workbench.list.multiSelectModifier': 'Only the explorer selects several rows; the Open Editors and Source Control views do not.',
+    'workbench.list.multiSelectModifier': 'The search results, Problems and breakpoints choose one row at a time.',
     'workbench.list.horizontalScrolling': 'Only the explorer scrolls sideways, and it shows no horizontal scroll bar.',
     'explorer.compactFolders': 'Folders merged into one row cannot be chosen one by one, and they stay merged when a screen reader is in use.',
     'workbench.localHistory.enabled': 'Remote files are not kept, and there is no Timeline view: entries are reached from the Local History commands.',
