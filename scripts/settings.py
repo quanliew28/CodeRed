@@ -161,6 +161,8 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PARTLY = {
     'zenMode.silentNotifications': 'Hides non-prompt messages including errors because notifications lack severity.',
     'breadcrumbs.showEditorType': 'The picker covers built-in editors only and lacks default and open-to-side choices.',
+    'editor.suggest.showInlineDetails': 'There is no separate details pane, so turning inline details off hides details altogether.',
+    'editor.suggest.showStatusBar': 'Shows the Insert/Select action only; there are no separate insert/replace ranges or resolvable details for Replace and Show More/Less.',
     'editor.cursorBlinking': '`smooth`, `phase` and `expand` blink as `blink` does',
     'workbench.tree.indent': 'the explorer only; its folder marks take the room they always did',
     'window.title': '`${remoteName}` and `${folderLocation}` are empty',

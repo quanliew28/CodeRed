@@ -10,7 +10,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 |---|---|---|---|---|
 | `breadcrumbs` | 33 | 1 | 0 | 0 |
 | `debug` | 0 | 0 | 35 | 0 |
-| `editor` | 126 | 1 | 134 | 35 |
+| `editor` | 128 | 3 | 130 | 35 |
 | `explorer` | 13 | 0 | 14 | 0 |
 | `files` | 15 | 0 | 14 | 0 |
 | `git` | 5 | 0 | 100 | 0 |
@@ -20,7 +20,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `window` | 10 | 1 | 18 | 4 |
 | `workbench` | 21 | 1 | 164 | 0 |
 | `zenMode` | 8 | 1 | 0 | 0 |
-| All | 246 | 5 | 537 | 39 |
+| All | 248 | 7 | 533 | 39 |
 
 ## Partly
 
@@ -28,6 +28,8 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 |---|---|---|
 | `breadcrumbs.showEditorType` | true | The picker covers built-in editors only and lacks default and open-to-side choices. |
 | `editor.cursorBlinking` | blink | `smooth`, `phase` and `expand` blink as `blink` does |
+| `editor.suggest.showInlineDetails` | true | There is no separate details pane, so turning inline details off hides details altogether. |
+| `editor.suggest.showStatusBar` | false | Shows the Insert/Select action only; there are no separate insert/replace ranges or resolvable details for Replace and Show More/Less. |
 | `window.title` | by platform | `${remoteName}` and `${folderLocation}` are empty |
 | `workbench.tree.indent` | 8 | the explorer only; its folder marks take the room they always did |
 | `zenMode.silentNotifications` | true | Hides non-prompt messages including errors because notifications lack severity. |
@@ -215,6 +217,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.suggest.showColors` | true |
 | `editor.suggest.showConstants` | true |
 | `editor.suggest.showConstructors` | true |
+| `editor.suggest.showDeprecated` | true |
 | `editor.suggest.showEnumMembers` | true |
 | `editor.suggest.showEnums` | true |
 | `editor.suggest.showEvents` | true |
@@ -222,6 +225,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.suggest.showFiles` | true |
 | `editor.suggest.showFolders` | true |
 | `editor.suggest.showFunctions` | true |
+| `editor.suggest.showIcons` | true |
 | `editor.suggest.showInterfaces` | true |
 | `editor.suggest.showKeywords` | true |
 | `editor.suggest.showMethods` | true |
@@ -539,11 +543,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.suggest.selectionMode` | always |
 | `editor.suggest.shareSuggestSelections` | false |
 | `editor.suggest.showCustomcolors` | true |
-| `editor.suggest.showDeprecated` | true |
-| `editor.suggest.showIcons` | true |
-| `editor.suggest.showInlineDetails` | true |
 | `editor.suggest.showIssues` | true |
-| `editor.suggest.showStatusBar` | false |
 | `editor.suggest.showUsers` | true |
 | `editor.suggest.snippetsPreventQuickSuggestions` | false |
 | `editor.suggestFontSize` | 0 |
