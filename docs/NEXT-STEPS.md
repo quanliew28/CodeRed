@@ -8,6 +8,8 @@ Notebooks now have Find across cells, multi-cell selection with Shift/Cmd and ac
 
 Testing has a first version (`testing.*` in `docs/compat/features.json`) with built-in runners for Python (`unittest`/`pytest`), Rust (`cargo test`), Go (`go test -json`), Vitest, Jest and Blood. Next: verify real `pytest`, `go`, `vitest` and `jest` projects, plus Linux and Windows runs (verified so far with real `python3` unittest, `blood test` and `cargo test` on macOS); then test debugging integration, coverage, and continuous test runs.
 
+Profiles export and import `.code-profile` files, remember a bare window's last profile, and restart language servers on switch. Settings Sync has a first version (`workbench.userDataSync` in `docs/compat/features.json`): it merges `settings.json`, `keybindings.json` and `snippets/` through a local sync folder (iCloud Drive, Dropbox, Syncthing or similar), optionally using Git in that folder via `errand`, with ignored settings, per-platform shortcuts and conflict backups. Next: try it with real cloud folders and a remote Git host on all three systems, add the rest of the profile parts, keep comments when merging JSON, and give Profiles and Synced Data proper editors.
+
 1. **By hand, in the window:** Cmd+O, Cmd+K Cmd+O and Cmd+Shift+S panels, a Japanese or Chinese input method, selecting by dragging, trackpad scrolling, full screen, rust-analyzer, copying files between the explorer and Finder.
 2. **Accessibility.** Use it with VoiceOver on. What it's told is in `app/src/speech.blood`; look there first if something is silent or said twice.
 
@@ -20,7 +22,8 @@ Known problems:
 - The terminal starts afresh with CodeRed; shells don't come back after a restart. Splits follow the shell's folder only when it reports it with OSC 7, and the profile list has the system's built-in shells plus those in settings.
 - Tasks: `${command:...}` and `command` inputs are refused, and so are task types that come from extensions. Test PowerShell and cmd quoting in real Windows shells.
 - Discarding many new files moves them to the Trash one at a time and holds up the window meanwhile.
-- Switching profiles doesn't restart language servers that run already, and a window without a folder forgets its profile. A profile's folder can't be shared with the default one, as VS Code allows part by part.
+- A profile's folder can't be shared with the default one, as VS Code allows part by part.
+- Settings Sync rewrites merged `settings.json` and `keybindings.json` as sorted pretty JSON, so comments and original ordering are lost, and it syncs only settings, shortcuts and snippets. Git pull uses `--ff-only` and Git failures are reported rather than retried.
 - One language server per language; changing the setting needs a restart.
 - Underlines stay where they were until the server answers an edit.
 - Words such as `all` are coloured as keywords in Blood even when they're names.
