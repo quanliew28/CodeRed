@@ -297,6 +297,14 @@ Blood replacements are namespace directories as planned (the buffer currently li
 | `workbench/*` shell | tabs, explorer, panels | `src/app`, `src/ui` | not started | none | |
 | `workbench/services/extensions/*` | extension host | none planned yet | not started | none | |
 
+## Zen mode
+
+Sources: `workbench/browser/workbench.zenMode.contribution.ts` and `workbench/browser/layout.ts` (`toggleZenMode`, `getZenModeConfiguration`).
+
+- `zenMode.hideBreadcrumbs` defaults to false. While zen mode is on and the setting is true, breadcrumbs are hidden without changing `breadcrumbs.enabled`; changing the setting while in zen mode takes effect immediately, and leaving restores them.
+- `zenMode.restore` defaults to true. A window exited in zen mode restores into it on the next start when true; when false, the layout zen mode put away is restored instead.
+- `zenMode.silentNotifications` defaults to true. Entering zen mode with notifications not already silenced turns do-not-disturb on, and leaving turns it off only when zen mode was the one that turned it on. Changing the setting while in zen mode applies at once. CodeRed has no notification severity, so it silences all non-prompt messages rather than only non-errors; questions, key prompts and notification history stay available.
+
 ## Settings
 
 `docs/SETTINGS.md` is made by `scripts/settings.py` from the configuration registrations under `src/vs/` and from `extensions/git/package.json`. Behaviour of the settings added was read from:

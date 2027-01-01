@@ -148,7 +148,7 @@ PY
 | `workbench.explorer.decorations` | P3 | TESTED | Git and problem badges | Not on tabs, only in the explorer |
 | `workbench.layout.sidebar-panel` | P1 | TESTED | Side bar, activity bar, panel layout | No secondary side bar, and the panel is always centre aligned; Views can't be dragged between the side bar and the panel; Commands that move the side bar or hide the status bar are remembered with the session instead of written to the settings |
 | `workbench.layout.statusbar` | P1 | TESTED | Status bar with position, EOL, encoding, language |  |
-| `workbench.layout.zen-fullscreen` | P3 | TESTED | Zen mode and full screen | Full screen itself was only asked for in tests, not seen in a window; Zen mode isn't restored at the next start; Messages still appear in zen mode |
+| `workbench.layout.zen-fullscreen` | P3 | TESTED | Zen mode and full screen | Full screen itself was only asked for in tests, not seen in a window; Notifications carry no severity, so silentNotifications hides every non-prompt message instead of only non-errors; questions and notification history stay available |
 | `workbench.palette.commands` | P0 | TESTED | Command palette |  |
 | `workbench.palette.quick-open` | P0 | TESTED | Fuzzy quick open of files | Stops at a million files; Upper and lower case of accented letters are told apart when their UTF-8 differs in length, and names that take apart accents, as some Mac programs write them, aren't found by whole letters; No symbols among the files (search.quickOpen.includeSymbols), no headings between those opened before and the rest, and no opening to the side |
 | `workbench.palette.goto-line` | P1 | TESTED | Go to line |  |

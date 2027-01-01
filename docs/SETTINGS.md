@@ -19,8 +19,8 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `search` | 12 | 0 | 23 | 0 |
 | `window` | 10 | 1 | 18 | 4 |
 | `workbench` | 21 | 1 | 164 | 0 |
-| `zenMode` | 6 | 0 | 3 | 0 |
-| All | 242 | 3 | 543 | 39 |
+| `zenMode` | 9 | 0 | 0 | 0 |
+| All | 245 | 3 | 540 | 39 |
 
 ## Partly
 
@@ -369,9 +369,12 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `zenMode.centerLayout` | true |
 | `zenMode.fullScreen` | true |
 | `zenMode.hideActivityBar` | true |
+| `zenMode.hideBreadcrumbs` | false |
 | `zenMode.hideLineNumbers` | true |
 | `zenMode.hideStatusBar` | true |
+| `zenMode.restore` | true |
 | `zenMode.showTabs` | multiple |
+| `zenMode.silentNotifications` | true |
 
 ## Not yet
 
@@ -969,11 +972,3 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `workbench.welcomePage.experimentalOnboarding` | true |
 | `workbench.welcomePage.preferReducedMotion` | false |
 | `workbench.welcomePage.walkthroughs.openOnInstall` | true |
-
-### zenMode
-
-| Setting | Default |
-|---|---|
-| `zenMode.hideBreadcrumbs` | false |
-| `zenMode.restore` | true |
-| `zenMode.silentNotifications` | true |
