@@ -35,10 +35,11 @@ PY
 |---|---|---|---|
 | core | 61 | 58 | 95% |
 | ui | 22 | 18 | 81% |
-| workbench | 55 | 49 | 89% |
+| workbench | 59 | 53 | 89% |
 | extensions | 6 | 0 | 0% |
 | platform | 12 | 3 | 25% |
 | performance | 11 | 11 | 100% |
+| editor | 3 | 3 | 100% |
 
 ## core
 
@@ -192,6 +193,10 @@ PY
 | `workbench.output.notifications` | P2 | TESTED | Notifications and output channels | Messages have no buttons, no progress and no severity; a server's question is shown and answered with nothing; Do Not Disturb lasts until the window closes; Lines in the Output panel aren't wrapped or selectable; Open Output in Editor has the whole text; No filter, log levels or log files |
 | `workbench.window.multi` | P2 | TESTED | Multiple windows | Each window is a process of its own; Editors can't be moved into a window of their own; Quitting one window leaves the others, and only the last one's files come back |
 | `workbench.agents.panel` | P1 | PARTIAL | Agents panel: talk to coding agents, approve what they run, review their edits | A first version: agents are named under codered.agents in the user's own settings and run as child processes over the Agent Client Protocol 1. No built-in model, account or network access. No real agent (Claude Code, Codex or other) has been tried; only fake ones, and the one test with a process is a shell script that does not run on Windows. Not tried on Linux or Windows.; One conversation at a time, not saved: it is lost on leaving the folder or quitting. No session list, loading or resuming.; No terminal capability, MCP servers, slash commands, modes, model or config options, attachments or context from the editor, images, or elicitation.; Answers are shown as the editor's Markdown boxes show text, without syntax colours in code blocks, clickable links, or selecting and copying from the conversation.; Review is per file: a comparison with the text before the first write, Keep and Undo. No keeping or undoing single changes. A file the agent made is undone by moving it to the Trash.; Reading and writing through the protocol stay inside the open folders, but an agent is an ordinary program: it can read, write and run things directly, without asking the editor.; Writing asks first when a file has unsaved changes or a part of its path starts with a dot or is a workspace file; other files that decide what runs, such as Makefiles, are written without asking. Hard links leading outside cannot be told apart.; The panel sits on the side opposite the primary side bar and cannot be moved elsewhere. Its width is not remembered between runs. |
+| `workbench.settings.explorer` | P1 | TESTED | Sort order, decorations, indent, the language of a new file, and what auto save leaves alone | Names are ordered by our own approximation of Intl.Collator, not the system's; explorer.sortOrder foldersNestsFiles sorts as default: there's no file nesting; workbench.tree.indent is the explorer's only |
+| `workbench.settings.search` | P1 | TESTED | Smart case, searching while typing, how many results, folding, order, line numbers and the word at the cursor | search.sortOrder is applied when the search has finished |
+| `workbench.settings.window-and-tabs` | P1 | TESTED | window.title, titleSeparator and the tabs' place, icons and close button; closing what's deleted | window.title: remoteName, focusedView, folderLocation, activeEditorState and the repository's variables are empty |
+| `workbench.settings.scm-and-problems` | P1 | TESTED | scm.diffDecorations, problems.sortOrder, git.enableSmartCommit, smartCommitChanges and confirmSync | The sync question has no "don't ask again"; problems.sortOrder applies when a server next sends its list |
 
 ## extensions
 
@@ -236,3 +241,11 @@ PY
 | `performance.long-line` | P1 | TESTED | Very long lines stay responsive | Drawn up to 40,000 bytes, then says how much isn't shown; `editor.stopRenderingLineAfter` isn't read and there's no Show more; No colours on lines over 20,000 bytes; Unwrapped, typing at the end of a 10 MB line takes about 10 ms |
 | `performance.multi-cursor-scale` | P2 | TESTED | 10k cursors edit latency | Deleting with 10,000 cursors takes a little over one frame at 60 a second |
 | `performance.search-scale` | P2 | TESTED | Find in large file and folder |  |
+
+## editor
+
+| id | P | Status | Description | Limitations |
+|---|---|---|---|---|
+| `editor.settings.cursor-and-scrolling` | P1 | TESTED | The cursor's shape and blinking, the current line's mark, bracket matching and scrolling settings | editor.cursorBlinking: smooth, phase and expand blink as blink does; editor.mouseWheelZoom goes by the text zoom's steps |
+| `editor.settings.typing` | P1 | TESTED | Overtyping and deleting closers, copying and pasting with several cursors, comments, word separators and the multi-cursor key | editor.wordSeparators: whole-word Find and growing the selection still use the usual ones |
+| `editor.settings.suggest-kinds` | P1 | TESTED | editor.suggest.show... for each kind, and editor.snippetSuggestions | editor.suggest.showDeprecated, insertMode and tabCompletion aren't read; snippetSuggestions top and bottom order within CodeRed's own ranking, not upstream's fuzzy score |

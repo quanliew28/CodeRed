@@ -282,6 +282,18 @@ Blood replacements are namespace directories as planned (the buffer currently li
 | `workbench/*` shell | tabs, explorer, panels | `src/app`, `src/ui` | not started | none | |
 | `workbench/services/extensions/*` | extension host | none planned yet | not started | none | |
 
+## Settings
+
+`docs/SETTINGS.md` is made by `scripts/settings.py` from the configuration registrations under `src/vs/` and from `extensions/git/package.json`. Behaviour of the settings added was read from:
+
+- `editor/common/config/editorOptions.ts`: names, defaults, values and limits of `editor.*`.
+- `editor/contrib/currentLineHighlight`, `editor/browser/viewParts/viewCursors`, `editor/contrib/bracketMatching`, `editor/common/viewLayout/viewLayout.ts` and `editor/browser/viewParts/minimap`: the marks of the current line, the cursor, enclosing brackets and scrolling past the end.
+- `editor/common/cursor/cursorTypeEditOperations.ts`, `cursorDeleteOperations.ts`, `editor/contrib/comment/browser/lineCommentCommand.ts`, `editor/contrib/clipboard` and `editor/browser/view/viewController.ts`: typing over and deleting closers, comments, copying with nothing selected, pasting to several cursors and the multi-cursor key.
+- `editor/contrib/suggest/browser/suggestModel.ts` (`createSuggestFilter`) and `completionModel.ts`: which kinds are left out, and snippets first or last.
+- `base/common/comparers.ts` and `workbench/contrib/files/browser/views/explorerViewer.ts` (`FileSorter`): the explorer's order.
+- `workbench/services/search/common/queryBuilder.ts` (smart case), `workbench/contrib/search/browser/searchCompare.ts` and `searchView.ts`: order and folding of results.
+- `base/common/labels.ts` (`template`) and `workbench/browser/parts/titlebar/windowTitle.ts`: `window.title`.
+
 ## Upstream tests to port
 
 Paths relative to `src/vs/editor/`. Porting these copies MIT code: keep the notice (see `THIRD_PARTY_NOTICES.md`). Convert columns from UTF-16 to bytes for non-ASCII cases.

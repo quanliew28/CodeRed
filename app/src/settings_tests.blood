@@ -1,0 +1,548 @@
+/// Settings by VS Code's names: that each is read in every layer, and does what it says.
+namespace codered
+
+priv fn App.inked(a: App, ink: ui.Color) -> Vec<ui.Rect> {
+    let out: Vec<ui.Rect> = []
+    for l in a.canvas.layers { for r in l.rects { if r.fill == ink { out.push(r.at) } } }
+    out
+}
+
+priv fn App.ringed(a: App, border: ui.Color) -> u64 {
+    let n: u64 = 0
+    for l in a.canvas.layers { for r in l.rects { if r.border_w > 0.0 && r.border_color == border { n += 1 } } }
+    n
+}
+
+priv fn App.wheels(mut a: App, dx: f32, dy: f32, mods: ui.Mods = ui.Mods {}) needs { std.sys.Fs, std.os.Libc } {
+    let g = a.frame().groups[0].text
+    a.input(ui.InputEvent { kind: .Wheel { dx, dy, precise: true }, x: g.x + 40.0, y: g.y + 40.0, rect: rect(0.0, 0.0, 0.0, 0.0), mods, time_ns: 0 })
+}
+
+/// The command key of this system.
+priv fn commanding() -> ui.Mods { if std.os.target() is .MacOs { ui.Mods { cmd: true } } else { ui.Mods { ctrl: true } } }
+
+test "the editor's look is read for a language, a folder and a workspace, and odd values are left" {
+    let s = Settings.parse("{ \"editor.cursorStyle\": \"block\", \"editor.cursorWidth\": 3, \"editor.cursorBlinking\": \"solid\", \"editor.renderLineHighlight\": \"all\", \"editor.matchBrackets\": \"near\", \"editor.mouseWheelScrollSensitivity\": 0, \"editor.fastScrollSensitivity\": -1, \"[rust]\": { \"editor.scrollBeyondLastColumn\": 20 } }", "{ \"editor.cursorStyle\": \"underline\", \"editor.cursorBlinking\": \"nonsense\", \"editor.scrollBeyondLastLine\": false }", "{ \"editor.cursorStyle\": \"line-thin\", \"editor.renderLineHighlightOnlyWhenFocus\": true, \"editor.mouseWheelZoom\": true }")
+    let f = s.of("rust")
+    assert f.caret_style == "underline" && f.caret_width == 3 && f.caret_blink == "solid" && f.line_mark == "all" && f.line_mark_focus
+    assert f.match_brackets == "near" && !f.past_end && f.past_column == 20 && f.wheel_zoom && f.one_axis
+    // As upstream: nothing at all is the usual.
+    assert f.wheel == 1.0 && f.fast_wheel == 5.0
+    assert s.of("c").past_column == 4
+    let d = Settings.parse("").of("c")
+    assert d.caret_style == "line" && d.caret_width == 0 && d.caret_blink == "blink" && d.line_mark == "line" && !d.line_mark_focus
+    assert d.match_brackets == "always" && d.past_end && d.past_column == 4 && d.wheel == 1.0 && d.fast_wheel == 5.0 && d.one_axis && !d.wheel_zoom
+}
+
+test "the line with the cursor, the cursor and matching brackets are painted by the settings" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.txt", "one\n(two\nthree)\n")).is_ok() && a.open("$dir/a.txt")
+            let lh = a.line_h()
+            // Two cursors, both lines marked, beside the keyboard or not.
+            a.with_doc { mut d => d.select([codered.core.Sel.at(0), codered.core.Sel.at(4)], 0) }
+            a.paint()
+            assert a.inked(a.theme.current).len() == 2
+            a.focus = .Tree
+            a.paint()
+            assert a.inked(a.theme.current).len() == 2
+            let ways: Vec<(str, u64)> = [("none", 0), ("gutter", 2), ("line", 2), ("all", 4)]
+            for (way, want) in ways {
+                a.settings = Settings.parse("{ \"editor.renderLineHighlight\": \"$way\" }")
+                a.focus = .Editor
+                a.paint()
+                assert a.inked(a.theme.current).len() == want
+            }
+            // A selection takes the mark off the text, not off the margin.
+            a.with_doc { mut d => d.set_sel(0, 2) }
+            a.paint()
+            assert a.inked(a.theme.current).len() == 1 && a.inked(a.theme.current)[0].x == a.frame().groups[0].gutter.x
+            a.settings = Settings.parse("{ \"editor.renderLineHighlightOnlyWhenFocus\": true }")
+            a.with_doc { mut d => d.set_cursor(0) }
+            a.focus = .Tree
+            a.paint()
+            assert a.inked(a.theme.current).is_empty()
+            a.focus = .Editor
+            // The cursor before "two".
+            a.with_doc { mut d => d.set_cursor(5) }
+            let cell = a.cell
+            // A colour of its own, so that nothing else painted with it is counted.
+            a.theme.caret = ui.Color.from_rgb(0x123457, 1.0)
+            let shapes: Vec<(str, u64, f32, f32)> = [("line", 0, 2.0, lh), ("line", 4, 4.0, lh), ("line", 400, cell, lh), ("line-thin", 4, 1.0, lh), ("block", 0, cell, lh), ("underline", 0, cell, 2.0), ("underline-thin", 0, cell, 1.0)]
+            for (style, width, w, h) in shapes {
+                a.settings = Settings.parse("{ \"editor.cursorStyle\": \"$style\", \"editor.cursorWidth\": $width }")
+                a.paint()
+                let got = a.inked(a.theme.caret)
+                assert got.len() == 1 && got[0].w == w && got[0].h == h
+            }
+            // The block shows its letter in the background's colour.
+            a.settings = Settings.parse("{ \"editor.cursorStyle\": \"block\" }")
+            a.paint()
+            assert a.canvas.layers.any({ (l: Layer) -> bool => l.texts.any({ (t: TextOp) -> bool => t.text == "t" && t.color == a.theme.bg }) })
+            a.settings = Settings.parse("{ \"editor.cursorStyle\": \"block-outline\" }")
+            a.paint()
+            assert a.ringed(a.theme.caret) == 1 && a.inked(a.theme.caret).is_empty()
+            // Blinking is off half of the time, unless it's solid.
+            a.settings = Settings.parse("")
+            a.now = a.typed_at + 600 * MS
+            a.paint()
+            assert a.inked(a.theme.caret).is_empty()
+            a.settings = Settings.parse("{ \"editor.cursorBlinking\": \"solid\" }")
+            a.paint()
+            assert a.inked(a.theme.caret).len() == 1
+            // Inside the brackets but beside neither.
+            a.with_doc { mut d => d.set_cursor(7) }
+            for (way, want) in [("always", 2u64), ("near", 0), ("never", 0)] {
+                a.settings = Settings.parse("{ \"editor.matchBrackets\": \"$way\" }")
+                a.paint()
+                assert a.ringed(a.theme.faint) == want
+            }
+            a.with_doc { mut d => d.set_cursor(4) }
+            for (way, want) in [("near", 2u64), ("never", 0)] {
+                a.settings = Settings.parse("{ \"editor.matchBrackets\": \"$way\" }")
+                a.paint()
+                assert a.ringed(a.theme.faint) == want
+            }
+        }?
+    }
+}
+
+test "scrolling goes by the settings: how far, how fast, which way, and the wheel's zoom" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            let long = "${"x".repeat(400)}\n${"line\n".repeat(99)}"
+            assert (try write("$dir/a.txt", long)).is_ok() && a.open("$dir/a.txt")
+            a.paint()
+            let lh = a.line_h().to_f64()
+            let tall = a.frame().groups[0].text.h.to_f64()
+            // 101 rows, the last of them empty.
+            a.wheels(0.0, 100_000.0)
+            assert a.groups[0].tabs[0].top == 100.0 * lh
+            a.settings = Settings.parse("{ \"editor.scrollBeyondLastLine\": false }")
+            a.paint()
+            assert a.groups[0].tabs[0].top == 101.0 * lh - tall
+            a.wheels(0.0, -100_000.0)
+            assert a.groups[0].tabs[0].top == 0.0
+            // Sideways: the longest line, what's set beyond it and one for the cursor.
+            let wide = 400.0 * a.cell
+            let room = a.frame().groups[0].text.w
+            for (more, setting) in [(4u64, ""), (30, "\"editor.scrollBeyondLastColumn\": 30")] {
+                a.settings = Settings.parse("{ $setting }")
+                a.paint()
+                a.wheels(100_000.0, 0.0)
+                assert a.groups[0].tabs[0].left == wide + a.cell * (more + 1).to_f32() - room
+                a.wheels(-100_000.0, 0.0)
+            }
+            a.settings = Settings.parse("{ \"editor.mouseWheelScrollSensitivity\": 2, \"editor.fastScrollSensitivity\": 3 }")
+            a.wheels(1.0, 10.0)
+            assert a.groups[0].tabs[0].top == 20.0 && a.groups[0].tabs[0].left == 0.0
+            a.wheels(0.0, 10.0, ui.Mods { opt: true })
+            assert a.groups[0].tabs[0].top == 80.0
+            // Mostly sideways goes only sideways, unless that's turned off.
+            a.wheels(10.0, 1.0)
+            assert a.groups[0].tabs[0].top == 80.0 && a.groups[0].tabs[0].left == 20.0
+            a.settings = Settings.parse("{ \"editor.scrollPredominantAxis\": false }")
+            a.wheels(10.0, 5.0)
+            assert a.groups[0].tabs[0].top == 85.0 && a.groups[0].tabs[0].left == 30.0
+            // With the command key the wheel scrolls, until it's allowed to zoom.
+            let size = a.settings.font_size
+            a.wheels(0.0, -200.0, commanding())
+            assert a.settings.font_size == size
+            a.settings = Settings.parse("{ \"editor.mouseWheelZoom\": true }")
+            let top = a.groups[0].tabs[0].top
+            a.wheels(0.0, -200.0, commanding())
+            assert a.text_steps == 1 && a.settings.font_size > size && a.groups[0].tabs[0].top == top
+            a.wheels(0.0, 200.0, commanding())
+            assert a.text_steps == 0
+        }?
+    }
+}
+
+/// A new untitled file with `text`, typed on with the settings in `json`.
+priv fn App.fresh(mut a: App, json: str, text: str) needs { std.sys.Fs, std.os.Libc } {
+    a.settings = Settings.parse(json)
+    a.run(.NewFile)
+    a.pasted(text)
+}
+
+priv fn App.cursors(mut a: App, at: [u64]) { a.with_doc { mut d => d.select([codered.core.Sel.at(x) for x in at], 0) } }
+
+/// The text with plain line feeds: on Windows a new file has `\r\n`.
+priv fn App.plain(a: App) -> str { a.text().replace("\r\n", "\n") }
+
+test "editing is read for a language and from every layer" {
+    let s = Settings.parse("{ \"editor.autoClosingOvertype\": \"always\", \"editor.emptySelectionClipboard\": false, \"[python]\": { \"editor.autoClosingDelete\": \"never\", \"editor.wordSeparators\": \"-\" } }", "{ \"editor.multiCursorPaste\": \"full\", \"editor.comments.insertSpace\": false }", "{ \"editor.multiCursorModifier\": \"ctrlCmd\", \"editor.comments.ignoreEmptyLines\": false }")
+    let f = s.of("python")
+    assert f.manner.overtype == codered.core.Stepping.Always && f.manner.unpair == codered.core.Stepping.Never && !f.manner.bare_copy && !f.manner.spread
+    assert !f.manner.comment_space && !f.manner.comment_past_blanks && f.multi_cmd && f.marks == .Some("-")
+    assert s.of("c").marks is .None && s.of("c").manner.unpair == codered.core.Stepping.Auto
+    let d = Settings.parse("{ \"editor.autoClosingOvertype\": \"nonsense\" }").of("c")
+    assert d.manner.overtype == codered.core.Stepping.Auto && d.manner.bare_copy && d.manner.spread && d.manner.comment_space && d.manner.comment_past_blanks && !d.multi_cmd
+}
+
+test "closers are typed over and pairs deleted as the settings say" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            // By hand typed, so it's typed over only with "always".
+            for (way, want) in [("auto", "x))"), ("always", "x)"), ("never", "x))")] {
+                a.fresh("{ \"editor.autoClosingOvertype\": \"$way\" }", "x)")
+                a.cursors([1])
+                a.put(")")
+                assert a.plain() == want
+            }
+            // Put in by typing: over it unless never.
+            for (way, want) in [("auto", "()"), ("never", "())")] {
+                a.fresh("{ \"editor.autoClosingOvertype\": \"$way\" }", "")
+                a.put("(")
+                a.put(")")
+                assert a.plain() == want
+            }
+            // A pair that wasn't put in goes whole only with "always".
+            for (way, want) in [("auto", ")"), ("always", ""), ("never", ")")] {
+                a.fresh("{ \"editor.autoClosingDelete\": \"$way\" }", "()")
+                a.cursors([1])
+                a.keys("backspace")
+                assert a.plain() == want
+            }
+            for (way, want) in [("auto", ""), ("never", ")")] {
+                a.fresh("{ \"editor.autoClosingDelete\": \"$way\" }", "")
+                a.put("(")
+                a.keys("backspace")
+                assert a.plain() == want
+            }
+        }?
+    }
+}
+
+test "copying, pasting and commenting lines go by the settings" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            // With nothing selected, copying and cutting leave the text and the clipboard alone.
+            a.fresh("{ \"editor.emptySelectionClipboard\": false }", "one\ntwo")
+            a.cursors([0])
+            a.wants.clear()
+            a.run(.Copy)
+            a.run(.Cut)
+            assert a.plain() == "one\ntwo" && !a.wants.any({ (w: Want) -> bool => w is .ClipSet { .. } })
+            a.with_doc { mut d => d.set_sel(0, 2) }
+            a.run(.Cut)
+            assert a.plain().starts_with("e") && a.wants.any({ (w: Want) -> bool => w is .ClipSet { .. } })
+            // Two lines to two cursors, or both to each.
+            for (way, want) in [("spread", "1a\n2b"), ("full", "1\n2a\n1\n2b")] {
+                a.fresh("{ \"editor.multiCursorPaste\": \"$way\" }", "a\nb")
+                a.cursors([0, 2])
+                a.pasted("1\n2\n")
+                let got = a.plain()
+                assert got == if way == "spread" { want.clone() } else { "1\n2\na\n1\n2\nb" }
+            }
+            let ways: Vec<(str, str, str)> = [
+                ("", "a\n\nb", "// a\n\n// b")
+                ("\"editor.comments.insertSpace\": false", "a\n\nb", "//a\n\n//b")
+                ("\"editor.comments.ignoreEmptyLines\": false", "a\n\nb", "// a\n// \n// b")
+            ]
+            for (setting, from, to) in ways {
+                a.fresh("{ $setting }", from)
+                let i = a.here() ?? 9
+                a.files[i].paint = a.highlighter("a.c", "", "")
+                a.with_doc { mut d => d.select_all() }
+                a.run(.Comment)
+                assert a.plain() == to
+                a.run(.Comment)
+                assert a.plain() == from
+            }
+            // Taken off, a space of the writer's own stays when the setting puts none in.
+            a.fresh("{ \"editor.comments.insertSpace\": false }", "// a")
+            let i = a.here() ?? 9
+            a.files[i].paint = a.highlighter("a.c", "", "")
+            a.run(.Comment)
+            assert a.plain() == " a"
+        }?
+    }
+}
+
+test "words end at the separators set, and the key that adds a cursor can be the command key" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            let word = if std.os.target() is .MacOs { "alt+right" } else { "ctrl+right" }
+            for (setting, at) in [("", 3u64), ("\"editor.wordSeparators\": \" \"", 7)] {
+                a.fresh("{ $setting }", "foo-bar baz")
+                a.cursors([0])
+                a.play(word)
+                let i = a.here() ?? 9
+                assert a.files[i].doc.cursor().head == at
+            }
+            for (setting, cmd) in [("", false), ("\"editor.multiCursorModifier\": \"ctrlCmd\"", true)] {
+                a.fresh("{ $setting }", "one two")
+                a.cursors([0])
+                a.paint()
+                let f = a.frame().groups[a.group].text
+                let i = a.here() ?? 9
+                for mods in [ui.Mods { opt: true }, commanding()] {
+                    a.files[i].doc.set_cursor(0)
+                    a.input(ui.InputEvent { kind: .Down { button: .Left, clicks: 1 }, x: f.x + a.cell * 5.0, y: f.y + 3.0, rect: rect(0.0, 0.0, 0.0, 0.0), mods, time_ns: 0 })
+                    a.input(ui.InputEvent { kind: .Up { button: .Left }, x: f.x + a.cell * 5.0, y: f.y + 3.0, rect: rect(0.0, 0.0, 0.0, 0.0), mods, time_ns: 0 })
+                    assert (a.files[i].doc.sels.len() == 2) == ((mods == commanding()) == cmd)
+                }
+            }
+        }?
+    }
+}
+
+/// Whether B.md has Git's letter beside it, and its colour.
+priv fn App.git_shows(a: App) -> (bool, bool) {
+    let (letter, ink) = (false, false)
+    for l in a.canvas.layers { for t in l.texts { if t.text == "M" { letter = true }; if t.text == "B.md" && t.color == a.theme.git_mod { ink = true } } }
+    (letter, ink)
+}
+
+priv fn App.language(a: App) -> str { match a.here() { .Some(i) => a.files[i].paint.language.clone(), .None => "" } }
+
+priv fn App.listed(a: App) -> str { std.text.join([r.name.clone() for r in a.rows], " ") }
+
+test "the explorer sorts and marks files as the settings say" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try std.sys.Fs.make_dir_all("$dir/zz")).is_ok()
+            for name in ["a10.rs", "a2.rs", "B.md"] { assert (try write("$dir/$name", "x")).is_ok() }
+            let ways: Vec<(str, str)> = [
+                ("", "sub zz a2.rs a10.rs B.md")
+                ("\"explorer.sortOrder\": \"mixed\"", "a2.rs a10.rs B.md sub zz")
+                ("\"explorer.sortOrder\": \"filesFirst\"", "a2.rs a10.rs B.md sub zz")
+                ("\"explorer.sortOrder\": \"type\"", "sub zz B.md a2.rs a10.rs")
+                ("\"explorer.sortOrderReverse\": true", "B.md a10.rs a2.rs zz sub")
+                ("\"explorer.sortOrderLexicographicOptions\": \"upper\"", "sub zz B.md a2.rs a10.rs")
+                ("\"explorer.sortOrderLexicographicOptions\": \"unicode\"", "sub zz B.md a10.rs a2.rs")
+            ]
+            for (setting, want) in ways {
+                a.settings = Settings.parse("{ $setting }")
+                a.load_tree()
+                let got = a.listed()
+                assert got == want
+            }
+            // By time: the newest first, among the files and among the folders.
+            std.time.sleep(std.time.millis(20))
+            assert (try write("$dir/B.md", "y")).is_ok()
+            a.settings = Settings.parse("{ \"explorer.sortOrder\": \"modified\" }")
+            a.load_tree()
+            assert a.listed().contains(" B.md a")
+            a.settings = Settings.parse("")
+            assert a.settings.tree_colours && a.settings.tree_badges && a.settings.git_marks
+            a.load_tree()
+            a.git.marks.insert("$dir/B.md", "M")
+            for (setting, want) in [("", (true, true)), ("\"explorer.decorations.badges\": false", (false, true)), ("\"explorer.decorations.colors\": false", (true, false)), ("\"git.decorations.enabled\": false", (false, false))] {
+                a.settings = Settings.parse("{ $setting }")
+                a.paint()
+                assert a.git_shows() == want
+            }
+        }?
+    }
+}
+
+test "a new file takes the language set, and saving by itself keeps to what's allowed" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.settings = Settings.parse("{ \"files.defaultLanguage\": \"python\", \"[python]\": { \"editor.tabSize\": 2 } }")
+            a.run(.NewFile)
+            assert a.language() == "Python" && a.files[a.here() ?? 9].doc.indent.size == 2
+            a.settings = Settings.parse("{ \"files.defaultLanguage\": \"$${activeEditorLanguage}\" }")
+            a.run(.NewFile)
+            assert a.language() == "Python"
+            a.settings = Settings.parse("{ \"files.defaultLanguage\": \"no-such-thing\" }")
+            a.run(.NewFile)
+            assert a.language() == "Plain Text"
+            // A file outside the folder isn't saved by itself when only those inside are to be.
+            assert (try std.sys.Fs.make_dir_all("$dir/../outside")).is_ok()
+            for (setting, inside, outside) in [("", "typed", "typed"), (", \"files.autoSaveWorkspaceFilesOnly\": true", "typed", "")] {
+                assert (try write("$dir/in.txt", "")).is_ok() && (try write("$dir/../outside/out.txt", "")).is_ok()
+                a.settings = Settings.parse("{ \"files.autoSave\": \"afterDelay\"$setting }")
+                for path in ["$dir/in.txt", "$dir/../outside/out.txt"] {
+                    assert a.open(path)
+                    a.put("typed")
+                    a.tick(a.now + 100 * MS)
+                    a.tick(a.now + 2000 * MS)
+                    let i = a.here() ?? 9
+                    a.files[i].doc.mark_saved()
+                    let at = a.group
+                    let k = a.groups[at].at
+                    a.close_tab(at, k)
+                }
+                assert (try got("$dir/in.txt")) == .Ok(inside.clone()) && (try got("$dir/../outside/out.txt")) == .Ok(outside.clone())
+            }
+            // Nor one with errors, until they're gone.
+            assert (try write("$dir/e.txt", "")).is_ok() && a.open("$dir/e.txt")
+            a.settings = Settings.parse("{ \"files.autoSave\": \"afterDelay\", \"files.autoSaveWhenNoErrors\": true }")
+            let path = a.files[a.here() ?? 9].path.clone()
+            a.troubles = [Trouble { path: path.clone(), language: "plaintext", items: [codered.lsp.Problem { range: codered.lsp.Range { start: codered.lsp.Pos { line: 0, ch: 0 }, end: codered.lsp.Pos { line: 0, ch: 1 } }, severity: .Error, message: "no", source: "" }] }]
+            a.put("typed")
+            a.tick(a.now + 100 * MS)
+            a.tick(a.now + 2000 * MS)
+            assert (try got(path)) == .Ok("")
+            a.troubles = []
+            a.put("!")
+            a.tick(a.now + 100 * MS)
+            a.tick(a.now + 2000 * MS)
+            assert (try got(path)) == .Ok("typed!")
+        }?
+    }
+}
+
+/// Types into the search box and lets the search run to its end.
+priv fn App.sought_for(mut a: App, text: str) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    a.look.what = field(text)
+    a.look.due = a.now
+    for _ in 0..200 { a.seek(); if !a.look.busy() { break } }
+}
+
+priv fn App.shows(a: App, text: str) -> bool {
+    for l in a.canvas.layers { for t in l.texts { if t.text == text { return true } } }
+    false
+}
+
+priv fn App.matched(a: App) -> str { std.text.join(["${base_name(f.path)}:${f.hits.len()}:${if f.open { "open" } else { "shut" }}" for f in a.look.found], " ") }
+
+test "search goes by the settings for case, order, folding, how many, and when" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/b.txt", "Word word\n")).is_ok() && (try write("$dir/a.rs", "word\nword\nword\nword\nword\nword\nword\nword\nword\nword\nword\n")).is_ok()
+            a.sought_for("Word")
+            assert a.matched() == "a.rs:11:open b.txt:2:open"
+            // A capital then means that case counts, both to find and to replace.
+            a.settings = Settings.parse("{ \"search.smartCase\": true }")
+            a.sought_for("Word")
+            assert a.matched() == "b.txt:1:open" && a.look.query(true).match_case && !a.look.query().match_case
+            a.sought_for("word")
+            assert a.matched() == "a.rs:11:open b.txt:2:open"
+            a.settings = Settings.parse("{ \"search.collapseResults\": \"auto\", \"search.sortOrder\": \"countAscending\" }")
+            a.sought_for("word")
+            assert a.matched() == "b.txt:2:open a.rs:11:shut"
+            for (order, want) in [("type", "a.rs:11:open b.txt:2:open"), ("countDescending", "a.rs:11:open b.txt:2:open")] {
+                a.settings = Settings.parse("{ \"search.sortOrder\": \"$order\" }")
+                a.sought_for("word")
+                assert a.matched() == want.clone()
+            }
+            a.settings = Settings.parse("{ \"search.collapseResults\": \"alwaysCollapse\", \"search.maxResults\": 4 }")
+            a.sought_for("word")
+            assert a.matched() == "a.rs:4:shut" && a.look.cut && a.look.total == 4
+            // Line numbers before the matches.
+            a.settings = Settings.parse("{ \"search.showLineNumbers\": true }")
+            a.side_open = true
+            a.panel = .Search
+            a.sought_for("Word")
+            a.paint()
+            assert a.shows("1:")
+            // Typing waits for Enter when it isn't to search as it goes.
+            a.settings = Settings.parse("{ \"search.searchOnType\": false }")
+            a.look_again(true)
+            assert a.look.due == 0
+            // Nor is the list from before replaced from.
+            a.question = .None
+            a.look.replacing = true
+            a.ask_swap()
+            assert a.question is .None && a.look.outdated
+            a.look_again(false)
+            assert a.look.due > 0
+            a.settings = Settings.parse("{ \"search.searchOnTypeDebouncePeriod\": 900 }")
+            a.look_again(true)
+            assert a.look.due == a.now + 900 * MS
+            // The word at the cursor starts the search, when asked for.
+            assert a.open("$dir/b.txt")
+            a.look.what = field("")
+            a.open_look(false)
+            assert a.look.what.buf.all() == ""
+            a.settings = Settings.parse("{ \"search.seedWithNearestWord\": true }")
+            a.focus = .Editor
+            a.open_look(false)
+            assert a.look.what.buf.all() == "Word"
+        }?
+    }
+}
+
+priv fn App.offered(mut a: App) -> str {
+    a.list = .None
+    let i = a.here() ?? 0
+    a.awaited = Awaited { file: a.files[i].id, from: 0 }
+    a.offer([codered.lsp.Choice { label: "wa", detail: "", insert: "wa", kind: 3 }, codered.lsp.Choice { label: "wb", detail: "", insert: "wb", kind: 14 }, codered.lsp.Choice { label: "wc", detail: "", insert: "wc", kind: 15 }], false)
+    match a.list { .Some(l) => std.text.join([l.all[k].label.clone() for k in l.shown], " "), .None => "" }
+}
+
+test "suggestions leave out and place kinds as the settings say" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.txt", "w")).is_ok() && a.open("$dir/a.txt")
+            a.keys("end")
+            for (setting, want) in [("", "wa wb wc"), ("\"editor.snippetSuggestions\": \"top\"", "wc wa wb"), ("\"editor.snippetSuggestions\": \"none\"", "wa wb"), ("\"editor.suggest.showKeywords\": false", "wa wc"), ("\"editor.suggest.showSnippets\": false, \"editor.suggest.showFunctions\": false", "wb"), ("\"[plaintext]\": { \"editor.suggest.showFunctions\": false }", "wb wc")] {
+                a.settings = Settings.parse("{ $setting }")
+                assert a.offered() == want.clone()
+            }
+            a.settings = Settings.parse("{ \"editor.snippetSuggestions\": \"bottom\" }")
+            assert a.offered() == "wa wb wc"
+        }?
+    }
+}
+
+priv fn App.tab_names(a: App) -> str { let g = a.group; std.text.join([a.tab_name(g, k) for k in 0..a.groups[g].tabs.len()], " ") }
+
+priv fn App.closers(mut a: App) -> u64 {
+    a.paint()
+    let n: u64 = 0
+    for s in a.canvas.spots { if s.act is .CloseTab { .. } { n += 1 } }
+    n
+}
+
+test "the window's name and the tabs go by the settings" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert fill_title("$${dirty}a$${separator}$${none}$${separator}b", [("dirty", "* ")], " - ") == "* a - b"
+            assert fill_title("$${none}$${separator}b$${separator}$${none}", [], " - ") == "b"
+            for name in ["1.txt", "2.txt", "3.txt", "4.txt"] { assert (try write("$dir/$name", "x")).is_ok() }
+            let folder = base_name(a.root)
+            for (setting, want) in [("", "1.txt 2.txt 4.txt 3.txt"), ("\"workbench.editor.openPositioning\": \"left\"", "1.txt 4.txt 2.txt 3.txt"), ("\"workbench.editor.openPositioning\": \"first\"", "4.txt 1.txt 2.txt 3.txt"), ("\"workbench.editor.openPositioning\": \"last\"", "1.txt 2.txt 3.txt 4.txt")] {
+                a.settings = Settings.parse("")
+                while a.groups[a.group].tabs.len() > 0 { let g = a.group; a.close_tab(g, 0) }
+                for name in ["1.txt", "2.txt", "3.txt"] { assert a.open("$dir/$name") }
+                assert a.open("$dir/2.txt")
+                a.settings = Settings.parse("{ $setting }")
+                assert a.open("$dir/4.txt")
+                assert a.tab_names() == want.clone()
+            }
+            a.settings = Settings.parse("")
+            assert a.title() == "4.txt — $folder"
+            a.settings = Settings.parse("{ \"window.titleSeparator\": \" | \" }")
+            assert a.title() == "4.txt | $folder"
+            a.settings = Settings.parse("{ \"window.title\": \"$${dirty}$${activeEditorMedium}$${separator}$${rootName}$${separator}$${appName}\" }")
+            assert a.title() == "4.txt — $folder — CodeRed"
+            a.put("y")
+            assert a.title() == "● 4.txt — $folder — CodeRed"
+            assert a.closers() == 4
+            a.settings = Settings.parse("{ \"workbench.editor.tabActionCloseVisibility\": false }")
+            assert a.closers() == 0
+            // A file deleted on disk closes only if asked to, and never with changes in it.
+            a.settings = Settings.parse("{ \"workbench.editor.closeOnFileDelete\": true }")
+            assert (try std.sys.Fs.remove("$dir/4.txt")).is_ok() && (try std.sys.Fs.remove("$dir/3.txt")).is_ok()
+            a.check_disk()
+            assert a.tab_names() == "1.txt 2.txt 4.txt"
+            assert a.here() is .Some(i) && a.files[i].conflict
+            a.settings = Settings.parse("{ \"workbench.tree.indent\": 99 }")
+            assert a.settings.tree_indent == 40.0 && Settings.parse("").tree_indent == 8.0
+        }?
+    }
+}
+
+test "problems sort and changed lines are marked as the settings say" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            let at = codered.lsp.Range { start: codered.lsp.Pos { line: 0, ch: 0 }, end: codered.lsp.Pos { line: 0, ch: 1 } }
+            let later = codered.lsp.Range { start: codered.lsp.Pos { line: 5, ch: 0 }, end: codered.lsp.Pos { line: 5, ch: 1 } }
+            let found: Vec<codered.lsp.Problem> = [codered.lsp.Problem { range: at, severity: .Warning, message: "w", source: "" }, codered.lsp.Problem { range: later, severity: .Error, message: "e", source: "" }]
+            a.note_problems("rust", "$dir/a.rs", found.clone())
+            assert a.troubles[0].items[0].message == "e"
+            a.settings = Settings.parse("{ \"problems.sortOrder\": \"position\" }")
+            a.note_problems("rust", "$dir/a.rs", found.clone())
+            assert a.troubles[0].items[0].message == "w"
+            for (set, gutter, ruler, map) in [("all", true, true, true), ("gutter", true, false, false), ("overview", false, true, false), ("minimap", false, false, true), ("none", false, false, false)] {
+                let s = Settings.parse("{ \"scm.diffDecorations\": \"$set\" }")
+                assert s.marks_in("gutter") == gutter && s.marks_in("overview") == ruler && s.marks_in("minimap") == map
+            }
+        }?
+    }
+}

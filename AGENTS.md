@@ -19,6 +19,7 @@ Blood 0.0.28, pinned in `workspace.blood`. `scripts/dev` lists every command; it
 
 - `core/` text buffer, documents, cursors, undo, search. No files, no windows, no permissions.
 - `core/src/doc/rows.blood` which rows lines take once wrapped or folded; `app/src/view.blood` keeps them for each editor. Positions on screen go through `Doc.place` and `Doc.at_place`, never through line numbers.
+- `core/src/doc/order.blood` names in upstream's order, for the explorer.
 - `core/src/doc/habits.blood` what Enter and typing do to indentation, by language; `habits_table.blood` is made by `scripts/habits.py`, not by hand.
 - `lsp/` the language server protocol as plain data (`session.blood`) and the process (`server.blood`).
 - `dap/` the debug adapter protocol and child process. `app/src/debug.blood` handles launch configurations, breakpoints, session state, console and debugger views. Check folder trust before starting any adapter.
@@ -49,7 +50,8 @@ Blood 0.0.28, pinned in `workspace.blood`. `scripts/dev` lists every command; it
 - `app/src/cli.blood` the command line and handing files to a window that's open; each window is a process, and they leave each other files in `windows/` in the settings folder.
 - `app/src/space.blood` several folders in one window: `App.space` is the workspace file, `App.folders` what it lists. Ask `a.roots()`, `a.root_of(path)`, `a.inside(path)`, `a.base_root()` and `a.format_of(i)`; `a.root` alone is only the first folder.
 - `app/src/watching.blood` changes on disk as they happen: the window's loop holds the watcher, `App.heard` takes what it says and `App.heed` acts on it.
-- `app/src/settings.blood` the layers of settings; a new one also goes in `PER_LANGUAGE` or `OVERALL`, or it's reported as unused. `glob.blood` patterns, `import.blood` VS Code's settings.
+- `app/src/settings.blood` the layers of settings; a new one also goes in `PER_LANGUAGE` or `OVERALL`, or it's reported as unused. `docs/SETTINGS.md` lists upstream's beside ours: make it again with `scripts/settings.py`. `glob.blood` patterns, `import.blood` VS Code's settings.
+- `app/src/title.blood` what the window is called: `window.title`.
 - `app/src/textmate.blood` grammars from extensions, `oniguruma.blood` their expressions in our engine's terms, `snippet_text.blood` and `snippets.blood` snippets.
 - `app/src/agents.blood` the Chat view's agent: settings, starting and stopping, what it may read and write, what it changed; `agents_paint.blood` paints it. Only `pump_chat` has the process. Check `App.trusted()` before starting one.
 - `menubar/` the Mac's menu bar, the only native code of our own; what's in the menus is `app/src/menubar.blood`. Elsewhere the same menus are painted in the window; `a.bar_here` turns that on in a test.

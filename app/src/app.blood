@@ -79,7 +79,7 @@ pub enum Then { Close, Quit, Folder { path: str } }
 pub struct Leaving { pub files: Vec<u64>, pub dropped: Vec<u64> = [], pub then: Then, pub space_settled: bool = false }
 
 @derive(Copy, Eq)
-pub enum Answer { Save, Discard, Cancel, Overwrite, Reload, Import, Trash, Replace, Trust, Distrust, GitDiscard, GitSaveAll, GitCommit, GitCommitAll, GitPublish, TermPaste, TermLine, TaskRestart, TaskEnd, TaskSave, TaskSkip, LookSwap, PasteFiles, MoveFiles, ReplaceFiles, MergeFiles, UndoFiles, SpaceSave, SpaceDrop, SpaceStay, LinkOpen, LinkCopy, ProfileDrop, ChatWrite, ChatRefuse, ChatHalt, ChatClear, ChatUndo }
+pub enum Answer { Save, Discard, Cancel, Overwrite, Reload, Import, Trash, Replace, Trust, Distrust, GitDiscard, GitSaveAll, GitCommit, GitCommitAll, GitPublish, GitSync, TermPaste, TermLine, TaskRestart, TaskEnd, TaskSave, TaskSkip, LookSwap, PasteFiles, MoveFiles, ReplaceFiles, MergeFiles, UndoFiles, SpaceSave, SpaceDrop, SpaceStay, LinkOpen, LinkCopy, ProfileDrop, ChatWrite, ChatRefuse, ChatHalt, ChatClear, ChatUndo }
 pub struct Question { pub file: u64, pub title: str, pub detail: str, pub answers: Vec<(str, Answer)> }
 
 /// What only the window can do.
@@ -199,6 +199,7 @@ pub struct App {
     pub measured_at: f32 = 1.0
     pub zoomed: Option<f32> = .None
     pub text_steps: i64 = 0
+    pub wheel_pull: f32 = 0.0
     /// The colours and icons that show now, which a list may be trying on.
     pub worn: Worn = Worn {}
     /// What the tip is about; see hover.blood.
@@ -344,7 +345,9 @@ pub fn App.show(mut a: App, id: u64) {
     a.focus = .Editor
     let g = a.group
     for i in 0..a.groups[g].tabs.len() { if a.groups[g].tabs[i].file == id { a.groups[g].at = i; a.groups[g].tabs[i].preview = false; a.take_view(); return } }
-    let at = if a.groups[g].tabs.is_empty() { 0 } else { a.groups[g].at + 1 }
+    // `workbench.editor.openPositioning`.
+    let n = a.groups[g].tabs.len()
+    let at = if n == 0 { 0 } else { match a.settings.open_at { "left" => a.groups[g].at, "first" => 0, "last" => n, _ => a.groups[g].at + 1 } }
     let _ = try a.groups[g].tabs.insert(at, Tab { file: id })
     a.groups[g].at = at
     a.take_view()
@@ -369,10 +372,15 @@ priv fn Format.start(f: Format, mut d: codered.core.Doc) {
 pub fn App.new_file(mut a: App) {
     a.untitled += 1
     let doc = codered.core.Doc.from_str("")
-    a.settings.of("plaintext").start(mut doc)
+    // `files.defaultLanguage`, which may ask for the language of the file in front.
+    let id_of = match a.settings.default_language { "$${activeEditorLanguage}" => match a.here() { .Some(i) => language_id(a.files[i].paint.language), .None => "" }, other => other.clone() }
+    let paint: Option<Highlight> = if id_of.is_empty() { .None } else { a.highlighter_of(id_of) }
+    let language = match paint { .Some(h) => language_id(h.language), .None => "plaintext" }
+    a.settings.of(language).start(mut doc)
     let n = a.untitled
     let i = a.add("", "Untitled-$n", move doc)
-    a.files[i].encoding = a.settings.of("plaintext").encoding
+    a.files[i].encoding = a.settings.of(language).encoding
+    if move paint is .Some(h) { a.files[i].paint = move h }
     let id = a.files[i].id
     a.show(id)
 }
@@ -490,6 +498,8 @@ priv fn App.groom(mut a: App, i: u64, spare: bool) {
 /// Saves without being asked. Never puts a question in the way of somebody typing.
 priv fn App.auto_save(mut a: App, i: u64, spare: bool) needs { std.sys.Fs, std.os.Libc } {
     if a.question is .Some(_) || a.files[i].path.is_empty() || !a.files[i].doc.dirty() || a.files[i].conflict || a.files[i].damaged || a.files[i].doc.read_only { return }
+    let f = a.format_of(i)
+    if (f.auto_save_inside && !a.holds(a.files[i].path)) || (f.auto_save_clean && a.has_errors(a.files[i].path)) { a.files[i].tried = a.files[i].doc.version; return }
     let done = a.put_away(i, false, spare)
     a.files[i].tried = a.files[i].doc.version
     if done { a.after_save(i); return }
@@ -500,6 +510,8 @@ priv fn App.auto_save(mut a: App, i: u64, spare: bool) needs { std.sys.Fs, std.o
         a.say("$n has changed on disk, so it wasn't saved by itself. Save it to decide.")
     }
 }
+
+priv fn App.has_errors(a: App, path: str) -> bool { for t in a.troubles { if t.path == path { for p in t.items { if p.severity is .Error { return true } } } }; false }
 
 /// How long until a file has rested enough to be saved, in ms; `.None` when none is waiting.
 priv fn App.rest(a: App, i: u64) -> Option<u64> {
@@ -618,9 +630,12 @@ pub fn App.reload(mut a: App, i: u64) needs { std.sys.Fs } {
 
 /// Looks for files changed by somebody else: takes the new text if there's nothing to lose here.
 pub fn App.check_disk(mut a: App) needs { std.sys.Fs } {
+    // `workbench.editor.closeOnFileDelete`: these have nothing to lose.
+    let closing: Vec<u64> = []
     for i in 0..a.files.len() {
         if a.files[i].path.is_empty() || a.files[i].conflict || a.files[i].unborn { continue }
         let s = try { stamp_of(a.files[i].path)? } catch { _ => {
+            if a.settings.close_deleted && !a.files[i].doc.dirty() && (try std.sys.Fs.exists(a.files[i].path)) is .Ok(false) { closing.push(a.files[i].id); continue }
             // Gone or out of reach: this may be the only copy now, so it mustn't close unasked.
             a.files[i].conflict = true
             a.files[i].doc.mark_unsaved()
@@ -631,6 +646,7 @@ pub fn App.check_disk(mut a: App) needs { std.sys.Fs } {
         if s == a.files[i].stamp { continue }
         if a.files[i].doc.dirty() { a.files[i].conflict = true; let n = a.files[i].name.clone(); a.say("$n has changed on disk. Your changes are kept until you decide.") } else { a.reload(i) }
     }
+    for id in closing { a.forget(id) }
 }
 
 priv fn App.drop_tab(mut a: App, g: u64, at: u64) {
@@ -732,6 +748,7 @@ pub fn App.answer(mut a: App, n: u64) needs { std.sys.Fs, std.os.Libc } {
         .GitCommit | .GitCommitAll => { a.commit(q.answers[n].1 is .GitCommitAll, true); return }
         .GitSaveAll => { a.save_and_commit(); return }
         .GitPublish => { a.git_publish(); return }
+        .GitSync => { a.git_sync(); return }
         .TaskRestart | .TaskEnd => { a.end_task(q.answers[n].1 is .TaskRestart); return }
         .TaskSave | .TaskSkip => {
             let label = std.mem.take(mut a.task_asked)
@@ -746,7 +763,7 @@ pub fn App.answer(mut a: App, n: u64) needs { std.sys.Fs, std.os.Libc } {
     let .Some(i) = a.index(q.file) else { return }
     match q.answers[n].1 {
         .Replace => { let path = a.going.clone(); a.save_to(q.file, .Some(path)) }
-        .Cancel | .Import | .Trash | .Trust | .Distrust | .GitDiscard | .GitCommit | .GitCommitAll | .GitSaveAll | .GitPublish | .TermPaste | .TermLine | .TaskRestart | .TaskEnd | .TaskSave | .TaskSkip | .LookSwap | .PasteFiles | .MoveFiles | .ReplaceFiles | .MergeFiles | .UndoFiles | .LinkOpen | .LinkCopy | .ProfileDrop | .SpaceSave | .SpaceDrop | .SpaceStay | .ChatWrite | .ChatRefuse | .ChatHalt | .ChatClear | .ChatUndo => a.leaving = .None
+        .Cancel | .Import | .Trash | .Trust | .Distrust | .GitDiscard | .GitCommit | .GitCommitAll | .GitSaveAll | .GitPublish | .GitSync | .TermPaste | .TermLine | .TaskRestart | .TaskEnd | .TaskSave | .TaskSkip | .LookSwap | .PasteFiles | .MoveFiles | .ReplaceFiles | .MergeFiles | .UndoFiles | .LinkOpen | .LinkCopy | .ProfileDrop | .SpaceSave | .SpaceDrop | .SpaceStay | .ChatWrite | .ChatRefuse | .ChatHalt | .ChatClear | .ChatUndo => a.leaving = .None
         // Only an untitled file, or one with a new question, still has a way on from here. Anything
         // else that couldn't be saved calls the leaving off, or it would happen much later.
         .Save => if a.save(i, false) { a.go_on() } else if !a.files[i].path.is_empty() && a.question is .None { a.leaving = .None }
@@ -813,20 +830,42 @@ pub fn App.load_tree(mut a: App) needs { std.sys.Fs } {
     a.stale = true
 }
 
+priv struct Listed { dir: bool, name: str, time: i64 }
+
+/// Upstream's `FileSorter`, for `explorer.sortOrder`.
+priv fn tree_order(x: Listed, y: Listed, order: str, how: codered.core.Lexical) -> Ordering {
+    let folders = if x.dir == y.dir { Ordering.Equal } else if x.dir { Ordering.Less } else { Ordering.Greater }
+    match order {
+        "mixed" => ()
+        "filesFirst" => if !(folders is .Equal) { return folders.reverse() }
+        _ => if !(folders is .Equal) { return folders }
+    }
+    match order {
+        // Folders have no endings to go by.
+        "type" => if x.dir { codered.core.name_order(x.name, y.name, how) } else { codered.core.ending_order(x.name, y.name, how) }
+        "modified" => if x.time != y.time { y.time.cmp(x.time) } else { codered.core.name_order(x.name, y.name, how) }
+        _ => codered.core.name_order(x.name, y.name, how)
+    }
+}
+
 /// `ignored` when Git ignores the folder, and so all that's in it.
 priv fn App.list_into(a: App, dir: str, depth: u64, up: Option<u64>, ignored: bool, mut g: Ignores, mut out: Vec<Row>) needs { std.sys.Fs } {
     let items = (try std.sys.Fs.list(dir)).ok() ?? Vec.new<std.sys.DirEntry>()
-    let found: Vec<(bool, str, str)> = []
+    let found: Vec<Listed> = []
     let names = [e.name.clone() for e in items]
     let layer: Option<u64> = if ignored { .None } else { a.git_rules(mut g, dir, names, up) }
     for e in items {
         let path = join(dir, e.name)
         if a.left_out(g.root, below_dir(path, g.root), names) { continue }
         let is_dir = match e.kind { .Dir => true, .Symlink => match try std.sys.Fs.stat(path) { .Ok(s) => s.kind is .Dir, .Err(_) => false }, _ => false }
-        found.push((is_dir, std.text.ascii_lower_str(e.name), e.name.clone()))
+        // Only sorting by time looks at the time.
+        let time = if a.settings.sort_order == "modified" { match try std.sys.Fs.stat(path) { .Ok(s) => s.modified.ns, .Err(_) => 0 } } else { 0 }
+        found.push(Listed { dir: is_dir, name: e.name.clone(), time })
     }
-    found.sort_by({ (x: (bool, str, str), y: (bool, str, str)) -> Ordering => if x.0 != y.0 { if x.0 { Ordering.Less } else { Ordering.Greater } } else { x.1.cmp(y.1) } })
-    for (is_dir, _, name) in found {
+    let (order, reverse, how) = (a.settings.sort_order.clone(), a.settings.sort_reverse, a.settings.lexical())
+    found.sort_by({ (x: Listed, y: Listed) -> Ordering => if reverse { tree_order(y, x, order, how) } else { tree_order(x, y, order, how) } })
+    for x in found {
+        let (is_dir, name) = (x.dir, x.name.clone())
         let path = join(dir, name)
         let open = is_dir && a.opened.contains(path)
         let off = ignored || g.has(layer, below_dir(path, g.root), is_dir)
@@ -1036,15 +1075,19 @@ pub fn App.show_at(mut a: App, head: u64, middle: bool) {
 }
 
 /// How far group `g` scrolls sideways: the longest line seen so far and a little more, as upstream.
-pub fn App.breadth(a: App, g: u64, k: u64) -> f32 { a.groups[g].laid[k].wide + a.cell * 5.0 }
+pub fn App.breadth(a: App, g: u64, k: u64) -> f32 {
+    let past = match a.index(a.groups[g].laid[k].file) { .Some(i) => a.format_of(i).past_column, .None => 4 }
+    // One more, for the cursor.
+    a.groups[g].laid[k].wide + a.cell * (past + 1).to_f32()
+}
 
-/// Keeps the view on the document. The last line may scroll up to the top, as upstream lets it.
+/// Keeps the view on the document. The last line may scroll up to the top, unless the settings say not.
 pub fn App.clamp(mut a: App, g: u64) {
     if a.groups[g].tabs.is_empty() { return }
     let n = a.groups[g].at
     let t = a.groups[g].tabs[n]
     let .Some((i, k)) = a.lay(g) else { return }
-    let most = (a.groups[g].laid[k].rows.count(a.files[i].doc) - 1).to_f64() * a.line_h().to_f64()
+    let most = scroll_most(a.groups[g].laid[k].rows.count(a.files[i].doc), a.line_h(), a.frame().groups[g].text.h, a.format_of(i).past_end)
     t.top = std.f64.clamp(t.top, 0.0, most)
     t.left = if a.groups[g].laid[k].rows.shape.wrap > 0 { 0.0 } else { std.f32.clamp(t.left, 0.0, std.f32.max(a.breadth(g, k) - a.frame().groups[g].text.w, 0.0)) }
     a.groups[g].tabs[n] = t
@@ -1242,7 +1285,9 @@ pub fn App.with_doc(mut a: App, f: (mut codered.core.Doc) -> ()) {
             let .Some(i) = a.here() else { return }
             let v = a.files[i].doc.version
             a.files[i].doc.language = language_id(a.files[i].paint.language)
-            a.files[i].doc.manner = a.format_at(a.files[i].path, a.files[i].doc.language).manner
+            let fmt = a.format_at(a.files[i].path, a.files[i].doc.language)
+            a.files[i].doc.manner = fmt.manner
+            a.files[i].doc.marks = fmt.marks.clone()
             f(mut a.files[i].doc)
             if a.files[i].doc.version != v { a.edited(i) }
             a.typed_at = a.now
@@ -1300,6 +1345,8 @@ pub fn App.load_config(mut a: App) needs { std.sys.Fs } {
     if refresh {
         a.olds.clear()
         for i in 0..a.files.len() {
+            // A file with no name yet keeps the language it started as.
+            if a.files[i].path.is_empty() && a.files[i].view.is_empty() && a.files[i].paint.language != "Plain Text" { continue }
             if associated || !a.settings.associations.is_empty() || a.files[i].paint.by_grammar() || a.files[i].paint.language == "Plain Text" {
                 let paint = a.paint_for(i)
                 if paint.language != a.files[i].paint.language { a.untell(i) }
@@ -1564,7 +1611,8 @@ priv fn App.copy_out(mut a: App, cut: bool) {
         if single && d.cursor().is_empty() { return }
         out = .Some(if cut && !d.read_only { d.cut() } else { d.copied() })
     } }
-    if out is .Some(c) { a.wants.push(.ClipSet { text: c.text.clone() }); a.clip = .Some(c.clone()) }
+    // With nothing taken, what's on the clipboard stays.
+    if out is .Some(c) && !c.text.is_empty() { a.wants.push(.ClipSet { text: c.text.clone() }); a.clip = .Some(c.clone()) }
 }
 
 /// Whatever is due by now.

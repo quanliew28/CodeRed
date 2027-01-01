@@ -2,12 +2,8 @@
 /// waits for it, and it reads what's open and unsaved as it's shown.
 namespace codered
 
-/// Upstream's `search.maxResults`.
-priv const LOOK_MAX: u64 = 20_000
 /// Bigger files are left out, and the panel says how many. One is read and searched in one go.
 priv const LOOK_FILE_MAX: u64 = 16 * 1024 * 1024
-/// Upstream's `search.searchOnTypeDebouncePeriod`.
-priv const LOOK_WAIT: u64 = 300 * MS
 priv const LOOK_SLICE: u64 = 5 * MS
 
 /// The panel's head: its title, the boxes and the line below them.
@@ -19,7 +15,9 @@ pub enum Panel { Files, Search, Scm, Debug }
 /// A match: its line, the byte in that line, the text itself, and the line as it's shown.
 /// `groups` is what each group of an expression took, the whole first.
 pub struct LookHit { pub line: u64, pub col: u64, pub text: str, pub shown: str, pub lead: u64, pub groups: Vec<str> }
-pub struct LookFile { pub path: str, pub hits: Vec<LookHit>, pub open: bool = true }
+pub struct LookFile { pub path: str, pub hits: Vec<LookHit>, pub open: bool = true
+    /// When it was last written, for sorting by that.
+    pub written: i64 = 0 }
 
 pub struct Look {
     pub what: codered.core.Doc
@@ -45,6 +43,8 @@ pub struct Look {
     pub said: str = ""
     /// When the search for what's typed starts; 0 when nothing is due.
     pub due: u64 = 0
+    /// What's looked for has changed and not been searched for, so the list can't be replaced from.
+    pub outdated: bool = false
     /// The chosen line of the list, counting files and the matches that show.
     pub at: Option<u64> = .None
     pub top: f32 = 0.0
@@ -55,7 +55,21 @@ pub struct Look {
     priv but_rules: Vec<Rule> = []
 }
 
-pub fn Look.query(l: Look) -> codered.core.Query { codered.core.Query { text: l.what.buf.all(), match_case: l.case, whole_word: l.word, regex: l.regex } }
+/// `smart` is `search.smartCase`: a capital in what's looked for means that case counts.
+pub fn Look.query(l: Look, smart: bool = false) -> codered.core.Query {
+    let text = l.what.buf.all()
+    codered.core.Query { match_case: l.case || (smart && has_capital(text, l.regex)), whole_word: l.word, regex: l.regex, text: move text }
+}
+
+/// In an expression, one behind a backslash is part of it and doesn't count.
+priv fn has_capital(t: str, regex: bool) -> bool {
+    let escaped = false
+    for c in t.chars() {
+        if !escaped && std.text.lower_char(c) != c { return true }
+        escaped = regex && !escaped && c == '\\'
+    }
+    false
+}
 
 /// Whether there's work left to do between frames.
 pub fn Look.busy(l: Look) -> bool { l.running || l.swapping is .Some(_) }
@@ -86,6 +100,7 @@ pub fn App.open_look(mut a: App, replacing: bool) {
         let s = a.files[i].doc.cursor()
         let b = a.files[i].doc.buf
         if !s.is_empty() && b.line_of(s.from()) == b.line_of(s.to()) { let text = b.text(s.from(), s.to()); a.look.what = field(text); a.look.due = a.now }
+        else if s.is_empty() && a.settings.search_word && a.files[i].doc.word_there(s.head) is .Some(w) { a.look.what = field(w); a.look.due = a.now }
     }
     a.look.what.select_all()
     a.side_open = true
@@ -111,10 +126,17 @@ pub fn App.flip_look(mut a: App, n: u64) {
 }
 
 /// The query changed: what's found goes when the new search starts.
-pub fn App.look_again(mut a: App, wait: bool) { a.look.due = std.num.max(a.now + if wait { LOOK_WAIT } else { 0 }, 1); a.look.at = .None; a.stale = true }
+pub fn App.look_again(mut a: App, wait: bool) {
+    a.look.at = .None
+    a.stale = true
+    // `wait` is for typing, which may be set to wait for Enter instead.
+    if wait && !a.settings.search_typing { a.look.due = 0; a.look.outdated = true; return }
+    a.look.due = std.num.max(a.now + if wait { a.settings.search_wait * MS } else { 0 }, 1)
+}
 
 priv fn App.start_look(mut a: App) {
     a.look.due = 0
+    a.look.outdated = false
     a.look.said = ""
     a.look.found.clear()
     a.look.total = 0
@@ -123,7 +145,7 @@ priv fn App.start_look(mut a: App) {
     a.look.top = 0.0
     a.look.at = .None
     a.look.todo.clear()
-    let s = a.look.query().compile()
+    let s = a.look.query(a.settings.smart_case).compile()
     a.look.problem = match s { .Bad { why } => why.clone(), _ => "" }
     a.look.running = !a.roots().is_empty() && !(s is .Empty | .Bad { .. })
     if a.look.running { a.look.ignores = Ignores {}; a.look.only_rules = if a.look.details { look_rules(a.look.only.buf.all()) } else { [] }; a.look.but_rules = if a.look.details { look_rules(a.look.but.buf.all()) } else { [] }; for r in a.roots() { let _ = try a.look.todo.insert(0, (r.clone(), true, .None)) } }
@@ -139,13 +161,13 @@ pub fn App.seek(mut a: App) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
     }
     if a.look.due > 0 && a.now >= a.look.due { a.start_look() }
     if !a.look.running { return }
-    let s = a.look.query().compile()
+    let s = a.look.query(a.settings.smart_case).compile()
     let end = std.sys.Clock.now() + LOOK_SLICE
     while std.sys.Clock.now() < end {
         let next = try a.look.todo.pop()
-        let .Ok(n) = move next else { a.look.running = false; a.stale = true; return }
+        let .Ok(n) = move next else { a.look.running = false; a.look_done(); a.stale = true; return }
         if n.1 { a.look_in(n.0, n.2) } else { a.look_at(n.0, s) }
-        if a.look.cut { a.look.running = false; a.look.todo.clear(); return }
+        if a.look.cut { a.look.running = false; a.look.todo.clear(); a.look_done(); return }
     }
 }
 
@@ -184,9 +206,10 @@ priv fn App.look_at(mut a: App, path: str, s: codered.core.Searcher) needs { std
         // Like Git: a zero near the start means it isn't text.
         for k in 0..std.num.min(d.len(), 8000) { if d[k] == 0 { return } }
     }
-    let got = s.matches(d, LOOK_MAX - a.look.total + 1)
+    let most = a.settings.search_max
+    let room = if most > a.look.total { most - a.look.total } else { 0 }
+    let got = s.matches(d, room + 1)
     if got.is_empty() { return }
-    let room = LOOK_MAX - a.look.total
     if got.len() > room { a.look.cut = true }
     let hits: Vec<LookHit> = []
     let line: u64 = 0
@@ -199,8 +222,40 @@ priv fn App.look_at(mut a: App, path: str, s: codered.core.Searcher) needs { std
         hits.push(look_hit(d, line, start, h, f.groups))
     }
     a.look.total += hits.len()
-    if !hits.is_empty() { a.look.found.push(LookFile { path: path.clone(), hits: move hits }) }
+    if !hits.is_empty() {
+        let mode = a.settings.search_folds.clone()
+        let open = !(mode == "alwaysCollapse" || (mode == "auto" && hits.len() > 10))
+        let written = if a.settings.search_order == "modified" { match try std.sys.Fs.stat(path) { .Ok(st) => st.modified.ns, .Err(_) => 0 } } else { 0 }
+        a.look.found.push(LookFile { path: path.clone(), hits: move hits, open, written })
+    }
     a.stale = true
+}
+
+/// `search.sortOrder`, once everything's in; and a lone file with few matches is unfolded.
+priv fn App.look_done(mut a: App) {
+    if a.look.found.len() == 1 && a.look.found[0].hits.len() < 50 && a.settings.search_folds != "alwaysCollapse" { a.look.found[0].open = true }
+    let how = a.settings.search_order.clone()
+    if how == "default" { return }
+    let keys = [(base_name(f.path), f.path.clone(), f.hits.len(), f.written) for f in a.look.found]
+    let order = [i for i in 0..keys.len()]
+    order.sort_by({ (x: u64, y: u64) -> Ordering => {
+        let (one, two) = (keys[x].0.clone(), keys[y].0.clone())
+        let first = match how {
+            "countDescending" => keys[y].2.cmp(keys[x].2)
+            "countAscending" => keys[x].2.cmp(keys[y].2)
+            "type" => codered.core.ending_order(one, two, codered.core.Lexical.Mixed)
+            "fileNames" => codered.core.name_order(one, two, codered.core.Lexical.Mixed)
+            "modified" => keys[y].3.cmp(keys[x].3)
+            _ => Ordering.Equal
+        }
+        match first { .Equal => x.cmp(y), o => o }
+    } })
+    let found = std.mem.take(mut a.look.found)
+    let spots: Vec<Option<LookFile>> = []
+    for f in move found { spots.push(.Some(move f)) }
+    for i in order { if std.mem.replace(mut spots[i], .None) is .Some(f) { a.look.found.push(move f) } }
+    // The chosen line was counted in the old order.
+    a.look.at = .None
 }
 
 /// The line around a match, without its indentation, and from near the match when it's long.

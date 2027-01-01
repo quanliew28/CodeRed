@@ -50,6 +50,10 @@ pub struct Moved { pub at: u64, pub gone: u64, pub come: u64 }
 @derive(Copy, Eq, Show)
 pub enum Closing { Always, Fitting, BeforeSpace, Never }
 
+/// Whether a closer is typed over, or a pair deleted whole: always, only what typing put in, or never.
+@derive(Copy, Eq, Show)
+pub enum Stepping { Always, Auto, Never }
+
 /// What the user has settled about typing, by VS Code's settings.
 @derive(Copy, Eq, Show)
 pub struct Manner {
@@ -67,6 +71,16 @@ pub struct Manner {
     pub full: bool = true
     /// `editor.trimAutoWhitespace`: indentation Enter put in goes again if nothing follows it.
     pub trim_auto: bool = true
+    /// `editor.autoClosingOvertype` and `editor.autoClosingDelete`.
+    pub overtype: Stepping = .Auto
+    pub unpair: Stepping = .Auto
+    /// `editor.emptySelectionClipboard`: copying with nothing selected takes the line.
+    pub bare_copy: bool = true
+    /// `editor.multiCursorPaste` is "spread": as many lines as cursors go one to each.
+    pub spread: bool = true
+    /// `editor.comments.insertSpace` and `editor.comments.ignoreEmptyLines`.
+    pub comment_space: bool = true
+    pub comment_past_blanks: bool = true
 }
 
 pub struct Aside { pub id: u64, pub sels: Vec<Sel>, pub main: u64 }
@@ -106,6 +120,8 @@ pub struct Doc {
     pub language: str = ""
     /// How typing behaves here.
     pub manner: Manner = Manner {}
+    /// `editor.wordSeparators`, when it's not the usual.
+    pub marks: Option<str> = .None
     /// Cmd+D began on a bare cursor, so it keeps to whole words.
     priv word_mode: bool = false
     /// The selections before each move since the last change to the text, and those undone.
@@ -582,6 +598,8 @@ priv fn closer_of(c: str) -> str {
     match c { "(" => ")", "[" => "]", "{" => "}", "\"" => "\"", "'" => "'", "`" => "`", _ => "" }
 }
 
+priv fn is_closer(c: str) -> bool { match c { ")" | "]" | "}" | "\"" | "'" | "`" => true, _ => false } }
+
 /// The byte at `at`; past the end, a line feed.
 pub fn Doc.byte_or(d: Doc, at: u64) -> u8 { if at < d.buf.len() { d.buf.byte_at(at) } else { '\n' } }
 
@@ -612,9 +630,14 @@ pub fn Doc.type_text(mut d: Doc, text: str) -> bool {
     if d.type_moving(text) is .Some(did) { return did }
     let bare = true
     for s in d.sels { if !s.is_empty() { bare = false } }
-    if bare && text.len() == 1 && d.closers.len() > 0 {
+    if bare && text.len() == 1 && d.manner.overtype != Stepping.Never && is_closer(text) {
         let over = true
-        for s in d.sels { if !d.closers.contains(s.head) || d.byte_or(s.head) != text.byte(0) { over = false } }
+        let quote = closer_of(text) == text
+        for s in d.sels {
+            if d.byte_or(s.head) != text.byte(0) || (d.manner.overtype == Stepping.Auto && !d.closers.contains(s.head)) { over = false }
+            // A quote after a backslash is one more quote.
+            if quote && s.head > 0 && d.byte_or(s.head - 1) == '\\' { over = false }
+        }
         if over {
             let moved = [Sel.at(s.head + 1) for s in d.sels]
             d.closers = [at for at in d.closers if !has_cursor(d.sels, at)]
@@ -779,11 +802,15 @@ priv fn Doc.reach(d: Doc, at: u64, r: Reach) -> (u64, u64) {
 
 /// Backspace: a pair just opened goes whole, indentation goes a level at a time.
 pub fn Doc.backspace(mut d: Doc) -> bool {
-    let pair = true
+    // As upstream's `isAutoClosingPairDelete`.
+    let m = d.manner
+    let pair = m.unpair != Stepping.Never && !(m.brackets == Closing.Never && m.quotes == Closing.Never)
     for s in d.sels {
-        if !s.is_empty() || s.head == 0 || !d.closers.contains(s.head) { pair = false; break }
+        if !pair { break }
+        if !s.is_empty() || s.head == 0 || s.head >= d.buf.len() || (m.unpair == Stepping.Auto && !d.closers.contains(s.head)) { pair = false; break }
         let open = d.buf.text(s.head - 1, s.head)
-        if closer_of(open).is_empty() || closer_of(open) != d.buf.text(s.head, s.head + 1) { pair = false }
+        let close = closer_of(open)
+        if close.is_empty() || close != d.buf.text(s.head, s.head + 1) || (if close == open { m.quotes } else { m.brackets }) == Closing.Never { pair = false }
     }
     if pair {
         let changes = [Change { from: s.head - 1, to: s.head + 1, text: [] } for s in d.sels]
@@ -831,6 +858,8 @@ pub fn Doc.copied(d: Doc) -> Clip {
     let any = false
     for s in d.sels { if !s.is_empty() { any = true } }
     let parts: Vec<str> = []
+    // `editor.emptySelectionClipboard` off: a bare cursor takes nothing. As upstream, the main one decides.
+    if !d.manner.bare_copy && d.cursor().is_empty() { return Clip { text: "", whole_line: false, parts: [] } }
     let last = std.u64.MAX
     for s in d.sels {
         if any { if !s.is_empty() { parts.push(d.buf.text(s.from(), s.to())) }; continue }
@@ -847,6 +876,7 @@ pub fn Doc.copied(d: Doc) -> Clip {
 
 pub fn Doc.cut(mut d: Doc) -> Clip {
     let c = d.copied()
+    if c.text.is_empty() { return c }
     if c.whole_line { let _ = d.delete_lines() } else { let _ = d.delete_by(.Other, .Left) }
     c
 }
@@ -862,6 +892,14 @@ pub fn Doc.paste(mut d: Doc, clip: Clip) -> bool {
     if clip.parts.len() == d.sels.len() && clip.parts.len() > 1 {
         let texts = [d.with_eol(p) for p in clip.parts]
         return d.replace_sels(texts, .Other)
+    }
+    if d.manner.spread && d.sels.len() > 1 && !clip.whole_line {
+        // The line ending after the last isn't a line of its own.
+        let t = clip.text.clone()
+        if t.ends_with("\n") { t = t[..t.len() - 1].clone() }
+        if t.ends_with("\r") { t = t[..t.len() - 1].clone() }
+        let lines = [if l.ends_with("\r") { l[..l.len() - 1].clone() } else { l.clone() } for l in t.split("\n")]
+        if lines.len() == d.sels.len() { return d.replace_sels([std.bytes.of_str(l) for l in lines], .Other) }
     }
     let one = d.with_eol(clip.text)
     d.replace_sels([move one], .Other)
