@@ -1,0 +1,198 @@
+/// Go Back and Go Forward, and what mouse buttons 4 and 5 and swipes do. As upstream's
+/// historyService.ts (its stack of all selection changes) and textEditor.ts.
+namespace codered
+
+/// A place in the history: which group, which file, and what was selected there.
+pub struct NavSpot { pub group: u64, pub file: u64, pub path: str, pub anchor: u64, pub head: u64, pub line: u64 }
+
+/// One history. Which group and file it belongs to depends on `navigationScope`. `last` is where
+/// the cursor was last seen.
+pub struct Trail { pub group: u64, pub path: str, pub spots: Vec<NavSpot> = [], pub at: u64 = 0, pub last: Option<NavSpot> = .None }
+
+pub struct Trails {
+    pub list: Vec<Trail> = []
+    /// The scope the histories were made under; another one starts them afresh.
+    pub scope: str = ""
+    /// The move now seen was a jump, which earns its own entry even a few lines away.
+    pub jumped: bool = false
+    /// The editors in the order they were used, as the walk through them began, how far it has
+    /// gone, and where it landed.
+    pub walk: Vec<(u64, u64)> = []
+    pub recent: u64 = 0
+    pub recent_landed: u64 = 0
+}
+
+priv const SPOTS_MOST: u64 = 50
+/// Lines the cursor has to move for a move to be worth going back over.
+priv const SPOT_LINES: u64 = 10
+
+/// What the menu bar's native code says for a mouse button or a swipe; see menubar_mac.m.
+pub const NAV_MOUSE_BACK: u64 = 0x7FFF_0001
+pub const NAV_MOUSE_FORWARD: u64 = 0x7FFF_0002
+pub const NAV_SWIPE_LEFT: u64 = 0x7FFF_0003
+pub const NAV_SWIPE_RIGHT: u64 = 0x7FFF_0004
+
+priv fn App.spot_here(mut a: App) -> Option<NavSpot> {
+    let .Some(i) = a.here() else { return .None }
+    let g = a.group
+    let group = a.group_id(g)
+    let c = a.files[i].doc.cursor()
+    let line = a.files[i].doc.buf.line_of(std.num.min(std.num.min(c.anchor, c.head), a.files[i].doc.buf.len()))
+    .Some(NavSpot { group, file: a.files[i].id, path: a.files[i].path.clone(), anchor: c.anchor, head: c.head, line })
+}
+
+priv fn same_spot_file(x: NavSpot, y: NavSpot) -> bool { if x.path.is_empty() || y.path.is_empty() { x.file == y.file } else { x.path == y.path } }
+
+/// The history that `spot` belongs in.
+priv fn App.trail_for(mut a: App, spot: NavSpot) -> u64 {
+    let scope = a.settings.parts.nav_scope.clone()
+    if a.trail.scope != scope { a.trail.scope = scope.clone(); a.trail.list.clear() }
+    let group = if scope == "editorGroup" || scope == "editor" { spot.group } else { 0 }
+    let path = if scope != "editor" { "" } else if spot.path.is_empty() { "#${spot.file}" } else { spot.path.clone() }
+    for k in 0..a.trail.list.len() { if a.trail.list[k].group == group && a.trail.list[k].path == path { return k } }
+    a.trail.list.push(Trail { group, path })
+    a.trail.list.len() - 1
+}
+
+/// The history follows an editor of file `file` that moves from group `from` to group `to`,
+/// except where histories are each group's own.
+pub fn App.move_places(mut a: App, file: u64, from: u64, to: u64) {
+    if a.settings.parts.nav_scope == "editorGroup" { return }
+    let was = a.group_id(from)
+    let now = a.group_id(to)
+    for k in 0..a.trail.list.len() { a.trail.list[k].moved(file, was, now) }
+}
+
+priv fn Trail.moved(mut t: Trail, file: u64, was: u64, now: u64) {
+    for i in 0..t.spots.len() { if t.spots[i].group == was && t.spots[i].file == file { t.spots[i].group = now } }
+    if t.group == was && !t.path.is_empty() && t.spots.any({ (s: NavSpot) -> bool => s.group == now }) { t.group = now }
+}
+
+/// Looks at where the cursor is now and adds it to the history if that is somewhere new. Called
+/// after every key, click, command and turn of the window's loop.
+pub fn App.note_place(mut a: App) {
+    let .Some(spot) = a.spot_here() else { return }
+    let k = a.trail_for(spot)
+    let jumped = a.trail.jumped
+    a.trail.jumped = false
+    a.trail.list[k].see(spot, jumped)
+}
+
+priv fn Trail.see(mut t: Trail, spot: NavSpot, jumped: bool) {
+    let fresh = match t.last {
+        .None => true
+        .Some(was) => {
+            if was.group == spot.group && same_spot_file(was, spot) && was.anchor == spot.anchor && was.head == spot.head { return }
+            let away = if was.line > spot.line { was.line - spot.line } else { spot.line - was.line }
+            was.group != spot.group || !same_spot_file(was, spot) || away >= SPOT_LINES || (jumped && away > 0)
+        }
+    }
+    t.last = .Some(spot.clone())
+    // Nearby moves stay one entry, which follows the cursor.
+    let replace = t.at < t.spots.len() && (!fresh || (t.spots[t.at].group == spot.group && same_spot_file(t.spots[t.at], spot) && t.spots[t.at].line == spot.line))
+    if replace { t.spots[t.at] = spot.clone(); return }
+    if !t.spots.is_empty() { t.spots.truncate(t.at + 1) }
+    t.spots.push(spot.clone())
+    if t.spots.len() > SPOTS_MOST { let _ = try t.spots.remove(0) }
+    t.at = t.spots.len() - 1
+}
+
+/// Drops entry `to`, whose editor can't be had any more.
+priv fn Trail.lose(mut t: Trail, to: u64, back: bool) {
+    let _ = try t.spots.remove(to)
+    if back && t.at > 0 { t.at -= 1 }
+}
+
+/// Entry `to` is where we are now, and landing there is not a move of its own.
+priv fn Trail.land(mut t: Trail, to: u64, now: Option<NavSpot>) {
+    t.at = to
+    let .Some(s) = now else { return }
+    t.last = .Some(s.clone())
+    if to < t.spots.len() { t.spots[to] = s.clone() }
+}
+
+/// Brings the editor of `spot` to the front and puts its selection back. False when it can't be had.
+priv fn App.go_spot(mut a: App, spot: NavSpot) -> bool needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let there: Option<u64> = .None
+    for g in 0..a.groups.len() { if a.groups[g].id == spot.group { there = .Some(g) } }
+    let .Some(g) = there else { return false }
+    let loaded: Option<u64> = .None
+    for f in a.files { if (spot.path.is_empty() && f.id == spot.file) || (!spot.path.is_empty() && f.path == spot.path) { loaded = .Some(f.id) } }
+    a.to_group(g)
+    match loaded {
+        .Some(id) => a.show(id)
+        .None => { if spot.path.is_empty() || (try std.sys.Fs.stat(spot.path)).is_err() || !a.open(spot.path) { return false } }
+    }
+    a.focus = .Editor
+    let .Some(i) = a.here() else { return false }
+    if a.files[i].path != spot.path { return false }
+    let end = a.files[i].doc.buf.len()
+    a.files[i].doc.select([codered.core.Sel { anchor: std.num.min(spot.anchor, end), head: std.num.min(spot.head, end) }], 0)
+    a.reveal()
+    true
+}
+
+/// Go Back or Go Forward.
+pub fn App.go_history(mut a: App, back: bool) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let .Some(now) = a.spot_here() else { return }
+    let k = a.trail_for(now)
+    while true {
+        let t = a.trail.list[k]
+        if t.spots.is_empty() || (back && t.at == 0) || (!back && t.at + 1 >= t.spots.len()) { break }
+        let to = if back { t.at - 1 } else { t.at + 1 }
+        let spot = t.spots[to].clone()
+        if a.go_spot(spot) {
+            let now = a.spot_here()
+            a.trail.list[k].land(to, now)
+            return
+        }
+        a.trail.list[k].lose(to, back)
+    }
+}
+
+/// Open Previous (or Next) Recently Used Editor: steps through the editors of all groups in the
+/// order they were last in front when the walk began.
+pub fn App.step_recent(mut a: App, older: bool) {
+    let front = match a.tab() { .Some(t) => t.used, .None => 0 }
+    // Anything else brought to the front since starts the walk again.
+    if a.trail.walk.is_empty() || front != a.trail.recent_landed {
+        let all: Vec<(u64, u64, u64)> = []
+        for g in 0..a.groups.len() {
+            let group = a.group_id(g)
+            for t in a.groups[g].tabs { all.push((t.used, group, t.file)) }
+        }
+        all.sort_by({ (x: (u64, u64, u64), y: (u64, u64, u64)) -> Ordering => y.0.cmp(x.0) })
+        a.trail.walk = [(x.1, x.2) for x in all]
+        a.trail.recent = 0
+    }
+    let at = a.trail.recent
+    while true {
+        if (!older && at == 0) || (older && at + 1 >= a.trail.walk.len()) { return }
+        at = if older { at + 1 } else { at - 1 }
+        let (group, file) = a.trail.walk[at]
+        for g in 0..a.groups.len() {
+            if a.groups[g].id != group { continue }
+            for k in 0..a.groups[g].tabs.len() {
+                if a.groups[g].tabs[k].file != file { continue }
+                a.groups[g].at = k
+                a.to_group(g)
+                a.focus = .Editor
+                a.stale = true
+                a.trail.recent = at
+                a.trail.recent_landed = match a.tab() { .Some(t) => t.used, .None => 0 }
+                return
+            }
+        }
+    }
+}
+
+/// A mouse button or swipe from the native code.
+pub fn App.pointer_nav(mut a: App, code: u64) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    if a.question is .Some(_) { return }
+    let mouse = a.settings.parts.mouse_history
+    let swipe = a.settings.parts.swipe
+    if code == NAV_MOUSE_BACK && mouse { a.run(.GoBack) }
+    if code == NAV_MOUSE_FORWARD && mouse { a.run(.GoForward) }
+    if code == NAV_SWIPE_LEFT && swipe { a.run(.OlderEditor) }
+    if code == NAV_SWIPE_RIGHT && swipe { a.run(.NewerEditor) }
+}

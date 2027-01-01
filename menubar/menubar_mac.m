@@ -119,8 +119,35 @@ int32_t codered_menubar_raise(void) {
     return 0;
 }
 
+// Mouse buttons 4 and 5 and three-finger swipes, which the toolkit doesn't pass on, come out of
+// `take` as numbers of their own (NAV_* in app/src/nav_history.blood).
+static void note_pointer(uint32_t code) {
+    if (!g_menus) { g_menus = [CodeRedMenus new]; g_menus.chosen = [NSMutableArray array]; }
+    [g_menus.chosen addObject:@(code)];
+    NSEvent *wake = [NSEvent otherEventWithType:NSEventTypeApplicationDefined location:NSZeroPoint modifierFlags:0
+                                      timestamp:0 windowNumber:0 context:nil subtype:0 data1:0 data2:0];
+    if (wake) [NSApp postEvent:wake atStart:NO];
+}
+
+static void watch_pointer(void) {
+    static BOOL watching = NO;
+    if (watching || ![NSThread isMainThread] || !NSApp) return;
+    watching = YES;
+    [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskOtherMouseDown | NSEventMaskOtherMouseUp handler:^NSEvent *(NSEvent *e) {
+        // Buttons 4 and 5 are numbers 3 and 4 here. Neither may pass for a middle click.
+        if (e.buttonNumber != 3 && e.buttonNumber != 4) return e;
+        if (e.type == NSEventTypeOtherMouseDown) note_pointer(e.buttonNumber == 3 ? 0x7FFF0001u : 0x7FFF0002u);
+        return nil;
+    }];
+    [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskSwipe handler:^NSEvent *(NSEvent *e) {
+        if (e.deltaX != 0) note_pointer(e.deltaX > 0 ? 0x7FFF0003u : 0x7FFF0004u);
+        return e;
+    }];
+}
+
 // The oldest choice not yet taken, or 0.
 uint32_t codered_menubar_take(void) {
+    watch_pointer();
     if (g_menus.chosen.count == 0) return 0;
     uint32_t n = (uint32_t)g_menus.chosen.firstObject.unsignedIntValue;
     [g_menus.chosen removeObjectAtIndex:0];

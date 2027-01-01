@@ -188,6 +188,8 @@ PARTLY = {
     'explorer.autoRevealExclude': 'A [set] in a pattern matches ASCII characters only, and braces expand to at most 64 patterns.',
     'zenMode.silentNotifications': 'Hides non-prompt messages including errors because notifications lack severity.',
     'breadcrumbs.showEditorType': 'The picker covers built-in editors only, and a comparison has no Set Default (Diff Only).',
+    'workbench.editor.navigationScope': 'Places in notebooks are remembered by file, not by cell and line.',
+    'workbench.editor.mouseBackForwardToNavigate': 'Mouse buttons 4 and 5 reach CodeRed on macOS only.',
     'workbench.editorAssociations': 'Only the text editor (`default`) and the notebook editor can be named.',
     'workbench.editor.defaultBinaryEditor': 'Only `default` and `jupyter-notebook` open a binary file without asking, and the question is a dialog, not a page in the editor.',
     'workbench.editorLargeFileConfirmation': 'The question is a dialog, not a page in the editor, and comparisons and remote files do not ask.',
