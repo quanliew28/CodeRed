@@ -269,7 +269,6 @@ PARTLY = {
     'workbench.tree.stickyScrollMaxItemCount': 'Only the explorer keeps folders at the top.',
     'explorer.compactFolders': 'Folders merged into one row cannot be chosen one by one, and they stay merged when a screen reader is in use.',
     'explorer.openEditors.visible': 'The Open Editors view cannot be resized by dragging to show more.',
-    'workbench.quickOpen.closeOnFocusLost': 'With it off, the box stays open, but the rest of the window cannot be used until it is closed.',
     'workbench.localHistory.enabled': 'Remote files are not kept, and there is no Timeline view: entries are reached from the Local History commands.',
 }
 # Where CodeRed has nothing for the setting to act on: a name or a prefix ending in a dot, and why.
