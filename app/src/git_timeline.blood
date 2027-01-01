@@ -1,0 +1,146 @@
+/// The Timeline under the explorer: the commits of the file in front.
+namespace codered
+
+/// A commit that changed the file, and what the file was called in it.
+pub struct TimeCommit { pub hash: str, pub author: str = "", pub authored: i64 = 0, pub committed: i64 = 0, pub subject: str = "", pub path: str = "" }
+
+/// A line of the timeline: what it says, and what it compares when chosen.
+pub struct TimeItem { pub label: str, pub detail: str = "", pub when: i64 = 0, pub commit: Option<u64> = .None, pub staged: bool = false }
+
+pub struct Timeline {
+    /// Upstream's view starts shut.
+    pub open: bool = false
+    pub key: str = ""
+    /// The file, from the repository's folder.
+    pub path: str = ""
+    pub commits: Vec<TimeCommit> = []
+    pub top: f32 = 0.0
+    pub area: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+}
+
+/// The file in front, from the repository's folder; "" when it isn't the repository's.
+priv fn App.timeline_file(a: App) -> str {
+    if a.git.root.is_empty() || a.git.now.commit.is_empty() { return "" }
+    let .Some(i) = a.here() else { return "" }
+    // A comparison opened from here keeps the file it's about.
+    if !a.files[i].view.is_empty() { return a.timeline.path.clone() }
+    if !within(a.files[i].path, a.git.root) { return "" }
+    a.files[i].path[join(a.git.root, "").len()..].clone()
+}
+
+pub fn App.timeline_tick(mut a: App) {
+    if !a.timeline.open || !a.side_open || !(a.panel is .Files) { return }
+    let path = a.timeline_file()
+    let key = if path.is_empty() { "" } else { "${a.git.root}\n${a.git.now.commit}\n$path" }
+    if key == a.timeline.key { return }
+    if path != a.timeline.path { a.timeline.commits = []; a.timeline.top = 0.0 }
+    a.timeline.key = key
+    a.timeline.path = path.clone()
+    a.stale = true
+    if path.is_empty() { a.timeline.commits = []; return }
+    let _ = a.git(.Timeline, ["--literal-pathspecs", "-c", "log.showSignature=false", "-c", "core.quotePath=false", "log", "--follow", "--format=%x1e%H%x1f%an%x1f%at%x1f%ct%x1f%s", "--name-only", "-n200", a.git.now.commit.clone(), "--", path], [], "graph")
+}
+
+pub fn App.take_timeline(mut a: App, ok: bool, text: str) {
+    let out: Vec<TimeCommit> = []
+    if ok {
+        for l in text.lines() {
+            if l.starts_with("\x1e") {
+                let line = l.clone()
+                let rest = line[1..].clone()
+                let f = [x.clone() for x in rest.split("\x1f")]
+                if f.len() >= 5 { out.push(TimeCommit { hash: f[0].clone(), author: f[1].clone(), authored: seconds_of(f[2]), committed: seconds_of(f[3]), subject: f[4].clone() }) }
+            } else if !l.is_empty() && !out.is_empty() { out[out.len() - 1].path = l.clone() }
+        }
+    }
+    a.timeline.commits = move out
+    a.stale = true
+}
+
+/// The change of the file that's staged, or that isn't.
+priv fn App.timeline_change(a: App, staged: bool) -> Option<u64> {
+    for k in 0..a.git.now.changes.len() {
+        let c = a.git.now.changes[k]
+        if c.path == a.timeline.path && (c.part is .Staged) == staged && (staged || c.letter != "U") { return .Some(k) }
+    }
+    .None
+}
+
+/// What's listed: what isn't committed, then the commits, by `git.timeline.date`, `showAuthor` and
+/// `showUncommitted`.
+pub fn App.timeline_items(a: App) -> Vec<TimeItem> {
+    let out: Vec<TimeItem> = []
+    let g = a.settings.git_opts.more.clone()
+    if a.timeline.path.is_empty() { return out }
+    let now = a.wall.ns / 1_000_000_000
+    if g.timeline_uncommitted && a.timeline_change(false) is .Some(_) { out.push(TimeItem { label: "Uncommitted Changes", detail: "You", when: now }) }
+    if a.timeline_change(true) is .Some(_) { out.push(TimeItem { label: "Staged Changes", detail: "You", when: now, staged: true }) }
+    for k in 0..a.timeline.commits.len() {
+        let c = a.timeline.commits[k]
+        out.push(TimeItem { label: c.subject.clone(), detail: if g.timeline_author { c.author.clone() } else { "" }, when: if g.timeline_date == "authored" { c.authored } else { c.committed }, commit: .Some(k) })
+    }
+    out
+}
+
+/// Shows what an item changed.
+pub fn App.take_time(mut a: App, at: u64) needs { std.sys.Fs, std.sys.Process } {
+    let items = a.timeline_items()
+    if at >= items.len() { return }
+    let .Some(k) = items[at].commit else {
+        if a.timeline_change(items[at].staged) is .Some(c) { a.open_changes(c) }
+        return
+    }
+    let c = a.timeline.commits[k].clone()
+    // Against the one before it in the list, as upstream has it.
+    let (before, old) = if k + 1 < a.timeline.commits.len() { (a.timeline.commits[k + 1].hash.clone(), a.timeline.commits[k + 1].path.clone()) } else { ("", "") }
+    let path = if c.path.is_empty() { a.timeline.path.clone() } else { c.path.clone() }
+    let s = Showing { view: "at ${c.hash} $path", path: path.clone() }
+    s.was_id = a.git(.Was, ["cat-file", "blob", if before.is_empty() { "" } else { "$before:$old" }], [], "show")
+    s.now_id = a.git(.Now, ["cat-file", "blob", "${c.hash}:$path"], [], "show")
+    a.showing = .Some(move s)
+}
+
+/// How much of the explorer the timeline takes.
+pub fn App.timeline_h(a: App, side: f32) -> f32 {
+    if a.git.root.is_empty() || a.git.now.commit.is_empty() { return 0.0 }
+    if !a.timeline.open { return ROW_H }
+    std.f32.min(std.f32.max(side * 0.35, ROW_H * 3.0), std.f32.max(side - TABS_H - ROW_H * 3.0, ROW_H))
+}
+
+pub fn App.paint_timeline(mut a: App, at: ui.Rect) {
+    a.timeline.area = at
+    if at.h <= 0.0 { return }
+    let t = a.skin(.Side)
+    a.canvas.sheet(at, .Some(t.side))
+    a.canvas.fill(rect(at.x, at.y, at.w, 1.0), t.line)
+    let head = rect(at.x, at.y, at.w, ROW_H)
+    if a.canvas.spot(head, .TimelineHead, .Hand) { a.canvas.fill(head, t.hover) }
+    a.canvas.icon(rect(at.x + 8.0, at.y, 14.0, ROW_H), if a.timeline.open { "chevron.down" } else { "chevron.right" }, 9.0, t.dim)
+    let _ = a.canvas.label(rect(at.x + 24.0, at.y, at.w - 30.0, ROW_H), "TIMELINE", T_HEAD, t.dim)
+    if !a.timeline.open { a.canvas.sheet(at, .None); return }
+    let list = rect(at.x, at.y + ROW_H, at.w, at.h - ROW_H)
+    a.canvas.sheet(list, .None)
+    let items = a.timeline_items()
+    a.timeline.top = std.f32.clamp(a.timeline.top, 0.0, std.f32.max(items.len().to_f32() * ROW_H - list.h, 0.0))
+    if items.is_empty() { let _ = a.canvas.label(rect(list.x + 14.0, list.y, list.w - 20.0, ROW_H), if a.timeline.path.is_empty() { "The file in front has no timeline." } else { "No history found." }, T_UI, t.dim) }
+    let first = (a.timeline.top / ROW_H).to_u64()
+    for i in first..std.num.min(items.len(), first + (list.h / ROW_H).to_u64() + 2) {
+        let r = rect(list.x, list.y + i.to_f32() * ROW_H - a.timeline.top, list.w, ROW_H)
+        if a.canvas.spot(r, .Time { at: i }, .Hand) { a.canvas.fill(r, t.hover) }
+        a.canvas.icon(rect(r.x + 8.0, r.y, 14.0, ROW_H), if items[i].commit is .Some(_) { "clock.arrow.circlepath" } else { "circle" }, 9.0, t.dim)
+        let ago = a.ago(items[i].when, false)
+        let aw = a.canvas.width(ago, T_SMALL)
+        let _ = a.canvas.label(rect(r.x + r.w - aw - 8.0, r.y, aw + 1.0, ROW_H), ago, T_SMALL, t.dim)
+        let edge = r.x + r.w - aw - 14.0
+        let x = r.x + 26.0
+        let used = a.canvas.label(rect(x, r.y, std.f32.max(edge - x, 0.0), ROW_H), items[i].label, T_UI, t.text)
+        if edge - x - used > 40.0 { let _ = a.canvas.label(rect(x + used + 8.0, r.y, edge - x - used - 8.0, ROW_H), items[i].detail, T_SMALL, t.dim) }
+    }
+    a.canvas.sheet(at, .None)
+}
+
+pub fn App.say_time(a: App, at: u64) -> str {
+    let items = a.timeline_items()
+    if at >= items.len() { return "Timeline" }
+    "${items[at].label}, ${items[at].detail}, ${a.ago(items[at].when)}"
+}
