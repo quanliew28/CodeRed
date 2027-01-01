@@ -1,0 +1,438 @@
+/// Painting for Testing: the Test Explorer sidebar, activity bar badge, editor gutter marks,
+/// inline failure messages under failing lines, and the Test Results panel in the dock.
+namespace codered
+
+/// Colour and icon name for a test state.
+pub fn App.test_icon(a: App, state: TState) -> (str, ui.Color) {
+    let t = a.theme
+    match state {
+        .Passed => ("checkmark.circle", t.git_new)
+        .Failed => ("xmark.circle", t.bad)
+        .Errored => ("exclamationmark.circle", t.bad)
+        .Skipped => ("slash.circle", t.dim)
+        .Queued => ("clock", t.warn)
+        .Running => ("arrow.clockwise", t.type_)
+        .Unset => ("circle", t.dim)
+    }
+}
+
+/// Number for the Testing badge on the activity bar, per `testing.countBadge`.
+pub fn App.test_badge_count(a: App) -> (u64, ui.Color) {
+    let how = a.settings.test_badge
+    if how == "off" { return (0, a.theme.dim) }
+    let keys: Vec<str> = []
+    for f in a.tests.files {
+        for ft in f.found { if !ft.suite { keys.push(result_key(f.project, ft.key)) } }
+    }
+    let c = counts_of(keys, a.tests.results)
+    match how {
+        "passed" => (c.passed, a.theme.git_new)
+        "skipped" => (c.skipped, a.theme.dim)
+        _ => (c.failed, a.theme.bad)
+    }
+}
+
+/// The Testing sidebar view.
+pub fn App.paint_tests(mut a: App, at: ui.Rect) {
+    let t = a.skin(.Side)
+    a.canvas.sheet(at, .Some(t.side))
+    let _ = a.canvas.label(rect(at.x + 14.0, at.y, at.w - 130.0, TABS_H), "TESTING", T_HEAD, t.dim)
+
+    // Header actions: Run All / Cancel, Rerun Failed, Refresh, Sort, Tree/List, Clear.
+    let running = a.tests_running()
+    let heads: Vec<(str, Cmd)> = [
+        (if running { "stop" } else { "play" }, if running { .Test { act: .Cancel } } else { .Test { act: .RunAll } })
+        ("arrow.clockwise", .Test { act: .Refresh })
+        ("arrow.up.arrow.down", .Test { act: .Sort })
+        ("list.bullet", .Test { act: .ViewMode })
+        ("trash", .Test { act: .Clear })
+    ]
+    let bx = at.x + at.w - 8.0 - heads.len().to_f32() * 22.0
+    for k in 0..heads.len() {
+        let r = rect(bx + k.to_f32() * 22.0, at.y + 6.0, 20.0, 22.0)
+        let hot = a.canvas.spot(r, .Run { cmd: heads[k].1 }, .Hand)
+        if hot { a.canvas.fill(r, t.active, 4.0) }
+        a.canvas.icon(r, heads[k].0, 11.0, if hot { t.text } else { t.dim })
+    }
+
+    if a.roots().is_empty() {
+        let _ = a.canvas.label(rect(at.x + 14.0, at.y + 44.0, at.w - 28.0, 20.0), "No folder is open.", T_UI, t.dim)
+        a.button(rect(at.x + 14.0, at.y + 72.0, at.w - 28.0, 28.0), "Open Folder", .Run { cmd: .OpenFolder }, true)
+        a.side_edge(at)
+        return
+    }
+
+    if !a.trusted() {
+        let _ = a.canvas.label(rect(at.x + 14.0, at.y + 44.0, at.w - 28.0, 20.0), "Tests stay off in an untrusted folder.", T_UI, t.dim)
+        a.button(rect(at.x + 14.0, at.y + 72.0, at.w - 28.0, 28.0), "Manage Trust", .Run { cmd: .Trust }, true)
+        a.side_edge(at)
+        return
+    }
+
+    // Filter box and quick filter chips (@failed, @executed, @doc).
+    let fy = at.y + TABS_H + 2.0
+    a.paint_field(rect(at.x + 10.0, fy, std.f32.max(at.w - 92.0, 40.0), 26.0), .TestFilter, "Filter (@failed, !text)")
+    let fstate = read_filter(a.tests.filter.buf.all())
+    let fx = at.x + at.w - 78.0
+    for (n, label, on) in [(0u64, "!", fstate.failed), (1u64, "✓", fstate.executed), (2u64, "F", fstate.doc)] {
+        let r = rect(fx + n.to_f32() * 23.0, fy + 2.0, 21.0, 22.0)
+        let hot = a.canvas.spot(r, .Test { act: .FilterFlag { n } }, .Hand)
+        if on { a.canvas.outline(r, t.select, t.accent, 4.0) } else if hot { a.canvas.fill(r, t.active, 4.0) }
+        let _ = a.canvas.label(rect(r.x + 6.0, r.y, r.w, r.h), label, T_SMALL, if on { t.text } else { t.dim })
+    }
+
+    // Summary line with counts / progress text.
+    let sy = fy + 30.0
+    let all_keys: Vec<str> = []
+    for f in a.tests.files { for ft in f.found { if !ft.suite { all_keys.push(result_key(f.project, ft.key)) } } }
+    let c = counts_of(all_keys, a.tests.results)
+    let summary = if running {
+        progress_text(c, true)
+    } else if a.tests_discovering() {
+        "Discovering tests..."
+    } else if c.passed + c.failed + c.skipped > 0 {
+        progress_text(c, false)
+    } else if all_keys.is_empty() {
+        "No tests found."
+    } else {
+        "${all_keys.len()} ${if all_keys.len() == 1 { "test" } else { "tests" }}"
+    }
+    let _ = a.canvas.label(rect(at.x + 12.0, sy, at.w - 24.0, 20.0), summary, T_SMALL, if c.failed > 0 { a.theme.bad } else { t.dim })
+
+    let head = TABS_H + 56.0
+    let list = rect(at.x, at.y + head, at.w - 1.0, std.f32.max(at.h - head, 0.0))
+    let vis = a.visible_test_nodes()
+    a.tests.top = std.f32.clamp(a.tests.top, 0.0, std.f32.max(vis.len().to_f32() * ROW_H - list.h + ROW_H, 0.0))
+    a.canvas.sheet(list, .None)
+    let _ = a.canvas.spot(list, .Test { act: .Space }, .Arrow)
+
+    if vis.is_empty() {
+        let msg = if a.tests.nodes.is_empty() { "No tests have been found in this folder." } else { "No tests match the filter." }
+        let _ = a.canvas.label(rect(list.x + 14.0, list.y + 8.0, list.w - 24.0, ROW_H), msg, T_UI, t.dim)
+        a.side_edge(at)
+        return
+    }
+
+    let first = (a.tests.top / ROW_H).to_u64()
+    let last = std.num.min(vis.len(), first + (list.h / ROW_H).to_u64() + 2)
+    let filter_on = !fstate.empty()
+
+    for i in first..last {
+        let k = vis[i]
+        let node = a.tests.nodes[k]
+        let y = list.y + i.to_f32() * ROW_H - a.tests.top
+        let r = rect(list.x, y, list.w, ROW_H)
+        let hot = a.canvas.spot(r, .Test { act: .Row { at: i } }, .Hand)
+        let sel = a.tests.at == Option<u64>.Some(i)
+        if sel && a.focus is .Tests { a.canvas.outline(r, t.active, t.accent, 0.0) } else if sel { a.canvas.fill(r, t.active) } else if hot { a.canvas.fill(r, t.hover) }
+
+        let depth = a.test_node_depth(k)
+        let x = r.x + 8.0 + depth.to_f32() * a.settings.tree_indent
+        if !node.kids.is_empty() {
+            let shut = !filter_on && a.tests.shut.contains(node.id)
+            a.canvas.icon(rect(x, y, 14.0, ROW_H), if shut { "chevron.right" } else { "chevron.down" }, 9.0, t.dim)
+        }
+        let (icon_name, icon_ink) = a.test_icon(node.state)
+        a.canvas.icon(rect(x + 14.0, y, 16.0, ROW_H), icon_name, 11.0, icon_ink)
+
+        // Action buttons on hover / selection, or duration badge when idle.
+        let right = r.x + r.w - 6.0
+        if hot || sel {
+            let run_r = rect(right - 20.0, y + 1.0, 20.0, 20.0)
+            let on_run = a.canvas.spot(run_r, .Test { act: .RunNode { at: i } }, .Hand)
+            if on_run { a.canvas.fill(run_r, t.line, 4.0) }
+            a.canvas.icon(run_r, "play", 9.0, if on_run { t.text } else { t.dim })
+            right -= 22.0
+            if node.file is .Some(_) {
+                let go_r = rect(right - 20.0, y + 1.0, 20.0, 20.0)
+                let on_go = a.canvas.spot(go_r, .Test { act: .GoNode { at: i } }, .Hand)
+                if on_go { a.canvas.fill(go_r, t.line, 4.0) }
+                a.canvas.icon(go_r, "arrow.right.circle", 10.0, if on_go { t.text } else { t.dim })
+                right -= 22.0
+            }
+        } else if node.ms is .Some(ms) {
+            let dur = format_ms(ms)
+            let dw = a.canvas.width(dur, T_SMALL) + 6.0
+            let _ = a.canvas.label(rect(right - dw, y, dw, ROW_H), dur, T_SMALL, t.dim)
+            right -= dw + 4.0
+        }
+
+        let ink = if node.state.failed() { a.theme.bad } else if node.state is .Skipped { t.dim } else { t.text }
+        let _ = a.canvas.label(rect(x + 32.0, y, std.f32.max(right - x - 34.0, 20.0), ROW_H), node.label, T_UI, ink)
+    }
+    a.side_edge(at)
+}
+
+// --- editor gutter marks ---------------------------------------------------------------------------------
+
+/// Paints clickable test status/run icons in the editor gutter beside test lines.
+pub fn App.paint_test_gutter(mut a: App, g: u64, i: u64, gutter: ui.Rect, rows: Vec<Strip>, lh: f32) {
+    if !a.settings.test_gutter || a.in_diff(g) { return }
+    let path = a.files[i].path.clone()
+    if path.is_empty() { return }
+    let fi_opt: Option<u64> = .None
+    for fi in 0..a.tests.files.len() { if a.tests.files[fi].path == path { fi_opt = .Some(fi); break } }
+    let .Some(fi) = fi_opt else { return }
+    let f = a.tests.files[fi]
+    if f.found.is_empty() { return }
+    let dots = rect(gutter.x, gutter.y, a.cell * 2.2, gutter.h)
+    for r in rows {
+        if !r.first { continue }
+        // Don't draw over a breakpoint on the same line.
+        if a.halt_at(path, r.line) is .Some(_) { continue }
+        // Find the test on this line (preferring a leaf test over a suite if both share a line).
+        let pick: Option<(u64, TState)> = .None
+        for ti in 0..f.found.len() {
+            if f.found[ti].line != Option<u64>.Some(r.line) { continue }
+            let st = match a.tests.results.lookup(result_key(f.project, f.found[ti].key)) { .Some(res) => res.state, .None => TState.Unset }
+            pick = match pick {
+                .None => .Some((ti, st))
+                .Some((old_ti, old_st)) => .Some((if !f.found[ti].suite { ti } else { old_ti }, heavier(old_st, st)))
+            }
+        }
+        let .Some((ti, state)) = pick else { continue }
+        let at = rect(dots.x + 1.0, r.y, dots.w - 1.0, lh)
+        let hot = a.canvas.spot(at, .Test { act: .Gutter { group: g, file: fi, found: ti } }, .Hand)
+        if hot { a.canvas.fill(rect(at.x + 1.0, at.y + 2.0, at.w - 2.0, lh - 4.0), a.theme.hover, 3.0) }
+        let (icon_name, ink) = match state {
+            .Unset => ("play", if hot { a.theme.text } else { a.theme.git_new })
+            _ => a.test_icon(state)
+        }
+        a.canvas.icon(at, icon_name, 10.0, ink)
+    }
+}
+
+// --- inline failure messages under failing lines ---------------------------------------------------------
+
+pub struct InlineNote {
+    pub rkey: str
+    pub file: u64
+    pub found: u64
+    pub line: u64
+    pub head: str
+    pub lines: Vec<str>
+    pub expanded: bool
+}
+
+/// Active, non-stale inline failure notes for open file `i`.
+pub fn App.inline_notes_for(a: App, i: u64) -> Vec<InlineNote> {
+    let out: Vec<InlineNote> = []
+    if i >= a.files.len() { return out }
+    let path = a.files[i].path.clone()
+    if path.is_empty() { return out }
+    let count = a.files[i].doc.buf.line_count()
+    for fi in 0..a.tests.files.len() {
+        let f = a.tests.files[fi]
+        for ti in 0..f.found.len() {
+            let ft = f.found[ti]
+            let rk = result_key(f.project, ft.key)
+            if a.tests.dismissed_notes.contains(rk) { continue }
+            let .Some(res) = a.tests.results.lookup(rk) else { continue }
+            if !res.state.failed() || res.notes.is_empty() { continue }
+            let note = res.notes[0]
+            if note.path != path { continue }
+            let .Some(l) = note.line else { continue }
+            if l >= count { continue }
+            // Once the failing line says something else, hide the stale message.
+            if !note.said.is_empty() && a.files[i].doc.buf.line(l).trim() != note.said { continue }
+            // At most one inline note per line unless `testing.showAllMessages` is on.
+            if !a.settings.test_all_messages && out.any({ (x: InlineNote) -> bool => x.line == l }) { continue }
+            let expanded = a.tests.expanded_notes.contains(rk)
+            let detail_lines: Vec<str> = []
+            if expanded {
+                for dl in note.text.split("\n") {
+                    if detail_lines.len() >= 10 { break }
+                    let s = dl.trim()
+                    if !s.is_empty() { detail_lines.push(cut_end(s, 180)) }
+                }
+            }
+            out.push(InlineNote { rkey: rk, file: fi, found: ti, line: l, head: note.head.clone(), lines: move detail_lines, expanded })
+        }
+    }
+    out.sort_by({ (x: InlineNote, y: InlineNote) -> Ordering => x.line.cmp(y.line) })
+    out
+}
+
+/// Extra empty rows needed under failing lines in group `g` (merged with `peek_gap` in `view.blood`).
+pub fn App.test_gaps(a: App, g: u64) -> Vec<(u64, u64)> {
+    if g >= a.groups.len() || a.groups[g].tabs.is_empty() || a.in_diff(g) { return [] }
+    let .Some(i) = a.index(a.groups[g].tabs[a.groups[g].at].file) else { return [] }
+    let notes = a.inline_notes_for(i)
+    if notes.is_empty() { return [] }
+    let out: Vec<(u64, u64)> = []
+    for n in notes {
+        let rows: u64 = if n.expanded { std.num.max(n.lines.len() + 1, 2) } else { 1 }
+        let at = n.line + 1
+        if !out.is_empty() && out[out.len() - 1].0 == at {
+            out[out.len() - 1].1 += rows
+        } else {
+            out.push((at, rows))
+        }
+    }
+    out
+}
+
+/// Merges two sorted `(line, count)` gap lists for `Rows.pad`.
+pub fn merge_gaps(a: Vec<(u64, u64)>, b: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    if a.is_empty() { return b.clone() }
+    if b.is_empty() { return a.clone() }
+    let all = a.clone()
+    for x in b { all.push(x) }
+    all.sort_by({ (x: (u64, u64), y: (u64, u64)) -> Ordering => x.0.cmp(y.0) })
+    let out: Vec<(u64, u64)> = []
+    for (line, n) in all {
+        if !out.is_empty() && out[out.len() - 1].0 == line { out[out.len() - 1].1 += n } else { out.push((line, n)) }
+    }
+    out
+}
+
+/// Paints inline failure messages into the padded rows beneath failing lines in group `g`.
+pub fn App.paint_test_notes(mut a: App, g: u64) {
+    if g >= a.groups.len() || a.groups[g].tabs.is_empty() || a.in_diff(g) { return }
+    let tab = a.groups[g].tabs[a.groups[g].at]
+    let .Some(i) = a.index(tab.file) else { return }
+    let notes = a.inline_notes_for(i)
+    if notes.is_empty() { return }
+    let laid_idx: Option<u64> = .None
+    for k in 0..a.groups[g].laid.len() { if a.groups[g].laid[k].file == tab.file { laid_idx = .Some(k); break } }
+    let .Some(lk) = laid_idx else { return }
+    let f = a.frame().groups[g]
+    let area = rect(f.text.x, f.text.y, f.text.w, f.text.h)
+    let lh = a.line_h()
+    let t = a.theme
+    let bg = ui.Color.mix_srgb(t.bg, t.bad, 0.14)
+    let border = t.bad.with_alpha(0.65)
+    let peek_at = a.peek_gap(g)
+
+    // Group notes by line to place stacked notes neatly.
+    let used_on_line: Map<u64, u64> = Map.new()
+    for n in notes {
+        let rows: u64 = if n.expanded { std.num.max(n.lines.len() + 1, 2) } else { 1 }
+        let total_here: u64 = 0
+        for m in notes { if m.line == n.line { total_here += if m.expanded { std.num.max(m.lines.len() + 1, 2) } else { 1 } } }
+        let peek_rows: u64 = 0
+        for (pl, pn) in peek_at { if pl == n.line + 1 { peek_rows += pn } }
+        let end = a.groups[g].laid[lk].rows.of_line(n.line + 1)
+        let offset = used_on_line.lookup(n.line) ?? 0
+        used_on_line.insert(n.line, offset + rows)
+        let need = total_here + peek_rows
+        if end < need { continue }
+        let start_row = end - need + offset
+        let y = f.text.y + (start_row.to_f64() * lh.to_f64() - tab.top).to_f32()
+        let h = rows.to_f32() * lh
+        if y + h <= area.y || y >= area.y + area.h { continue }
+
+        let box_r = rect(f.text.x + 2.0, y + 1.0, std.f32.max(f.text.w - 18.0, 40.0), h - 2.0)
+        let clip_y = std.f32.max(box_r.y, area.y)
+        let clip_h = std.f32.min(box_r.y + box_r.h, area.y + area.h) - clip_y
+        if clip_h <= 0.0 { continue }
+        a.canvas.sheet(rect(box_r.x, clip_y, box_r.w, clip_h), .None)
+        a.canvas.outline(box_r, bg, border, 3.0)
+        a.canvas.fill(rect(box_r.x, box_r.y, 3.0, box_r.h), t.bad)
+
+        let head_r = rect(box_r.x, box_r.y, std.f32.max(box_r.w - 24.0, 20.0), lh - 2.0)
+        let _ = a.canvas.spot(head_r, .Test { act: .NoteToggle { file: n.file, found: n.found } }, .Hand)
+        a.canvas.icon(rect(box_r.x + 6.0, box_r.y, 16.0, lh - 2.0), "xmark.circle", 10.0, t.bad)
+        let _ = a.canvas.label(rect(box_r.x + 24.0, box_r.y, std.f32.max(box_r.w - 52.0, 20.0), lh - 2.0), n.head, T_SMALL, t.text)
+
+        let close_r = rect(box_r.x + box_r.w - 22.0, box_r.y + (lh - 18.0) / 2.0, 18.0, 18.0)
+        if a.canvas.spot(close_r, .Test { act: .NoteClose { file: n.file, found: n.found } }, .Hand) { a.canvas.fill(close_r, t.hover, 3.0) }
+        a.canvas.icon(close_r, "xmark", 8.0, t.dim)
+
+        if n.expanded {
+            for li in 0..n.lines.len() {
+                let ly = box_r.y + (li + 1).to_f32() * lh
+                let _ = a.canvas.label(rect(box_r.x + 24.0, ly, std.f32.max(box_r.w - 32.0, 20.0), lh), n.lines[li], T_SMALL, t.dim)
+            }
+        }
+    }
+}
+
+// --- Test Results dock panel -----------------------------------------------------------------------------
+
+/// Paints the Test Results tab in the bottom dock: left list of test outcomes, right detail & output.
+pub fn App.paint_test_results(mut a: App, at: ui.Rect) {
+    let t = a.skin(.Panel)
+    let body = rect(at.x, at.y + DOCK_HEAD, at.w, std.f32.max(at.h - DOCK_HEAD, 0.0))
+    a.canvas.sheet(body, .None)
+
+    let rows = a.test_result_rows()
+    let has_run = !a.tests.runs.is_empty()
+    if rows.is_empty() && !has_run {
+        let _ = a.canvas.label(rect(body.x + 24.0, body.y + 8.0, body.w - 32.0, ROW_H), "No test results yet. Run tests from the Testing view or with Cmd+; A.", T_UI, t.dim)
+        return
+    }
+
+    // Top summary bar for the latest run.
+    let bar_h: f32 = 24.0
+    if has_run {
+        let run = a.tests.runs[a.tests.runs.len() - 1]
+        let keys = if run.ran.is_empty() { run.waiting.clone() } else { run.ran.clone() }
+        let c = counts_of(keys, a.tests.results)
+        let status = if run.cancelled {
+            "Cancelled"
+        } else if a.tests_running() {
+            progress_text(c, true)
+        } else {
+            let dur = match run.took { .Some(ms) => " in ${format_ms(ms)}", .None => "" }
+            "${progress_text(c, false)}$dur"
+        }
+        a.canvas.fill(rect(body.x, body.y + bar_h - 1.0, body.w, 1.0), t.line)
+        let _ = a.canvas.label(rect(body.x + 14.0, body.y, body.w - 28.0, bar_h), status, T_SMALL, if c.failed > 0 { a.theme.bad } else { t.dim })
+    }
+
+    let content = rect(body.x, body.y + bar_h, body.w, std.f32.max(body.h - bar_h, 0.0))
+    let split = std.f32.clamp(content.w * 0.38, 180.0, std.f32.max(content.w - 160.0, 180.0))
+    let left = rect(content.x, content.y, std.f32.min(split, content.w), content.h)
+    let right = rect(left.x + left.w + 1.0, content.y, std.f32.max(content.w - left.w - 1.0, 0.0), content.h)
+
+    // Left: list of tests in this run.
+    a.tests.results_top = std.f32.clamp(a.tests.results_top, 0.0, std.f32.max(rows.len().to_f32() * ROW_H - left.h + ROW_H, 0.0))
+    a.canvas.sheet(left, .None)
+    let first = (a.tests.results_top / ROW_H).to_u64()
+    for i in first..std.num.min(rows.len(), first + (left.h / ROW_H).to_u64() + 2) {
+        let row = rows[i]
+        let r = rect(left.x, left.y + i.to_f32() * ROW_H - a.tests.results_top, left.w, ROW_H)
+        let hot = a.canvas.spot(r, .Test { act: .ResultRow { at: i } }, .Hand)
+        let sel = a.tests.results_at == Option<u64>.Some(i)
+        if sel { a.canvas.fill(r, if a.focus is .Dock { t.select } else { t.active }) } else if hot { a.canvas.fill(r, t.hover) }
+        let (icon_name, ink) = a.test_icon(row.state)
+        a.canvas.icon(rect(r.x + 8.0, r.y, 16.0, ROW_H), icon_name, 10.0, ink)
+        let dur_w: f32 = 0.0
+        if row.ms is .Some(ms) {
+            let d = format_ms(ms)
+            dur_w = a.canvas.width(d, T_SMALL) + 10.0
+            let _ = a.canvas.label(rect(r.x + r.w - dur_w, r.y, dur_w, ROW_H), d, T_SMALL, t.dim)
+        }
+        let _ = a.canvas.label(rect(r.x + 28.0, r.y, std.f32.max(r.w - 34.0 - dur_w, 20.0), ROW_H), row.label, T_UI, if row.state.failed() { a.theme.bad } else { t.text })
+    }
+
+    // Divider.
+    a.canvas.sheet(content, .None)
+    a.canvas.fill(rect(left.x + left.w, content.y, 1.0, content.h), t.line)
+
+    // Right: failure message + output of selected test (or full run output when none selected).
+    if right.w <= 20.0 { return }
+    a.canvas.sheet(right, .None)
+    let text = ""
+    if a.tests.results_at is .Some(idx) && idx < rows.len() {
+        let row = rows[idx]
+        if !row.detail.is_empty() { text.push("${row.detail}\n") }
+        if !row.output.is_empty() {
+            if !text.is_empty() { text.push("\n--- Output ---\n") }
+            text.push(row.output)
+        }
+        if text.is_empty() { text = "${row.label}: ${row.state.word()}" }
+    } else if has_run {
+        text = a.tests.runs[a.tests.runs.len() - 1].output.clone()
+        if text.is_empty() && !rows.is_empty() && !rows[0].detail.is_empty() { text = rows[0].detail.clone() }
+    }
+    let out_lines: Vec<str> = [l.clone() for l in text.split("\n")]
+    let row_h: f32 = 18.0
+    a.tests.results_out_top = std.f32.clamp(a.tests.results_out_top, 0.0, std.f32.max(out_lines.len().to_f32() * row_h - right.h + row_h, 0.0))
+    let ty = a.code_type()
+    let f0 = (a.tests.results_out_top / row_h).to_u64()
+    for i in f0..std.num.min(out_lines.len(), f0 + (right.h / row_h).to_u64() + 2) {
+        let _ = a.canvas.label(rect(right.x + 12.0, right.y + 4.0 + i.to_f32() * row_h - a.tests.results_out_top, right.w - 20.0, row_h), out_lines[i], ty, t.text)
+    }
+}

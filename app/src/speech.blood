@@ -60,7 +60,7 @@ priv fn App.name_of(a: App, s: Spot) -> Option<Named> {
         }
         // The one with the keyboard is there already, as a field.
         .Field { field } => if a.focus == (Focus.In { field }) { "" } else { a.field_name(field) }
-        .DockTab { tab } => { on = a.dock.tab == tab; match tab { .Problems => "Problems", .Places => "References", .Output => "Output", .Console => "Debug Console", .Terminal => "Terminal" } }
+        .DockTab { tab } => { on = a.dock.tab == tab; match tab { .Problems => "Problems", .Places => "References", .Output => "Output", .Console => "Debug Console", .TestResults => "Test Results", .Terminal => "Terminal" } }
         .TermPick { at } => { on = a.terms[at].id == a.term_at; "Terminal ${at + 1}, ${a.terms[at].name}" }
         .TermEnd { at } => "Kill terminal ${at + 1}, ${a.terms[at].name}"
         .DockLine { at } => { on = a.dock.at == Option<u64>.Some(at); a.say_dock(at) }
@@ -80,6 +80,11 @@ priv fn App.name_of(a: App, s: Spot) -> Option<Named> {
         .PeekLine { at } => { on = match a.peeked { .Some(p) => p.at == at, .None => false }; a.say_peek(at) }
         .PeekClose => "Close"
         .Chat { act } => a.chat_name(act)
+        .Test { act } => {
+            on = match act { .Row { at } => a.tests.at == Option<u64>.Some(at), .ResultRow { at } => a.tests.results_at == Option<u64>.Some(at), _ => false }
+            if act is .FilterFlag { n } { kind = .Switch; let f = read_filter(a.tests.filter.buf.all()); on = match n { 0 => f.failed, 1 => f.executed, _ => f.doc } }
+            a.test_name(act)
+        }
         .None | .PeekList | .PeekCode | .PeekBody | .PeekTitle | .GroupEdge { .. } | .Tip | .Shade | .SideEdge | .DockEdge | .TermText | .Text { .. } | .Gutter { .. } | .Dots { .. } | .Thumb { .. } | .Map { .. } | .Across { .. } | .TreeSpace | .ScmSpace | .EndMenu => return .None
     }
     if label.is_empty() || s.at.w <= 0.0 || s.at.h <= 0.0 { return .None }
@@ -107,7 +112,7 @@ priv fn App.say_trouble(a: App, r: Row) -> str {
 }
 priv fn many(n: u64, what: str) -> str { if n == 1 { "1 $what" } else { "$n ${what}s" } }
 priv fn say_pick(p: Pick) -> str { "${p.label}${if p.detail.is_empty() { "" } else { ", ${p.detail}" }}${if p.key.is_empty() { "" } else { ", ${p.key}" }}" }
-priv fn App.field_name(a: App, f: Field) -> str { match f { .Palette => "Search files and commands", .Find => "Find", .Replace => "Replace", .Name => "Name", .Symbol => "New name of the symbol", .Look => "Search in all files", .LookWith => "Replace in all files", .LookOnly => "Files to include", .LookBut => "Files to exclude", .Message => "Commit message", .Console => "Expression to evaluate", .Chat => "Chat input" } }
+priv fn App.field_name(a: App, f: Field) -> str { match f { .Palette => "Search files and commands", .Find => "Find", .Replace => "Replace", .Name => "Name", .Symbol => "New name of the symbol", .Look => "Search in all files", .LookWith => "Replace in all files", .LookOnly => "Files to include", .LookBut => "Files to exclude", .Message => "Commit message", .Console => "Expression to evaluate", .Chat => "Chat input", .TestFilter => "Filter tests" } }
 
 /// Everything on screen with a name. Under a question, a picker or a menu, only what's in it.
 pub fn App.names(a: App) -> Vec<Named> {
@@ -139,7 +144,7 @@ pub fn App.typing(a: App) -> Typing {
             for x in a.canvas.spots { if x.act == (Act.Field { field }) { at = x.at } }
             Typing { at, label: a.field_name(field), from: codered.core.utf16_len(text[..s.from()]), to: codered.core.utf16_len(text[..s.to()]), value: text }
         }
-        .Dock => Typing { at: f.dock, label: if a.dock.tab is .Problems { "Problems" } else { "References" }, value: match a.dock.at { .Some(k) => a.say_dock(k), .None => "" } }
+        .Dock => Typing { at: f.dock, label: match a.dock.tab { .Problems => "Problems", .TestResults => "Test Results", _ => "References" }, value: if a.dock.tab is .TestResults { a.test_results_say() } else { match a.dock.at { .Some(k) => a.say_dock(k), .None => "" } } }
         .Term => {
             let .Some(i) = a.term() else { return Typing { at: f.dock, label: "Terminal", value: "" } }
             // What's in view, with the cursor where it is.
@@ -157,6 +162,7 @@ pub fn App.typing(a: App) -> Typing {
         .Peek => Typing { at: f.groups[a.group].text, label: match a.peeked { .Some(p) => p.title.clone(), .None => "" }, value: match a.peeked { .Some(p) => a.say_peek(p.at), .None => "" } }
         .Scm => Typing { at: f.side, label: "Changes", value: match a.git.at { .Some(k) => a.say_scm(k), .None => "" } }
         .Debug => Typing { at: f.side, label: "Run and Debug", value: match a.debug.at { .Some(k) => a.say_bug(k), .None => "" } }
+        .Tests => a.test_typing(f.side)
         .Tree => Typing { at: rect(f.side.x, f.side.y + TABS_H, f.side.w, f.side.h - TABS_H), label: if a.panel is .Search { "Search results" } else { "Files" }, value: a.chosen_words() }
         .Editor => {
             let .Some(i) = a.here() else { return Typing { at: f.groups[a.group].text, label: "No editor is open", value: "" } }
@@ -189,6 +195,8 @@ pub fn App.news(a: App) -> str {
     if a.question is .Some(q) { return "${q.title} ${q.detail}" }
     let asked = a.chat_news()
     if !asked.is_empty() { return asked }
+    let tnews = a.test_news()
+    if !tnews.is_empty() { return tnews }
     if a.menu is .Some(m) { return match m.at { .Some(k) => m.items[k].0.clone(), .None => "Menu" } }
     if a.picker is .Some(p) { return if p.at < p.picks.len() { say_pick(p.picks[p.at]) } else { "No results" } }
     if a.list is .Some(l) && l.at < l.shown.len() { return l.all[l.shown[l.at]].label.trim() }

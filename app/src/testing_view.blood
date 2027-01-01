@@ -1,0 +1,533 @@
+/// Commands, interaction, navigation, context keys and accessibility for the Testing view,
+/// editor gutter marks, inline failure messages and the Test Results panel.
+namespace codered
+
+/// Every command of Testing, matching VS Code's `workbench/contrib/testing` command IDs.
+@derive(Copy, Eq, Show)
+pub enum TestDo {
+    View, Results, RunAll, RunFile, RunCursor, RunFailed, RunLast, RunSelected
+    Cancel, Refresh, Clear, Output, GoTo, NextFail, PrevFail, PeekFail
+    Sort, ViewMode, CollapseAll
+}
+
+/// What a click in the Testing UI means.
+@derive(Copy, Eq)
+pub enum TestAct {
+    Row { at: u64 }
+    RunNode { at: u64 }
+    GoNode { at: u64 }
+    Gutter { group: u64, file: u64, found: u64 }
+    NoteToggle { file: u64, found: u64 }
+    NoteClose { file: u64, found: u64 }
+    ResultRow { at: u64 }
+    FilterFlag { n: u64 }
+    Space
+}
+
+priv fn test_cmd(act: TestDo, id: str, title: str, key: str) -> Command {
+    Command { cmd: .Test { act }, id: id.clone(), title: title.clone(), key: key.clone() }
+}
+
+pub fn testing_commands() -> Vec<Command> {
+    [
+        test_cmd(.View, "workbench.view.testing.focus", "Testing: Focus on Test Explorer View", "")
+        test_cmd(.Results, "workbench.panel.testResults.view.focus", "Test: Focus on Test Results View", "")
+        test_cmd(.RunAll, "testing.runAll", "Test: Run All Tests", "cmd+; a")
+        test_cmd(.RunFile, "testing.runCurrentFile", "Test: Run Tests in Current File", "cmd+; f")
+        test_cmd(.RunCursor, "testing.runAtCursor", "Test: Run Test at Cursor", "cmd+; c")
+        test_cmd(.RunFailed, "testing.reRunFailTests", "Test: Rerun Failed Tests", "cmd+; e")
+        test_cmd(.RunLast, "testing.reRunLastRun", "Test: Rerun Last Run", "cmd+; l")
+        test_cmd(.RunSelected, "testing.runSelected", "Test: Run Selected Test", "")
+        test_cmd(.Cancel, "testing.cancelRun", "Test: Cancel Test Run", "cmd+; cmd+x")
+        test_cmd(.Refresh, "testing.refreshTests", "Test: Refresh Tests", "cmd+; cmd+r")
+        test_cmd(.Clear, "testing.clearTestResults", "Test: Clear All Results", "")
+        test_cmd(.Output, "testing.showMostRecentOutput", "Test: Show Output", "cmd+; cmd+o")
+        test_cmd(.GoTo, "testing.goToTest", "Test: Go to Test", "")
+        test_cmd(.NextFail, "testing.goToNextMessage", "Test: Go to Next Failure", "")
+        test_cmd(.PrevFail, "testing.goToPreviousMessage", "Test: Go to Previous Failure", "")
+        test_cmd(.PeekFail, "testing.openOutputPeek", "Test: Peek Output", "cmd+; m")
+        test_cmd(.Sort, "testing.sortByLocation", "Test: Cycle Sort Order", "")
+        test_cmd(.ViewMode, "testing.toggleViewMode", "Test: Toggle Tree/List View", "")
+        test_cmd(.CollapseAll, "testing.collapseAll", "Test: Collapse All Tests", "")
+    ]
+}
+
+pub fn TestDo.when(act: TestDo) -> str {
+    match act {
+        .RunFile | .RunCursor | .PeekFail => "editorTextFocus"
+        .Cancel => "testing.isRunning"
+        _ => ""
+    }
+}
+
+/// Context keys for Testing (`when` clauses).
+pub fn App.test_facts(a: App, mut facts: Vec<(str, str)>) {
+    on(mut facts, "testingViewVisible", a.side_open && a.panel is .Tests)
+    on(mut facts, "testing.isRunning", a.tests_running())
+    on(mut facts, "testing.canRefresh", a.trusted() && !a.roots().is_empty())
+    on(mut facts, "testing.hasAnyResults", !a.tests.results.is_empty() || !a.tests.runs.is_empty())
+    on(mut facts, "testing.hasRunnableTests", !a.tests.nodes.is_empty())
+}
+
+/// Opens the Testing sidebar view, triggering initial discovery if trusted and not yet discovered.
+pub fn App.open_tests(mut a: App) needs { std.sys.Fs } {
+    a.side_open = true
+    a.panel = .Tests
+    a.focus = .Tests
+    if !a.tests.discovered && a.trusted() && !a.roots().is_empty() { a.discover_tests(true) }
+    let vis = a.visible_test_nodes()
+    if a.tests.at is .None && !vis.is_empty() { a.tests.at = .Some(0) }
+    a.stale = true
+}
+
+/// Dispatches Testing commands. Returns true if handled.
+pub fn App.test_run_cmd(mut a: App, cmd: Cmd) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let .Test { act } = cmd else { return false }
+    match act {
+        .View => a.open_tests()
+        .Results => a.open_dock(.TestResults)
+        .RunAll => a.run_all_tests()
+        .RunFile => a.run_tests_in_file()
+        .RunCursor => a.run_test_at_cursor()
+        .RunFailed => a.run_failed_tests()
+        .RunLast => a.run_last_tests()
+        .RunSelected => a.run_selected_test()
+        .Cancel => a.cancel_tests()
+        .Refresh => {
+            if !a.trusted() { a.ask_trust(true); return true }
+            a.discover_tests(true)
+        }
+        .Clear => a.clear_test_results()
+        .Output => { a.open_dock(.TestResults) }
+        .GoTo => a.goto_selected_test()
+        .NextFail => a.step_test_failure(false)
+        .PrevFail => a.step_test_failure(true)
+        .PeekFail => a.toggle_failure_at_cursor()
+        .Sort => {
+            a.tests.sort = match a.tests.sort { .Location => .Status, .Status => .Duration, .Duration => .Location }
+            a.rebuild_tests()
+        }
+        .ViewMode => {
+            a.tests.list = !a.tests.list
+            a.rebuild_tests()
+        }
+        .CollapseAll => {
+            a.tests.shut = Set.new()
+            for n in a.tests.nodes { if !n.kids.is_empty() { let _ = a.tests.shut.insert(n.id.clone()) } }
+            a.tests.at = if a.visible_test_nodes().is_empty() { .None } else { .Some(0) }
+            a.stale = true
+        }
+    }
+    true
+}
+
+pub fn App.clear_test_results(mut a: App) {
+    if a.tests_running() { a.cancel_tests() }
+    a.tests.results = Map.new()
+    a.tests.runs.clear()
+    a.tests.results_at = .None
+    a.tests.results_run = .None
+    a.tests.expanded_notes = Set.new()
+    a.tests.dismissed_notes = Set.new()
+    for fi in 0..a.tests.files.len() {
+        a.tests.files[fi].found = [ft.clone() for ft in a.tests.files[fi].found if !ft.made]
+        a.tests.files[fi].broken = ""
+    }
+    a.rebuild_tests()
+    a.stale = true
+}
+
+priv fn App.selected_test_node(a: App) -> Option<u64> {
+    if a.tests.menu_node is .Some(id) {
+        for k in 0..a.tests.nodes.len() { if a.tests.nodes[k].id == id { return .Some(k) } }
+    }
+    let vis = a.visible_test_nodes()
+    let .Some(at) = a.tests.at else { return .None }
+    if at < vis.len() { .Some(vis[at]) } else { .None }
+}
+
+priv fn App.run_selected_test(mut a: App) needs { std.sys.Fs, std.os.Libc } {
+    let target = a.selected_test_node()
+    a.tests.menu_node = .None
+    let .Some(k) = target else { a.run_all_tests(); return }
+    let id = a.tests.nodes[k].id.clone()
+    a.start_test_run([id], false)
+}
+
+priv fn App.goto_selected_test(mut a: App) needs { std.sys.Fs } {
+    let target = a.selected_test_node()
+    a.tests.menu_node = .None
+    let .Some(k) = target else { return }
+    a.goto_test_node(k, false)
+}
+
+/// Opens the file of node `k` and jumps to its line.
+pub fn App.goto_test_node(mut a: App, k: u64, stay: bool) needs { std.sys.Fs } {
+    if k >= a.tests.nodes.len() { return }
+    let node = a.tests.nodes[k]
+    let .Some(fi) = node.file else { return }
+    let path = a.tests.files[fi].path.clone()
+    if path.is_empty() { return }
+    if !a.peek(path) { return }
+    let line: u64 = 0
+    if node.found is .Some(ti) {
+        let f = a.tests.files[fi]
+        let rk = result_key(f.project, f.found[ti].key)
+        // Jump to the failing assertion line if it failed in this file, else the test's own line.
+        if a.tests.results.lookup(rk) is .Some(r) && !r.notes.is_empty() && r.notes[0].path == path && r.notes[0].line is .Some(l) {
+            line = l
+        } else if f.found[ti].line is .Some(l) {
+            line = l
+        }
+    }
+    a.go_to(line, 1)
+    if stay { a.focus = .Tests } else { a.pin(); a.focus = .Editor }
+}
+
+/// Navigates to the next or previous failing test note across the workspace.
+pub fn App.step_test_failure(mut a: App, back: bool) needs { std.sys.Fs } {
+    let fails: Vec<(str, u64, str)> = [] // (path, line, head)
+    for fi in 0..a.tests.files.len() {
+        let f = a.tests.files[fi]
+        for ft in f.found {
+            let rk = result_key(f.project, ft.key)
+            let .Some(r) = a.tests.results.lookup(rk) else { continue }
+            if !r.state.failed() { continue }
+            if !r.notes.is_empty() && !r.notes[0].path.is_empty() {
+                fails.push((r.notes[0].path.clone(), r.notes[0].line ?? (ft.line ?? 0), r.notes[0].head.clone()))
+            } else if !f.path.is_empty() {
+                fails.push((f.path.clone(), ft.line ?? 0, "Test Failed"))
+            }
+        }
+    }
+    if fails.is_empty() { a.say("No test failures."); return }
+    fails.sort_by({ (x: (str, u64, str), y: (str, u64, str)) -> Ordering => if x.0 != y.0 { x.0.cmp(y.0) } else { x.1.cmp(y.1) } })
+    let here = match a.here() { .Some(i) => a.files[i].path.clone(), .None => "" }
+    let cur = match a.here() { .Some(i) => a.files[i].doc.buf.line_of(a.files[i].doc.cursor().head), .None => 0 }
+    let to: Option<u64> = .None
+    for k in 0..fails.len() {
+        let after = fails[k].0 > here || (fails[k].0 == here && fails[k].1 > cur)
+        let earlier = fails[k].0 < here || (fails[k].0 == here && fails[k].1 < cur)
+        if back && earlier { to = .Some(k) }
+        if !back && after { to = .Some(k); break }
+    }
+    let (path, line, head) = fails[to ?? (if back { fails.len() - 1 } else { 0 })].clone()
+    if path != here && !a.follow(path) { return }
+    a.focus = .Editor
+    a.go_to(line, 1)
+    a.say(head)
+}
+
+/// Expands or collapses the inline failure message at the cursor's line.
+priv fn App.toggle_failure_at_cursor(mut a: App) {
+    let .Some(i) = a.here() else { return }
+    let path = a.files[i].path.clone()
+    let line = a.files[i].doc.buf.line_of(a.files[i].doc.cursor().head)
+    let notes = a.inline_notes_for(i)
+    for n in notes {
+        if n.line == line {
+            let _ = a.tests.dismissed_notes.remove(n.rkey)
+            if a.tests.expanded_notes.contains(n.rkey) { let _ = a.tests.expanded_notes.remove(n.rkey) } else { let _ = a.tests.expanded_notes.insert(n.rkey.clone()) }
+            a.stale = true
+            return
+        }
+    }
+    a.open_dock(.TestResults)
+}
+
+// --- mouse & keyboard interaction ------------------------------------------------------------------------
+
+pub fn App.test_press(mut a: App, act: TestAct, clicks: u64) needs { std.sys.Fs, std.os.Libc } {
+    match act {
+        .Space => { a.focus = .Tests; a.stale = true }
+        .FilterFlag { n } => {
+            let tag = match n { 0 => "@failed", 1 => "@executed", _ => "@doc" }
+            let cur = a.tests.filter.buf.all()
+            let next = if cur.contains(tag) {
+                cur.replace(tag, "").replace("  ", " ").trim().clone()
+            } else if cur.trim().is_empty() {
+                tag.clone()
+            } else {
+                "${cur.trim()} $tag"
+            }
+            a.tests.filter = field(next)
+            a.tests.filter.move_by(.End, false)
+            a.refilter_tests()
+        }
+        .Row { at } => {
+            let vis = a.visible_test_nodes()
+            if at >= vis.len() { return }
+            let k = vis[at]
+            a.tests.at = .Some(at)
+            a.focus = .Tests
+            let node = a.tests.nodes[k]
+            if !node.kids.is_empty() {
+                if a.tests.shut.contains(node.id) { let _ = a.tests.shut.remove(node.id) } else { let _ = a.tests.shut.insert(node.id.clone()) }
+                if node.kind is .File | .Suite && clicks > 1 { a.goto_test_node(k, false) }
+            } else {
+                a.goto_test_node(k, clicks < 2)
+            }
+            a.stale = true
+        }
+        .RunNode { at } => {
+            let vis = a.visible_test_nodes()
+            if at >= vis.len() { return }
+            let id = a.tests.nodes[vis[at]].id.clone()
+            a.tests.at = .Some(at)
+            a.start_test_run([id], false)
+        }
+        .GoNode { at } => {
+            let vis = a.visible_test_nodes()
+            if at >= vis.len() { return }
+            a.tests.at = .Some(at)
+            a.goto_test_node(vis[at], false)
+        }
+        .Gutter { group, file, found } => {
+            a.to_group(group)
+            a.focus = .Editor
+            if file >= a.tests.files.len() || found >= a.tests.files[file].found.len() { return }
+            if a.settings.test_gutter_click == "contextMenu" {
+                a.open_menu(a.canvas.mouse_x, a.canvas.mouse_y, .Test { act })
+                return
+            }
+            for n in a.tests.nodes {
+                if n.file == Option<u64>.Some(file) && n.found == Option<u64>.Some(found) {
+                    let id = n.id.clone()
+                    a.start_test_run([id], false)
+                    return
+                }
+            }
+        }
+        .NoteToggle { file, found } => {
+            if file >= a.tests.files.len() || found >= a.tests.files[file].found.len() { return }
+            let f = a.tests.files[file]
+            let rk = result_key(f.project, f.found[found].key)
+            if a.tests.expanded_notes.contains(rk) { let _ = a.tests.expanded_notes.remove(rk) } else { let _ = a.tests.expanded_notes.insert(rk) }
+            a.stale = true
+        }
+        .NoteClose { file, found } => {
+            if file >= a.tests.files.len() || found >= a.tests.files[file].found.len() { return }
+            let f = a.tests.files[file]
+            let rk = result_key(f.project, f.found[found].key)
+            let _ = a.tests.dismissed_notes.insert(rk)
+            a.stale = true
+        }
+        .ResultRow { at } => {
+            let rows = a.test_result_rows()
+            if at >= rows.len() { return }
+            a.tests.results_at = .Some(at)
+            a.tests.results_out_top = 0.0
+            a.focus = .Dock
+            if clicks > 1 { a.goto_result_row(rows[at]) }
+            a.stale = true
+        }
+    }
+}
+
+/// Right-click context menu items for a Testing spot.
+pub fn App.test_menu_items(mut a: App, act: TestAct) -> Vec<(str, Cmd)> {
+    match act {
+        .Row { at } | .RunNode { at } | .GoNode { at } => {
+            let vis = a.visible_test_nodes()
+            if at < vis.len() {
+                a.tests.at = .Some(at)
+                a.tests.menu_node = .Some(a.tests.nodes[vis[at]].id.clone())
+                a.focus = .Tests
+                return [("Run Test", .Test { act: .RunSelected }), ("Go to Test", .Test { act: .GoTo }), ("Rerun Failed Tests", .Test { act: .RunFailed }), ("Refresh Tests", .Test { act: .Refresh }), ("Clear All Results", .Test { act: .Clear })]
+            }
+            []
+        }
+        .Gutter { file, found, .. } => {
+            if file < a.tests.files.len() && found < a.tests.files[file].found.len() {
+                for n in a.tests.nodes {
+                    if n.file == Option<u64>.Some(file) && n.found == Option<u64>.Some(found) {
+                        a.tests.menu_node = .Some(n.id.clone())
+                        return [("Run Test", .Test { act: .RunSelected }), ("Go to Test", .Test { act: .GoTo }), ("Peek Output", .Test { act: .PeekFail }), ("Toggle Breakpoint", .Halt)]
+                    }
+                }
+            }
+            []
+        }
+        .Space => [("Run All Tests", .Test { act: .RunAll }), ("Rerun Failed Tests", .Test { act: .RunFailed }), ("Refresh Tests", .Test { act: .Refresh }), ("Clear All Results", .Test { act: .Clear })]
+        _ => []
+    }
+}
+
+/// Keyboard navigation in the Testing sidebar tree or filter field.
+pub fn App.test_key(mut a: App, c: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    if a.focus == (Focus.In { field: .TestFilter }) {
+        if c == "escape" { a.focus = .Tests; return true }
+        if c == "down" || c == "enter" {
+            a.focus = .Tests
+            let vis = a.visible_test_nodes()
+            if !vis.is_empty() && a.tests.at is .None { a.tests.at = .Some(0) }
+            return true
+        }
+        return false
+    }
+    let vis = a.visible_test_nodes()
+    if c == "escape" { a.focus = .Editor; return true }
+    if vis.is_empty() { return false }
+    let n = vis.len()
+    let at = std.num.min(a.tests.at ?? 0, n - 1)
+    let k = vis[at]
+    let node = a.tests.nodes[k]
+    let to = match c {
+        "down" => std.num.min(at + 1, n - 1)
+        "up" => if at > 0 { at - 1 } else { 0 }
+        "home" => 0
+        "end" => n - 1
+        "enter" => { a.test_press(.Row { at }, 2); return true }
+        "space" => { a.test_press(.Row { at }, 1); return true }
+        "right" => {
+            if !node.kids.is_empty() && a.tests.shut.contains(node.id) { let _ = a.tests.shut.remove(node.id); a.stale = true; return true }
+            std.num.min(at + 1, n - 1)
+        }
+        "left" => {
+            if !node.kids.is_empty() && !a.tests.shut.contains(node.id) { let _ = a.tests.shut.insert(node.id.clone()); a.stale = true; return true }
+            if node.parent is .Some(p) {
+                for j in 0..vis.len() { if vis[j] == p { a.tests.at = .Some(j); a.show_test_row(); return true } }
+            }
+            at
+        }
+        _ => return false
+    }
+    a.tests.at = .Some(to)
+    a.show_test_row()
+    true
+}
+
+priv fn App.show_test_row(mut a: App) {
+    let y = (a.tests.at ?? 0).to_f32() * ROW_H
+    let h = std.f32.max(a.frame().side.h - 104.0, ROW_H)
+    if y < a.tests.top { a.tests.top = y } else if y + ROW_H > a.tests.top + h { a.tests.top = y + ROW_H - h }
+}
+
+// --- Test Results dock panel helpers ---------------------------------------------------------------------
+
+pub struct ResultRow {
+    pub rkey: str
+    pub label: str
+    pub file: str
+    pub line: Option<u64>
+    pub state: TState
+    pub ms: Option<f64>
+    pub detail: str
+    pub output: str
+}
+
+/// Items listed in the Test Results panel for the active run (or all results).
+pub fn App.test_result_rows(a: App) -> Vec<ResultRow> {
+    let out: Vec<ResultRow> = []
+    let run_filter: Option<u64> = match a.tests.results_run {
+        .Some(idx) if idx < a.tests.runs.len() => .Some(a.tests.runs[idx].number)
+        _ => if a.tests.runs.is_empty() { .None } else { .Some(a.tests.runs[a.tests.runs.len() - 1].number) }
+    }
+    for fi in 0..a.tests.files.len() {
+        let f = a.tests.files[fi]
+        if !f.broken.is_empty() {
+            out.push(ResultRow { rkey: "broken:$fi", label: "${f.rel} (error)", file: f.path.clone(), line: .None, state: .Errored, ms: .None, detail: f.broken.clone(), output: f.broken.clone() })
+        }
+        for ft in f.found {
+            if ft.suite { continue }
+            let rk = result_key(f.project, ft.key)
+            let .Some(res) = a.tests.results.lookup(rk) else { continue }
+            if res.state is .Unset { continue }
+            if run_filter is .Some(rn) && res.run != rn { continue }
+            let detail = if !res.notes.is_empty() { res.notes[0].text.clone() } else { "" }
+            let at_file = if !res.notes.is_empty() && !res.notes[0].path.is_empty() { res.notes[0].path.clone() } else { f.path.clone() }
+            let at_line: Option<u64> = if !res.notes.is_empty() && res.notes[0].line is .Some(l) { .Some(l) } else { ft.line }
+            out.push(ResultRow { rkey: rk, label: std.text.join(ft.names, " › "), file: at_file, line: at_line, state: res.state, ms: res.ms, detail, output: res.output.clone() })
+        }
+    }
+    // Failed/Errored first, then Running/Queued, then Passed/Skipped, then by label.
+    out.sort_by({ (x: ResultRow, y: ResultRow) -> Ordering =>
+        if x.state != y.state { y.state.weight().cmp(x.state.weight()) } else { x.label.cmp(y.label) }
+    })
+    out
+}
+
+priv fn App.goto_result_row(mut a: App, row: ResultRow) needs { std.sys.Fs } {
+    if row.file.is_empty() { return }
+    if !a.follow(row.file) { return }
+    a.go_to(row.line ?? 0, 1)
+    a.focus = .Editor
+}
+
+pub fn App.test_results_key(mut a: App, c: str) -> bool needs { std.sys.Fs } {
+    let rows = a.test_result_rows()
+    if rows.is_empty() { return false }
+    let n = rows.len()
+    let at = std.num.min(a.tests.results_at ?? 0, n - 1)
+    let to = match c {
+        "down" => std.num.min(at + 1, n - 1)
+        "up" => if at > 0 { at - 1 } else { 0 }
+        "home" => 0
+        "end" => n - 1
+        "enter" => { a.goto_result_row(rows[at]); return true }
+        _ => return false
+    }
+    a.tests.results_at = .Some(to)
+    a.tests.results_out_top = 0.0
+    let y = to.to_f32() * ROW_H
+    let h = std.f32.max(a.frame().dock.h - DOCK_HEAD - 24.0, ROW_H)
+    if y < a.tests.results_top { a.tests.results_top = y } else if y + ROW_H > a.tests.results_top + h { a.tests.results_top = y + ROW_H - h }
+    true
+}
+
+// --- screen reader support (speech.blood hooks) ----------------------------------------------------------
+
+pub fn App.test_name(a: App, act: TestAct) -> str {
+    match act {
+        .Row { at } => {
+            let vis = a.visible_test_nodes()
+            if at >= vis.len() { return "" }
+            let n = a.tests.nodes[vis[at]]
+            let dur = match n.ms { .Some(ms) => ", ${format_ms(ms)}", .None => "" }
+            "${n.label}, ${n.state.word()}$dur"
+        }
+        .RunNode { at } => {
+            let vis = a.visible_test_nodes()
+            if at >= vis.len() { return "Run Test" }
+            "Run ${a.tests.nodes[vis[at]].label}"
+        }
+        .GoNode { at } => {
+            let vis = a.visible_test_nodes()
+            if at >= vis.len() { return "Go to Test" }
+            "Go to ${a.tests.nodes[vis[at]].label}"
+        }
+        .Gutter { file, found, .. } => {
+            if file >= a.tests.files.len() || found >= a.tests.files[file].found.len() { return "Run Test" }
+            let f = a.tests.files[file]
+            let ft = f.found[found]
+            let state = match a.tests.results.lookup(result_key(f.project, ft.key)) { .Some(r) => r.state, .None => TState.Unset }
+            "Run ${ft.names[ft.names.len() - 1]}, ${state.word()}"
+        }
+        .NoteToggle { .. } => "Toggle test failure details"
+        .NoteClose { .. } => "Dismiss test failure message"
+        .ResultRow { at } => {
+            let rows = a.test_result_rows()
+            if at >= rows.len() { return "" }
+            let r = rows[at]
+            "${r.label}, ${r.state.word()}"
+        }
+        .FilterFlag { n } => match n { 0 => "Filter Failed Tests", 1 => "Filter Executed Tests", _ => "Filter Current File" }
+        .Space => ""
+    }
+}
+
+pub fn App.test_typing(a: App, side: ui.Rect) -> Typing {
+    let vis = a.visible_test_nodes()
+    let val = match a.tests.at {
+        .Some(at) if at < vis.len() => { let n = a.tests.nodes[vis[at]]; "${n.label}, ${n.state.word()}" }
+        _ => ""
+    }
+    Typing { at: rect(side.x, side.y + TABS_H, side.w, std.f32.max(side.h - TABS_H, 0.0)), label: "Test Explorer", value: val }
+}
+
+pub fn App.test_results_say(a: App) -> str {
+    let rows = a.test_result_rows()
+    match a.tests.results_at { .Some(at) if at < rows.len() => "${rows[at].label}, ${rows[at].state.word()}", _ => "" }
+}
+
+pub fn App.test_news(a: App) -> str { a.tests.news.clone() }
