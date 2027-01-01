@@ -215,7 +215,6 @@ PARTLY = {
     'workbench.editor.decorations.badges': 'Only Git status and problem marks decorate tabs; there are no extension decorations.',
     'workbench.editor.decorations.colors': 'Only Git status and problem marks decorate tabs; there are no extension decorations.',
     'workbench.editor.titleScrollbarVisibility': 'In auto the tab and breadcrumb scroll bars show while the pointer is over them and do not fade.',
-    'workbench.editor.centeredLayoutFixedWidth': 'The centred column cannot be resized by dragging, so a fixed width is always the initial 900 points.',
     'debug.saveBeforeStart': 'Saving an untitled editor asks for its name without holding the session back.',
     'debug.onTaskErrors': 'The question has no "Remember my choice".',
     'debug.toolBarLocation': '`commandCenter` shows the floating toolbar; there is no command center.',
