@@ -9,30 +9,30 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | Namespace | Supported | Partly | Not yet | Doesn't apply |
 |---|---|---|---|---|
 | `breadcrumbs` | 33 | 1 | 0 | 0 |
-| `debug` | 15 | 6 | 14 | 0 |
+| `debug` | 24 | 6 | 5 | 0 |
 | `editor` | 194 | 46 | 21 | 35 |
-| `explorer` | 23 | 3 | 1 | 0 |
-| `files` | 19 | 4 | 6 | 0 |
+| `explorer` | 24 | 2 | 1 | 0 |
+| `files` | 24 | 4 | 1 | 0 |
 | `git` | 84 | 15 | 6 | 0 |
 | `problems` | 5 | 1 | 0 | 0 |
 | `scm` | 22 | 8 | 2 | 0 |
-| `search` | 27 | 4 | 4 | 0 |
-| `window` | 10 | 1 | 18 | 4 |
-| `workbench` | 49 | 27 | 110 | 0 |
+| `search` | 28 | 3 | 4 | 0 |
+| `window` | 14 | 10 | 5 | 4 |
+| `workbench` | 73 | 54 | 59 | 0 |
 | `zenMode` | 8 | 1 | 0 | 0 |
-| All | 489 | 117 | 182 | 39 |
+| All | 533 | 151 | 104 | 39 |
 
 ## Partly
 
 | Setting | Default | What differs |
 |---|---|---|
-| `breadcrumbs.showEditorType` | true | The picker covers built-in editors only and lacks default and open-to-side choices. |
-| `debug.console.fontFamily` | default | Rows of a proportional font are wrapped by an approximate width. |
-| `debug.gutterMiddleClickAction` | logpoint | `triggeredBreakpoint` does nothing, and neither does a middle click on a breakpoint. |
-| `debug.onTaskErrors` | prompt | The question has no "Remember my choice". |
-| `debug.saveBeforeStart` | allEditorsInActiveGroup | Saving an untitled editor asks for its name without holding the session back. |
-| `debug.showInStatusBar` | onFirstSessionStart | The launch configuration's folder isn't named. |
-| `debug.toolBarLocation` | floating | `commandCenter` shows the floating toolbar; there is no command center. |
+| `breadcrumbs.showEditorType` | true | The picker covers built-in editors only, and a comparison has no Set Default (Diff Only). |
+| `debug.allowBreakpointsEverywhere` | false | There are no debugger extensions to say which languages take breakpoints; a fixed list of programming languages does. |
+| `debug.autoExpandLazyVariables` | auto | `auto` never expands: CodeRed is not told whether a screen reader is on. |
+| `debug.console.filters` | {} | A preset matches text with `*`, but not by camel-case initials. |
+| `debug.console.fontFamily` | default | Rows with characters outside ASCII in a font of your own are wrapped by an estimate. |
+| `debug.inlineValues` | auto | Pointing at a value that was cut short does not show it whole. |
+| `debug.toolBarLocation` | floating | `commandCenter` shows the floating toolbar, not one beside the command center. |
 | `editor.accessibilityPageSize` | 500 | A page of more than 20,000 bytes is cut round the cursor. |
 | `editor.autoClosingComments` | languageDefined | Only the `/*` and `/**` pairs of C, C++, Java, JavaScript, TypeScript, PHP and Dart, and typing one inside a string or comment closes it too. |
 | `editor.autoIndentOnPasteWithinString` | true | A string is recognised by the colouring of the line the paste starts or ends on. |
@@ -81,11 +81,10 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.wordWrapIndicator` | false | The theme's `editorWordWrapIndicator.foreground` is not read: the arrow has the colour of blanks. |
 | `explorer.autoRevealExclude` | an object | A [set] in a pattern matches ASCII characters only, and braces expand to at most 64 patterns. |
 | `explorer.compactFolders` | true | Folders merged into one row cannot be chosen one by one, and they stay merged when a screen reader is in use. |
-| `explorer.openEditors.visible` | 9 | The Open Editors view cannot be resized by dragging to show more. |
-| `files.readonlyExclude` | {} | Remote files are not covered. |
-| `files.readonlyFromPermissions` | false | Remote files are not covered. |
-| `files.readonlyInclude` | {} | Remote files are not covered. |
-| `files.trimTrailingWhitespaceInRegexAndStrings` | true | Goes by what's coloured as a string; regular expressions coloured otherwise are trimmed. |
+| `files.autoGuessEncoding` | false | CodeRed guesses with its own detector, not upstream's jschardet, so the two can differ on short or unusual text. |
+| `files.candidateGuessEncodings` | [] | CodeRed guesses with its own detector, not upstream's jschardet, so the two can differ on short or unusual text. |
+| `files.simpleDialog.enable` | false | The picker has no OK button, and saving does not start with the file name selected. |
+| `files.simpleDialog.selectInitialPath` | auto | `auto` never selects: CodeRed is not told whether a screen reader is on. |
 | `git.blame.editorDecoration.enabled` | false | Only the focused editor's working file; staged and compared texts have no blame, and the hover has no avatar, statistics actions or links. |
 | `git.blame.editorDecoration.template` | see source | Emoji shortcodes in a subject are left as written, and dates are written year-month-day rather than by locale. |
 | `git.blame.statusBarItem.enabled` | true | Clicking the item doesn't open the commit. |
@@ -111,38 +110,73 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `scm.repositories.visible` | 10 | 0 shows every repository rather than letting the list be resized. |
 | `scm.workingSets.enabled` | false | A branch's set is its open files and the one in front, not the arrangement of editor groups. |
 | `search.defaultViewMode` | ViewMode.List | Folder rows of the tree cannot be replaced, and the tree does not follow search.sortOrder. |
-| `search.followSymlinks` | true | A folder that several links lead to is searched through one of them only. |
 | `search.searchEditor.reusePriorSearchConfiguration` | false | What the prior search editor had is remembered until the window closes, not across restarts. |
 | `search.useIgnoreFilesInFindFiles` | false | CodeRed has no extension host or `workspace.findFiles` API; the name is read and scoped and `App.find_files_heeds_ignores` mirrors the policy, but no API call uses it |
+| `window.autoDetectColorScheme` | false | A change of the system's colours is noticed when the window gets the keyboard or within 30 seconds, not at once. |
+| `window.autoDetectHighContrast` | true | A change is noticed when the window gets the keyboard or within 30 seconds; on Windows, light or dark goes by the apps' theme. |
+| `window.clickThroughInactive` | true | The click is told apart by coming within 100 ms of the window getting the keyboard; not tried on a real window. |
+| `window.commandCenter` | true | No back and forward arrows beside it and no hover; where Linux and Windows have no painted menu strip (a compact or hidden menu bar) there is no command center. |
+| `window.confirmBeforeClose` | see source | The question has no "Do not ask me again" box. |
+| `window.confirmSaveUntitledWorkspace` | true | The question has no "Always discard untitled workspaces" box. |
+| `window.newWindowDimensions` | default | Only the Mac tells where a window is, so elsewhere "inherit" and "offset" give the size alone; "maximized" sizes the window to the free screen rather than maximizing it. |
+| `window.restoreFullscreen` | false | One choice for all windows, that of the last one closed, and not kept when the window is killed. |
+| `window.systemColorTheme` | default | What the system is set to is looked up when the window gets the keyboard or within 30 seconds of a change. |
 | `window.title` | by platform | `${remoteName}` and `${folderLocation}` are empty |
+| `workbench.commandPalette.showAskInChat` | true | Offered whenever an agent is configured, not only with natural language search; what is half written in the Chat view is kept. |
+| `workbench.editor.autoLockGroups` | defaultAutoLockGroupConfiguration | Only the text editor (`default`) and the notebook editor exist to be listed. |
 | `workbench.editor.centeredLayoutFixedWidth` | false | The centred column cannot be resized by dragging, so a fixed width is always the initial 900 points. |
 | `workbench.editor.decorations.badges` | true | Only Git status and problem marks decorate tabs; there are no extension decorations. |
 | `workbench.editor.decorations.colors` | true | Only Git status and problem marks decorate tabs; there are no extension decorations. |
-| `workbench.editor.restoreViewState` | true | Keeps the main cursor and scroll position of closed editors until CodeRed quits, not folds or further cursors, and not across restarts; session restore keeps the places of open tabs whatever the setting says. |
-| `workbench.editor.sharedViewState` | false | Shares the main cursor and scroll position of editors closed since CodeRed started, and nothing else. |
-| `workbench.editor.titleScrollbarSizing` | default | Applies to the tab scroll bar; breadcrumbs have no scroll bar. |
-| `workbench.editor.titleScrollbarVisibility` | auto | Applies to the tab scroll bar, which in auto shows while the pointer is over the tabs and does not fade; breadcrumbs have none. |
-| `workbench.editor.untitled.labelFormat` | content | Names untitled editors in their tabs and the window title; other lists keep Untitled-N. |
+| `workbench.editor.defaultBinaryEditor` | "" | Only `default` and `jupyter-notebook` open a binary file without asking, and the question is a dialog, not a page in the editor. |
+| `workbench.editor.dragToOpenWindow` | true | Only a saved file can be dragged out, and it opens in a new window, not where it is dropped or in a window under the pointer. |
+| `workbench.editor.editorActionsLocation` | default | The actions are Split, Unlock and a More Actions menu (Close All, Close Saved, Lock Group), and in the title bar they are missing where no title bar shows. |
+| `workbench.editor.empty.hint` | text | The one-line hint is not in italics, and its "don't show" acts at once, without a menu. |
+| `workbench.editor.experimental.emptyEditorHintActions` | true | The list has no New Chat Editor entry. |
+| `workbench.editor.historyBasedLanguageDetection` | true | History is the languages open since CodeRed started, and the guesser is not upstream's model. |
+| `workbench.editor.languageDetection` | true | A hand-written guesser of sixteen languages stands in for the model upstream uses, and notebook cells are not detected. |
+| `workbench.editor.languageDetectionHints` | an object | Notebook cells have no hint, so `notebookEditors` does nothing. |
+| `workbench.editor.mouseBackForwardToNavigate` | true | Mouse buttons 4 and 5 reach CodeRed on macOS only. |
+| `workbench.editor.navigationScope` | default | Places in notebooks are remembered by file, not by cell and line. |
+| `workbench.editor.newTabButton` | false | Its menu has the text file and Markdown entries; CodeRed has no chat editor or integrated browser. |
+| `workbench.editor.newWindowDimensions` | default | Maximized windows on macOS only, and only a saved file can be moved or copied into a new window. |
+| `workbench.editor.preferHistoryBasedLanguageDetection` | false | History is the languages open since CodeRed started, and the guesser is not upstream's model. |
+| `workbench.editor.splitOnDragAndDrop` | true | Applies to tabs and files from the explorer: a whole group cannot be dragged. |
+| `workbench.editor.titleScrollbarVisibility` | auto | In auto the tab and breadcrumb scroll bars show while the pointer is over them and do not fade. |
+| `workbench.editorAssociations` |  | Only the text editor (`default`) and the notebook editor can be named. |
+| `workbench.editorLargeFileConfirmation` | see source | The question is a dialog, not a page in the editor, and comparisons and remote files do not ask. |
+| `workbench.externalBrowser` |  | Taken from the user's settings only, never a workspace's, trusted or not; a browser that starts and then fails is not noticed, so the system's does not take over. |
+| `workbench.layoutControl.type` | both | The layout button opens a list of the layout commands in the command box, not upstream's dropdown or Customize Layout picker with its toggles. |
 | `workbench.list.defaultFindMatchType` | fuzzy | Only the explorer has find in the list, and it looks at the rows that show, not inside closed folders. |
 | `workbench.list.defaultFindMode` | highlight | Only the explorer has find in the list, and it looks at the rows that show, not inside closed folders. |
-| `workbench.list.fastScrollSensitivity` | 5 | The command palette, other pickers and menus do not follow it. |
 | `workbench.list.horizontalScrolling` | false | Only the explorer scrolls sideways, and it shows no horizontal scroll bar. |
 | `workbench.list.keyboardNavigation` | highlight | Only the explorer has find in the list, and it looks at the rows that show, not inside closed folders. |
-| `workbench.list.mouseWheelScrollSensitivity` | 1 | The command palette, other pickers and menus do not follow it. |
 | `workbench.list.multiSelectModifier` | ctrlCmd | Only the explorer selects several rows; the Open Editors and Source Control views do not. |
-| `workbench.list.openMode` | singleClick | The Run and Debug and Testing views and the pickers still act on one click. |
-| `workbench.list.scrollByPage` | false | The command palette, other pickers and menus do not follow it. |
-| `workbench.list.smoothScrolling` | false | The command palette, other pickers and menus do not follow it. |
+| `workbench.list.scrollByPage` | false | The debug console, the breadcrumbs lists, the references beside a peek and the Source Control graph and timeline do not follow it. |
+| `workbench.list.smoothScrolling` | false | The debug console, the breadcrumbs lists, the references beside a peek and the Source Control graph and timeline do not follow it. |
 | `workbench.list.typeNavigationMode` | automatic | Only the explorer goes to names by typing. |
 | `workbench.localHistory.enabled` | true | Remote files are not kept, and there is no Timeline view: entries are reached from the Local History commands. |
-| `workbench.quickOpen.closeOnFocusLost` | true | With it off, the box stays open, but the rest of the window cannot be used until it is closed. |
+| `workbench.panel.showLabels` | true | With it off, the pictures have no hover that names them. |
+| `workbench.reduceMotion` | auto | On Windows the system's choice is not read, and a change elsewhere takes up to 30 seconds to be noticed. |
+| `workbench.secondarySideBar.defaultVisibility` | visibleInWorkspace | The secondary side bar holds the Chat view only; while the setting is not set and no agent is configured it stays closed, and a new installation does not show it in an empty window. |
+| `workbench.secondarySideBar.forceMaximized` | false | The secondary side bar holds the Chat view only, and the setting takes effect at startup and when the last editor closes, not the moment it is changed. |
+| `workbench.secondarySideBar.showLabels` | true | The secondary side bar holds the Chat view only, so only its title changes, and the picture has no hover that names it. |
+| `workbench.settings.alwaysShowAdvancedSettings` | product.quality !== 'stable' | Off by default, as in upstream's stable build; only the settings CodeRed reads are listed. |
+| `workbench.settings.applyToAllProfiles` | [] | Set in settings.json only: the settings editor has no "Apply Setting to all Profiles" item, and language blocks are not shared. |
+| `workbench.settings.editor` | ui | The settings editor lists only the settings CodeRed reads, in groups by name with no Commonly Used, language filter, reset or gear menu; objects and lists are changed in the file; a workspace file has no tab of its own. |
+| `workbench.settings.openDefaultKeybindings` | false | The default shortcuts file lists CodeRed's own commands and keys, without `when` conditions or the list of unbound commands. |
+| `workbench.settings.openDefaultSettings` | false | The defaults and the user's file are two editor groups, not one split editor, and list only the settings CodeRed reads; defaults that differ between systems or are made by code are left out. |
+| `workbench.settings.settingsSearchTocBehavior` | filter | The table of contents is CodeRed's own, one level of groups by name. |
+| `workbench.settings.useSplitJSON` | false | The defaults and the user's file are two editor groups, not one split editor, and list only the settings CodeRed reads. |
+| `workbench.shadows` | true | Shadows fall from the title bar and the activity bar only, not from tabs or the panel onto the editor. |
+| `workbench.startupEditor` | welcomePage | The Welcome page is the start screen, not an editor tab, so the first file opened takes its place; `readme` opens the file as text, not a preview; `terminal` opens in the panel, not in the editor area, and only in a trusted folder. |
+| `workbench.tips.enabled` | true | The commands offered are not shuffled, and Open Recent is left out, as CodeRed has no such command. |
 | `workbench.tree.collapseRecursive` | false | Only the explorer folds recursively, by this setting or by Alt. |
 | `workbench.tree.enableStickyScroll` | true | Only the explorer keeps folders at the top. |
-| `workbench.tree.expandMode` | singleClick | The Run and Debug and Testing views still fold on one click. |
 | `workbench.tree.indent` | 8 | the explorer only; its folder marks take the room they always did |
 | `workbench.tree.renderIndentGuides` | onHover | Only the explorer draws indent guides. |
 | `workbench.tree.stickyScrollMaxItemCount` | 7 | Only the explorer keeps folders at the top. |
-| `zenMode.silentNotifications` | true | Hides non-prompt messages including errors because notifications lack severity. |
+| `workbench.view.alwaysShowHeaderActions` | false | Only the explorer's folder header hides its buttons; other views' header buttons always show. |
+| `zenMode.silentNotifications` | true | Errors still show, but they are told from other messages by their wording, so some may be misjudged. |
 
 ## Doesn't apply
 
@@ -232,20 +266,29 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 
 | Setting | Default |
 |---|---|
+| `debug.breakpointsView.presentation` | list |
 | `debug.confirmOnExit` | never |
+| `debug.console.acceptSuggestionOnEnter` | off |
 | `debug.console.closeOnEnd` | false |
 | `debug.console.collapseIdenticalLines` | true |
 | `debug.console.fontSize` | isMacintosh ? 12: 14 |
+| `debug.console.historySuggestions` | true |
 | `debug.console.lineHeight` | 0 |
 | `debug.console.maximumLines` | 10000 |
 | `debug.console.wordWrap` | true |
 | `debug.enableStatusBarColor` | true |
 | `debug.focusEditorOnBreak` | true |
 | `debug.focusWindowOnBreak` | true |
+| `debug.gutterMiddleClickAction` | logpoint |
 | `debug.hideLauncherWhileDebugging` | false |
+| `debug.hideSlowPreLaunchWarning` | false |
+| `debug.onTaskErrors` | prompt |
 | `debug.openDebug` | openOnDebugBreak |
 | `debug.openExplorerOnEnd` | false |
+| `debug.saveBeforeStart` | allEditorsInActiveGroup |
 | `debug.showBreakpointsInOverviewRuler` | false |
+| `debug.showInStatusBar` | onFirstSessionStart |
+| `debug.showInlineBreakpointCandidates` | true |
 | `debug.showVariableTypes` | false |
 
 ### editor
@@ -471,6 +514,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `explorer.incrementalNaming` | simple |
 | `explorer.openEditors.minVisible` | 0 |
 | `explorer.openEditors.sortOrder` | editorOrder |
+| `explorer.openEditors.visible` | 9 |
 | `explorer.sortOrder` | SortOrder.Default |
 | `explorer.sortOrderLexicographicOptions` | LexicographicOptions.Default |
 | `explorer.sortOrderReverse` | false |
@@ -492,12 +536,17 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `files.exclude` | an object |
 | `files.hotExit` | onExit |
 | `files.insertFinalNewline` | false |
+| `files.readonlyExclude` | {} |
+| `files.readonlyFromPermissions` | false |
+| `files.readonlyInclude` | {} |
 | `files.refactoring.autoSave` | true |
 | `files.restoreUndoStack` | true |
 | `files.saveConflictResolution` | askUser |
 | `files.trimFinalNewlines` | false |
 | `files.trimTrailingWhitespace` | false |
+| `files.trimTrailingWhitespaceInRegexAndStrings` | true |
 | `files.watcherExclude` | an object |
+| `files.watcherInclude` | [] |
 
 ### git
 
@@ -634,6 +683,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `search.decorations.badges` | true |
 | `search.decorations.colors` | true |
 | `search.exclude` | an object |
+| `search.followSymlinks` | true |
 | `search.globalFindClipboard` | false |
 | `search.maxResults` | DEFAULT_MAX_SEARCH_RESULTS |
 | `search.mode` | view |
@@ -661,6 +711,10 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 
 | Setting | Default |
 |---|---|
+| `window.closeWhenEmpty` | false |
+| `window.customMenuBarAltFocus` | true |
+| `window.customTitleBarVisibility` | auto |
+| `window.density.editorTabHeight` | default |
 | `window.enableMenuBarMnemonics` | true |
 | `window.menuBarVisibility` | classic |
 | `window.newWindowProfile` | null |
@@ -676,11 +730,14 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 
 | Setting | Default |
 |---|---|
+| `workbench.activityBar.compact` | false |
+| `workbench.activityBar.iconClickBehavior` | toggle |
 | `workbench.activityBar.location` | default |
 | `workbench.colorCustomizations` | {} |
 | `workbench.colorTheme` | the dark theme |
 | `workbench.commandPalette.history` | 50 |
 | `workbench.commandPalette.preserveInput` | false |
+| `workbench.editor.alwaysShowEditorActions` | false |
 | `workbench.editor.autoExpandMinimizedGroups` | true |
 | `workbench.editor.centeredLayoutAutoResize` | true |
 | `workbench.editor.closeEmptyGroups` | true |
@@ -690,6 +747,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `workbench.editor.enablePreviewFromCodeNavigation` | false |
 | `workbench.editor.enablePreviewFromQuickOpen` | false |
 | `workbench.editor.focusRecentEditorAfterClose` | true |
+| `workbench.editor.hiddenEditorTypes` | [] |
 | `workbench.editor.highlightModifiedTabs` | false |
 | `workbench.editor.labelFormat` | default |
 | `workbench.editor.limit.enabled` | false |
@@ -702,29 +760,49 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `workbench.editor.pinnedTabsOnSeparateRow` | false |
 | `workbench.editor.preventPinnedEditorClose` | keyboardAndMouse |
 | `workbench.editor.restoreEditors` | true |
+| `workbench.editor.restoreViewState` | true |
 | `workbench.editor.revealIfOpen` | false |
 | `workbench.editor.scrollToSwitchTabs` | false |
+| `workbench.editor.sharedViewState` | false |
 | `workbench.editor.showIcons` | true |
 | `workbench.editor.showTabIndex` | false |
 | `workbench.editor.showTabs` | multiple |
 | `workbench.editor.splitSizing` | auto |
+| `workbench.editor.swipeToNavigate` | false |
 | `workbench.editor.tabActionCloseVisibility` | true |
 | `workbench.editor.tabActionLocation` | right |
 | `workbench.editor.tabActionUnpinVisibility` | true |
 | `workbench.editor.tabSizing` | fit |
 | `workbench.editor.tabSizingFixedMaxWidth` | 160 |
 | `workbench.editor.tabSizingFixedMinWidth` | 50 |
+| `workbench.editor.titleScrollbarSizing` | default |
+| `workbench.editor.untitled.labelFormat` | content |
 | `workbench.editor.wrapTabs` | false |
 | `workbench.iconTheme` | Seti |
+| `workbench.layoutControl.enabled` | true |
+| `workbench.list.fastScrollSensitivity` | 5 |
+| `workbench.list.mouseWheelScrollSensitivity` | 1 |
+| `workbench.list.openMode` | singleClick |
 | `workbench.localHistory.exclude` |  |
 | `workbench.localHistory.maxFileEntries` | 50 |
 | `workbench.localHistory.maxFileSize` | 256 |
 | `workbench.localHistory.mergeWindow` | 10 |
+| `workbench.notifications.position` | NotificationsPosition.BOTTOM_RIGHT |
+| `workbench.notifications.showInTitleBar` | true |
 | `workbench.panel.defaultLocation` | bottom |
 | `workbench.panel.opensMaximized` | preserve |
+| `workbench.preferredDarkColorTheme` | see source |
+| `workbench.preferredHighContrastColorTheme` | see source |
+| `workbench.preferredHighContrastLightColorTheme` | see source |
+| `workbench.preferredLightColorTheme` | see source |
+| `workbench.quickOpen.closeOnFocusLost` | true |
 | `workbench.quickOpen.preserveInput` | false |
+| `workbench.sash.hoverDelay` | 300 |
+| `workbench.sash.size` | isIOS ? 20: 4 |
 | `workbench.sideBar.location` | left |
 | `workbench.statusBar.visible` | true |
+| `workbench.tree.expandMode` | singleClick |
+| `workbench.trustedDomains.promptInTrustedWorkspace` | false |
 
 ### zenMode
 
@@ -745,18 +823,9 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 
 | Setting | Default |
 |---|---|
-| `debug.allowBreakpointsEverywhere` | false |
-| `debug.autoExpandLazyVariables` | auto |
-| `debug.breakpointsView.presentation` | list |
 | `debug.closeReadonlyTabsOnEnd` | false |
-| `debug.console.acceptSuggestionOnEnter` | off |
-| `debug.console.filters` | {} |
-| `debug.console.historySuggestions` | true |
 | `debug.disassemblyView.closeOnEnd` | true |
 | `debug.disassemblyView.showSourceCode` | true |
-| `debug.hideSlowPreLaunchWarning` | false |
-| `debug.inlineValues` | auto |
-| `debug.showInlineBreakpointCandidates` | true |
 | `debug.showSubSessionsInToolBar` | false |
 | `debug.terminal.clearBeforeReusing` | false |
 
@@ -796,12 +865,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 
 | Setting | Default |
 |---|---|
-| `files.autoGuessEncoding` | false |
-| `files.candidateGuessEncodings` | [] |
 | `files.participants.timeout` | 60000 |
-| `files.simpleDialog.enable` | false |
-| `files.simpleDialog.selectInitialPath` | auto |
-| `files.watcherInclude` | [] |
 
 ### git
 
@@ -834,24 +898,11 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 
 | Setting | Default |
 |---|---|
-| `window.autoDetectColorScheme` | false |
-| `window.autoDetectHighContrast` | true |
 | `window.border` | default |
-| `window.clickThroughInactive` | true |
-| `window.closeWhenEmpty` | false |
-| `window.commandCenter` | true |
-| `window.confirmBeforeClose` | see source |
-| `window.confirmSaveUntitledWorkspace` | true |
 | `window.controlsStyle` | native |
-| `window.customMenuBarAltFocus` | true |
-| `window.customTitleBarVisibility` | auto |
-| `window.density.editorTabHeight` | default |
 | `window.density.layout` | ModernUIDensity.Default |
 | `window.doubleClickIconToClose` | false |
 | `window.nativeFullScreen` | true |
-| `window.newWindowDimensions` | default |
-| `window.restoreFullscreen` | false |
-| `window.systemColorTheme` | default |
 
 ### workbench
 
@@ -859,8 +910,6 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 |---|---|
 | `workbench.accounts.showAvatar` | true |
 | `workbench.activityBar.autoHide` | false |
-| `workbench.activityBar.compact` | false |
-| `workbench.activityBar.iconClickBehavior` | toggle |
 | `workbench.agentFirst.enabled` | false |
 | `workbench.appearanceCustomization.enabled` | false |
 | `workbench.browser.autoReloadOnFileChange` | true |
@@ -883,34 +932,13 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `workbench.commandPalette.experimental.askChatLocation` | chatView |
 | `workbench.commandPalette.experimental.enableNaturalLanguageSearch` | true |
 | `workbench.commandPalette.experimental.suggestCommands` | false |
-| `workbench.commandPalette.showAskInChat` | true |
 | `workbench.diffEditorAssociations` |  |
-| `workbench.editor.alwaysShowEditorActions` | false |
-| `workbench.editor.autoLockGroups` | defaultAutoLockGroupConfiguration |
-| `workbench.editor.defaultBinaryEditor` | "" |
-| `workbench.editor.dragToOpenWindow` | true |
-| `workbench.editor.editorActionsLocation` | default |
-| `workbench.editor.empty.hint` | text |
-| `workbench.editor.experimental.emptyEditorHintActions` | true |
 | `workbench.editor.experimental.emptyEditorHintOpenInMarkdownEditor` | false |
-| `workbench.editor.hiddenEditorTypes` | [] |
-| `workbench.editor.historyBasedLanguageDetection` | true |
-| `workbench.editor.languageDetection` | true |
-| `workbench.editor.languageDetectionHints` | an object |
 | `workbench.editor.markdownDefaultEditorInAgentsWindow` | auto |
-| `workbench.editor.mouseBackForwardToNavigate` | true |
-| `workbench.editor.navigationScope` | default |
-| `workbench.editor.newTabButton` | false |
-| `workbench.editor.newWindowDimensions` | default |
 | `workbench.editor.openLinksInModalOnMiddleClick` | false |
-| `workbench.editor.preferHistoryBasedLanguageDetection` | false |
 | `workbench.editor.splitInGroupLayout` | horizontal |
-| `workbench.editor.splitOnDragAndDrop` | true |
-| `workbench.editor.swipeToNavigate` | false |
 | `workbench.editor.tabActionReserveSpace` | true |
 | `workbench.editor.useModal` | some |
-| `workbench.editorAssociations` |  |
-| `workbench.editorLargeFileConfirmation` | see source |
 | `workbench.enableExperiments` | true |
 | `workbench.experimental.cloudChanges.autoStore` | off |
 | `workbench.experimental.cloudChanges.partialMatches.enabled` | false |
@@ -918,51 +946,23 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `workbench.experimental.modernUIEditorTabStyle` | ModernUIEditorTabStyle.Connected |
 | `workbench.experimental.modernUIUppercaseViewHeaders` | false |
 | `workbench.experimental.share.enabled` | false |
-| `workbench.externalBrowser` |  |
 | `workbench.externalUriOpeners` |  |
 | `workbench.fontAliasing` | default |
 | `workbench.hover.delay` | isMacintosh ? 1500: 500 |
 | `workbench.hover.reducedDelay` | 500 |
-| `workbench.layoutControl.enabled` | true |
-| `workbench.layoutControl.type` | both |
 | `workbench.modernUIFrostedGlass` | true |
 | `workbench.modernUIFrostedGlassOpacity` | see source |
 | `workbench.navigationControl.enabled` | true |
-| `workbench.notifications.position` | NotificationsPosition.BOTTOM_RIGHT |
-| `workbench.notifications.showInTitleBar` | true |
 | `workbench.panel.output` |  |
-| `workbench.panel.showLabels` | true |
-| `workbench.preferredDarkColorTheme` | see source |
-| `workbench.preferredHighContrastColorTheme` | see source |
-| `workbench.preferredHighContrastLightColorTheme` | see source |
-| `workbench.preferredLightColorTheme` | see source |
 | `workbench.productIconTheme` | see source |
-| `workbench.reduceMotion` | auto |
 | `workbench.reduceTransparency` | off |
 | `workbench.remoteIndicator.showExtensionRecommendations` | true |
 | `workbench.sash.autoHideGrippers` | true |
 | `workbench.sash.autoHideGrippersDelay` | 2000 |
-| `workbench.sash.hoverDelay` | 300 |
-| `workbench.sash.size` | isIOS ? 20: 4 |
-| `workbench.secondarySideBar.defaultVisibility` | visibleInWorkspace |
-| `workbench.secondarySideBar.forceMaximized` | false |
-| `workbench.secondarySideBar.showLabels` | true |
-| `workbench.settings.alwaysShowAdvancedSettings` | product.quality !== 'stable' |
-| `workbench.settings.applyToAllProfiles` | [] |
-| `workbench.settings.editor` | ui |
 | `workbench.settings.enableNaturalLanguageSearch` | true |
-| `workbench.settings.openDefaultKeybindings` | false |
-| `workbench.settings.openDefaultSettings` | false |
-| `workbench.settings.settingsSearchTocBehavior` | filter |
 | `workbench.settings.showAISearchToggle` | true |
-| `workbench.settings.useSplitJSON` | false |
-| `workbench.shadows` | true |
 | `workbench.sizeCustomizations` | {} |
-| `workbench.startupEditor` | welcomePage |
-| `workbench.tips.enabled` | true |
 | `workbench.tree.autoCollapseCheckedFolders` | false |
-| `workbench.trustedDomains.promptInTrustedWorkspace` | false |
-| `workbench.view.alwaysShowHeaderActions` | false |
 | `workbench.view.showQuietly` |  |
 | `workbench.welcomePage.experimentalOnboarding` | true |
 | `workbench.welcomePage.preferReducedMotion` | false |
