@@ -155,9 +155,9 @@ PY
 | `workbench.palette.goto-symbol` | P2 | TESTED | Go to symbol | Only from language servers; The text doesn't follow while going through the list |
 | `workbench.command.registry` | P0 | TESTED | Command registry |  |
 | `workbench.command.keybindings` | P0 | VERIFIED | Keybinding resolution and chords |  |
-| `workbench.command.user-keybindings` | P2 | TESTED | User keybindings.json with removals | Bindings for commands CodeRed doesn't have are ignored |
+| `workbench.command.user-keybindings` | P2 | TESTED | User keybindings.json with removals | Bindings for commands CodeRed doesn't have are ignored; Shifted symbols typed without Cmd, Option or Control go by the US keyboard layout |
 | `workbench.command.context-keys` | P1 | TESTED | When-clause context keys | Names for features CodeRed doesn't have are never set; of the notebook's, only the focus and cell type ones; config. knows the defaults of 44 common settings; for the rest, only what's written in a settings file; 'in' doesn't see the names in a setting's defaults, such as those of files.exclude |
-| `workbench.command.menus` | P1 | TESTED | Menu bar and context menus | No menus from settings or extensions; Off the Mac, pressing Alt alone doesn't go to the menu bar; Alt with a menu's letter and Alt+F10 do; window.menuBarVisibility: compact shows the bar as classic does |
+| `workbench.command.menus` | P1 | TESTED | Menu bar and context menus | No menus from settings or extensions; Off the Mac, pressing Alt alone doesn't go to the menu bar; Alt with a menu's letter and Alt+F10 do |
 | `workbench.config.layers` | P1 | PARTIAL | Default, user, workspace, folder settings | User, workspace, folder and language layers with a subset of settings |
 | `workbench.config.profiles` | P2 | TESTED | Profiles: switch, create, copy, rename, delete, remembered by folder and bare windows, export/import .code-profile files, and restart language servers on switch | No Profiles editor, icons or templates; No temporary profiles, and no parts shared with the default profile; Extension IDs in .code-profile files are listed by import but not installed or run |
 | `workbench.config.language-overrides` | P2 | TESTED | Per-language settings | Only the nine settings that may differ by language |
@@ -182,7 +182,7 @@ PY
 | `workbench.scm.git-status` | P1 | TESTED | Git status, stage, commit | One repository per folder, and it has to begin at or below a trusted folder; No stash, amend, merge, rebase, tags or history view; Changes made by other programs show within about five seconds |
 | `workbench.scm.diff-editor` | P2 | TESTED | Diff editor | Side by side only, and only for Git's changes; Whole lines are marked, not the words in them; The left side can't be selected or copied; A file and its comparison share one tab |
 | `workbench.scm.gutter` | P2 | TESTED | Gutter change marks | Pressing a mark doesn't show the old text; files over 2 MB have no marks |
-| `workbench.lang.lsp-client` | P1 | TESTED | Language server client | Sends whole texts; one server per language |
+| `workbench.lang.lsp-client` | P1 | TESTED | Language server client | Sends whole texts; one server per language; Changing codered.languageServers restarts affected servers; other settings changes wait for the next start |
 | `workbench.lang.diagnostics` | P1 | TESTED | Diagnostics and Problems view | No filter in the list; underlines don't move while you type |
 | `workbench.lang.completion` | P1 | TESTED | Completion | No snippets, no documentation beside the list; without a server, words from the open file only |
 | `workbench.lang.hover-signature` | P2 | TESTED | Hover and signature help | No italics, pictures or links to commands in Markdown; The text in the box can't be selected or the box resized; While a program is stopped, hovering doesn't show a variable's value; No Configure Trusted Domains: a website is asked about every time; Accepting a completion doesn't bring hints by itself |
@@ -254,7 +254,7 @@ PY
 | id | P | Status | Description | Limitations |
 |---|---|---|---|---|
 | `editor.settings.cursor-and-scrolling` | P1 | TESTED | The cursor's shape and blinking, the current line's mark, bracket matching and scrolling settings | editor.cursorBlinking: smooth, phase and expand blink as blink does; editor.mouseWheelZoom goes by the text zoom's steps |
-| `editor.settings.typing` | P1 | TESTED | Overtyping and deleting closers, copying and pasting with several cursors, comments, word separators and the multi-cursor key | editor.wordSeparators: whole-word Find and growing the selection still use the usual ones |
+| `editor.settings.typing` | P1 | TESTED | Overtyping and deleting closers, copying and pasting with several cursors, comments, word separators and the multi-cursor key |  |
 | `editor.settings.suggest-kinds` | P1 | TESTED | editor.suggest.show... for each kind, and editor.snippetSuggestions | editor.suggest.showDeprecated and insertMode aren't read; snippetSuggestions top and bottom order within CodeRed's own ranking, not upstream's fuzzy score |
 | `editor.format-as-you-edit` | P1 | TESTED | editor.formatOnPaste and editor.formatOnType via the language server | Only runs when an active language server advertises range or on-type formatting |
 | `editor.tab-completion-and-drag` | P1 | TESTED | editor.tabCompletion and editor.dragAndDrop for selected text |  |

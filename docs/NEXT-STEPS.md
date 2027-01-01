@@ -18,13 +18,12 @@ Known problems:
 - Debugging supports several sessions at once and `compounds` from `launch.json`, tried with fake adapters; it requires a standard I/O adapter and shows the active session's call stack. Test live adapters on Linux and Windows.
 
 - Once, in a scripted run of the real window, nothing after the first save arrived. Six repeats of the same steps passed. The cause isn't known; if keys or saves ever go missing, start here.
-- A shortcut on a shifted symbol, such as `shift+/`, isn't found when typed without Cmd, Option or Control.
 - The terminal starts afresh with CodeRed; shells don't come back after a restart. Splits follow the shell's folder only when it reports it with OSC 7, and the profile list has the system's built-in shells plus those in settings.
 - Tasks: `${command:...}` and `command` inputs are refused, and so are task types that come from extensions. Test PowerShell and cmd quoting in real Windows shells.
 - Discarding many new files moves them to the Trash one at a time and holds up the window meanwhile.
 - A profile's folder can't be shared with the default one, as VS Code allows part by part.
 - Settings Sync rewrites merged `settings.json` and `keybindings.json` as sorted pretty JSON, so comments and original ordering are lost, and it syncs only settings, shortcuts and snippets. Git pull uses `--ff-only` and Git failures are reported rather than retried.
-- One language server per language; changing the setting needs a restart.
+- One language server per language.
 - Underlines stay where they were until the server answers an edit.
 - Words such as `all` are coloured as keywords in Blood even when they're names.
 - Renaming opens every file it changes in a tab. Servers that move files while renaming are refused.

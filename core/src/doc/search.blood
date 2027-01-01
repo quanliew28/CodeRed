@@ -5,21 +5,21 @@ namespace codered.core
 pub struct Hit { pub from: u64, pub to: u64 }
 
 @derive(Eq)
-pub struct Query { pub text: str = "", pub match_case: bool = false, pub whole_word: bool = false, pub regex: bool = false }
+pub struct Query { pub text: str = "", pub match_case: bool = false, pub whole_word: bool = false, pub regex: bool = false, pub marks: Option<str> = .None }
 
-pub enum Searcher { Empty, Bad { why: str }, Plain { needle: str, word: bool }, Pattern { m: regex.Matcher, word: bool }, Script { m: regex.PcreMatcher, quick: Option<regex.Matcher>, word: bool, across: bool, ends: bool } }
+pub enum Searcher { Empty, Bad { why: str }, Plain { needle: str, word: bool, marks: Option<str> }, Pattern { m: regex.Matcher, word: bool, marks: Option<str> }, Script { m: regex.PcreMatcher, quick: Option<regex.Matcher>, word: bool, marks: Option<str>, across: bool, ends: bool } }
 
 pub fn Query.compile(q: Query) -> Searcher {
     if q.text.is_empty() { return .Empty }
     if q.regex { return q.script() }
     // Over several lines, either line end fits.
-    if q.text.contains("\n") { return Query { text: escape(q.text.replace("\r\n", "\n")), match_case: q.match_case, whole_word: q.whole_word, regex: true }.script() }
-    if q.match_case { return .Plain { needle: q.text.clone(), word: q.whole_word } }
+    if q.text.contains("\n") { return Query { text: escape(q.text.replace("\r\n", "\n")), match_case: q.match_case, whole_word: q.whole_word, regex: true, marks: q.marks.clone() }.script() }
+    if q.match_case { return .Plain { needle: q.text.clone(), word: q.whole_word, marks: q.marks.clone() } }
     let body = escape(q.text)
     let flags = if q.match_case { "(?m)" } else { "(?im)" }
     let made = try regex.Matcher.compile("$flags$body", regex.CompileOptions { budget: .Runtime })
     match move made {
-        .Ok(m) => .Pattern { m: move m, word: q.whole_word }
+        .Ok(m) => .Pattern { m: move m, word: q.whole_word, marks: q.marks.clone() }
         .Err(_) => .Bad { why: "Invalid regular expression" }
     }
 }
@@ -35,7 +35,7 @@ priv fn Query.script(q: Query) -> Searcher {
         let other = try regex.Matcher.compile(p, regex.CompileOptions { budget: .Runtime })
         if move other is .Ok(o) { quick = .Some(move o) }
     }
-    .Script { m: move m, quick: move quick, word: q.whole_word, across: spans_lines(q.text), ends: q.text.contains("$$") }
+    .Script { m: move m, quick: move quick, word: q.whole_word, marks: q.marks.clone(), across: spans_lines(q.text), ends: q.text.contains("$$") }
 }
 
 /// Whether both engines read `p` alike, but for which of several matches at one place they take.
@@ -84,35 +84,35 @@ pub fn escape(s: str) -> str {
 priv fn Searcher.find(s: Searcher, d: [u8], from: u64) -> Option<Hit> {
     let at = from
     while at <= d.len() {
-        let (hit, word) = match s {
+        let (hit, word, marks) = match s {
             .Empty | .Bad { .. } | .Script { .. } => return .None
-            .Plain { needle, word } => {
+            .Plain { needle, word, marks } => {
                 let i = std.bytes.find(d, at, d.len(), needle)
                 if i >= d.len() { return .None }
-                (Hit { from: i, to: i + needle.len() }, word)
+                (Hit { from: i, to: i + needle.len() }, word, marks.clone())
             }
-            .Pattern { m, word } => {
+            .Pattern { m, word, marks } => {
                 let .Some(span) = m.find_bytes_at(d, at) else { return .None }
-                (Hit { from: span.lo, to: span.hi }, word)
+                (Hit { from: span.lo, to: span.hi }, word, marks.clone())
             }
         }
-        if hit.to > hit.from && (!word || is_whole(d, hit)) { return .Some(hit) }
+        if hit.to > hit.from && (!word || is_whole(d, hit, marks)) { return .Some(hit) }
         at = hit.from + 1
         while at < d.len() && is_cont(d[at]) { at += 1 }
     }
     .None
 }
 
-priv fn edge(d: [u8], at: u64) -> bool {
+priv fn edge(d: [u8], at: u64, marks: Option<str>) -> bool {
     if at == 0 || at >= d.len() { return true }
     let i = at - 1
     while i > 0 && is_cont(d[i]) { i -= 1 }
-    let a = if d[i] < 0x80 { kind_of(d[i].to_u32()) } else { Kind.Word }
-    let b = if d[at] < 0x80 { kind_of(d[at].to_u32()) } else { Kind.Word }
+    let a = if d[i] < 0x80 { kind_among(d[i].to_u32(), marks) } else { Kind.Word }
+    let b = if d[at] < 0x80 { kind_among(d[at].to_u32(), marks) } else { Kind.Word }
     a != b || !(a is .Word)
 }
 
-priv fn is_whole(d: [u8], h: Hit) -> bool { edge(d, h.from) && edge(d, h.to) }
+priv fn is_whole(d: [u8], h: Hit, marks: Option<str>) -> bool { edge(d, h.from, marks) && edge(d, h.to, marks) }
 
 /// Every match, up to `limit`.
 pub fn Searcher.find_all(s: Searcher, d: [u8], limit: u64) -> Vec<Hit> {
@@ -140,14 +140,14 @@ pub fn Searcher.matches(s: Searcher, d: [u8], limit: u64) -> Vec<Found> {
 /// that names them, all at once with every `\r\n` as `\n`.
 priv fn Searcher.run(s: Searcher, d: [u8], limit: u64, groups: bool) -> Vec<Found> {
     let out: Vec<Found> = []
-    let .Script { m, quick, word, across, ends } = s else { return out }
+    let .Script { m, quick, word, marks, across, ends } = s else { return out }
     let sc = m.scratch()
     if across {
         let t = Vec.with_capacity<u8>(d.len())
         // Where a `\r` was left out.
         let cuts: Vec<u64> = []
         for i in 0..d.len() { if d[i] == '\r' && i + 1 < d.len() && d[i + 1] == '\n' { cuts.push(t.len()) } else { t.push(d[i]) } }
-        walk(m, quick, word, t, 0, limit, groups, mut sc, mut out)
+        walk(m, quick, word, marks.clone(), t, 0, limit, groups, mut sc, mut out)
         if cuts.is_empty() { return out }
         let k: u64 = 0
         for n in 0..out.len() {
@@ -171,7 +171,7 @@ priv fn Searcher.run(s: Searcher, d: [u8], limit: u64, groups: bool) -> Vec<Foun
         }
         let end = std.bytes.find(d, at, d.len(), "\n")
         let stop = if end > at && end < d.len() && d[end - 1] == '\r' { end - 1 } else { end }
-        walk(m, .None, word, d[at..stop], at, limit, groups, mut sc, mut out)
+        walk(m, .None, word, marks.clone(), d[at..stop], at, limit, groups, mut sc, mut out)
         if end >= d.len() { break }
         at = end + 1
     }
@@ -179,7 +179,7 @@ priv fn Searcher.run(s: Searcher, d: [u8], limit: u64, groups: bool) -> Vec<Foun
 }
 
 /// Upstream's `Searcher.next`, over and over on one text, which is at `base` in the whole.
-priv fn walk(m: regex.PcreMatcher, quick: Option<regex.Matcher>, word: bool, t: [u8], base: u64, limit: u64, groups: bool, mut sc: regex.PcreScratch, mut out: Vec<Found>) {
+priv fn walk(m: regex.PcreMatcher, quick: Option<regex.Matcher>, word: bool, marks: Option<str>, t: [u8], base: u64, limit: u64, groups: bool, mut sc: regex.PcreScratch, mut out: Vec<Found>) {
     let at: u64 = 0
     let last: Option<Hit> = .None
     while out.len() < limit {
@@ -200,7 +200,7 @@ priv fn walk(m: regex.PcreMatcher, quick: Option<regex.Matcher>, word: bool, t: 
         }
         last = .Some(h)
         at = h.to
-        if word && !is_whole(t, h) { continue }
+        if word && !is_whole(t, h, marks.clone()) { continue }
         let texts: Vec<str> = []
         if groups { for g in got { texts.push(if g is .Some(x) { std.text.from_utf8_lossy(t[x.lo..x.hi]) } else { "" }) } }
         out.push(Found { hit: Hit { from: base + h.from, to: base + h.to }, groups: move texts })
@@ -229,7 +229,7 @@ pub fn Doc.add_next(mut d: Doc) -> bool {
     }
     let s = d.cursor()
     let text = d.buf.text(s.from(), s.to())
-    let q = Query { text: text.clone(), match_case: d.word_mode, whole_word: d.word_mode }
+    let q = Query { text: text.clone(), match_case: d.word_mode, whole_word: d.word_mode, marks: d.marks.clone() }
     let all = q.compile().find_all(d.buf.read(0, d.buf.len()), std.u64.MAX)
     // The first match after the last one added that isn't selected yet, going around.
     let n = all.len()
@@ -255,7 +255,7 @@ pub fn Doc.select_same(mut d: Doc) -> bool {
     if d.cursor().is_empty() { let s = d.cursor(); d.select([s], 0); let _ = d.add_next() }
     let s = d.cursor()
     if s.is_empty() { return false }
-    let q = Query { text: d.buf.text(s.from(), s.to()), match_case: d.word_mode, whole_word: d.word_mode }
+    let q = Query { text: d.buf.text(s.from(), s.to()), match_case: d.word_mode, whole_word: d.word_mode, marks: d.marks.clone() }
     let all = q.compile().find_all(d.buf.read(0, d.buf.len()), std.u64.MAX)
     if all.is_empty() { return false }
     let main: u64 = 0

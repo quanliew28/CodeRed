@@ -657,6 +657,33 @@ test "a two-step key from VS Code leaves Copy alone" {
     }
 }
 
+test "a shortcut on a shifted symbol works without Cmd, Option or Control" {
+    assert unshifted("?") == "/" && unshifted("!") == "1" && unshifted("+") == "=" && unshifted("{") == "[" && unshifted("~") == "`" && unshifted("A") == "a" && unshifted("a") == "a"
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.txt", "one\n")).is_ok()
+            assert a.open("$dir/a.txt")
+            // Without a binding, a shifted symbol is still ordinary text.
+            a.types("?")
+            assert a.text() == "?one\n"
+            // The system sends '?' as text; Shift and / in keybindings.json still find it.
+            a.keys = bindings(commands(), "[{\"key\":\"shift+/\",\"command\":\"undo\"}]")
+            a.types("?")
+            assert a.text() == "one\n"
+            // Another shifted punctuation key does the same.
+            assert (try write("$dir/b.txt", "two\n")).is_ok()
+            assert a.open("$dir/b.txt")
+            a.keys = bindings(commands(), "[{\"key\":\"shift+1\",\"command\":\"undo\"}]")
+            a.types("!")
+            assert a.text() == "two\n"
+            // With no binding, all the shifted symbols type as they should.
+            a.keys = bindings(commands(), "")
+            a.types("?!@")
+            assert a.text() == "?!@two\n"
+        }?
+    }
+}
+
 test "when conditions" {
     let c = Context { facts: [("editorTextFocus", "true"), ("editorLangId", "rust")] }
     for yes in ["", "editorTextFocus", "!terminalFocus", "editorTextFocus && !editorReadonly", "terminalFocus || editorTextFocus", "editorLangId == rust", "editorLangId == 'rust'", "editorLangId != c", "!(terminalFocus || editorReadonly) && editorTextFocus", "terminalFocus && terminalFocus || true", "editorReadonly == false"] { assert holds(yes, c) }
@@ -826,6 +853,83 @@ test "files.associations: a server is told when a rename or the settings change 
             a.talk()
             let said = std.text.from_utf8_lossy(a.talks[0].session.out)
             assert said.contains("didOpen") && said.contains("a.alt")
+        }?
+    }
+}
+
+test "changing codered.languageServers restarts or stops the affected servers" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try std.sys.Fs.make_dir_all(a.home)).is_ok()
+            let settings = "${a.home}/settings.json"
+            assert (try write(settings, "{\"codered.languageServers\":{\"python\":\"one\",\"rust\":\"two\"}}")).is_ok()
+            assert (try write("$dir/a.py", "x\n")).is_ok()
+            assert (try write("$dir/b.rs", "y\n")).is_ok()
+            assert (try write("$dir/c.go", "z\n")).is_ok()
+            a.load_config()
+            a.load_tree()
+            assert a.open("$dir/a.py")
+            a.talk()
+            assert a.talks.len() == 1 && a.talks[0].language == "python" && a.talks[0].command == ["one"]
+            assert a.files[0].told > 0
+            a.files[0].problems = [bad_at(0, .Error, "old")]
+            // A folder's settings can't name a server or alter a running one.
+            assert (try std.sys.Fs.make_dir_all("$dir/.vscode")).is_ok()
+            assert (try write("$dir/.vscode/settings.json", "{\"codered.languageServers\":{\"python\":\"evil\"}}")).is_ok()
+            a.load_config()
+            assert a.talks.len() == 1 && a.talks[0].command == ["one"] && !a.talks[0].renew && !a.talks[0].retire
+            assert a.files[0].told > 0 && a.files[0].problems.len() == 1
+            // A changed command renews the talk and clears what the old server said.
+            assert (try write(settings, "{\"codered.languageServers\":{\"python\":\"twe\",\"rust\":\"two\"}}")).is_ok()
+            a.load_config()
+            assert a.talks.len() == 1 && a.talks[0].command == ["twe"] && a.talks[0].renew && !a.talks[0].retire
+            assert a.talks[0].session.phase is .Starting
+            assert a.files[0].told == 0 && a.files[0].problems.is_empty()
+            a.talks[0].renew = false
+            a.talks[0].session.phase = .Ready
+            a.talk()
+            assert a.files[0].told > 0 && std.text.from_utf8_lossy(a.talks[0].session.out).contains("didOpen")
+            // A new server is started when a file of its language next talks.
+            assert (try write(settings, "{\"codered.languageServers\":{\"python\":\"twe\",\"go\":\"three\"}}")).is_ok()
+            a.load_config()
+            assert a.open("$dir/c.go")
+            a.talk()
+            assert a.talks.len() == 2 && a.talks[1].language == "go" && a.talks[1].command == ["three"]
+            a.talks[1].renew = false
+            // Removing a language retires its talk; pump ends it and forgets it.
+            a.files[0].problems = [bad_at(0, .Error, "old")]
+            assert (try write(settings, "{\"codered.languageServers\":{\"go\":\"three\"}}")).is_ok()
+            a.load_config()
+            assert a.talks[0].language == "python" && a.talks[0].retire && !a.talks[0].renew
+            assert a.talks[1].language == "go" && !a.talks[1].retire && !a.talks[1].renew
+            assert a.files[0].told == 0 && a.files[0].problems.is_empty()
+            a.talks[1].session.phase = .Down
+            let live: Vec<Live> = []
+            a.pump(mut live)
+            assert a.talks.len() == 1 && a.talks[0].language == "go"
+            // Naming it again starts a fresh talk with the new command.
+            assert (try write(settings, "{\"codered.languageServers\":{\"python\":\"boot\",\"go\":\"three\"}}")).is_ok()
+            a.load_config()
+            a.talk()
+            assert a.talks.len() == 2 && a.talks[1].language == "python" && a.talks[1].command == ["boot"] && a.talks[1].session.phase is .Starting
+            a.talks[1].renew = false
+            // In a folder that isn't trusted nothing restarts or starts.
+            a.trust.all = false
+            a.trust.said = [(dir.clone(), false)]
+            assert !a.trusted()
+            assert (try write(settings, "{\"codered.languageServers\":{\"python\":\"evil\",\"go\":\"three\"}}")).is_ok()
+            a.load_config()
+            let py: u64 = 0
+            for t in 0..a.talks.len() { if a.talks[t].language == "python" { py = t } }
+            assert a.talks[py].retire && !a.talks[py].renew && a.files[0].told == 0 && a.files[1].told > 0
+            a.talk()
+            a.pump(mut live)
+            assert a.talks.len() == 1 && a.talks[0].language == "go"
+            // Trusted again, its next talk gets the new command.
+            a.trust.all = true
+            a.talk()
+            assert a.talks.len() == 2 && a.talks[1].language == "python" && a.talks[1].command == ["evil"]
+            end_all(move live)
         }?
     }
 }
