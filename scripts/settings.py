@@ -201,7 +201,6 @@ PARTLY = {
     'git.defaultCloneDirectory': 'Fills in the folder typed in a box; there is no folder dialog.',
     'git.worktreeSymlinkFolders': 'On Windows a symbolic link is made, not a junction, so it needs the right to make one.',
     'git.useEditorAsCommitInput': 'Git fills the editor and CodeRed commits the file once it is closed, so a pre-commit hook runs then and prepare-commit-msg runs twice.',
-    'git.supportCancellation': 'Cancel is in the Source Control view and the command palette, not in a notification.',
     'problems.defaultViewMode': 'The table has no quick-fix light bulb, code links or column resizing, and does not interleave two servers problems for one file by place.',
     'workbench.list.horizontalScrolling': 'The list beside a peek, the breadcrumbs lists and the debug console do not scroll sideways.',
     'explorer.compactFolders': 'Rows stay merged when a screen reader is in use.',
@@ -230,7 +229,6 @@ PARTLY = {
     'workbench.editor.defaultBinaryEditor': 'Only `default` and `jupyter-notebook` can open a binary file without asking.',
     'git.mergeEditor': "Only conflicts have checkboxes (no Show Non-Conflicting Changes), the sides are not highlighted or scrolled together, the layout is not remembered, closing a saved file with conflicts left does not ask, and a file with unsaved changes is not reset to the base.",
     'debug.disassemblyView.showSourceCode': 'Source lines come only from files on disk, not from sources only the adapter has.',
-    'files.participants.timeout': "Servers are asked first about what the explorer does, not about files made by saving an untitled one or by a server's own edit; no progress notification cancels the wait.",
 }
 # Where CodeRed has nothing for the setting to act on: a name or a prefix ending in a dot, and why.
 NA = [

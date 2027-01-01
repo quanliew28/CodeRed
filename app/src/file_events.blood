@@ -9,7 +9,10 @@ namespace codered
 pub enum FileOp { Create, Rename, Delete }
 
 /// Something the explorer has been asked to do, until the servers have had their say.
-pub enum HeldOp { Name { naming: NameField }, Delete { paths: Vec<str>, trash: bool }, Move { paths: Vec<str>, to: str }, MoveOver { paths: Vec<str>, to: str, merge: bool } }
+pub enum HeldOp { Name { naming: NameField }, Delete { paths: Vec<str>, trash: bool }, Move { paths: Vec<str>, to: str }, MoveOver { paths: Vec<str>, to: str, merge: bool },
+    /// An untitled file about to be saved under a name, and a server's own edit that makes, moves
+    /// or deletes files.
+    SaveNew { file: u64, path: str }, Applied { language: str, reply: str, files: Vec<(str, Vec<(codered.lsp.Range, str)>)>, deeds: Vec<codered.lsp.FileDeed>, versions: Vec<(u64, u64)> } }
 
 /// `asked` are the servers still to answer, by language, with the question's number.
 pub struct HeldFiles {
@@ -17,6 +20,8 @@ pub struct HeldFiles {
     pub kind: FileOp
     pub asked: Vec<(str, u64)>
     pub until: u64
+    /// When it was asked; the progress shows after a moment.
+    pub since: u64
     pub versions: Vec<(u64, u64)>
     pub files: Vec<(str, Vec<(codered.lsp.Range, str)>)> = []
     pub deeds: Vec<codered.lsp.FileDeed> = []
@@ -65,7 +70,7 @@ pub fn App.hold_files(mut a: App, kind: FileOp, items: Vec<(str, str, bool)>, mo
     }
     if asked.is_empty() { return .Some(move op) }
     a.asked_at = a.now
-    a.held_files.push(HeldFiles { op: move op, kind, asked: move asked, until: a.now + wait * MS, versions: [(f.id, f.doc.version) for f in a.files] })
+    a.held_files.push(HeldFiles { op: move op, kind, asked: move asked, until: a.now + wait * MS, since: a.now, versions: [(f.id, f.doc.version) for f in a.files] })
     a.stale = true
     .None
 }
@@ -172,6 +177,42 @@ priv fn App.go_ahead(mut a: App, h: u64, with: bool) needs { std.sys.Fs, std.os.
         }
         .Move { paths, to } => a.move_files([p.clone() for p in paths if is_there(p)], to)
         .MoveOver { paths, to, merge } => a.move_over([p.clone() for p in paths if is_there(p)], to, merge)
+        .SaveNew { file, path } => a.save_to(file, .Some(path.clone()))
+        .Applied { language, reply, files, deeds, versions } => a.apply_for_server(language, reply, files, deeds, versions)
     }
     a.files_through = false
+}
+
+/// What a server's own edit does to files, as the participants are asked about it.
+pub fn deed_items(deeds: Vec<codered.lsp.FileDeed>) -> (FileOp, Vec<(str, str, bool)>) needs { std.sys.Fs } {
+    let kind: FileOp = match deeds[0].kind { .Make => .Create, .Move => .Rename, .Drop => .Delete }
+    let first = deeds[0].kind
+    (kind, [(d.path.clone(), d.to.clone(), plain_dir(d.path)) for d in deeds if (d.kind is .Make && first is .Make) || (d.kind is .Move && first is .Move) || (d.kind is .Drop && first is .Drop)])
+}
+
+/// Cancel in the participants' notification: what was asked for is done without their changes.
+pub fn App.cancel_participants(mut a: App) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let h: u64 = 0
+    while h < a.held_files.len() {
+        if a.held_files[h].asking { h += 1; continue }
+        for (language, id) in a.held_files[h].asked { for t in 0..a.talks.len() { if a.talks[t].language == language { a.talks[t].session.cancel(id) } } }
+        a.go_ahead(h, false)
+    }
+}
+
+/// The notifications with a Cancel button, shown while there's something to cancel: a sync
+/// (`git.supportCancellation`) and the file participants (`files.participants.timeout`).
+pub fn App.progress_notes(mut a: App) {
+    let git = a.git_can_cancel()
+    let held = ""
+    for h in a.held_files { if !h.asking && a.now >= h.since + 500 * MS { held = "Running File ${match h.kind { .Create => "Create", .Rename => "Rename", .Delete => "Delete" }} Participants..." } }
+    for (kind, text) in [(1u8, if git { "Syncing. Cancelling may cause serious damages to the repository" } else { "" }), (2u8, held)] {
+        let on = !text.is_empty()
+        let was = if kind == 1 { a.progress_git } else { a.progress_files }
+        if on == was { continue }
+        if kind == 1 { a.progress_git = on } else { a.progress_files = on }
+        a.notes = [n.clone() for n in a.notes if n.cancels != kind]
+        if on { a.notes.push(Note { text: text.clone(), until: a.now + 3_600_000 * MS, fresh: false, cancels: kind }) }
+        a.stale = true
+    }
 }
