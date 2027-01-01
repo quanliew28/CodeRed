@@ -10,17 +10,17 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 |---|---|---|---|---|
 | `breadcrumbs` | 33 | 1 | 0 | 0 |
 | `debug` | 15 | 6 | 14 | 0 |
-| `editor` | 152 | 6 | 103 | 35 |
-| `explorer` | 19 | 1 | 7 | 0 |
+| `editor` | 194 | 46 | 21 | 35 |
+| `explorer` | 23 | 3 | 1 | 0 |
 | `files` | 19 | 4 | 6 | 0 |
-| `git` | 47 | 6 | 52 | 0 |
-| `problems` | 5 | 0 | 1 | 0 |
-| `scm` | 9 | 0 | 23 | 0 |
-| `search` | 14 | 2 | 19 | 0 |
+| `git` | 84 | 15 | 6 | 0 |
+| `problems` | 5 | 1 | 0 | 0 |
+| `scm` | 22 | 8 | 2 | 0 |
+| `search` | 27 | 4 | 4 | 0 |
 | `window` | 10 | 1 | 18 | 4 |
-| `workbench` | 42 | 9 | 135 | 0 |
+| `workbench` | 49 | 27 | 110 | 0 |
 | `zenMode` | 8 | 1 | 0 | 0 |
-| All | 373 | 37 | 378 | 39 |
+| All | 489 | 117 | 182 | 39 |
 
 ## Partly
 
@@ -33,24 +33,86 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `debug.saveBeforeStart` | allEditorsInActiveGroup | Saving an untitled editor asks for its name without holding the session back. |
 | `debug.showInStatusBar` | onFirstSessionStart | The launch configuration's folder isn't named. |
 | `debug.toolBarLocation` | floating | `commandCenter` shows the floating toolbar; there is no command center. |
+| `editor.accessibilityPageSize` | 500 | A page of more than 20,000 bytes is cut round the cursor. |
+| `editor.autoClosingComments` | languageDefined | Only the `/*` and `/**` pairs of C, C++, Java, JavaScript, TypeScript, PHP and Dart, and typing one inside a string or comment closes it too. |
+| `editor.autoIndentOnPasteWithinString` | true | A string is recognised by the colouring of the line the paste starts or ends on. |
+| `editor.codeLens` | true | A lens takes a whole line of its own; only server commands and showing references can be run from one. |
+| `editor.codeLensFontFamily` | "" | One family for the window, not one per language. |
+| `editor.codeLensFontSize` | 0 | The row stays a line high, so large letters overlap the text. |
+| `editor.colorDecorators` | true | The squares open no colour picker, wrapping does not count their room, and they keep their own border whatever the theme says. |
 | `editor.cursorBlinking` | blink | `smooth`, `phase` and `expand` blink as `blink` does |
+| `editor.cursorSmoothCaretAnimation` | off | `explicit` glides for every move that leaves the text as it was, not only those the keyboard or mouse made. |
+| `editor.definitionLinkOpensInPeek` | false | The word is not underlined while the key is held, and the click has no variant that opens to the side. |
+| `editor.doubleClickSelectsBlock` | true | Brackets in strings and comments count, and a string is recognised by its colouring. |
+| `editor.dropIntoEditor.enabled` | true | Only files dragged from the explorer can be dropped into text, not ones from other programs. |
+| `editor.foldingImportsByDefault` | false | A file closed and opened again has its imports closed again, even if they were left open. |
 | `editor.foldingMaximumRegions` | 5000 | Nothing says that the limit was reached. |
-| `editor.padding.top` | 0 | The minimap does not leave the same room above its first line. |
+| `editor.foldingStrategy` | auto | A server's `workspace/foldingRange/refresh` is not heeded: its ranges are asked for again only after an edit. |
+| `editor.fontLigatures` | EditorFontLigatures.OFF | Only macOS turns ligatures and other font features on or off, and one setting holds for every language. |
+| `editor.fontWeight` | normal | Only four weights (regular, medium, semibold and bold), so lighter ones are drawn regular, and one weight for every language. |
+| `editor.fullwidthCharacterWidth` | font | `font` still gives a full-width character two columns, and `twoCells` centres it as if its glyph were one em wide. |
+| `editor.gotoLocation.alternativeDefinitionCommand` | editor.action.goToReferences | `editor.action.revealDefinitionAside` opens in the same group. |
+| `editor.guides.bracketPairs` | false | Pairs that open more than 500 lines above the view aren't drawn, and a theme's `editorBracketPairGuide` colours aren't read. |
+| `editor.inlayHints.enabled` | on | Wrapping does not count the room hints take, and they cannot be clicked or hovered. |
+| `editor.inlayHints.fontFamily` | "" | One family for the window, not one per language. |
+| `editor.language.colorizedBracketPairs` | null | Pairs of more than one character, such as `begin` and `end`, are left out. |
+| `editor.largeFileOptimizations` | true | CodeRed's limits for large files turn off wrapping, folding, sticky lines and symbols, not colouring. |
+| `editor.letterSpacing` | 0 on macOS, else 0 | One value for every language. |
+| `editor.linkedEditing` | false | Only a language server gives the ranges; there is no Start Linked Editing command and the mark keeps its own red whatever the theme says. |
+| `editor.links` | true | Only web and file addresses written in the text; servers' document links are not asked for, and nothing says so on hover. |
+| `editor.minimap.markSectionHeaderRegex` | see source | The expression is run by PCRE, whose syntax differs from JavaScript's in places. |
+| `editor.minimap.showMarkSectionHeaders` | true | Whether a `MARK:` is in a comment goes by the quick colouring, which may miss a block comment opened far above. |
+| `editor.mouseMiddleClickAction` | default | `openLink` and `ctrlLeftClick` know web addresses and definitions only, with no links from language servers. |
+| `editor.peekWidgetDefaultFocus` | tree | The code in a peek has no cursor of its own: with "editor" the arrows scroll it. |
+| `editor.rename.enablePreview` | true | The preview is a list to tick off, not the Refactor Preview view, and file operations cannot be left out of it. |
+| `editor.renameOnType` | false | As editor.linkedEditing. |
+| `editor.roundedSelection` | true | High-contrast themes round selections too, and the first row in view is taken as a selection's first. |
+| `editor.scrollOnMiddleClick` | false | The pointer doesn't change shape to show the direction. |
+| `editor.selectionClipboard` | true | On Linux, as upstream, but what's selected is kept within CodeRed's window rather than in the system's primary selection. |
+| `editor.smoothScrolling` | false | Only the wheel and scrolling that follows the cursor glide; jumps by scroll bar, minimap and folding do not. |
+| `editor.snippets.codeActions.enabled` | true | The light bulb does not show where snippets are all there is. |
+| `editor.suggest.insertMode` | insert | No Shift+Enter or Shift+Tab to accept the other way once. |
+| `editor.suggest.localityBonus` | false | Brackets in strings and comments count. |
+| `editor.suggest.preview` | false | Only a suggestion that carries straight on from what is typed is shown ahead, and only its first line. |
 | `editor.suggest.showInlineDetails` | true | There is no separate details pane, so turning inline details off hides details altogether. |
-| `editor.suggest.showStatusBar` | false | Shows the Insert/Select action only; there are no separate insert/replace ranges or resolvable details for Replace and Show More/Less. |
-| `editor.useTabStops` | true | Indenting does not realign a line that an `onEnter` rule put off its tab stop, such as one continuing a block comment. |
-| `explorer.autoRevealExclude` | an object | Uses the CodeRed glob matcher, which supports a subset of VS Code patterns. |
+| `editor.suggest.showStatusBar` | false | Shows the Insert, Replace or Select action only; there is no details pane, so no Show More or Show Less. |
+| `editor.tabFocusMode` | false | Tab only goes to the side bar or the panel, not through every control. |
+| `editor.unusualLineTerminators` | prompt | Looked for when a file is opened and after a paste, not after other edits. |
+| `editor.wordWrapIndicator` | false | The theme's `editorWordWrapIndicator.foreground` is not read: the arrow has the colour of blanks. |
+| `explorer.autoRevealExclude` | an object | A [set] in a pattern matches ASCII characters only, and braces expand to at most 64 patterns. |
+| `explorer.compactFolders` | true | Folders merged into one row cannot be chosen one by one, and they stay merged when a screen reader is in use. |
+| `explorer.openEditors.visible` | 9 | The Open Editors view cannot be resized by dragging to show more. |
 | `files.readonlyExclude` | {} | Remote files are not covered. |
 | `files.readonlyFromPermissions` | false | Remote files are not covered. |
 | `files.readonlyInclude` | {} | Remote files are not covered. |
 | `files.trimTrailingWhitespaceInRegexAndStrings` | true | Goes by what's coloured as a string; regular expressions coloured otherwise are trimmed. |
+| `git.blame.editorDecoration.enabled` | false | Only the focused editor's working file; staged and compared texts have no blame, and the hover has no avatar, statistics actions or links. |
+| `git.blame.editorDecoration.template` | see source | Emoji shortcodes in a subject are left as written, and dates are written year-month-day rather than by locale. |
+| `git.blame.statusBarItem.enabled` | true | Clicking the item doesn't open the commit. |
+| `git.blame.statusBarItem.template` | ${authorName} (${authorDateAgo}) | Emoji shortcodes in a subject are left as written, and dates are written year-month-day rather than by locale. |
 | `git.branchProtection` | [] | Patterns are matched by the CodeRed glob matcher, which has no extglobs, and no extension can add protected branches. |
-| `git.checkoutType` | ["local", "remote", "tags"] | Remote branches with a local branch of the same name are left out, and the list has no commands of its own. |
-| `git.inputValidation` | false | Warns in one line under the commit message, about the line with the cursor; no underlines in the box and no quick fix to wrap lines. |
-| `git.inputValidationLength` | 72 | As git.inputValidation: only the line with the cursor is reported. |
-| `git.inputValidationSubjectLength` | 50 | As git.inputValidation: only the line with the cursor is reported. |
-| `git.path` | null | Relative paths are always ignored, and a file is not asked for its version before it is used. |
-| `search.quickAccess.preserveInput` | false | Quick Search (the `%` quick access provider) is not implemented; the name is read and scoped, but there is no Quick Search input to restore |
+| `git.branchRandomName.dictionary` | ["adjectives", "animals"] | The word lists are CodeRed's own, and shorter. |
+| `git.branchRandomName.enable` | false | The word lists are CodeRed's own, and shorter; a new name is asked for with a row of the list. |
+| `git.closeDiffOnOperation` | false | A comparison with the file itself on the right turns back into the file rather than closing. |
+| `git.defaultCloneDirectory` | null | Fills in the folder typed in a box; there is no folder dialog. |
+| `git.detectWorktrees` | false | A worktree outside the window's folders is listed only if its folder is trusted. |
+| `git.openRepositoryInParentFolders` | prompt | A parent repository whose folder is not trusted is not offered; open and trust that folder instead. |
+| `git.showActionButton` | an object | The button has no Continue form during a merge or rebase, and its menu has no Commit (Amend). |
+| `git.supportCancellation` | false | Cancel is in the Source Control view and the command palette, not in a notification. |
+| `git.useEditorAsCommitInput` | true | Git fills the editor and CodeRed commits the file once it is closed, so a pre-commit hook runs then and prepare-commit-msg runs twice. |
+| `git.worktreeSymlinkFolders` | [] | On Windows a symbolic link is made, not a junction, so it needs the right to make one. |
+| `problems.defaultViewMode` | tree | The table has no quick-fix light bulb, code links or column resizing, and does not interleave two servers problems for one file by place. |
+| `scm.diffDecorationsGutterAction` | diff | The change shows as a box over the text with no buttons to revert, stage or go to the next one. |
+| `scm.graph.badges` | filter | The graph has no picker of refs and no base branch, so "filter" shows the checked out branch and the one it follows. |
+| `scm.graph.showIncomingChanges` | true | A row that marks where they are; it doesn't open to show the changed files. |
+| `scm.graph.showOutgoingChanges` | true | A row that marks where they are; it doesn't open to show the changed files. |
+| `scm.repositories.explorer` | false | Lists branches, tags and the latest stash of the chosen repository; no worktrees or remote branches, and only checkout and pop act on them. |
+| `scm.repositories.selectionMode` | multiple | There is one message box and commit button, for the chosen repository; a line of another one switches to it. |
+| `scm.repositories.visible` | 10 | 0 shows every repository rather than letting the list be resized. |
+| `scm.workingSets.enabled` | false | A branch's set is its open files and the one in front, not the arrangement of editor groups. |
+| `search.defaultViewMode` | ViewMode.List | Folder rows of the tree cannot be replaced, and the tree does not follow search.sortOrder. |
+| `search.followSymlinks` | true | A folder that several links lead to is searched through one of them only. |
+| `search.searchEditor.reusePriorSearchConfiguration` | false | What the prior search editor had is remembered until the window closes, not across restarts. |
 | `search.useIgnoreFilesInFindFiles` | false | CodeRed has no extension host or `workspace.findFiles` API; the name is read and scoped and `App.find_files_heeds_ignores` mirrors the policy, but no API call uses it |
 | `window.title` | by platform | `${remoteName}` and `${folderLocation}` are empty |
 | `workbench.editor.centeredLayoutFixedWidth` | false | The centred column cannot be resized by dragging, so a fixed width is always the initial 900 points. |
@@ -61,7 +123,25 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `workbench.editor.titleScrollbarSizing` | default | Applies to the tab scroll bar; breadcrumbs have no scroll bar. |
 | `workbench.editor.titleScrollbarVisibility` | auto | Applies to the tab scroll bar, which in auto shows while the pointer is over the tabs and does not fade; breadcrumbs have none. |
 | `workbench.editor.untitled.labelFormat` | content | Names untitled editors in their tabs and the window title; other lists keep Untitled-N. |
+| `workbench.list.defaultFindMatchType` | fuzzy | Only the explorer has find in the list, and it looks at the rows that show, not inside closed folders. |
+| `workbench.list.defaultFindMode` | highlight | Only the explorer has find in the list, and it looks at the rows that show, not inside closed folders. |
+| `workbench.list.fastScrollSensitivity` | 5 | The command palette, other pickers and menus do not follow it. |
+| `workbench.list.horizontalScrolling` | false | Only the explorer scrolls sideways, and it shows no horizontal scroll bar. |
+| `workbench.list.keyboardNavigation` | highlight | Only the explorer has find in the list, and it looks at the rows that show, not inside closed folders. |
+| `workbench.list.mouseWheelScrollSensitivity` | 1 | The command palette, other pickers and menus do not follow it. |
+| `workbench.list.multiSelectModifier` | ctrlCmd | Only the explorer selects several rows; the Open Editors and Source Control views do not. |
+| `workbench.list.openMode` | singleClick | The Run and Debug and Testing views and the pickers still act on one click. |
+| `workbench.list.scrollByPage` | false | The command palette, other pickers and menus do not follow it. |
+| `workbench.list.smoothScrolling` | false | The command palette, other pickers and menus do not follow it. |
+| `workbench.list.typeNavigationMode` | automatic | Only the explorer goes to names by typing. |
+| `workbench.localHistory.enabled` | true | Remote files are not kept, and there is no Timeline view: entries are reached from the Local History commands. |
+| `workbench.quickOpen.closeOnFocusLost` | true | With it off, the box stays open, but the rest of the window cannot be used until it is closed. |
+| `workbench.tree.collapseRecursive` | false | Only the explorer folds recursively, by this setting or by Alt. |
+| `workbench.tree.enableStickyScroll` | true | Only the explorer keeps folders at the top. |
+| `workbench.tree.expandMode` | singleClick | The Run and Debug and Testing views still fold on one click. |
 | `workbench.tree.indent` | 8 | the explorer only; its folder marks take the room they always did |
+| `workbench.tree.renderIndentGuides` | onHover | Only the explorer draws indent guides. |
+| `workbench.tree.stickyScrollMaxItemCount` | 7 | Only the explorer keeps folders at the top. |
 | `zenMode.silentNotifications` | true | Hides non-prompt messages including errors because notifications lack severity. |
 
 ## Doesn't apply
@@ -179,27 +259,38 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.autoClosingOvertype` | auto |
 | `editor.autoClosingQuotes` | languageDefined |
 | `editor.autoIndent` | EditorAutoIndentStrategy.Full |
+| `editor.autoIndentOnPaste` | false |
 | `editor.autoSurround` | languageDefined |
 | `editor.bracketPairColorization.enabled` | true |
 | `editor.bracketPairColorization.independentColorPoolPerBracketType` | false |
+| `editor.codeActionWidget.includeNearbyQuickFixes` | true |
+| `editor.codeActionWidget.showHeaders` | true |
+| `editor.codeActions.triggerOnFocusChange` | false |
 | `editor.codeActionsOnSave` | {} |
+| `editor.colorDecoratorsLimit` | 500 |
 | `editor.columnSelection` | false |
 | `editor.comments.ignoreEmptyLines` | true |
 | `editor.comments.insertSpace` | true |
 | `editor.cursorHeight` | 0 |
+| `editor.cursorShape` | square |
 | `editor.cursorStyle` | TextEditorCursorStyle.Line |
 | `editor.cursorSurroundingLines` | 0 |
 | `editor.cursorSurroundingLinesStyle` | default |
 | `editor.cursorWidth` | 0 |
+| `editor.defaultColorDecorators` | auto |
 | `editor.detectIndentation` | true |
 | `editor.dragAndDrop` | true |
+| `editor.dropIntoEditor.preferences` | [] |
 | `editor.emptySelectionClipboard` | true |
 | `editor.fastScrollSensitivity` | 5 |
+| `editor.find.addExtraSpaceOnTop` | true |
 | `editor.find.autoFindInSelection` | never |
 | `editor.find.closeOnResult` | false |
 | `editor.find.cursorMoveOnType` | true |
 | `editor.find.findOnType` | true |
+| `editor.find.history` | workspace |
 | `editor.find.loop` | true |
+| `editor.find.replaceHistory` | workspace |
 | `editor.find.seedSearchStringFromSelection` | always |
 | `editor.folding` | true |
 | `editor.foldingHighlight` | true |
@@ -210,11 +301,17 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.formatOnSaveMode` | file |
 | `editor.formatOnType` | false |
 | `editor.glyphMargin` | true |
+| `editor.gotoLocation.alternativeDeclarationCommand` | editor.action.goToReferences |
+| `editor.gotoLocation.alternativeImplementationCommand` | "" |
+| `editor.gotoLocation.alternativeReferenceCommand` | "" |
+| `editor.gotoLocation.alternativeTypeDefinitionCommand` | editor.action.goToReferences |
 | `editor.gotoLocation.multipleDeclarations` | peek |
 | `editor.gotoLocation.multipleDefinitions` | peek |
 | `editor.gotoLocation.multipleImplementations` | peek |
 | `editor.gotoLocation.multipleReferences` | peek |
 | `editor.gotoLocation.multipleTypeDefinitions` | peek |
+| `editor.guides.bracketPairsHorizontal` | active |
+| `editor.guides.highlightActiveBracketPair` | true |
 | `editor.guides.highlightActiveIndentation` | true |
 | `editor.guides.indentation` | true |
 | `editor.hideCursorInOverviewRuler` | false |
@@ -222,18 +319,27 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.hover.delay` | 300 |
 | `editor.hover.enabled` | on |
 | `editor.hover.hidingDelay` | 300 |
+| `editor.hover.showLongLineWarning` | true |
 | `editor.hover.sticky` | true |
 | `editor.indentSize` | tabSize |
+| `editor.inertialScroll` | false |
+| `editor.inlayHints.fontSize` | 0 |
+| `editor.inlayHints.maximumLength` | 43 |
+| `editor.inlayHints.padding` | false |
 | `editor.insertSpaces` | true |
 | `editor.lightbulb.enabled` | ShowLightbulbIconMode.OnCode |
 | `editor.lineHeight` | 0 |
 | `editor.lineNumbers` | on |
 | `editor.lineNumbersMinChars` | 5 |
 | `editor.matchBrackets` | always |
+| `editor.maxTokenizationLineLength` | 20_000 |
 | `editor.minimap.autohide` | none |
 | `editor.minimap.enabled` | true |
 | `editor.minimap.maxColumn` | 120 |
 | `editor.minimap.scale` | 1 |
+| `editor.minimap.sectionHeaderFontSize` | 9 |
+| `editor.minimap.sectionHeaderLetterSpacing` | 1 |
+| `editor.minimap.showRegionSectionHeaders` | true |
 | `editor.minimap.showSlider` | mouseover |
 | `editor.minimap.side` | right |
 | `editor.minimap.size` | proportional |
@@ -244,11 +350,13 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.multiCursorPaste` | spread |
 | `editor.occurrencesHighlight` | singleFile |
 | `editor.occurrencesHighlightDelay` | 0 |
+| `editor.occurrencesHighlightFromAllProviders` | false |
 | `editor.overtypeCursorStyle` | TextEditorCursorStyle.Block |
 | `editor.overtypeOnPaste` | true |
 | `editor.overviewRulerBorder` | true |
 | `editor.overviewRulerLanes` | 3 |
 | `editor.padding.bottom` | 0 |
+| `editor.padding.top` | 0 |
 | `editor.parameterHints.cycle` | true |
 | `editor.parameterHints.enabled` | true |
 | `editor.quickSuggestions` | defaults |
@@ -268,21 +376,30 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.scrollbar.scrollByPage` | false |
 | `editor.scrollbar.vertical` | auto |
 | `editor.scrollbar.verticalScrollbarSize` | 14 |
+| `editor.selectedTextMatchMode` | findOptions |
 | `editor.selectionHighlight` | true |
 | `editor.selectionHighlightMaxLength` | 200 |
+| `editor.selectionHighlightMultiline` | false |
 | `editor.semanticHighlighting.enabled` | configuredByTheme |
 | `editor.semanticTokenColorCustomizations` | {} |
+| `editor.showDeprecated` | true |
 | `editor.showFoldingControls` | mouseover |
+| `editor.showUnused` | true |
 | `editor.smartSelect.selectLeadingAndTrailingWhitespace` | true |
 | `editor.smartSelect.selectSubwords` | true |
 | `editor.snippetSuggestions` | inline |
+| `editor.stablePeek` | false |
 | `editor.stickyScroll.defaultModel` | outlineModel |
 | `editor.stickyScroll.enabled` | true |
 | `editor.stickyScroll.maxLineCount` | 5 |
 | `editor.stickyScroll.scrollWithEditor` | true |
 | `editor.stickyTabStops` | false |
+| `editor.suggest.filterGraceful` | true |
+| `editor.suggest.filteredTypes` |  |
+| `editor.suggest.matchOnWordStartOnly` | true |
 | `editor.suggest.reopenOnDelete` | false |
 | `editor.suggest.selectionMode` | always |
+| `editor.suggest.shareSuggestSelections` | false |
 | `editor.suggest.showClasses` | true |
 | `editor.suggest.showColors` | true |
 | `editor.suggest.showConstants` | true |
@@ -310,13 +427,18 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.suggest.showValues` | true |
 | `editor.suggest.showVariables` | true |
 | `editor.suggest.showWords` | true |
+| `editor.suggest.snippetsPreventQuickSuggestions` | false |
+| `editor.suggestFontSize` | 0 |
+| `editor.suggestLineHeight` | 0 |
 | `editor.suggestOnTriggerCharacters` | true |
+| `editor.suggestSelection` | first |
 | `editor.tabCompletion` | off |
 | `editor.tabSize` | 4 |
 | `editor.tokenColorCustomizations` | {} |
 | `editor.trimAutoWhitespace` | true |
 | `editor.trimWhitespaceOnDelete` | false |
 | `editor.unfoldOnClickAfterEndOfLine` | false |
+| `editor.useTabStops` | true |
 | `editor.wordBasedSuggestions` | offWithInlineSuggestions |
 | `editor.wordBreak` | normal |
 | `editor.wordSeparators` | the usual separators |
@@ -341,10 +463,14 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `explorer.enableDragAndDrop` | true |
 | `explorer.enableUndo` | true |
 | `explorer.excludeGitIgnore` | false |
+| `explorer.expandSingleFolderWorkspaces` | true |
 | `explorer.fileNesting.enabled` | false |
 | `explorer.fileNesting.expand` | true |
 | `explorer.fileNesting.patterns` | an object |
+| `explorer.focusEditorOnSingleClick` | false |
 | `explorer.incrementalNaming` | simple |
+| `explorer.openEditors.minVisible` | 0 |
+| `explorer.openEditors.sortOrder` | editorOrder |
 | `explorer.sortOrder` | SortOrder.Default |
 | `explorer.sortOrderLexicographicOptions` | LexicographicOptions.Default |
 | `explorer.sortOrderReverse` | false |
@@ -381,15 +507,21 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `git.allowNoVerifyCommit` | false |
 | `git.alwaysShowStagedChangesResourceGroup` | false |
 | `git.alwaysSignOff` | false |
+| `git.autoRepositoryDetection` | true |
 | `git.autoStash` | false |
 | `git.autofetch` | false |
 | `git.autofetchPeriod` | 180 |
 | `git.autorefresh` | true |
+| `git.blame.editorDecoration.disableHover` | false |
+| `git.blame.ignoreWhitespace` | false |
 | `git.branchPrefix` | "" |
 | `git.branchProtectionPrompt` | alwaysPrompt |
 | `git.branchSortOrder` | committerdate |
 | `git.branchValidationRegex` | "" |
 | `git.branchWhitespaceChar` | - |
+| `git.checkoutType` | ["local", "remote", "tags"] |
+| `git.commandsToLog` | [] |
+| `git.commitShortHashLength` | 7 |
 | `git.confirmEmptyCommits` | true |
 | `git.confirmForcePush` | true |
 | `git.confirmNoVerifyCommit` | true |
@@ -397,6 +529,11 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `git.countBadge` | all |
 | `git.decorations.enabled` | true |
 | `git.defaultBranchName` | main |
+| `git.detectSubmodules` | true |
+| `git.detectSubmodulesLimit` | 10 |
+| `git.detectWorktreesLimit` | 50 |
+| `git.diagnosticsCommitHook.enabled` | false |
+| `git.diagnosticsCommitHook.sources` | {"*": "error"} |
 | `git.discardUntrackedChangesToTrash` | true |
 | `git.enableCommitSigning` | false |
 | `git.enableSmartCommit` | false |
@@ -404,26 +541,52 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `git.enabled` | true |
 | `git.fetchOnPull` | false |
 | `git.followTagsWhenSync` | false |
+| `git.ignoreLegacyWarning` | false |
+| `git.ignoreLimitWarning` | false |
+| `git.ignoreMissingGitWarning` | false |
+| `git.ignoreRebaseWarning` | false |
 | `git.ignoreSubmodules` | false |
+| `git.ignoreWindowsGit27Warning` | false |
+| `git.ignoredRepositories` | [] |
+| `git.inputValidation` | false |
+| `git.inputValidationLength` | 72 |
+| `git.inputValidationSubjectLength` | 50 |
+| `git.openAfterClone` | prompt |
 | `git.openDiffOnClick` | true |
+| `git.optimisticUpdate` | true |
+| `git.path` | null |
 | `git.postCommitCommand` | none |
 | `git.promptToSaveFilesBeforeCommit` | always |
+| `git.promptToSaveFilesBeforeStash` | always |
 | `git.pruneOnFetch` | false |
 | `git.pullBeforeCheckout` | false |
 | `git.pullTags` | true |
 | `git.rebaseWhenSync` | false |
+| `git.rememberPostCommitCommand` | false |
 | `git.replaceTagsWhenPull` | false |
+| `git.repositoryScanIgnoredFolders` | ["node_modules"] |
+| `git.repositoryScanMaxDepth` | 1 |
 | `git.requireGitUserConfig` | true |
+| `git.scanRepositories` | [] |
 | `git.showCommitInput` | true |
 | `git.showInlineOpenFileAction` | true |
+| `git.showProgress` | true |
 | `git.showPushSuccessNotification` | false |
+| `git.showReferenceDetails` | true |
 | `git.similarityThreshold` | 50 |
 | `git.smartCommitChanges` | all |
 | `git.statusLimit` | 10000 |
 | `git.suggestSmartCommit` | true |
+| `git.terminalGitEditor` | false |
+| `git.timeline.date` | committed |
+| `git.timeline.showAuthor` | true |
+| `git.timeline.showUncommitted` | false |
 | `git.untrackedChanges` | mixed |
+| `git.useCommitInputAsStashMessage` | false |
 | `git.useForcePushIfIncludes` | true |
 | `git.useForcePushWithLease` | true |
+| `git.verboseCommit` | false |
+| `git.worktreeIncludeFiles` | [] |
 
 ### problems
 
@@ -439,27 +602,52 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 
 | Setting | Default |
 |---|---|
+| `scm.alwaysShowActions` | false |
+| `scm.alwaysShowRepositories` | false |
+| `scm.autoReveal` | true |
+| `scm.compactFolders` | true |
 | `scm.countBadge` | all |
+| `scm.defaultViewMode` | list |
 | `scm.defaultViewSortKey` | path |
 | `scm.diffDecorations` | all |
+| `scm.diffDecorationsGutterPattern` | {'added': false, 'modified': true} |
 | `scm.diffDecorationsGutterVisibility` | always |
 | `scm.diffDecorationsGutterWidth` | 3 |
 | `scm.diffDecorationsIgnoreTrimWhitespace` | false |
+| `scm.graph.pageOnScroll` | true |
+| `scm.graph.pageSize` | 50 |
+| `scm.inputFontFamily` | default |
 | `scm.inputFontSize` | 13 |
 | `scm.inputMaxLineCount` | 10 |
 | `scm.inputMinLineCount` | 1 |
+| `scm.providerCountBadge` | hidden |
+| `scm.repositories.sortOrder` | discovery time |
+| `scm.showActionButton` | true |
+| `scm.workingSets.default` | current |
 
 ### search
 
 | Setting | Default |
 |---|---|
+| `search.actionsPosition` | right |
 | `search.collapseResults` | alwaysExpand |
+| `search.decorations.badges` | true |
+| `search.decorations.colors` | true |
 | `search.exclude` | an object |
+| `search.globalFindClipboard` | false |
 | `search.maxResults` | DEFAULT_MAX_SEARCH_RESULTS |
+| `search.mode` | view |
+| `search.quickAccess.preserveInput` | false |
 | `search.quickOpen.history.filterSortOrder` | default |
 | `search.quickOpen.includeHistory` | true |
+| `search.quickOpen.includeSymbols` | false |
+| `search.searchEditor.defaultNumberOfContextLines` | 1 |
+| `search.searchEditor.doubleClickBehaviour` | goToLocation |
+| `search.searchEditor.focusResultsOnSearch` | false |
+| `search.searchEditor.singleClickBehaviour` | default |
 | `search.searchOnType` | true |
 | `search.searchOnTypeDebouncePeriod` | 300 |
+| `search.seedOnFocus` | false |
 | `search.seedWithNearestWord` | false |
 | `search.showLineNumbers` | false |
 | `search.smartCase` | false |
@@ -467,6 +655,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `search.useGlobalIgnoreFiles` | false |
 | `search.useIgnoreFiles` | true |
 | `search.useParentIgnoreFiles` | false |
+| `search.useReplacePreview` | true |
 
 ### window
 
@@ -490,6 +679,8 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `workbench.activityBar.location` | default |
 | `workbench.colorCustomizations` | {} |
 | `workbench.colorTheme` | the dark theme |
+| `workbench.commandPalette.history` | 50 |
+| `workbench.commandPalette.preserveInput` | false |
 | `workbench.editor.autoExpandMinimizedGroups` | true |
 | `workbench.editor.centeredLayoutAutoResize` | true |
 | `workbench.editor.closeEmptyGroups` | true |
@@ -525,8 +716,13 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `workbench.editor.tabSizingFixedMinWidth` | 50 |
 | `workbench.editor.wrapTabs` | false |
 | `workbench.iconTheme` | Seti |
+| `workbench.localHistory.exclude` |  |
+| `workbench.localHistory.maxFileEntries` | 50 |
+| `workbench.localHistory.maxFileSize` | 256 |
+| `workbench.localHistory.mergeWindow` | 10 |
 | `workbench.panel.defaultLocation` | bottom |
 | `workbench.panel.opensMaximized` | preserve |
+| `workbench.quickOpen.preserveInput` | false |
 | `workbench.sideBar.location` | left |
 | `workbench.statusBar.visible` | true |
 
@@ -568,108 +764,26 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 
 | Setting | Default |
 |---|---|
-| `editor.accessibilityPageSize` | 500 |
 | `editor.allowVariableFonts` | true |
 | `editor.allowVariableFontsInAccessibilityMode` | false |
 | `editor.allowVariableLineHeights` | true |
-| `editor.autoClosingComments` | languageDefined |
-| `editor.autoIndentOnPaste` | false |
-| `editor.autoIndentOnPasteWithinString` | true |
-| `editor.codeActionWidget.includeNearbyQuickFixes` | true |
-| `editor.codeActionWidget.showHeaders` | true |
-| `editor.codeActions.triggerOnFocusChange` | false |
-| `editor.codeLens` | true |
-| `editor.codeLensFontFamily` | "" |
-| `editor.codeLensFontSize` | 0 |
-| `editor.colorDecorators` | true |
 | `editor.colorDecoratorsActivatedOn` | clickAndHover |
-| `editor.colorDecoratorsLimit` | 500 |
 | `editor.copyWithSyntaxHighlighting` | true |
-| `editor.cursorShape` | square |
-| `editor.cursorSmoothCaretAnimation` | off |
-| `editor.defaultColorDecorators` | auto |
-| `editor.definitionLinkOpensInPeek` | false |
-| `editor.doubleClickSelectsBlock` | true |
-| `editor.dropIntoEditor.enabled` | true |
-| `editor.dropIntoEditor.preferences` | [] |
 | `editor.dropIntoEditor.showDropSelector` | afterDrop |
-| `editor.find.addExtraSpaceOnTop` | true |
 | `editor.find.globalFindClipboard` | false |
-| `editor.find.history` | workspace |
-| `editor.find.replaceHistory` | workspace |
-| `editor.foldingImportsByDefault` | false |
-| `editor.foldingStrategy` | auto |
-| `editor.fontLigatures` | EditorFontLigatures.OFF |
 | `editor.fontVariations` | EditorFontVariations.OFF |
-| `editor.fontWeight` | normal |
-| `editor.fullwidthCharacterWidth` | font |
-| `editor.gotoLocation.alternativeDeclarationCommand` | editor.action.goToReferences |
-| `editor.gotoLocation.alternativeDefinitionCommand` | editor.action.goToReferences |
-| `editor.gotoLocation.alternativeImplementationCommand` | "" |
-| `editor.gotoLocation.alternativeReferenceCommand` | "" |
-| `editor.gotoLocation.alternativeTypeDefinitionCommand` | editor.action.goToReferences |
-| `editor.guides.bracketPairs` | false |
-| `editor.guides.bracketPairsHorizontal` | active |
-| `editor.guides.highlightActiveBracketPair` | true |
-| `editor.hover.showLongLineWarning` | true |
-| `editor.inertialScroll` | false |
-| `editor.inlayHints.enabled` | on |
-| `editor.inlayHints.fontFamily` | "" |
-| `editor.inlayHints.fontSize` | 0 |
-| `editor.inlayHints.maximumLength` | 43 |
-| `editor.inlayHints.padding` | false |
 | `editor.inlineCompletionsAccessibilityVerbose` | false |
 | `editor.language.brackets` | null |
-| `editor.language.colorizedBracketPairs` | null |
-| `editor.largeFileOptimizations` | true |
-| `editor.letterSpacing` | 0 on macOS, else 0 |
-| `editor.linkedEditing` | false |
-| `editor.links` | true |
-| `editor.maxTokenizationLineLength` | 20_000 |
-| `editor.minimap.markSectionHeaderRegex` | see source |
 | `editor.minimap.renderCharacters` | true |
-| `editor.minimap.sectionHeaderFontSize` | 9 |
-| `editor.minimap.sectionHeaderLetterSpacing` | 1 |
-| `editor.minimap.showMarkSectionHeaders` | true |
-| `editor.minimap.showRegionSectionHeaders` | true |
-| `editor.mouseMiddleClickAction` | default |
 | `editor.multiCursorMergeOverlapping` | true |
-| `editor.occurrencesHighlightFromAllProviders` | false |
 | `editor.pasteAs.enabled` | true |
 | `editor.pasteAs.preferences` | [] |
 | `editor.pasteAs.showPasteSelector` | afterPaste |
-| `editor.peekWidgetDefaultFocus` | tree |
-| `editor.rename.enablePreview` | true |
-| `editor.renameOnType` | false |
-| `editor.roundedSelection` | true |
 | `editor.screenReaderAnnounceInlineSuggestion` | true |
-| `editor.scrollOnMiddleClick` | false |
-| `editor.selectedTextMatchMode` | findOptions |
-| `editor.selectionClipboard` | true |
-| `editor.selectionHighlightMultiline` | false |
-| `editor.showDeprecated` | true |
-| `editor.showUnused` | true |
-| `editor.smoothScrolling` | false |
-| `editor.snippets.codeActions.enabled` | true |
-| `editor.stablePeek` | false |
-| `editor.suggest.filterGraceful` | true |
-| `editor.suggest.filteredTypes` |  |
-| `editor.suggest.insertMode` | insert |
-| `editor.suggest.localityBonus` | false |
-| `editor.suggest.matchOnWordStartOnly` | true |
-| `editor.suggest.preview` | false |
-| `editor.suggest.shareSuggestSelections` | false |
 | `editor.suggest.showCustomcolors` | true |
 | `editor.suggest.showIssues` | true |
 | `editor.suggest.showUsers` | true |
-| `editor.suggest.snippetsPreventQuickSuggestions` | false |
-| `editor.suggestFontSize` | 0 |
-| `editor.suggestLineHeight` | 0 |
-| `editor.suggestSelection` | first |
-| `editor.tabFocusMode` | false |
-| `editor.unusualLineTerminators` | prompt |
 | `editor.wordSegmenterLocales` | defaults |
-| `editor.wordWrapIndicator` | false |
 | `editor.wrappingStrategy` | simple |
 
 ### explorer
@@ -677,12 +791,6 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | Setting | Default |
 |---|---|
 | `explorer.autoOpenDroppedFile` | true |
-| `explorer.compactFolders` | true |
-| `explorer.expandSingleFolderWorkspaces` | true |
-| `explorer.focusEditorOnSingleClick` | false |
-| `explorer.openEditors.minVisible` | 0 |
-| `explorer.openEditors.sortOrder` | editorOrder |
-| `explorer.openEditors.visible` | 9 |
 
 ### files
 
@@ -700,115 +808,27 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | Setting | Default |
 |---|---|
 | `git.addAICoAuthor` | off |
-| `git.autoRepositoryDetection` | true |
-| `git.blame.editorDecoration.disableHover` | false |
-| `git.blame.editorDecoration.enabled` | false |
-| `git.blame.editorDecoration.template` | see source |
-| `git.blame.ignoreWhitespace` | false |
-| `git.blame.statusBarItem.enabled` | true |
-| `git.blame.statusBarItem.template` | ${authorName} (${authorDateAgo}) |
-| `git.branchRandomName.dictionary` | ["adjectives", "animals"] |
-| `git.branchRandomName.enable` | false |
-| `git.closeDiffOnOperation` | false |
-| `git.commandsToLog` | [] |
-| `git.commitShortHashLength` | 7 |
 | `git.confirmCommittedDelete` | true |
-| `git.defaultCloneDirectory` | null |
-| `git.detectSubmodules` | true |
-| `git.detectSubmodulesLimit` | 10 |
-| `git.detectWorktrees` | false |
-| `git.detectWorktreesLimit` | 50 |
-| `git.diagnosticsCommitHook.enabled` | false |
-| `git.diagnosticsCommitHook.sources` | {"*": "error"} |
 | `git.githubAuthentication` | null |
-| `git.ignoreLegacyWarning` | false |
-| `git.ignoreLimitWarning` | false |
-| `git.ignoreMissingGitWarning` | false |
-| `git.ignoreRebaseWarning` | false |
-| `git.ignoreWindowsGit27Warning` | false |
-| `git.ignoredRepositories` | [] |
 | `git.mergeEditor` | false |
-| `git.openAfterClone` | prompt |
-| `git.openRepositoryInParentFolders` | prompt |
-| `git.optimisticUpdate` | true |
-| `git.promptToSaveFilesBeforeStash` | always |
-| `git.rememberPostCommitCommand` | false |
-| `git.repositoryScanIgnoredFolders` | ["node_modules"] |
-| `git.repositoryScanMaxDepth` | 1 |
-| `git.scanRepositories` | [] |
-| `git.showActionButton` | an object |
-| `git.showProgress` | true |
-| `git.showReferenceDetails` | true |
-| `git.supportCancellation` | false |
 | `git.terminalAuthentication` | true |
-| `git.terminalGitEditor` | false |
-| `git.timeline.date` | committed |
-| `git.timeline.showAuthor` | true |
-| `git.timeline.showUncommitted` | false |
-| `git.useCommitInputAsStashMessage` | false |
-| `git.useEditorAsCommitInput` | true |
 | `git.useIntegratedAskPass` | true |
-| `git.verboseCommit` | false |
-| `git.worktreeIncludeFiles` | [] |
-| `git.worktreeSymlinkFolders` | [] |
-
-### problems
-
-| Setting | Default |
-|---|---|
-| `problems.defaultViewMode` | tree |
 
 ### scm
 
 | Setting | Default |
 |---|---|
-| `scm.alwaysShowActions` | false |
-| `scm.alwaysShowRepositories` | false |
-| `scm.autoReveal` | true |
-| `scm.compactFolders` | true |
-| `scm.defaultViewMode` | list |
-| `scm.diffDecorationsGutterAction` | diff |
-| `scm.diffDecorationsGutterPattern` | {'added': false, 'modified': true} |
-| `scm.graph.badges` | filter |
-| `scm.graph.pageOnScroll` | true |
-| `scm.graph.pageSize` | 50 |
-| `scm.graph.showIncomingChanges` | true |
-| `scm.graph.showOutgoingChanges` | true |
-| `scm.inputFontFamily` | default |
-| `scm.providerCountBadge` | hidden |
-| `scm.repositories.explorer` | false |
-| `scm.repositories.selectionMode` | multiple |
-| `scm.repositories.sortOrder` | discovery time |
-| `scm.repositories.visible` | 10 |
-| `scm.showActionButton` | true |
 | `scm.showInputActionButton` | true |
 | `scm.structuralDiff.enabled` | false |
-| `scm.workingSets.default` | current |
-| `scm.workingSets.enabled` | false |
 
 ### search
 
 | Setting | Default |
 |---|---|
-| `search.actionsPosition` | right |
-| `search.decorations.badges` | true |
-| `search.decorations.colors` | true |
-| `search.defaultViewMode` | ViewMode.List |
 | `search.experimental.closedNotebookRichContentResults` | false |
-| `search.followSymlinks` | true |
-| `search.globalFindClipboard` | false |
-| `search.mode` | view |
-| `search.quickOpen.includeSymbols` | false |
 | `search.ripgrep.maxThreads` | 0 |
-| `search.searchEditor.defaultNumberOfContextLines` | 1 |
-| `search.searchEditor.doubleClickBehaviour` | goToLocation |
-| `search.searchEditor.focusResultsOnSearch` | false |
-| `search.searchEditor.reusePriorSearchConfiguration` | false |
-| `search.searchEditor.singleClickBehaviour` | default |
 | `search.searchView.keywordSuggestions` | false |
 | `search.searchView.semanticSearchBehavior` | SemanticSearchBehavior.Manual |
-| `search.seedOnFocus` | false |
-| `search.useReplacePreview` | true |
 
 ### window
 
@@ -863,8 +883,6 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `workbench.commandPalette.experimental.askChatLocation` | chatView |
 | `workbench.commandPalette.experimental.enableNaturalLanguageSearch` | true |
 | `workbench.commandPalette.experimental.suggestCommands` | false |
-| `workbench.commandPalette.history` | 50 |
-| `workbench.commandPalette.preserveInput` | false |
 | `workbench.commandPalette.showAskInChat` | true |
 | `workbench.diffEditorAssociations` |  |
 | `workbench.editor.alwaysShowEditorActions` | false |
@@ -907,22 +925,6 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `workbench.hover.reducedDelay` | 500 |
 | `workbench.layoutControl.enabled` | true |
 | `workbench.layoutControl.type` | both |
-| `workbench.list.defaultFindMatchType` | fuzzy |
-| `workbench.list.defaultFindMode` | highlight |
-| `workbench.list.fastScrollSensitivity` | 5 |
-| `workbench.list.horizontalScrolling` | false |
-| `workbench.list.keyboardNavigation` | highlight |
-| `workbench.list.mouseWheelScrollSensitivity` | 1 |
-| `workbench.list.multiSelectModifier` | ctrlCmd |
-| `workbench.list.openMode` | singleClick |
-| `workbench.list.scrollByPage` | false |
-| `workbench.list.smoothScrolling` | false |
-| `workbench.list.typeNavigationMode` | automatic |
-| `workbench.localHistory.enabled` | true |
-| `workbench.localHistory.exclude` |  |
-| `workbench.localHistory.maxFileEntries` | 50 |
-| `workbench.localHistory.maxFileSize` | 256 |
-| `workbench.localHistory.mergeWindow` | 10 |
 | `workbench.modernUIFrostedGlass` | true |
 | `workbench.modernUIFrostedGlassOpacity` | see source |
 | `workbench.navigationControl.enabled` | true |
@@ -935,8 +937,6 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `workbench.preferredHighContrastLightColorTheme` | see source |
 | `workbench.preferredLightColorTheme` | see source |
 | `workbench.productIconTheme` | see source |
-| `workbench.quickOpen.closeOnFocusLost` | true |
-| `workbench.quickOpen.preserveInput` | false |
 | `workbench.reduceMotion` | auto |
 | `workbench.reduceTransparency` | off |
 | `workbench.remoteIndicator.showExtensionRecommendations` | true |
@@ -961,11 +961,6 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `workbench.startupEditor` | welcomePage |
 | `workbench.tips.enabled` | true |
 | `workbench.tree.autoCollapseCheckedFolders` | false |
-| `workbench.tree.collapseRecursive` | false |
-| `workbench.tree.enableStickyScroll` | true |
-| `workbench.tree.expandMode` | singleClick |
-| `workbench.tree.renderIndentGuides` | onHover |
-| `workbench.tree.stickyScrollMaxItemCount` | 7 |
 | `workbench.trustedDomains.promptInTrustedWorkspace` | false |
 | `workbench.view.alwaysShowHeaderActions` | false |
 | `workbench.view.showQuietly` |  |
