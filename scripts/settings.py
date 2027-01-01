@@ -259,8 +259,8 @@ PARTLY = {
     'workbench.editor.historyBasedLanguageDetection': "The guesser is not upstream's model, and history is one list for all folders.",
     'workbench.editor.preferHistoryBasedLanguageDetection': "The guesser is not upstream's model, and history is one list for all folders.",
     'workbench.editorAssociations': 'Only the text editor (`default`) and the notebook editor can be named.',
-    'workbench.editor.defaultBinaryEditor': 'Only `default` and `jupyter-notebook` open a binary file without asking, and the question is a dialog, not a page in the editor.',
-    'workbench.editorLargeFileConfirmation': 'The question is a dialog, not a page in the editor, and comparisons and remote files do not ask.',
+    'workbench.editor.defaultBinaryEditor': 'Only `default` and `jupyter-notebook` can open a binary file without asking.',
+    'workbench.editorLargeFileConfirmation': 'Comparisons and remote files do not ask.',
     'workbench.activityBar.location': '"top" and "bottom" show the bar at the side, as "default" does.',
     'workbench.navigationControl.enabled': 'Where Linux and Windows have no painted menu strip (a compact or hidden menu bar) there are no arrows.',
 }
