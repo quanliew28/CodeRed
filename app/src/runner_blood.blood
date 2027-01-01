@@ -1,0 +1,111 @@
+/// Blood's own tests: `blood test --list --format=json` says what there is, and `blood test
+/// --format=json` how each went, in one line of JSON when all have ended.
+namespace codered
+
+pub fn blood_runner() -> Runner {
+    Runner { id: "blood", label: "Blood", program: "blood", marks: ["workspace.blood", "package.blood"], whole: true, set_up: blood_set_up, about: no_about, wants: blood_wants, scan: blood_scan, list: blood_list, run: blood_run, read: blood_read, end: blood_end }
+}
+
+priv fn blood_set_up(m: Marks) -> bool { !m.names.is_empty() }
+priv fn blood_wants(rel: str) -> bool { rel.ends_with(".blood") && base_name(rel) != "package.blood" && base_name(rel) != "workspace.blood" }
+
+/// `test "name"`, which the tool calls "namespace.name" in a file that has a namespace.
+priv fn blood_scan(p: TestProject, rel: str, text: str) -> Vec<FoundTest> {
+    let _ = p
+    let out: Vec<FoundTest> = []
+    let space = ""
+    let line: u64 = 0
+    // Text in """ isn't code.
+    let inside = false
+    for l in text.split("\n") {
+        let t = l.trim()
+        let turns = std.text.count(l, "\"\"\"") % 2 == 1
+        if !inside {
+            if t.starts_with("namespace ") { space = t[10..].trim().clone() }
+            if t.starts_with("test \"") {
+                if quoted_at(t, 5) is .Some(name) {
+                    let key = if space.is_empty() { name.clone() } else { "$space.$name" }
+                    out.push(FoundTest { names: [name], key: key, line: .Some(line) })
+                }
+            }
+        }
+        if turns { inside = !inside }
+        line += 1
+    }
+    let _ = rel
+    out
+}
+
+priv fn blood_list(p: TestProject, files: [str]) -> Vec<TestJob> { let _ = files; [TestJob { argv: [p.tool.clone(), "test", "--list", "--format=json"], dir: p.dir.clone(), group: "list" }] }
+
+priv fn blood_run(p: TestProject, what: Picked) -> Vec<TestJob> {
+    let argv: Vec<str> = [p.tool.clone(), "test", "--format=json", "--show-output"]
+    if !what.all {
+        for t in what.tests { argv.push("-k"); argv.push(t.key.clone()) }
+        argv.push("--exact")
+    }
+    [TestJob { argv: argv, dir: p.dir.clone() }]
+}
+
+priv fn blood_read(mut r: ToolRead, line: str) -> Vec<ToolSays> {
+    let out: Vec<ToolSays> = []
+    if !line.starts_with("{") { if !line.trim().is_empty() { out.push(.Wrote { text: "$line\n" }) }; return out }
+    let v = match try std.json.Value.parse(line) { .Ok(v) => v, .Err(_) => return out }
+    if v.get_view("choices") is .Some(all) {
+        for i in 0..all.len() {
+            let .Some(c) = all.at_view(i) else { continue }
+            let c = c.to_owned()
+            let (name, file) = (jstr(c, "name"), jstr(c, "path"))
+            if name.is_empty() { continue }
+            r.told += 1
+            if r.group == "list" { out.push(.Have { file: file, names: [name.clone()], key: name, line: 0 }); continue }
+            let refusal = jstr(c, "refusal")
+            let state = TState.Passed
+            let message = ""
+            let wrote = ""
+            if !refusal.is_empty() { state = .Errored; message = refusal } else if c.get_view("observation") is .Some(o) {
+                let o = o.to_owned()
+                if jstr(o, "stop") != "Complete" { state = .Failed; message = jstr(o, "detail") }
+                wrote = "${jstr(o, "stdout")}${jstr(o, "stderr")}"
+            } else { continue }
+            let (at_file, at_line) = blood_place(message, base_name(file))
+            out.push(.Ended { file: file, names: [name.clone()], key: name, state: state, ms: .None, message: message.trim().clone(), at_file: at_file, at_line: at_line, output: wrote })
+        }
+    }
+    if v.get_view("exclusions") is .Some(all) {
+        for i in 0..all.len() {
+            let .Some(c) = all.at_view(i) else { continue }
+            let c = c.to_owned()
+            let name = jstr(c, "name")
+            if name.is_empty() || r.group == "list" { continue }
+            out.push(.Ended { file: "", names: [name.clone()], key: name, state: .Skipped, ms: .None, message: "", at_file: "", at_line: 0, output: "" })
+        }
+    }
+    if v.get_view("refusals") is .Some(all) && r.told == 0 {
+        for i in 0..all.len() {
+            let .Some(c) = all.at_view(i) else { continue }
+            let c = c.to_owned()
+            r.told += 1
+            out.push(.Broken { file: "", message: "${jstr(c, "name")}: ${jstr(c, "why")}" })
+        }
+    }
+    out
+}
+
+/// The first "file.blood:12" in what was said, in the test's own file if it's there.
+priv fn blood_place(said: str, own: str) -> (str, u64) {
+    let found = ("", 0u64)
+    for raw in said.split("\n") {
+        for w in raw.split(" ") {
+            let w = w.replace("(", "").replace(")", "")
+            let parts = [x.clone() for x in w.split(":")]
+            if parts.len() < 2 || !parts[0].ends_with(".blood") { continue }
+            let .Some(n) = (try std.num.parse_u64(parts[1])).ok() else { continue }
+            if base_name(parts[0]) == own { return (parts[0].clone(), n) }
+            if found.1 == 0 { found = (parts[0].clone(), n) }
+        }
+    }
+    found
+}
+
+priv fn blood_end(mut r: ToolRead, code: u8, err: str) -> Vec<ToolSays> { only_complaint(mut r, code, err) }
