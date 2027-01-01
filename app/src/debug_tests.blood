@@ -112,7 +112,7 @@ priv fn debug_beating(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
 }
 
 /// Waits until the fake adapter's heartbeat process has written and changed the beat file.
-priv fn debug_wait_beating(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+priv fn debug_wait_beating(path: str, log: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let end = std.sys.Clock.now() + 15_000 * MS
     let seen = debug_file(path)
     while std.sys.Clock.now() < end {
@@ -121,6 +121,21 @@ priv fn debug_wait_beating(path: str) -> bool needs { std.sys.Fs, std.sys.Clock 
         if !now.is_empty() && now != seen { return true }
         seen = now
     }
+    let _ = try std.sys.Stdio.write_out("debug heartbeat timed out: $path has ${debug_file(path).len()} bytes\n--- log $log ---\n${debug_file(log)}--- end log ---\n")
+    false
+}
+
+priv fn debug_log_has(path: str, part: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let text = debug_file(path)
+    if text.contains(part) { return true }
+    let _ = try std.sys.Stdio.write_out("debug log $path missing $part\n--- log ---\n$text--- end log ---\n")
+    false
+}
+
+priv fn debug_log_lacks(path: str, part: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let text = debug_file(path)
+    if !text.contains(part) { return true }
+    let _ = try std.sys.Stdio.write_out("debug log $path should not contain $part\n--- log ---\n$text--- end log ---\n")
     false
 }
 
@@ -157,12 +172,15 @@ priv fn fake_launch(dir: str) -> str {
 }
 
 priv fn App.use_fake(mut a: App, dir: str) needs { std.sys.Fs } {
+    let root = parent_of(dir.clone())
     if std.os.target() is .Windows {
-        let _ = try std.sys.Fs.write_atomic("$dir/../fake.ps1", std.bytes.of_str(FAKE_DAP_PS))
-        a.settings.debuggers = [("fake", ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "$dir/../fake.ps1", "-LogPath", "$dir/../log", "-BeatPath", "$dir/../beat"])]
+        let script = join(root.clone(), "fake.ps1")
+        let _ = try std.sys.Fs.write_atomic(script.clone(), std.bytes.of_str(FAKE_DAP_PS))
+        a.settings.debuggers = [("fake", ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script, "-LogPath", join(root.clone(), "log"), "-BeatPath", join(root, "beat")])]
     } else {
-        let _ = try std.sys.Fs.write_atomic("$dir/../fake.sh", std.bytes.of_str(FAKE_DAP_SH))
-        a.settings.debuggers = [("fake", ["/bin/sh", "$dir/../fake.sh", "$dir/../log", "$dir/../beat"])]
+        let script = join(root.clone(), "fake.sh")
+        let _ = try std.sys.Fs.write_atomic(script.clone(), std.bytes.of_str(FAKE_DAP_SH))
+        a.settings.debuggers = [("fake", ["/bin/sh", script, join(root.clone(), "log"), join(root, "beat")])]
     }
 }
 
@@ -252,18 +270,18 @@ test "debug: two sessions from a compound switch variables, watch, console and s
             // Stepping goes to B alone.
             a.debug_do(.StepOver)
             assert a.wait_bug(mut live) { x => x.debug.sessions[1].why == "step: B" }
-            let log = debug_file("$dir/../log")
-            assert log.contains("B:next:") && !log.contains("A:next:")
+            let log_path = "$dir/../log"
+            assert debug_log_has(log_path.clone(), "B:next:") && debug_log_lacks(log_path.clone(), "A:next:")
             // Stopping B leaves A running and working.
             a.debug_do(.DebugStop)
             assert a.wait_bug(mut live) { x => x.debug.sessions.len() == 1 && x.debug.sessions[0].name == "A" && x.debug.active == x.debug.sessions[0].id }
-            assert debug_file("$dir/../log").contains("B:disconnect")
+            assert debug_log_has(log_path.clone(), "B:disconnect")
             a.console_ask("still")
             assert a.wait_bug(mut live) { x => x.has_result("A:still") }
             a.stop_debug_all()
             assert a.wait_bug(mut live) { x => !x.debugging() }
             assert live.is_empty()
-            assert debug_file("$dir/../log").contains("A:disconnect")
+            assert debug_log_has(log_path, "A:disconnect")
             end_bugs(move live)
         }?
     }
@@ -281,8 +299,7 @@ test "debug: starting a second configuration beside a running one keeps both" {
             a.start_debug("B", false)
             assert a.debugging() && a.debug.sessions.len() == 2 && a.debug.sessions[1].name == "B" && a.debug.active == a.debug.sessions[1].id
             assert a.wait_bug(mut live) { x => x.debug.sessions.len() == 2 && x.debug.sessions[0].stopped && x.debug.sessions[1].stopped && x.node_value(0, "who") == "A" && x.node_value(1, "who") == "B" && x.debug.watches[0].value == "B:who" }
-            let log = debug_file("$dir/../log")
-            assert log.contains("A:launch:A:") && log.contains("B:launch:B:")
+            assert debug_log_has("$dir/../log", "A:launch:A:") && debug_log_has("$dir/../log", "B:launch:B:")
             a.stop_debug_all()
             assert a.wait_bug(mut live) { x => !x.debugging() }
             assert live.is_empty()
@@ -298,14 +315,13 @@ test "debug: a compound's stopAll ends every session and its adapter" {
             let live: Vec<LiveBug> = []
             a.start_debug("All", false)
             assert a.wait_bug(mut live) { x => x.debug.sessions.len() == 2 && x.debug.sessions[0].stopped && x.debug.sessions[1].stopped && x.node_value(0, "who") == "A" && x.node_value(1, "who") == "B" }
-            assert debug_wait_beating("$dir/../beat")
+            assert debug_wait_beating("$dir/../beat", "$dir/../log")
             assert debug_file("$dir/../beat").len() > 0
             // The active session is A, whose compound says stop all.
             a.debug_do(.DebugStop)
             assert a.wait_bug(mut live) { x => !x.debugging() }
             assert live.is_empty()
-            let log = debug_file("$dir/../log")
-            assert log.contains("A:disconnect") && log.contains("B:disconnect")
+            assert debug_log_has("$dir/../log", "A:disconnect") && debug_log_has("$dir/../log", "B:disconnect")
             assert !debug_beating("$dir/../beat")
             end_bugs(move live)
         }?
@@ -319,13 +335,13 @@ test "debug: quitting or revoking trust ends every adapter and child process" {
             let live: Vec<LiveBug> = []
             a.start_debug("Pair", false)
             assert a.wait_bug(mut live) { x => x.debug.sessions.len() == 2 && x.debug.sessions[0].stopped && x.debug.sessions[1].stopped && x.node_value(0, "who") == "A" && x.node_value(1, "who") == "B" }
-            assert debug_wait_beating("$dir/../beat")
+            assert debug_wait_beating("$dir/../beat", "$dir/../log")
             a.close_debug(mut live)
             assert !a.debugging() && live.is_empty()
             assert !debug_beating("$dir/../beat")
             a.start_debug("All", false)
             assert a.wait_bug(mut live) { x => x.debug.sessions.len() == 2 && x.debug.sessions[0].stopped && x.debug.sessions[1].stopped && x.node_value(0, "who") == "A" && x.node_value(1, "who") == "B" }
-            assert debug_wait_beating("$dir/../beat")
+            assert debug_wait_beating("$dir/../beat", "$dir/../log")
             a.trust.all = false
             a.set_trust(false)
             assert !a.trusted()
@@ -455,23 +471,90 @@ done
 "#
 
 priv const FAKE_DAP_PS: str = r#"param([string]$LogPath, [string]$BeatPath, [string]$BeatOnly = "")
-if ($BeatOnly -eq "beat") {
+$enc = [System.Text.Encoding]::UTF8
+$LogPath = [System.IO.Path]::GetFullPath($LogPath)
+$BeatPath = [System.IO.Path]::GetFullPath($BeatPath)
+
+function Quote-Arg([string]$a) {
+  if ($a.Length -eq 0) { return '""' }
+  if ($a -notmatch '[\s"]') { return $a }
+  $q = $a -replace '(\\*)"', '$1$1\"'
+  $q = $q -replace '(\\+)$', '$1$1'
+  return '"' + $q + '"'
+}
+
+function Write-Line([string]$path, [string]$text) {
+  $bytes = $enc.GetBytes($text)
+  $deadline = [DateTime]::UtcNow.AddSeconds(10)
   while ($true) {
-    Add-Content -LiteralPath $BeatPath -Value "."
-    Start-Sleep -Milliseconds 20
+    try {
+      $fs = [System.IO.File]::Open($path, [System.IO.FileMode]::Append, [System.IO.FileAccess]::Write, [System.IO.FileShare]::Read)
+      try {
+        $fs.Write($bytes, 0, $bytes.Length)
+        $fs.Flush()
+      } finally {
+        $fs.Dispose()
+      }
+      return
+    } catch {
+      if ([DateTime]::UtcNow -ge $deadline) { throw }
+      Start-Sleep -Milliseconds 5
+    }
   }
 }
-$in = [Console]::OpenStandardInput()
-$out = [Console]::OpenStandardOutput()
-$enc = [System.Text.Encoding]::UTF8
+
 $seqn = 0
 $marker = "?"
 $prog = ""
-$self = $PSCommandPath
-$argsLine = "-NoProfile -ExecutionPolicy Bypass -File `"$self`" -LogPath `"$LogPath`" -BeatPath `"$BeatPath`" -BeatOnly beat"
-Start-Process -FilePath "powershell.exe" -ArgumentList $argsLine -WindowStyle Hidden | Out-Null
 function Log([string]$c, [string]$a, [string]$b) {
-  Add-Content -LiteralPath $LogPath -Value "$marker`:$c`:$a`:$b"
+  Write-Line $LogPath "${marker}:${c}:${a}:${b}`r`n"
+}
+
+if ($BeatOnly -eq "beat") {
+  while ($true) {
+    Write-Line $BeatPath ".`r`n"
+    Start-Sleep -Milliseconds 20
+  }
+}
+
+$in = [Console]::OpenStandardInput()
+$out = [Console]::OpenStandardOutput()
+$self = [System.IO.Path]::GetFullPath($PSCommandPath)
+$exe = $null
+try { $exe = (Get-Process -Id $PID).Path } catch {}
+if ([string]::IsNullOrEmpty($exe)) { $exe = Join-Path $PSHOME "powershell.exe" }
+$beatArgs = "-NoProfile -ExecutionPolicy Bypass -File " + (Quote-Arg $self) + " -LogPath " + (Quote-Arg $LogPath) + " -BeatPath " + (Quote-Arg $BeatPath) + " -BeatOnly beat"
+$beatProc = $null
+try {
+  $psi = New-Object System.Diagnostics.ProcessStartInfo
+  $psi.FileName = $exe
+  $psi.Arguments = $beatArgs
+  $psi.UseShellExecute = $false
+  $psi.CreateNoWindow = $true
+  $psi.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden
+  $psi.WorkingDirectory = (Split-Path -Parent $self)
+  $beatProc = [System.Diagnostics.Process]::Start($psi)
+} catch {
+  $msg = [string]$_.Exception.Message
+  $msg = $msg.Replace("`r", " ").Replace("`n", " ").Replace(":", ";")
+  Log "heartbeat" "start-failed" $msg
+}
+$beatReady = $false
+$deadline = [DateTime]::UtcNow.AddSeconds(8)
+while ([DateTime]::UtcNow -lt $deadline) {
+  if ($null -ne $beatProc -and $beatProc.HasExited) {
+    Log "heartbeat" "exited" ([string]$beatProc.ExitCode)
+    break
+  }
+  if (Test-Path -LiteralPath $BeatPath) {
+    try {
+      if ((Get-Item -LiteralPath $BeatPath).Length -gt 0) { $beatReady = $true; break }
+    } catch {}
+  }
+  Start-Sleep -Milliseconds 10
+}
+if (-not $beatReady) {
+  Log "heartbeat" "not-ready" $BeatPath
 }
 function Send([string]$body) {
   $bytes = $enc.GetBytes($body)
