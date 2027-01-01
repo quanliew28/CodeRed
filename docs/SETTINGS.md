@@ -13,14 +13,14 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor` | 128 | 3 | 130 | 35 |
 | `explorer` | 19 | 1 | 7 | 0 |
 | `files` | 15 | 0 | 14 | 0 |
-| `git` | 7 | 2 | 96 | 0 |
+| `git` | 10 | 0 | 95 | 0 |
 | `problems` | 2 | 0 | 4 | 0 |
 | `scm` | 1 | 0 | 31 | 0 |
 | `search` | 12 | 0 | 23 | 0 |
 | `window` | 10 | 1 | 18 | 4 |
 | `workbench` | 21 | 1 | 164 | 0 |
 | `zenMode` | 8 | 1 | 0 | 0 |
-| All | 256 | 10 | 522 | 39 |
+| All | 259 | 8 | 521 | 39 |
 
 ## Partly
 
@@ -31,8 +31,6 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.suggest.showInlineDetails` | true | There is no separate details pane, so turning inline details off hides details altogether. |
 | `editor.suggest.showStatusBar` | false | Shows the Insert/Select action only; there are no separate insert/replace ranges or resolvable details for Replace and Show More/Less. |
 | `explorer.autoRevealExclude` | an object | Uses the CodeRed glob matcher, which supports a subset of VS Code patterns. |
-| `git.enableStatusBarSync` | true | Only hides the ahead/behind sync indicator; there is no publish or up-to-date sync status bar item. |
-| `git.showInlineOpenFileAction` | true | The inline action always opens the file because `git.openDiffOnClick` is not implemented. |
 | `window.title` | by platform | `${remoteName}` and `${folderLocation}` are empty |
 | `workbench.tree.indent` | 8 | the explorer only; its folder marks take the room they always did |
 | `zenMode.silentNotifications` | true | Hides non-prompt messages including errors because notifications lack severity. |
@@ -305,8 +303,11 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `git.confirmSync` | true |
 | `git.decorations.enabled` | true |
 | `git.enableSmartCommit` | false |
+| `git.enableStatusBarSync` | true |
 | `git.enabled` | true |
+| `git.openDiffOnClick` | true |
 | `git.showCommitInput` | true |
+| `git.showInlineOpenFileAction` | true |
 | `git.showPushSuccessNotification` | false |
 | `git.smartCommitChanges` | all |
 
@@ -664,7 +665,6 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `git.inputValidationSubjectLength` | 50 |
 | `git.mergeEditor` | false |
 | `git.openAfterClone` | prompt |
-| `git.openDiffOnClick` | true |
 | `git.openRepositoryInParentFolders` | prompt |
 | `git.optimisticUpdate` | true |
 | `git.path` | null |
