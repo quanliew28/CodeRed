@@ -162,7 +162,6 @@ PARTLY = {
     'editor.cursorBlinking': '`smooth`, `phase` and `expand` blink as `blink` does',
     'workbench.tree.indent': 'the explorer only; its folder marks take the room they always did',
     'window.title': '`${remoteName}` and `${folderLocation}` are empty',
-    'window.menuBarVisibility': '`compact` shows the bar as `classic` does',
 }
 # Where CodeRed has nothing for the setting to act on: a name or a prefix ending in a dot, and why.
 NA = [
