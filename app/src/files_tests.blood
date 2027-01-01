@@ -1,0 +1,78 @@
+/// Files that a server's changes make, move and delete.
+namespace codered
+
+priv fn uri(path: str) -> str { "\"${codered.lsp.to_uri(path)}\"" }
+priv fn text_edit(path: str, l: u64, to: u64, text: str) -> str { "{\"textDocument\":{\"uri\":${uri(path)},\"version\":null},\"edits\":[{\"range\":{\"start\":{\"line\":$l,\"character\":0},\"end\":{\"line\":$l,\"character\":$to}},\"newText\":\"$text\"}]}" }
+/// Asks for the changes of a refactoring that consists of `steps`.
+priv fn App.refactored(mut a: App, steps: str) needs { std.sys.Fs, std.os.Libc } {
+    a.focus = .Editor
+    a.run(.Refactor)
+    a.answers("[{\"title\":\"R\",\"kind\":\"refactor\",\"edit\":{\"documentChanges\":[$steps]}}]")
+    a.keys("enter")
+}
+priv fn App.front(a: App) -> str { match a.here() { .Some(i) => a.files[i].doc.buf.all(), .None => "" } }
+priv fn holds_text(path: str) -> str needs { std.sys.Fs } { (try std.sys.Fs.read_text(path)).ok() ?? "none" }
+
+test "a refactoring makes, moves and deletes files, and the explorer undoes it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, given =>
+            let dir = real_path(given)
+            for (n, t) in [("a.c", "int a;\nint b;\n"), ("old.c", "old\n"), ("gone.c", "gone\n")] { assert (try write("$dir/$n", t)).is_ok() }
+            a.settings.base.bulb = "off"
+            a.pretend("c", ["codeActionProvider"])
+            assert a.open("$dir/a.c")
+            a.tick(a.now + 1000 * MS)
+            // A new file in a new folder with its text, one moved and then changed, and one deleted.
+            a.refactored("{\"kind\":\"create\",\"uri\":${uri("$dir/new/b.c")}},${text_edit("$dir/new/b.c", 0, 0, "int b;\\n")},${text_edit("$dir/a.c", 1, 6, "")},{\"kind\":\"rename\",\"oldUri\":${uri("$dir/old.c")},\"newUri\":${uri("$dir/new/moved.c")}},${text_edit("$dir/new/moved.c", 0, 3, "new")},{\"kind\":\"delete\",\"uri\":${uri("$dir/gone.c")}}")
+            assert holds_text("$dir/new/b.c") == "int b;\n" && holds_text("$dir/a.c") == "int a;\n\n"
+            assert holds_text("$dir/new/moved.c") == "new\n" && holds_text("$dir/old.c") == "none"
+            let trash: Vec<str> = []
+            for w in a.wants { if w is .Trash { path } { trash.push(path.clone()) } }
+            assert trash == ["$dir/gone.c"]
+            a.wants.clear()
+            assert (try std.sys.Fs.remove("$dir/gone.c")).is_ok()
+            a.trashed("$dir/gone.c", "")
+            a.focus = .Tree
+            a.keys("cmd+z")
+            if a.question is .Some(_) { a.answer(0) }
+            assert holds_text("$dir/gone.c") == "gone\n" && holds_text("$dir/old.c") == "new\n"
+        }?
+    }
+}
+
+test "a refactoring that can't be done in full leaves every file alone" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, given =>
+            let dir = real_path(given)
+            for n in ["a.c", "b.c", "c.c"] { assert (try write("$dir/$n", "one\n")).is_ok() }
+            a.settings.base.bulb = "off"
+            a.pretend("c", ["codeActionProvider"])
+            for n in ["b.c", "a.c"] { assert a.open("$dir/$n"); a.pin() }
+            a.tick(a.now + 1000 * MS)
+            let edit = text_edit("$dir/a.c", 0, 3, "two")
+            let up = parent_of(dir)
+            for (step, why) in [
+                ("{\"kind\":\"create\",\"uri\":${uri("$dir/b.c")}}", "already something called b.c")
+                ("{\"kind\":\"create\",\"uri\":${uri("$dir/b.c")},\"options\":{\"overwrite\":true}}", "already something called b.c")
+                ("{\"kind\":\"rename\",\"oldUri\":${uri("$dir/c.c")},\"newUri\":${uri("$dir/b.c")}}", "already something called b.c")
+                ("{\"kind\":\"rename\",\"oldUri\":${uri("$dir/x.c")},\"newUri\":${uri("$dir/y.c")}}", "no x.c to move")
+                ("{\"kind\":\"delete\",\"uri\":${uri("$dir/x.c")}}", "no x.c to delete")
+                ("{\"kind\":\"create\",\"uri\":${uri("$up/out.c")}}", "isn't in the folder")
+                ("{\"kind\":\"create\",\"uri\":${uri("$dir/../out.c")}}", "isn't in the folder")
+                ("{\"kind\":\"delete\",\"uri\":${uri(dir)}}", "isn't in the folder")
+                ("{\"kind\":\"burn\",\"uri\":${uri("$dir/b.c")}}", "doesn't know")
+            ] {
+                a.refactored("$edit,$step")
+                assert a.front() == "one\n" && a.toast.contains(why)
+                assert !is_there("$up/out.c") && is_there("$dir/b.c") && is_there("$dir/c.c") && a.wants.all({ (w: Want) -> bool => !(w is .Trash { .. }) })
+            }
+            // What's there already is fine when the server says so.
+            a.refactored("{\"kind\":\"create\",\"uri\":${uri("$dir/c.c")},\"options\":{\"ignoreIfExists\":true}},{\"kind\":\"delete\",\"uri\":${uri("$dir/x.c")},\"options\":{\"ignoreIfNotExists\":true}},$edit")
+            assert a.front() == "two\n" && holds_text("$dir/c.c") == "one\n"
+            // Unsaved work isn't thrown away with its file.
+            for i in 0..a.files.len() { if a.files[i].name == "b.c" { a.files[i].doc.insert("mine"); a.edited(i) } }
+            a.refactored("{\"kind\":\"delete\",\"uri\":${uri("$dir/b.c")}}")
+            assert a.toast.contains("unsaved changes") && is_there("$dir/b.c") && a.wants.all({ (w: Want) -> bool => !(w is .Trash { .. }) })
+        }?
+    }
+}

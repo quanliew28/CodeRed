@@ -61,13 +61,23 @@ pub struct Action {
     pub off: str = ""
     pub edits: bool = false
     pub files: Vec<(str, Vec<(Range, str)>)> = []
-    /// Not when files are to be made, moved or deleted as well.
+    /// Files to be made, moved or deleted as well. Not `whole` when there's something else.
+    pub deeds: Vec<FileDeed> = []
     pub whole: bool = true
     /// To be carried out by the server afterwards, with these arguments.
     pub command: str = ""
     pub arguments: str = "[]"
     pub raw: str = ""
 }
+
+/// A file to be made, moved or deleted. `to` is only for moving. With `skip` it's fine when there's
+/// already one there, or none to delete; with `over` what's there is to be replaced. The text edits
+/// numbered from `after` on are for the files as they are once this is done.
+@derive(Eq, Show)
+pub struct FileDeed { pub kind: FileKind, pub path: str, pub to: str = "", pub over: bool = false, pub skip: bool = false, pub after: u64 = 0 }
+
+@derive(Copy, Eq, Show)
+pub enum FileKind { Make, Move, Drop }
 
 /// `id` is what the question returned.
 @derive(Eq, Show)
@@ -84,8 +94,8 @@ pub enum Event {
     /// `partial` when the server has more and wants to be asked again.
     Choices { id: u64, items: Vec<Choice>, partial: bool }
     /// Changes to files, for a rename or for formatting; with an empty path, to the file asked about.
-    /// Not `whole` when the server also wants files made, moved or deleted, which isn't supported.
-    Edits { id: u64, files: Vec<(str, Vec<(Range, str)>)>, whole: bool }
+    /// Not `whole` when the server also wants something that isn't known here.
+    Edits { id: u64, files: Vec<(str, Vec<(Range, str)>)>, whole: bool, deeds: Vec<FileDeed> }
     /// What would be renamed: this text, by the name `text` if that isn't empty. With `word`, the one at
     /// the cursor; without either, nothing can be.
     Named { id: u64, range: Option<Range>, text: str, word: bool }
@@ -94,7 +104,7 @@ pub enum Event {
     /// A command has been carried out.
     Done { id: u64 }
     /// The server wants these changes made and waits for `applied` with this `reply`.
-    Apply { reply: str, files: Vec<(str, Vec<(Range, str)>)>, whole: bool }
+    Apply { reply: str, files: Vec<(str, Vec<(Range, str)>)>, whole: bool, deeds: Vec<FileDeed> }
     Refused { id: u64, why: str }
     /// Something for the log; with `show`, for whoever is working as well.
     Said { text: str, show: bool }
@@ -166,7 +176,7 @@ pub fn Session.new(root: str, pid: u64, folders: Vec<(str, str)> = []) -> Sessio
     let s = Session {}
     let uri = quote(to_uri(root))
     let all = if folders.is_empty() { folder_list([(root.clone(), root.clone())]) } else { folder_list(folders) }
-    let _ = s.ask(.Start, "initialize", "{\"processId\":${if pid == 0 { "null" } else { "$pid" }},\"clientInfo\":{\"name\":\"CodeRed\"},\"rootUri\":$uri,\"workspaceFolders\":$all,\"capabilities\":{\"general\":{\"positionEncodings\":[\"utf-16\"]},\"workspace\":{\"configuration\":true,\"workspaceFolders\":true,\"symbol\":{},\"applyEdit\":true,\"executeCommand\":{},\"workspaceEdit\":{\"documentChanges\":true}},\"textDocument\":{\"synchronization\":{\"didSave\":true},\"publishDiagnostics\":{\"tagSupport\":{\"valueSet\":[1,2]}},\"hover\":{\"contentFormat\":[\"markdown\",\"plaintext\"]},\"definition\":{},\"declaration\":{},\"typeDefinition\":{},\"implementation\":{},\"codeAction\":{\"codeActionLiteralSupport\":{\"codeActionKind\":{\"valueSet\":[\"\",\"quickfix\",\"refactor\",\"refactor.extract\",\"refactor.inline\",\"refactor.rewrite\",\"source\",\"source.organizeImports\",\"source.fixAll\"]}},\"isPreferredSupport\":true,\"disabledSupport\":true,\"dataSupport\":true,\"resolveSupport\":{\"properties\":[\"edit\"]}},\"signatureHelp\":{\"contextSupport\":true,\"signatureInformation\":{\"documentationFormat\":[\"plaintext\"],\"activeParameterSupport\":true,\"parameterInformation\":{\"labelOffsetSupport\":true}}},\"documentSymbol\":{\"hierarchicalDocumentSymbolSupport\":true},\"references\":{},\"rename\":{\"prepareSupport\":true,\"prepareSupportDefaultBehavior\":1},\"formatting\":{},\"rangeFormatting\":{},\"completion\":{\"completionItem\":{\"snippetSupport\":true}}}}}")
+    let _ = s.ask(.Start, "initialize", "{\"processId\":${if pid == 0 { "null" } else { "$pid" }},\"clientInfo\":{\"name\":\"CodeRed\"},\"rootUri\":$uri,\"workspaceFolders\":$all,\"capabilities\":{\"general\":{\"positionEncodings\":[\"utf-16\"]},\"workspace\":{\"configuration\":true,\"workspaceFolders\":true,\"symbol\":{},\"applyEdit\":true,\"executeCommand\":{},\"workspaceEdit\":{\"documentChanges\":true,\"resourceOperations\":[\"create\",\"rename\",\"delete\"],\"failureHandling\":\"abort\"}},\"textDocument\":{\"synchronization\":{\"didSave\":true},\"publishDiagnostics\":{\"tagSupport\":{\"valueSet\":[1,2]}},\"hover\":{\"contentFormat\":[\"markdown\",\"plaintext\"]},\"definition\":{},\"declaration\":{},\"typeDefinition\":{},\"implementation\":{},\"codeAction\":{\"codeActionLiteralSupport\":{\"codeActionKind\":{\"valueSet\":[\"\",\"quickfix\",\"refactor\",\"refactor.extract\",\"refactor.inline\",\"refactor.rewrite\",\"source\",\"source.organizeImports\",\"source.fixAll\"]}},\"isPreferredSupport\":true,\"disabledSupport\":true,\"dataSupport\":true,\"resolveSupport\":{\"properties\":[\"edit\"]}},\"signatureHelp\":{\"contextSupport\":true,\"signatureInformation\":{\"documentationFormat\":[\"plaintext\"],\"activeParameterSupport\":true,\"parameterInformation\":{\"labelOffsetSupport\":true}}},\"documentSymbol\":{\"hierarchicalDocumentSymbolSupport\":true},\"references\":{},\"rename\":{\"prepareSupport\":true,\"prepareSupportDefaultBehavior\":1},\"formatting\":{},\"rangeFormatting\":{},\"completion\":{\"completionItem\":{\"snippetSupport\":true}}}}}")
     s
 }
 
@@ -356,10 +366,11 @@ priv fn Session.take(mut s: Session, body: str) {
         .Rename => {
             let files: Vec<(str, Vec<(Range, str)>)> = []
             let whole = true
-            if v.get_view("result") is .Some(r) { whole = workspace_edit(r, mut files) }
-            s.events.push(.Edits { id: n, files: move files, whole })
+            let deeds: Vec<FileDeed> = []
+            if v.get_view("result") is .Some(r) { whole = workspace_edit(r, mut files, mut deeds) }
+            s.events.push(.Edits { id: n, files: move files, whole, deeds: move deeds })
         }
-        .Format => { let all = match v.get_view("result") { .Some(r) => edits_of(r), .None => [] }; s.events.push(.Edits { id: n, files: [("", move all)], whole: true }) }
+        .Format => { let all = match v.get_view("result") { .Some(r) => edits_of(r), .None => [] }; s.events.push(.Edits { id: n, files: [("", move all)], whole: true, deeds: [] }) }
         .Places => s.events.push(.Places { id: n, places: match v.get_view("result") { .Some(r) => places_of(r), .None => [] } })
         .Actions => {
             let items: Vec<Action> = []
@@ -395,8 +406,9 @@ priv fn Session.answer(mut s: Session, method: str, id: str, v: std.json.Value) 
     if method == "window/showMessageRequest" && v.get_view("params") is .Some(p) { s.said(p, true) }
     if method == "workspace/applyEdit" {
         let files: Vec<(str, Vec<(Range, str)>)> = []
-        let whole = if v.get_view("params") is .Some(p) && p.get_view("edit") is .Some(e) { workspace_edit(e, mut files) } else { false }
-        s.events.push(.Apply { reply: id.clone(), files: move files, whole })
+        let deeds: Vec<FileDeed> = []
+        let whole = if v.get_view("params") is .Some(p) && p.get_view("edit") is .Some(e) { workspace_edit(e, mut files, mut deeds) } else { false }
+        s.events.push(.Apply { reply: id.clone(), files: move files, whole, deeds: move deeds })
         return
     }
     let result: Option<str> = match method {
@@ -448,12 +460,22 @@ priv fn edits_of(v: std.json.Value) -> Vec<(Range, str)> {
     out
 }
 
-/// The files of a WorkspaceEdit, in either of its two forms. False when there's more to it than text.
-priv fn workspace_edit(v: std.json.Value, mut out: Vec<(str, Vec<(Range, str)>)>) -> bool {
+priv fn option(v: std.json.Value, name: str) -> bool { match v.get_view("options") { .Some(o) => match o.get_view(name) { .Some(b) => b.as_bool() ?? false, .None => false }, .None => false } }
+
+/// The files of a WorkspaceEdit, in either of its two forms. False when there's something unknown in it.
+priv fn workspace_edit(v: std.json.Value, mut out: Vec<(str, Vec<(Range, str)>)>, mut deeds: Vec<FileDeed>) -> bool {
     let whole = true
     if v.get_view("documentChanges") is .Some(list) && list.is_array() {
         for i in 0..list.len() {
             let .Some(x) = list.at_view(i) else { continue }
+            let kind: Option<FileKind> = match text_of(x, "kind") { "create" => .Some(.Make), "rename" => .Some(.Move), "delete" => .Some(.Drop), _ => .None }
+            if kind is .Some(k) {
+                let .Some(path) = from_uri(text_of(x, if k is .Move { "oldUri" } else { "uri" })) else { whole = false; continue }
+                let to: Option<str> = if k is .Move { from_uri(text_of(x, "newUri")) } else { .Some("") }
+                let .Some(t) = to else { whole = false; continue }
+                deeds.push(FileDeed { kind: k, path, to: t, over: option(x, "overwrite"), skip: option(x, if k is .Drop { "ignoreIfNotExists" } else { "ignoreIfExists" }), after: out.len() })
+                continue
+            }
             let .Some(d) = x.get_view("textDocument") else { whole = false; continue }
             let .Some(path) = from_uri(text_of(d, "uri")) else { whole = false; continue }
             if x.get_view("edits") is .Some(e) { out.push((path, edits_of(e))) }
@@ -519,7 +541,9 @@ priv fn action_of(v: std.json.Value) -> Action {
     if v.get_view("disabled") is .Some(d) && d.is_object() { let why = text_of(d, "reason"); x.off = if why.is_empty() { "not possible here" } else { why } }
     if v.get_view("edit") is .Some(e) && e.is_object() {
         let files: Vec<(str, Vec<(Range, str)>)> = []
-        x.whole = workspace_edit(e, mut files)
+        let deeds: Vec<FileDeed> = []
+        x.whole = workspace_edit(e, mut files, mut deeds)
+        x.deeds = move deeds
         x.files = move files
         x.edits = true
     }

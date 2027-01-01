@@ -132,22 +132,37 @@ pub fn App.ask_format(mut a: App, i: u64, t: u64, range: Option<codered.lsp.Rang
 }
 
 /// The answer to `begin`: puts the changes in, all of them or none.
-pub fn App.take_edits(mut a: App, files: Vec<(str, Vec<(codered.lsp.Range, str)>)>, whole: bool) needs { std.sys.Fs, std.os.Libc } {
+pub fn App.take_edits(mut a: App, files: Vec<(str, Vec<(codered.lsp.Range, str)>)>, whole: bool, deeds: Vec<codered.lsp.FileDeed> = []) needs { std.sys.Fs, std.os.Libc } {
     let held = std.mem.take(mut a.work)
     let .Some(w) = move held else { return }
     a.stale = true
-    let done: Option<str> = if whole { a.put_edits(w, files) } else { .Some("The language server also wants to make, move or delete files, which CodeRed can't do yet. Nothing was changed.") }
+    let done: Option<str> = if whole { a.put_edits(w, files, deeds) } else { .Some(ODD_EDIT) }
     if done is .Some(why) { a.say(why) }
     a.step_saves()
 }
 
+pub const ODD_EDIT: str = "The language server also wants something CodeRed doesn't know. Nothing was changed."
+
 /// Says why when nothing was changed.
-pub fn App.put_edits(mut a: App, w: Work, files: Vec<(str, Vec<(codered.lsp.Range, str)>)>) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
+pub fn App.put_edits(mut a: App, w: Work, files: Vec<(str, Vec<(codered.lsp.Range, str)>)>, given_deeds: Vec<codered.lsp.FileDeed> = []) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
     // First everything that could go wrong, so nothing is left half done.
     let plan: Vec<(u64, Vec<codered.core.Change>)> = []
     let clean_ones: Vec<u64> = []
-    for (given, edits) in files {
+    let deeds: Vec<codered.lsp.FileDeed> = []
+    for d in given_deeds { let one = d.clone(); one.path = landing(d.path); if !d.to.is_empty() { one.to = landing(d.to) }; deeds.push(move one) }
+    if a.why_not(deeds) is .Some(why) { return .Some("$why Nothing was changed.") }
+    // Text for files that are still to be made.
+    let fresh: Vec<(str, str)> = []
+    for f in 0..files.len() {
+        let (named, edits) = (files[f].0.clone(), files[f].1.clone())
         if edits.is_empty() { continue }
+        let given = if named.is_empty() || deeds.is_empty() { named } else { name_before(deeds, landing(named), f) }
+        if deeds.any({ (d: codered.lsp.FileDeed) -> bool => d.kind is .Make && d.path == given }) && !is_there(given) {
+            let text = ""
+            for (_, t) in edits { text.push(t) }
+            fresh.push((given, text))
+            continue
+        }
         let at: Option<u64> = .None
         if given.is_empty() { at = a.index(w.file) } else {
             let path = real_path(given)
@@ -166,6 +181,8 @@ pub fn App.put_edits(mut a: App, w: Work, files: Vec<(str, Vec<(codered.lsp.Rang
         if known is .Some(_) { return .Some("The language server changed one file twice. Nothing was changed.") }
         plan.push((id, move changes))
     }
+    let wrong = a.do_deeds(deeds, fresh, true)
+    if wrong is .Some(why) { return .Some("$why Nothing else was changed.") }
     let several = plan.len() > 1
     for (id, changes) in plan {
         let .Some(i) = a.index(id) else { continue }
@@ -173,13 +190,87 @@ pub fn App.put_edits(mut a: App, w: Work, files: Vec<(str, Vec<(codered.lsp.Rang
         if a.files[i].doc.apply_keeping(changes.clone(), .Other) { a.edited(i) }
         a.files[i].doc.seal()
     }
+    let left = a.do_deeds(deeds, [], false)
     if a.focus is .Editor { a.reveal() }
     // As upstream: a change to several files is saved, except where there was unsaved work already.
     if !(w.job is .Format) && several {
         if a.settings.refactor_save { for id in clean_ones { if a.index(id) is .Some(i) && a.question is .None { let _ = a.save(i, false) } } }
         a.say(if w.job is .Rename { "Renamed in ${plan.len()} files." } else { "Changed ${plan.len()} files." })
     }
+    if left is .Some(why) { a.say("The text was changed, but not every file was moved or deleted. $why") }
     .None
+}
+
+/// A path with what's there already resolved, since a file to be made can't be.
+priv fn landing(path: str) -> str needs { std.sys.Fs } {
+    let whole = tidy_path(path)
+    if is_there(whole) { return real_path(whole) }
+    let up = parent_of(whole)
+    if up == whole || up.is_empty() { whole } else { join(landing(up), base_name(whole)) }
+}
+
+/// What a file is called before any of the deeds: edit number `f` may have it under its new name.
+priv fn name_before(deeds: Vec<codered.lsp.FileDeed>, path: str, f: u64) -> str {
+    let at = path.clone()
+    for n in 0..deeds.len() {
+        let d = deeds[deeds.len() - 1 - n]
+        if d.kind is .Move && d.after <= f { if at == d.to { at = d.path.clone() } else if within(at, d.to) { at = "${d.path}${at[d.to.len()..]}" } }
+    }
+    at
+}
+
+/// Why these can't be done, if they can't. Only in folders that are open, and never over something
+/// or with unsaved work in it.
+priv fn App.why_not(a: App, deeds: Vec<codered.lsp.FileDeed>) -> Option<str> needs { std.sys.Fs } {
+    let come: Vec<str> = []
+    for d in deeds {
+        for p in [d.path.clone(), d.to.clone()] { if !p.is_empty() && !a.roots().any({ (r: str) -> bool => within(p, real_path(r)) }) { return .Some("The language server wants to change $p, which isn't in the folder.") } }
+        let there = is_there(d.path)
+        match d.kind {
+            .Make => { if there && !d.skip { return .Some("There's already something called ${base_name(d.path)}.") }; come.push(d.path.clone()) }
+            .Move => {
+                if !there { return .Some("There's no ${base_name(d.path)} to move.") }
+                if come.contains(d.to) || a.is_other(d.to, d.path) { return .Some("There's already something called ${base_name(d.to)}.") }
+                if within(d.to, d.path) { return .Some("${base_name(d.path)} can't be moved into itself.") }
+                come.push(d.to.clone())
+            }
+            .Drop => {
+                if !there && !d.skip { return .Some("There's no ${base_name(d.path)} to delete.") }
+                for f in a.files { if f.doc.dirty() && (f.path == d.path || within(f.path, d.path)) { return .Some("${f.name} would be deleted, and has unsaved changes.") } }
+            }
+        }
+    }
+    .None
+}
+
+/// Makes the files, with their text, or moves and deletes the others. The explorer can undo it.
+/// What's deleted goes to the Trash.
+priv fn App.do_deeds(mut a: App, deeds: Vec<codered.lsp.FileDeed>, text: Vec<(str, str)>, make: bool) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
+    let back: Vec<FileStep> = []
+    let wrong: Option<str> = .None
+    for d in deeds {
+        if (d.kind is .Make) != make { continue }
+        let step: FileStep = match d.kind {
+            .Make => {
+                if is_there(d.path) { continue }
+                let body = ""
+                for (p, t) in text { if p == d.path { body.push(t) } }
+                .Make { path: d.path.clone(), was: [Was { at: "", mode: 0x1A4, bytes: std.bytes.of_str(body) }] }
+            }
+            .Move => {
+                if (try std.sys.Fs.make_dir_all(parent_of(d.to))) is .Err(e) { wrong = .Some("${base_name(d.to)}: ${explain(e)}"); break }
+                .Move { from: d.path.clone(), to: d.to.clone() }
+            }
+            .Drop => { if !is_there(d.path) { continue }; .Drop { path: d.path.clone() } }
+        }
+        match a.take_step(step) { .Ok(s) => if s is .Some(x) { back.push(x.clone()) }, .Err(why) => { wrong = .Some(why.clone()); break } }
+    }
+    if !back.is_empty() {
+        a.did(Deed { label: "Refactoring", steps: move back })
+        a.load_tree()
+        a.git_soon()
+    }
+    wrong
 }
 
 /// Opens a file in a tab at the end, without showing it.

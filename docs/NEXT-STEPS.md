@@ -19,6 +19,5 @@ Known problems:
 - Underlines stay where they were until the server answers an edit.
 - Words such as `all` are coloured as keywords in Blood even when they're names.
 - Renaming opens every file it changes in a tab. Servers that move files while renaming are refused.
-- Code actions can't make, move or delete files.
 - The menu bar on Linux and Windows was only seen in pictures without a window.
 - Signing for other Macs needs an Apple Developer ID certificate.
