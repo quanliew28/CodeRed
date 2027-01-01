@@ -1,0 +1,397 @@
+/// Running a notebook's cells, through a Python the person has with jupyter_client and ipykernel in
+/// it. A small program of ours (kernel_helper.blood) drives the kernel and talks to us in lines of
+/// JSON; only the window's loop has it. Nothing starts until a cell is run, and only in a trusted
+/// folder.
+namespace codered
+
+priv const STREAM_MAX: u64 = 1_000_000
+priv const OUTPUTS_MAX: u64 = 200
+priv const LINE_MAX_BYTES: u64 = 40_000_000
+
+/// What the kernel of one notebook is doing.
+pub struct Kernel {
+    pub file: u64
+    pub gen: u64
+    /// The notebook's folder, where its code runs.
+    pub dir: str
+    pub ready: bool = false
+    /// Cells waiting to run, by serial number; the first is running once `sent`.
+    pub queue: Vec<u64> = []
+    pub sent: bool = false
+    /// What's to be written to the helper, and what has come of a line from it.
+    pub out: Vec<u8> = []
+    pub buf: Vec<u8> = []
+    /// What the running cell has put out, as it will be written into the file.
+    raw: Vec<str> = []
+    stream: str = ""
+    stream_text: str = ""
+    clear_next: bool = false
+    count: Option<u64> = .None
+}
+
+/// A helper as a child process.
+pub struct LiveKernel { gen: u64, child: std.sys.IoChild, last: str = "" }
+
+pub fn App.kernel_of(a: App, file: u64) -> Option<u64> { for n in 0..a.kernels.len() { if a.kernels[n].file == file { return .Some(n) } }; .None }
+
+priv fn App.kernel_at(a: App, gen: u64) -> Option<u64> { for n in 0..a.kernels.len() { if a.kernels[n].gen == gen { return .Some(n) } }; .None }
+
+/// A word for the toolbar.
+pub fn App.kernel_words(a: App, file: u64) -> str {
+    let .Some(n) = a.kernel_of(file) else { return "" }
+    if !a.kernels[n].ready { "Starting" } else if a.kernels[n].queue.is_empty() { "Idle" } else { "Busy" }
+}
+
+/// Whether code from this file may be run: its folder is trusted.
+priv fn App.may_run(mut a: App, i: u64) -> bool {
+    if !a.trusted() { a.ask_trust(true); return false }
+    let path = a.files[i].path.clone()
+    if path.is_empty() || a.bare() || a.trust.all || a.settings.trust_all || !a.root_of(path).is_empty() || a.trusts(path) { return true }
+    a.say("${a.files[i].name} isn't in a folder you've trusted. Open its folder to run it.")
+    false
+}
+
+/// Puts the code cells among `cells` in line to run.
+pub fn App.nb_execute(mut a: App, k: u64, cells: Vec<u64>) {
+    let file = a.books[k].file
+    let .Some(i) = a.index(file) else { return }
+    let wanted = [c for c in cells if c < a.books[k].cells.len() && a.books[k].nb.cells[c].kind is .Code && !a.books[k].nb.cells[c].source.trim().is_empty() && a.books[k].cells[c].run is .Idle]
+    if wanted.is_empty() || !a.may_run(i) { return }
+    if a.kernel_of(file) is .None {
+        a.ids_for_cells += 1
+        let path = a.files[i].path.clone()
+        let dir = if !path.is_empty() { parent_of(path) } else if !a.root.is_empty() { a.root.clone() } else { a.shared() }
+        a.kernels.push(Kernel { file, gen: a.ids_for_cells, dir })
+    }
+    let .Some(n) = a.kernel_of(file) else { return }
+    for c in wanted {
+        a.books[k].cells[c].run = .Queued
+        a.kernels[n].queue.push(a.books[k].cells[c].serial)
+    }
+    a.next_cell(n)
+    a.stale = true
+}
+
+priv fn App.cell_by(a: App, k: u64, serial: u64) -> Option<u64> { for c in 0..a.books[k].cells.len() { if a.books[k].cells[c].serial == serial { return .Some(c) } }; .None }
+
+/// Sends the next cell in line once the kernel is free.
+priv fn App.next_cell(mut a: App, n: u64) {
+    while a.kernels[n].ready && !a.kernels[n].sent && !a.kernels[n].queue.is_empty() {
+        let serial = a.kernels[n].queue[0]
+        let found: Option<(u64, u64)> = .None
+        if a.book_of(a.kernels[n].file) is .Some(k) && a.cell_by(k, serial) is .Some(c) { found = .Some((k, c)) }
+        let .Some((k, c)) = found else { let _ = try a.kernels[n].queue.remove(0); continue }
+        let code = a.books[k].nb.cells[c].source.clone()
+        a.books[k].cells[c].run = .Running
+        a.books[k].cells[c].live = .Some([])
+        a.books[k].cells[c].pics = []
+        a.kernels[n].sent = true
+        a.kernels[n].raw = []
+        a.kernels[n].stream = ""
+        a.kernels[n].clear_next = false
+        a.kernels[n].count = .None
+        a.order(n, "{\"op\":\"execute\",\"id\":$serial,\"code\":${codered.core.json_string(code)}}")
+        a.stale = true
+    }
+}
+
+priv fn App.order(mut a: App, n: u64, line: str) {
+    a.kernels[n].out.append_move(std.bytes.of_str(line))
+    a.kernels[n].out.push('\n')
+}
+
+priv fn App.flush_stream(mut a: App, n: u64) {
+    if a.kernels[n].stream.is_empty() { return }
+    let text = std.mem.take(mut a.kernels[n].stream_text)
+    let name = std.mem.take(mut a.kernels[n].stream)
+    a.kernels[n].raw.push("{\"name\":${codered.core.json_string(name)},\"output_type\":\"stream\",\"text\":${codered.core.json_string(text)}}")
+}
+
+priv fn App.clear_live(mut a: App, n: u64, k: u64, c: u64) {
+    a.kernels[n].raw = []
+    a.kernels[n].stream = ""
+    a.kernels[n].stream_text = ""
+    a.kernels[n].clear_next = false
+    a.books[k].cells[c].live = .Some([])
+    a.books[k].cells[c].pics = []
+}
+
+/// One output of the running cell.
+priv fn App.put_out(mut a: App, n: u64, v: std.json.Value) {
+    if a.kernels[n].queue.is_empty() || !a.kernels[n].sent { return }
+    let .Some(k) = a.book_of(a.kernels[n].file) else { return }
+    let .Some(c) = a.cell_by(k, a.kernels[n].queue[0]) else { return }
+    if a.books[k].cells[c].live is .None { return }
+    if a.kernels[n].clear_next { a.clear_live(n, k, c) }
+    let o = codered.core.read_output(v)
+    if o.kind is .Stream {
+        let text = match v.get_view("text") { .Some(t) => t.as_str() ?? "", .None => "" }
+        if a.kernels[n].stream == o.name {
+            if a.kernels[n].stream_text.len() + text.len() <= STREAM_MAX { a.kernels[n].stream_text.push(text) }
+            let held = std.mem.take(mut a.books[k].cells[c].live)
+            if move held is .Some(l) {
+                let all = move l
+                if !all.is_empty() { let last = all.len() - 1; if all[last].text.len() < 100_000 { all[last].text.push(o.text) } }
+                a.books[k].cells[c].live = .Some(move all)
+            }
+            return
+        }
+        a.flush_stream(n)
+        if a.kernels[n].raw.len() >= OUTPUTS_MAX { return }
+        a.kernels[n].stream = o.name.clone()
+        a.kernels[n].stream_text = if text.len() <= STREAM_MAX { text.clone() } else { "" }
+    } else {
+        a.flush_stream(n)
+        if a.kernels[n].raw.len() >= OUTPUTS_MAX { return }
+        a.kernels[n].raw.push(v.encode())
+    }
+    let held = std.mem.take(mut a.books[k].cells[c].live)
+    if move held is .Some(l) {
+        let all = move l
+        all.push(move o)
+        a.books[k].cells[c].pics = pictures_of(all)
+        a.books[k].cells[c].live = .Some(move all)
+    }
+}
+
+/// The running cell is over: what it put out goes into the file, as one step of undo.
+priv fn App.finish_cell(mut a: App, n: u64) {
+    if !a.kernels[n].sent || a.kernels[n].queue.is_empty() { return }
+    a.flush_stream(n)
+    let serial = a.kernels[n].queue[0]
+    let _ = try a.kernels[n].queue.remove(0)
+    a.kernels[n].sent = false
+    let raw = std.mem.take(mut a.kernels[n].raw)
+    let count = a.kernels[n].count
+    a.stale = true
+    let .Some(k) = a.book_of(a.kernels[n].file) else { return }
+    let .Some(c) = a.cell_by(k, serial) else { return }
+    a.books[k].cells[c].run = .Idle
+    // A file that can't be written keeps what was put out on screen only.
+    if a.books[k].locked { return }
+    let .Some(i) = a.index(a.books[k].file) else { return }
+    let outputs: Vec<std.json.Value> = []
+    for line in raw { if (try std.json.Value.parse(line)) is .Ok(v) { outputs.push(v) } }
+    let text = a.files[i].doc.buf.read(0, a.files[i].doc.buf.len())
+    let new = a.books[k].nb.with_outputs(text, c, outputs, count)
+    let changes = a.books[k].nb.splice(text, c, 1, [new])
+    a.books[k].cells[c].live = .None
+    if changes.is_empty() { a.books[k].version = 0; a.reread(k); return }
+    if a.write_book(k, move changes, .Other, false) { a.books[k].typed = .None; a.books[k].version = 0; a.reread(k) }
+}
+
+/// Lets go of every cell in line, without waiting for them.
+priv fn App.drop_queue(mut a: App, n: u64) {
+    let keep: u64 = if a.kernels[n].sent { 1 } else { 0 }
+    while a.kernels[n].queue.len() > keep {
+        let .Ok(serial) = try a.kernels[n].queue.remove(keep) else { break }
+        if a.book_of(a.kernels[n].file) is .Some(k) && a.cell_by(k, serial) is .Some(c) { a.books[k].cells[c].run = .Idle }
+    }
+    a.stale = true
+}
+
+/// Stops what's running and forgets what was to run.
+pub fn App.nb_interrupt(mut a: App, k: u64) {
+    let .Some(n) = a.kernel_of(a.books[k].file) else { return }
+    a.drop_queue(n)
+    if a.kernels[n].sent { a.order(n, "{\"op\":\"interrupt\"}") }
+}
+
+/// Stops one cell, or takes it out of line.
+pub fn App.nb_stop_cell(mut a: App, k: u64, c: u64) {
+    let .Some(n) = a.kernel_of(a.books[k].file) else { return }
+    if c >= a.books[k].cells.len() { return }
+    match a.books[k].cells[c].run {
+        .Running => a.order(n, "{\"op\":\"interrupt\"}")
+        .Queued => {
+            let serial = a.books[k].cells[c].serial
+            a.kernels[n].queue.retain({ (s: u64) -> bool => s != serial })
+            a.books[k].cells[c].run = .Idle
+        }
+        .Idle => ()
+    }
+    a.stale = true
+}
+
+pub fn App.nb_restart(mut a: App, k: u64) {
+    let .Some(n) = a.kernel_of(a.books[k].file) else { return }
+    a.drop_queue(n)
+    a.finish_cell(n)
+    if a.kernels[n].ready { a.kernels[n].ready = false; a.order(n, "{\"op\":\"restart\"}") }
+    a.stale = true
+}
+
+/// Forgets a kernel; the window's loop ends its program.
+priv fn App.drop_kernel(mut a: App, n: u64) {
+    a.drop_queue(n)
+    a.finish_cell(n)
+    let _ = try a.kernels.remove(n)
+    a.stale = true
+}
+
+pub fn App.stop_kernels(mut a: App) { while !a.kernels.is_empty() { a.drop_kernel(0) } }
+
+/// The helper is gone, or can't be started.
+pub fn App.kernel_gone(mut a: App, gen: u64, why: str) {
+    let .Some(n) = a.kernel_at(gen) else { return }
+    a.drop_kernel(n)
+    a.say(why)
+}
+
+priv fn kernel_word(v: std.json.Value, key: str) -> str { match v.get_view(key) { .Some(x) => x.as_str() ?? "", .None => "" } }
+
+/// One line from the helper.
+pub fn App.kernel_heard(mut a: App, gen: u64, line: str) {
+    let .Some(n) = a.kernel_at(gen) else { return }
+    let .Ok(v) = try std.json.Value.parse(line) else { return }
+    // Which cell it speaks of; a late word about another is nothing to us.
+    let of: u64 = match v.get_view("id") { .Some(x) => x.as_u64() ?? 0, .None => 0 }
+    let running = a.kernels[n].sent && !a.kernels[n].queue.is_empty() && a.kernels[n].queue[0] == of
+    let count: Option<u64> = match v.get_view("count") { .Some(x) => x.as_u64(), .None => .None }
+    match kernel_word(v, "event") {
+        "ready" => { a.kernels[n].ready = true; a.next_cell(n) }
+        "count" if running => a.kernels[n].count = count
+        "output" if running => if v.get_view("output") is .Some(o) { a.put_out(n, o.to_owned()) }
+        "clear" if running => {
+            a.kernels[n].clear_next = true
+            if !(v.get_view("wait") is .Some(w) && w.as_bool() == Option<bool>.Some(true)) { if a.book_of(a.kernels[n].file) is .Some(k) && a.cell_by(k, of) is .Some(c) { a.clear_live(n, k, c) } }
+        }
+        "done" if running => {
+            if count is .Some(_) { a.kernels[n].count = count }
+            let failed = kernel_word(v, "status") != "ok"
+            a.finish_cell(n)
+            // As upstream: after an error the cells behind it don't run.
+            if failed { a.drop_queue(n) }
+            a.next_cell(n)
+        }
+        "missing" => a.kernel_gone(gen, "Running cells needs jupyter_client and ipykernel in ${kernel_word(v, "python")}. To add them: ${kernel_word(v, "python")} -m pip install jupyter_client ipykernel")
+        "error" => a.kernel_gone(gen, "The kernel couldn't be run. ${kernel_word(v, "message")}")
+        "died" => a.kernel_gone(gen, "The kernel died. Run a cell to start another.")
+        _ => ()
+    }
+    a.stale = true
+}
+
+/// The Python to use: the one the person's own settings name, never a folder's.
+pub fn App.python(a: App) -> str needs { std.sys.Fs } {
+    let usual = if std.os.target() is .Windows { "python" } else { "python3" }
+    let text = (try std.sys.Fs.read_text(a.config("settings.json"))).ok() ?? ""
+    let .Ok(v) = try std.json.Value.parse(plain_json(text)) else { return usual }
+    let named = match v.get_view("python.defaultInterpreterPath") { .Some(x) => x.as_str() ?? "", .None => "" }
+    if named.is_empty() || named == "python" { usual } else { named }
+}
+
+/// How soon the window should look again.
+pub fn App.kernel_nap(a: App) -> Option<u64> {
+    if a.kernels.is_empty() { return .None }
+    .Some(if a.kernels.any({ (k: Kernel) -> bool => !k.queue.is_empty() || !k.out.is_empty() }) { 8 } else { 200 })
+}
+
+priv fn App.start_helper(mut a: App, n: u64) -> Option<LiveKernel> needs { std.sys.Fs, std.sys.Process } {
+    let gen = a.kernels[n].gen
+    let home = a.shared()
+    let command = a.kernel_command.clone()
+    let _ = try std.sys.Fs.make_dir_all(home)
+    if command.is_empty() {
+        let script = join(home, "notebook_kernel.py")
+        if home.is_empty() || (try std.sys.Fs.write_atomic(script, std.bytes.of_str(KERNEL_HELPER))).is_err() { a.kernel_gone(gen, "The kernel couldn't be run: CodeRed can't write to its settings folder."); return .None }
+        command = [a.python(), "-u", script]
+    }
+    command.push(a.kernels[n].dir.clone())
+    let c = std.sys.argv_command(command.clone())
+    c.cwd = home
+    match move (try std.sys.spawn_io(c, std.sys.SpawnOptions.piped())) {
+        .Ok(child) => .Some(LiveKernel { gen, child: move child })
+        .Err(e) => { a.kernel_gone(gen, "Python couldn't be started (${command[0]}). Install Python 3, or name it in python.defaultInterpreterPath in your settings. ${explain(e)}"); .None }
+    }
+}
+
+/// Carries the bytes between one helper and its kernel's state.
+priv fn App.carry_kernel(mut a: App, mut l: LiveKernel) needs { std.sys.Process } {
+    let gen = l.gen
+    // What it says beside the protocol, for when it stops.
+    for _ in 0..8 {
+        let got = std.bytes.Bytes.new()
+        let n = try { l.child.read_stderr_within(mut got, 0)? } catch { _ => break }
+        if n == 0 { break }
+        let text = std.text.from_utf8_lossy(got)
+        for line in text.split("\n") { if !line.trim().is_empty() { l.last = line.trim().clone() } }
+    }
+    let .Some(n) = a.kernel_at(gen) else { return }
+    while !a.kernels[n].out.is_empty() {
+        let sent = try { l.child.write_some(a.kernels[n].out)? } catch { _ => break }
+        if sent == 0 { break }
+        let rest = a.kernels[n].out[sent..].to_vec()
+        a.kernels[n].out = move rest
+    }
+    // Bounded, so a chatty cell can't hold up a frame.
+    let ended = false
+    for _ in 0..64 {
+        let got = std.bytes.Bytes.new()
+        let read = try { l.child.read_stdout_within(mut got, 0)? } catch { e => { if !(e.kind is .TimedOut | .WouldBlock) { ended = true }; break } }
+        if read == 0 { ended = true; break }
+        let .Some(n) = a.kernel_at(gen) else { return }
+        a.kernels[n].buf.append_move(std.bytes.Bytes.into_vec(move got))
+        a.take_lines(n)
+    }
+    if ended { a.kernel_gone(gen, if l.last.is_empty() { "The kernel stopped." } else { "The kernel stopped. It last said: ${l.last}" }) }
+}
+
+/// The whole lines that have arrived from a helper.
+priv fn App.take_lines(mut a: App, n: u64) {
+    let gen = a.kernels[n].gen
+    let lines: Vec<str> = []
+    let from: u64 = 0
+    let end = a.kernels[n].buf.len()
+    // Nothing before the new bytes has a line's end in it, but finding out costs one pass.
+    for i in 0..end {
+        if a.kernels[n].buf[i] != '\n' { continue }
+        lines.push(std.text.from_utf8_lossy(a.kernels[n].buf[from..i].to_vec()))
+        from = i + 1
+    }
+    if from > 0 { let rest = a.kernels[n].buf[from..].to_vec(); a.kernels[n].buf = move rest }
+    if a.kernels[n].buf.len() > LINE_MAX_BYTES { a.kernel_gone(gen, "The kernel sent more than CodeRed takes in one piece."); return }
+    for line in lines { a.kernel_heard(gen, line) }
+}
+
+/// Starts the helpers that are wanted, carries their bytes, and ends those that aren't.
+pub fn App.pump_kernels(mut a: App, mut live: Vec<LiveKernel>) needs { std.sys.Fs, std.sys.Process } {
+    // A folder added to the workspace can take trust away.
+    if !a.kernels.is_empty() && !a.trusted() { a.stop_kernels() }
+    let at: u64 = 0
+    while at < live.len() {
+        if a.kernel_at(live[at].gen) is .Some(_) { at += 1; continue }
+        if (try live.remove(at)) is .Ok(l) { end_kernel(move l) }
+    }
+    let n: u64 = 0
+    while n < a.kernels.len() {
+        let gen = a.kernels[n].gen
+        if !live.any({ (l: LiveKernel) -> bool => l.gen == gen }) {
+            if a.start_helper(n) is .Some(l) { live.push(move l) }
+        }
+        n += 1
+    }
+    for i in 0..live.len() { a.carry_kernel(mut live[i]) }
+}
+
+/// Closes its input, which asks it to shut its kernel down and leave, and ends it if it doesn't soon.
+/// A kernel whose parent is gone leaves by itself.
+priv fn end_kernel(move l: LiveKernel) needs { std.sys.Process } {
+    let LiveKernel { child, .. } = move l
+    let held = move child
+    held.close_stdin()
+    let _ = try held.wait_within(1_500_000_000)
+    std.sys.IoChild.abort(move held)
+}
+
+pub fn end_kernels(move live: Vec<LiveKernel>) needs { std.sys.Process } {
+    match std.Vec.into_empty(move live) {
+        .Ok(_) => ()
+        .Err(some) => {
+            let rest = move some
+            let got = try rest.pop()
+            match move got { .Ok(l) => end_kernel(move l), .Err(_) => () }
+            end_kernels(move rest)
+        }
+    }
+}

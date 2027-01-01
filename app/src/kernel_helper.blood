@@ -1,0 +1,153 @@
+/// The program between CodeRed and a Jupyter kernel, written beside the settings and run with the
+/// person's own Python. It takes orders as lines of JSON on its input and answers on its output. It
+/// ends, and its kernel with it, when its input closes.
+namespace codered
+
+pub const KERNEL_HELPER: str = """
+    # CodeRed's notebook helper. Written again each time it's run; changes here are lost.
+    import json
+    import queue
+    import sys
+    import threading
+
+    OUT = sys.stdout
+    MOST = 30000000
+
+
+    def send(**said):
+        OUT.write(json.dumps(said) + chr(10))
+        OUT.flush()
+
+
+    try:
+        from jupyter_client.manager import KernelManager
+        import ipykernel
+    except ImportError as e:
+        send(event="missing", module=str(e), python=sys.executable)
+        sys.exit(0)
+
+    ORDERS = queue.Queue()
+
+
+    def listen():
+        for line in sys.stdin:
+            try:
+                ORDERS.put(json.loads(line))
+            except ValueError:
+                pass
+        ORDERS.put({"op": "shutdown"})
+
+
+    class Gone(Exception):
+        pass
+
+
+    class Leave(Exception):
+        pass
+
+
+    def output_of(kind, content):
+        if kind == "stream":
+            return {"output_type": "stream", "name": content["name"], "text": content["text"]}
+        if kind == "error":
+            return {"output_type": "error", "ename": content["ename"], "evalue": content["evalue"], "traceback": content["traceback"]}
+        if kind == "display_data":
+            return {"output_type": "display_data", "data": content["data"], "metadata": content.get("metadata", {})}
+        if kind == "execute_result":
+            return {"output_type": "execute_result", "data": content["data"], "metadata": content.get("metadata", {}), "execution_count": content.get("execution_count")}
+        return None
+
+
+    def hear(n, msg):
+        kind = msg["msg_type"]
+        content = msg["content"]
+        if kind == "execute_input":
+            send(event="count", id=n, count=content.get("execution_count"))
+        elif kind == "clear_output":
+            send(event="clear", id=n, wait=bool(content.get("wait")))
+        else:
+            one = output_of(kind, content)
+            if one is not None:
+                if len(json.dumps(one)) > MOST:
+                    one = {"output_type": "stream", "name": "stderr", "text": "An output was too large to keep." + chr(10)}
+                send(event="output", id=n, output=one)
+
+
+    def main():
+        threading.Thread(target=listen, daemon=True).start()
+        km = KernelManager()
+        kc = None
+        null = open(__import__("os").devnull, "w")
+        try:
+            km.start_kernel(cwd=sys.argv[1], stdout=null, stderr=null)
+            kc = km.client()
+            kc.start_channels()
+            kc.wait_for_ready(timeout=60)
+            send(event="ready")
+            waiting = []
+            while True:
+                order = waiting.pop(0) if waiting else ORDERS.get()
+                op = order.get("op")
+                if op == "shutdown":
+                    raise Leave()
+                if op == "restart":
+                    km.restart_kernel(now=True)
+                    kc.wait_for_ready(timeout=60)
+                    send(event="ready")
+                if op == "execute":
+                    run(km, kc, order, waiting)
+        except Leave:
+            pass
+        except Gone:
+            send(event="died")
+        except Exception as e:
+            send(event="error", message="%s: %s" % (type(e).__name__, e))
+        finally:
+            if kc is not None:
+                kc.stop_channels()
+            if km.has_kernel:
+                km.shutdown_kernel(now=True)
+
+
+    def run(km, kc, order, waiting):
+        n = order["id"]
+        sent = kc.execute(order["code"], allow_stdin=False, stop_on_error=True)
+        idle = False
+        reply = None
+        while not (idle and reply is not None):
+            while not ORDERS.empty():
+                now = ORDERS.get()
+                op = now.get("op")
+                if op == "shutdown":
+                    raise Leave()
+                if op == "interrupt":
+                    km.interrupt_kernel()
+                elif op == "restart":
+                    waiting.append(now)
+                    return
+                else:
+                    waiting.append(now)
+            try:
+                msg = kc.get_iopub_msg(timeout=0.05)
+            except queue.Empty:
+                msg = None
+                if not km.is_alive():
+                    raise Gone()
+            if msg is not None and msg["parent_header"].get("msg_id") == sent:
+                if msg["msg_type"] == "status":
+                    idle = idle or msg["content"]["execution_state"] == "idle"
+                else:
+                    hear(n, msg)
+            if reply is None:
+                try:
+                    got = kc.get_shell_msg(timeout=0)
+                    if got["parent_header"].get("msg_id") == sent:
+                        reply = got["content"]
+                except queue.Empty:
+                    pass
+        send(event="done", id=n, status=reply.get("status"), count=reply.get("execution_count"))
+
+
+    main()
+
+    """

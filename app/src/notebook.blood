@@ -11,7 +11,12 @@ pub enum NbDo {
     InsertAbove { markdown: bool }, InsertBelow { markdown: bool }, InsertTop { markdown: bool }
     Delete, MoveUp, MoveDown, CopyUp, CopyDown, Split, JoinAbove, JoinBelow, ToCode, ToMarkdown
     CopyCell, CutCell, PasteCell, PasteAbove, ClearOutputs, ClearAll
+    Run, RunSelect, RunInsert, RunAll, RunAbove, RunBelow, Stop, Interrupt, Restart
 }
+
+/// Where a cell stands with the kernel.
+@derive(Copy, Eq)
+pub enum NbRun { Idle, Queued, Running }
 
 /// A click in a notebook.
 @derive(Copy, Eq)
@@ -50,6 +55,16 @@ pub fn notebook_commands() -> Vec<Command> {
         (.PasteAbove, "notebook.cell.pasteAbove", "Notebook: Paste Cell Above", "cmd+shift+v")
         (.ClearOutputs, "notebook.cell.clearOutputs", "Notebook: Clear Cell Outputs", "alt+delete")
         (.ClearAll, "notebook.clearAllCellsOutputs", "Notebook: Clear All Outputs", "")
+        // After the inserting: where the two chords are one, off the Mac, running wins.
+        (.Run, "notebook.cell.execute", "Notebook: Execute Cell", "ctrl+enter")
+        (.RunSelect, "notebook.cell.executeAndSelectBelow", "Notebook: Execute Notebook Cell and Select Below", "shift+enter")
+        (.RunInsert, "notebook.cell.executeAndInsertBelow", "Notebook: Execute Notebook Cell and Insert Below", "alt+enter")
+        (.RunAll, "notebook.execute", "Notebook: Run All", "")
+        (.RunAbove, "notebook.cell.executeCellsAbove", "Notebook: Execute Above Cells", "")
+        (.RunBelow, "notebook.cell.executeCellAndBelow", "Notebook: Execute Cell and Below", "")
+        (.Stop, "notebook.cell.cancelExecution", "Notebook: Stop Cell Execution", "")
+        (.Interrupt, "notebook.interruptExecution", "Notebook: Interrupt", "")
+        (.Restart, "jupyter.restartkernel", "Jupyter: Restart Kernel", "")
     ] { out.push(Command { cmd: .Nb { act }, id: id.clone(), title: title.clone(), key: key.clone() }) }
     out
 }
@@ -58,6 +73,8 @@ pub fn notebook_commands() -> Vec<Command> {
 pub fn NbDo.when(d: NbDo) -> str {
     match d {
         .New => ""
+        .Run | .RunSelect | .RunInsert => "notebookEditorFocused"
+        .RunAll | .RunAbove | .RunBelow | .Stop | .Interrupt | .Restart => "notebookEditorFocused"
         .Split => "notebookCellEditorFocused"
         .QuitEdit => "notebookCellEditorFocused && !editorHasSelection && !editorHasMultipleSelections"
         .MoveUp | .MoveDown | .CopyUp | .CopyDown => "notebookCellListFocused"
@@ -70,6 +87,11 @@ pub fn NbDo.when(d: NbDo) -> str {
 pub struct CellView {
     pub doc: codered.core.Doc
     pub paint: Highlight
+    /// Which cell this is, for as long as the notebook is open.
+    pub serial: u64 = 0
+    pub run: NbRun = .Idle
+    /// What it has put out while it runs, before that's written into the file.
+    pub live: Option<Vec<codered.core.NbOutput>> = .None
     /// How high it was when it was last painted; before that, a guess.
     pub h: f32 = 0.0
     /// The pictures among its outputs: which output, a name for the window to keep it by, and its size.
@@ -99,7 +121,7 @@ pub struct Book {
     pub reveal: bool = false
     pub laid: Vec<CellLaid> = []
     /// The cell typing went to last, so another starts a new undo.
-    typed: Option<u64> = .None
+    pub typed: Option<u64> = .None
     /// The file's cursor when it was last looked at; a search may move it into a cell.
     seen: u64 = 0
 }
@@ -111,6 +133,7 @@ pub fn App.sync_books(mut a: App) {
     if a.books.len() > 0 {
         let open = [f.id for f in a.files]
         a.books.retain({ (b: Book) -> bool => open.contains(b.file) })
+        a.kernels.retain({ (k: Kernel) -> bool => open.contains(k.file) })
     }
     for i in 0..a.files.len() {
         if !is_notebook(a.files[i].name) { continue }
@@ -165,35 +188,53 @@ priv fn App.attach(mut a: App, i: u64) {
     a.stale = true
 }
 
-/// An editor for each cell, going on with those of `old` whose text and kind are the same.
-priv fn App.build_cells(mut a: App, k: u64, move old: Vec<(CellView, str, codered.core.CellKind)>) {
+/// What a cell was before the notebook was read again.
+priv struct CellWas { view: CellView, source: str, kind: codered.core.CellKind, id: str, taken: bool = false }
+
+/// Which of the old cells became cell `c`: the one with its id, else the same text in its place or
+/// elsewhere, else whatever stood there.
+priv fn which_was(old: Vec<CellWas>, c: u64, id: str, source: str, kind: codered.core.CellKind) -> Option<u64> {
+    if !id.is_empty() { for f in 0..old.len() { if !old[f].taken && old[f].id == id { return .Some(f) } } }
+    if c < old.len() && !old[c].taken && old[c].source == source && old[c].kind == kind { return .Some(c) }
+    if id.is_empty() { for f in 0..old.len() { if !old[f].taken && old[f].source == source && old[f].kind == kind { return .Some(f) } } }
+    if id.is_empty() && c < old.len() && !old[c].taken && old[c].kind == kind { return .Some(c) }
+    .None
+}
+
+/// An editor for each cell, going on with those of `old` where the cells are the same ones.
+priv fn App.build_cells(mut a: App, k: u64, move old: Vec<CellWas>) {
     let language = a.books[k].nb.language.clone()
     let cells: Vec<CellView> = []
     let n = a.books[k].nb.cells.len()
+    let had = move old
     for c in 0..n {
         let kind = a.books[k].nb.cells[c].kind
         let source = a.books[k].nb.cells[c].source.clone()
         let own = a.books[k].nb.cells[c].language.clone()
         let lang = match kind { .Markdown => "markdown", .Raw => "", .Code => if own.is_empty() { language.clone() } else { own.clone() } }
-        // The same place first, then anywhere.
-        let found: Option<u64> = .None
-        if c < old.len() && old[c].1 == source && old[c].2 == kind { found = .Some(c) }
-        let was: Option<CellView> = .None
-        let cursor = if c < old.len() { old[c].0.doc.cursor().head } else { 0 }
-        let doc = match found {
-            .Some(f) => { let d = codered.core.Doc.from_str(source); d.set_cursor(std.num.min(old[f].0.doc.cursor().head, d.buf.len())); d }
-            .None => {
-                let d = codered.core.Doc.from_str(source)
-                // Where it changed: after what's the same at the end.
-                let at = if c < old.len() { changed_end(old[c].1, source) ?? cursor } else { 0 }
-                d.set_cursor(std.num.min(at, d.buf.len()))
-                d
-            }
+        let found = which_was(had, c, a.books[k].nb.cells[c].id, source, kind)
+        let serial: u64 = 0
+        let run: NbRun = .Idle
+        let live: Option<Vec<codered.core.NbOutput>> = .None
+        let cursor: u64 = 0
+        if found is .Some(f) {
+            had[f].taken = true
+            serial = had[f].view.serial
+            run = had[f].view.run
+            live = had[f].view.live.clone()
+            cursor = had[f].view.doc.cursor().head
+            // Where it changed: after what's the same at the end.
+            if had[f].source != source { cursor = changed_end(had[f].source, source) ?? cursor }
+        } else {
+            a.ids_for_cells += 1
+            serial = a.ids_for_cells
         }
+        let doc = codered.core.Doc.from_str(source)
+        doc.set_cursor(std.num.min(cursor, doc.buf.len()))
         doc.language = lang.clone()
-        let pics = pictures_of(a.books[k].nb.cells[c].outputs)
+        let pics = match live { .Some(all) => pictures_of(all), .None => pictures_of(a.books[k].nb.cells[c].outputs) }
         let paint = a.painter_of(lang)
-        cells.push(CellView { doc: move doc, paint: move paint, pics: move pics })
+        cells.push(CellView { doc: move doc, paint: move paint, serial, run, live: move live, pics: move pics })
     }
     a.books[k].cells = move cells
     if a.books[k].at >= n { a.books[k].at = std.num.max(n, 1) - 1 }
@@ -214,16 +255,16 @@ priv fn changed_end(old: str, new: str) -> Option<u64> {
 }
 
 /// Reads the notebook again after its text changed from outside the cells.
-priv fn App.reread(mut a: App, k: u64) {
+fn App.reread(mut a: App, k: u64) {
     let .Some(i) = a.index(a.books[k].file) else { return }
     let text = a.files[i].doc.buf.read(0, a.files[i].doc.buf.len())
     a.books[k].version = a.files[i].doc.version
     match codered.core.Notebook.read(text) {
         .Ok(nb) => {
             let old = std.mem.take(mut a.books[k].cells)
-            let was: Vec<(CellView, str, codered.core.CellKind)> = []
+            let was: Vec<CellWas> = []
             let n: u64 = 0
-            for v in move old { was.push((move v, a.books[k].nb.cells[n].source.clone(), a.books[k].nb.cells[n].kind)); n += 1 }
+            for v in move old { was.push(CellWas { view: move v, source: a.books[k].nb.cells[n].source.clone(), kind: a.books[k].nb.cells[n].kind, id: a.books[k].nb.cells[n].id.clone() }); n += 1 }
             a.books[k].nb = move nb
             a.build_cells(k, move was)
         }
@@ -240,7 +281,7 @@ priv fn App.may_change(mut a: App, k: u64) -> bool {
 }
 
 /// Writes `changes` into the file's document, the one place the notebook changes.
-priv fn App.write_book(mut a: App, k: u64, move changes: Vec<codered.core.Change>, op: codered.core.Op, joins: bool) -> bool {
+fn App.write_book(mut a: App, k: u64, move changes: Vec<codered.core.Change>, op: codered.core.Op, joins: bool) -> bool {
     let .Some(i) = a.index(a.books[k].file) else { return false }
     if !joins { a.files[i].doc.seal() }
     a.files[i].doc.read_only = false
@@ -368,6 +409,22 @@ pub fn App.nb_do(mut a: App, k: u64, act: NbDo) {
         .FocusTop => { a.books[k].at = 0; a.books[k].editing = false; a.books[k].reveal = true }
         .FocusBottom => { a.books[k].at = std.num.max(n, 1) - 1; a.books[k].editing = false; a.books[k].reveal = true }
         .CopyCell => a.copy_cell(k, c)
+        .Run => a.run_cell(k, c)
+        .RunSelect => {
+            a.run_cell(k, c)
+            if c + 1 < n { a.books[k].at = c + 1; a.books[k].editing = false; a.books[k].reveal = true } else { a.nb_do(k, .InsertBelow { markdown: false }) }
+        }
+        .RunInsert => { a.run_cell(k, c); a.nb_do(k, .InsertBelow { markdown: false }) }
+        .RunAll => a.nb_execute(k, [x for x in 0..n])
+        .RunAbove => a.nb_execute(k, [x for x in 0..c])
+        .RunBelow => a.nb_execute(k, [x for x in c..n])
+        .Stop => a.nb_stop_cell(k, c)
+        .Interrupt => a.nb_interrupt(k)
+        .Restart => a.nb_restart(k)
+        .Delete if n > 0 && a.books[k].cells[c].run is .Running => {
+            a.nb_doomed = a.books[k].cells[c].serial
+            a.question = .Some(Question { file: a.books[k].file, title: "This cell is running, are you sure you want to delete it?", detail: "", answers: [("Delete", .NbDeleteRunning), ("Cancel", .Cancel)] })
+        }
         _ => if a.may_change(k) {
             let text = a.files[i].doc.buf.read(0, a.files[i].doc.buf.len())
             let seed = a.cell_seed()
@@ -504,6 +561,27 @@ pub fn App.nb_comment_mark(a: App) -> Option<str> {
     let c = a.books[k].at
     if c >= a.books[k].cells.len() { return .None }
     .Some(comment_mark(a.books[k].cells[c].paint.language))
+}
+
+/// Runs one cell; a Markdown cell is shown as what it says.
+priv fn App.run_cell(mut a: App, k: u64, c: u64) {
+    if c >= a.books[k].cells.len() { return }
+    if a.books[k].nb.cells[c].kind is .Markdown { a.books[k].editing = false; return }
+    a.nb_execute(k, [c])
+}
+
+/// The answer was to delete a running cell: it's stopped first.
+pub fn App.nb_delete_running(mut a: App, file: u64) {
+    let .Some(k) = a.book_of(file) else { return }
+    for c in 0..a.books[k].cells.len() {
+        if a.books[k].cells[c].serial != a.nb_doomed { continue }
+        a.nb_stop_cell(k, c)
+        a.books[k].cells[c].run = .Idle
+        a.books[k].cells[c].live = .None
+        a.books[k].at = c
+        a.nb_do(k, .Delete)
+        return
+    }
 }
 
 /// An empty notebook that hasn't got a file yet.
