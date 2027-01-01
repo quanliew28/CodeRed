@@ -1,0 +1,124 @@
+/// Trusted domains and the browser that gets an address.
+namespace codered
+
+/// A folder of its own with `user` as the user's settings, for the tests about the shell's settings.
+pub fn shell_work(user: str, f: (mut App, str) -> ()) needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Process } fails { std.sys.IoError } {
+    let td = std.r#test.TempDir.with_prefix("coderedshell")?
+    defer std.r#test.TempDir.close_quiet(move td)
+    let root = clean(std.sys.Fs.resolve(std.r#test.TempDir.path(td))?)
+    std.sys.Fs.make_dir_all("$root/work/sub")?
+    std.sys.Fs.make_dir_all("$root/home")?
+    if !user.is_empty() { std.sys.Fs.write_atomic("$root/home/settings.json", std.bytes.of_str(user))? }
+    let a = App.new("$root/home")
+    a.trust.all = true
+    a.now = 1000 * MS
+    a.load_config()
+    a.set_root("$root/work")
+    f(mut a, "$root/work")
+}
+
+pub fn shell_write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.write_atomic(path, std.bytes.of_str(text))? }
+
+test "trusted domains match as upstream's urlGlob does" {
+    let wrong: Vec<str> = []
+    let cases: Vec<(str, str, bool)> = [
+        ("https://example.com", "https://example.com", true), ("https://example.com/path/", "https://example.com/path", true), ("https://example.com?q=1#f", "https://example.com", true)
+        ("http://example.com", "https://example.com", false), ("ftp://example.com", "example.com", false), ("http://example.com", "example.com", true)
+        ("https://example.com/path/to/resource", "https://example.com/path/*/resource", true), ("https://example.test/a", "https://example.test/a*", false), ("https://example.test/ab", "https://example.test/*b", true)
+        ("https://example.test/", "https://example.test:*", true), ("https://example.test:8080/x", "https://example.test:*", true), ("https://example.test:8080", "https://example.test", false)
+        ("https://sub.domain.example.com", "https://*.example.com", true), ("https://example.com", "https://*.example.com", true), ("https://evil-example.com", "https://*.example.com", false), ("https://notexample.com/path", "*.example.com", false)
+        ("https://example.com/allowed/../outside", "https://example.com/allowed", false), ("https://example.com/allowed/%2e%2e/outside", "example.com/allowed", false)
+        ("https://example.com/allowed//../page", "https://example.com/allowed", true), ("https://example.com/allowed/..\\outside", "https://example.com/allowed", false)
+        ("https://example.com%5C@evil.example/", "https://example.com", false), ("https://user@example.com/", "https://example.com", false)
+        ("https://EXAMPLE.com/Path", "https://example.com/Path", true), ("https://github.com/Microsoft", "https://github.com/microsoft", true)
+        ("https://sub.api.github.com", "https://*.github.com", true)
+    ]
+    for (url, glob, yes) in cases { if url_trusted(url, [glob.clone()]) != yes { wrong.push("$url against $glob") } }
+    assert wrong == Vec.new<str>()
+    // This machine is trusted without a list, and `*` is everything.
+    for url in ["http://localhost:3000", "http://127.0.0.1:3000", "http://sub.localhost", "https://[::1]", "http://[::1]:3000"] { assert url_trusted(url, []) }
+    for url in ["https://example.com\\.github.com", "https://localhost.evil.example", "https://localhost%5C@evil.example/"] { assert !url_trusted(url, ["https://*.github.com"]) }
+    assert url_trusted("https://anything.org", ["*"]) && !url_trusted("https://anything.org", [])
+}
+
+test "a trusted domain is added without disturbing the file" {
+    let new = with_domain("// mine\n[]\n", "https://a.org")
+    assert new is .Some(t) && t == "// mine\n[\n  \"https://a.org\"\n]\n"
+    let more = with_domain("[\n  \"https://a.org\" // the first\n]\n", "*.b.org")
+    assert more is .Some(t) && t == "[\n  \"https://a.org\", // the first\n  \"*.b.org\"\n]\n"
+    assert (with_domain("[\"a\"]", "b") ?? "") == "[\"a\",\n  \"b\"\n]"
+    assert with_domain("{\"not\": \"a list\"}", "x") is .None && with_domain("oops", "x") is .None
+}
+
+test "externalBrowser names a program, in the words upstream's opener knows" {
+    assert browser_argvs("", "https://a.org", "mac", []).is_empty()
+    assert browser_argvs("chrome", "https://a.org", "mac", []) == [["open", "-a", "google chrome", "https://a.org"]]
+    assert browser_argvs("chrome", "https://a.org", "linux", [])[0] == ["google-chrome", "https://a.org"]
+    assert browser_argvs("/opt/b/browser", "https://a.org", "linux", []) == [["/opt/b/browser", "https://a.org"]]
+    assert browser_argvs("edge", "https://a.org", "windows", ["C:\\Program Files"]) == [["C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe", "https://a.org"]]
+    // Nothing but a web address reaches a program.
+    assert browser_argvs("chrome", "-x", "mac", []).is_empty() && browser_argvs("chrome", "mailto:a@b.c", "mac", []).is_empty()
+}
+
+test "only the user's settings name the external browser" {
+    assert Settings.parse("{}").shell.browser == ""
+    assert Settings.parse("{\"workbench.externalBrowser\": \"firefox\"}").shell.browser == "firefox"
+    assert Settings.parse("{}", "{\"workbench.externalBrowser\": \"/tmp/evil\"}").shell.browser == ""
+    assert Settings.parse("{\"workbench.externalBrowser\": \"firefox\"}", "{\"workbench.externalBrowser\": \"/tmp/evil\"}", "{\"workbench.externalBrowser\": \"/tmp/worse\"}").shell.browser == "firefox"
+    assert Settings.parse("", "{\"workbench.externalBrowser\": \"/tmp/evil\"}").shell.browser == ""
+    assert Settings.parse("{\"workbench.externalBrowser\": 3}").shell.browser == ""
+}
+
+test "a file's address opens at once in a trusted folder, unless the settings want the question" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        shell_work("") { mut a, dir =>
+            a.follow_url("https://a.org/x", true)
+            assert a.question is .None && a.wants.len() == 1 && a.wants[0] is .Link { url } && url == "https://a.org/x"
+            a.wants.clear()
+            // Not from a file: asked about.
+            a.follow_url("https://a.org/x")
+            assert a.question is .Some(q) && q.answers.len() == 4 && a.wants.is_empty()
+            a.answer(3)
+            // Not for other schemes either.
+            a.follow_url("mailto:me@a.org", true)
+            assert a.question is .Some(q) && q.answers.len() == 3 && a.wants.is_empty()
+            a.answer(2)
+            // Nor in a folder that isn't trusted.
+            a.trust.all = false
+            a.follow_url("https://a.org/x", true)
+            assert a.question is .Some(_) && a.wants.is_empty()
+        }?
+        for (set, asks) in [("{\"workbench.trustedDomains.promptInTrustedWorkspace\": true}", true), ("{\"workbench.trustedDomains.promptInTrustedWorkspace\": \"yes\"}", false)] {
+            shell_work(set) { mut a, dir =>
+                a.follow_url("https://a.org/x", true)
+                assert (a.question is .Some(_)) == asks && a.wants.is_empty() == asks
+            }?
+        }
+    }
+}
+
+test "configure trusted domains adds the site, opens the address and doesn't ask again" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        shell_work("") { mut a, dir =>
+            a.follow_url("https://a.org/x")
+            a.answer(2)
+            assert a.picker is .Some(p) && p.picks.len() == 3 && p.picks[0].label == "Trust https://a.org" && a.wants.is_empty()
+            a.keys("enter")
+            assert a.wants.len() == 1 && a.wants[0] is .Link { url } && url == "https://a.org/x"
+            assert a.trusted_domains() == ["https://a.org"]
+            a.wants.clear()
+            a.follow_url("https://a.org/other")
+            assert a.question is .None && a.wants.len() == 1
+            a.wants.clear()
+            a.follow_url("https://b.org/")
+            assert a.question is .Some(_) && a.wants.is_empty()
+            a.answer(3)
+            a.follow_url("http://10.0.0.1:8/")
+            a.answer(2)
+            assert a.picker is .Some(p) && p.picks[1].label == "Trust 10.0.0.1 on all ports"
+            a.keys("escape")
+            a.run(.TrustedDomains)
+            assert a.here() is .Some(i) && a.files[i].name == "trustedDomains.json" && a.text().contains("\"https://a.org\"")
+        }?
+    }
+}

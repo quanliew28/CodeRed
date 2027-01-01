@@ -276,6 +276,7 @@ PARTLY = {
     'explorer.openEditors.visible': 'The Open Editors view cannot be resized by dragging to show more.',
     'workbench.quickOpen.closeOnFocusLost': 'With it off, the box stays open, but the rest of the window cannot be used until it is closed.',
     'workbench.localHistory.enabled': 'Remote files are not kept, and there is no Timeline view: entries are reached from the Local History commands.',
+    'workbench.externalBrowser': "Taken from the user's settings only, never a workspace's, trusted or not; a browser that starts and then fails is not noticed, so the system's does not take over.",
 }
 # Where CodeRed has nothing for the setting to act on: a name or a prefix ending in a dot, and why.
 NA = [
