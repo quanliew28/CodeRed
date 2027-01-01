@@ -1,0 +1,95 @@
+/// `editor.rename.enablePreview`: Command or Control with Enter in the rename box shows every change
+/// first, each to be taken or left, as upstream's Refactor Preview does.
+namespace codered
+
+pub struct Proposed {
+    pub work: Work
+    pub files: Vec<(str, Vec<(codered.lsp.Range, str)>)>
+    pub deeds: Vec<codered.lsp.FileDeed>
+    /// Which changes, counted across the files, are left out.
+    pub off: Vec<u64> = []
+}
+
+/// Holds back the answer to a rename that wanted a preview. False when it didn't.
+pub fn App.preview_rename(mut a: App, files: Vec<(str, Vec<(codered.lsp.Range, str)>)>, whole: bool, deeds: Vec<codered.lsp.FileDeed>) -> bool needs { std.sys.Fs } {
+    let wanted = match a.work { .Some(w) => w.id == a.preview_id && w.job is .Rename, .None => false }
+    if !wanted || !whole || files.is_empty() { return false }
+    let held = std.mem.take(mut a.work)
+    let .Some(work) = move held else { return false }
+    a.preview_id = 0
+    a.proposed = .Some(Proposed { work, files: files.clone(), deeds: deeds.clone() })
+    a.list_changes(0)
+    true
+}
+
+/// A line of a file as it will read once `edit` is in it.
+priv fn App.changed_line(a: App, path: str, r: codered.lsp.Range, new: str) -> str needs { std.sys.Fs } {
+    let real = real_path(path)
+    let line = ""
+    let open = false
+    for f in a.files {
+        if f.path == real && r.start.line < f.doc.buf.line_count() { line = f.doc.buf.text(f.doc.buf.line_start(r.start.line), std.num.min(f.doc.buf.line_end(r.start.line), f.doc.buf.line_start(r.start.line) + 500)); open = true }
+    }
+    if !open {
+        let all = (try std.sys.Fs.read_text(real)).ok() ?? ""
+        let rows = all.split("\n")
+        if r.start.line < rows.len() { line = rows[r.start.line].trim_end().clone() }
+    }
+    if line.is_empty() || r.end.line != r.start.line { return new.clone() }
+    let from = codered.core.utf16_to_byte(line, r.start.ch)
+    let to = std.num.max(from, codered.core.utf16_to_byte(line, r.end.ch))
+    "${line[..from]}$new${line[to..]}".trim().clone()
+}
+
+priv fn App.list_changes(mut a: App, at: u64) needs { std.sys.Fs } {
+    let held = std.mem.take(mut a.proposed)
+    let .Some(p) = move held else { return }
+    let q = move p
+    let rows: Vec<Pick> = [Pick { label: "Apply Rename", detail: "", choice: .RenameApply }]
+    let n: u64 = 0
+    for (named, edits) in q.files {
+        // Without a name it's the file that was asked about.
+        let path = if named.is_empty() { match a.index(q.work.file) { .Some(i) => a.files[i].path.clone(), .None => "" } } else { named.clone() }
+        for (r, new) in edits {
+            let mark = if q.off.contains(n) { "\u{2610}" } else { "\u{2611}" }
+            rows.push(Pick { label: "$mark ${a.changed_line(path, r, new)}", detail: "${base_name(path)}:${r.start.line + 1}", choice: .RenameChange { at: n } })
+            n += 1
+        }
+    }
+    a.proposed = .Some(move q)
+    a.close_picker()
+    a.picker = .Some(Picker { field: field(""), given: move rows, fixed: true, hint: "Enter takes or leaves a change; Escape renames nothing" })
+    a.focus = .In { field: .Palette }
+    a.refill()
+    let shown = std.mem.take(mut a.picker)
+    if shown is .Some(box) {
+        let b = box.clone()
+        b.at = at
+        b.top = if at >= 10 { at - 9 } else { 0 }
+        a.picker = .Some(move b)
+    }
+}
+
+pub fn App.toggle_change(mut a: App, at: u64) needs { std.sys.Fs } {
+    let held = std.mem.take(mut a.proposed)
+    let .Some(p) = move held else { return }
+    let q = move p
+    if q.off.contains(at) { q.off.retain({ (n: u64) -> bool => n != at }) } else { q.off.push(at) }
+    a.proposed = .Some(move q)
+    a.list_changes(at + 1)
+}
+
+/// Puts in what wasn't left out. A file that has changed since the question stops all of it.
+pub fn App.apply_proposed(mut a: App) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let held = std.mem.take(mut a.proposed)
+    let .Some(p) = move held else { return }
+    let files: Vec<(str, Vec<(codered.lsp.Range, str)>)> = []
+    let n: u64 = 0
+    for (named, edits) in p.files {
+        let kept: Vec<(codered.lsp.Range, str)> = []
+        for (r, new) in edits { if !p.off.contains(n) { kept.push((r, new.clone())) }; n += 1 }
+        files.push((named.clone(), move kept))
+    }
+    if a.put_edits(p.work, files, p.deeds) is .Some(why) { a.say(why) }
+    a.stale = true
+}
