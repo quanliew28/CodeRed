@@ -1,0 +1,137 @@
+/// Go's tests, by `go test -json`, whose events are those of `go doc test2json`.
+namespace codered
+
+pub fn go_runner() -> Runner {
+    Runner { id: "go", label: "Go", program: "go", marks: ["go.mod"], set_up: go_set_up, about: go_about, wants: go_wants, scan: go_scan, list: no_list, run: go_run, read: go_read, end: go_end }
+}
+
+priv fn go_set_up(m: Marks) -> bool { !m.read("go.mod").is_empty() }
+/// The module's path, which the names of its packages begin with.
+priv fn go_about(m: Marks) -> str {
+    for l in m.read("go.mod").split("\n") { let t = l.trim(); if t.starts_with("module ") { return t[7..].trim().replace("\"", "") } }
+    ""
+}
+priv fn go_wants(rel: str) -> bool { rel.ends_with("_test.go") }
+priv fn dir_of(rel: str) -> str { match (try rel.rfind("/")).ok() { .Some(k) => rel[..k].clone(), .None => "" } }
+
+/// `func TestX(t *testing.T)`, and fuzz targets, which run on their seeds as tests do.
+priv fn go_scan(p: TestProject, rel: str, text: str) -> Vec<FoundTest> {
+    let _ = p
+    let out: Vec<FoundTest> = []
+    let code = bare_code(text, .Go)
+    let line: u64 = 0
+    let start: u64 = 0
+    for i in 0..code.len() + 1 {
+        if i < code.len() && code[i] != '\n' { continue }
+        if start + 5 < i && text[start..start + 5] == "func " {
+            let name = word_at(code, text, start + 5)
+            let after = start + 5 + name.len()
+            if after < i && code[after] == '(' && (go_named(name, "Test") && name != "TestMain" || go_named(name, "Fuzz")) {
+                out.push(FoundTest { names: [name.clone()], key: "${dir_of(rel)}|$name", line: .Some(line) })
+            }
+        }
+        start = i + 1
+        line += 1
+    }
+    out
+}
+
+/// `Test` or `TestX`, but not `Testimony`.
+priv fn go_named(name: str, what: str) -> bool { name.starts_with(what) && (name.len() == what.len() || !(name.byte(what.len()) >= 'a' && name.byte(what.len()) <= 'z')) }
+
+/// One run for the packages' whole tests, and one for each subtest asked for, as `-run` matches a
+/// name level by level.
+priv fn go_run(p: TestProject, what: Picked) -> Vec<TestJob> {
+    if what.all { return [TestJob { argv: [p.tool.clone(), "test", "-json", "./..."], dir: p.dir.clone() }] }
+    let dirs: Vec<str> = []
+    for t in what.tests { let d = t.key.split("|")[0].clone(); if !dirs.contains(d) { dirs.push(d) } }
+    let out: Vec<TestJob> = []
+    for d in dirs {
+        let package = if d.is_empty() { "." } else { "./$d" }
+        let tops: Vec<str> = []
+        let subs: Vec<str> = []
+        for t in what.tests {
+            if !t.key.starts_with("$d|") { continue }
+            let name = t.key[d.len() + 1..].clone()
+            if name.contains("/") { subs.push(name) } else { tops.push(literally(name)) }
+        }
+        if !tops.is_empty() { out.push(TestJob { argv: [p.tool.clone(), "test", "-json", "-run", "^(${std.text.join(tops, "|")})$$", package.clone()], dir: p.dir.clone() }) }
+        for s in subs {
+            let levels: Vec<str> = ["^${literally(x)}$$" for x in s.split("/")]
+            out.push(TestJob { argv: [p.tool.clone(), "test", "-json", "-run", std.text.join(levels, "/"), package.clone()], dir: p.dir.clone() })
+        }
+    }
+    out
+}
+
+priv fn go_package(about: str, package: str) -> str {
+    if package == about { "" } else if package.starts_with("$about/") { package[about.len() + 1..].clone() } else { package.clone() }
+}
+
+priv fn go_read(mut r: ToolRead, line: str) -> Vec<ToolSays> {
+    let out: Vec<ToolSays> = []
+    let v: Option<std.json.Value> = if line.starts_with("{") { match try std.json.Value.parse(line) { .Ok(v) => .Some(v), .Err(_) => .None } } else { .None }
+    let .Some(v) = v else { if !line.is_empty() { out.push(.Wrote { text: "$line\n" }) }; return out }
+    let action = jstr(v, "Action")
+    // What the compiler says comes by itself, before the package that failed to build.
+    if action == "build-output" {
+        let held = r.held.get("build") ?? ""
+        if held.len() < 40000 { r.held.insert("build", "$held${jstr(v, "Output")}") }
+        out.push(.Wrote { text: jstr(v, "Output") })
+        return out
+    }
+    let dir = go_package(r.about, jstr(v, "Package"))
+    let name = jstr(v, "Test")
+    let key = "$dir|$name"
+    if action == "output" {
+        let text = jstr(v, "Output")
+        out.push(.Wrote { text: text.clone() })
+        if !name.is_empty() && jstr(v, "OutputType") != "frame" && !go_frame(text) {
+            let held = r.held.get(key) ?? ""
+            if held.len() < 40000 { r.held.insert(key.clone(), "$held$text") }
+        }
+        return out
+    }
+    if name.is_empty() {
+        if action == "fail" && !jstr(v, "FailedBuild").is_empty() {
+            r.told += 1
+            let why = (r.held.get("build") ?? "").trim().clone()
+            out.push(.Broken { file: "$dir/", message: if why.is_empty() { "The package didn't build." } else { why } })
+        }
+        return out
+    }
+    if action == "run" { out.push(.Began { key: key }); return out }
+    let state = if action == "pass" || action == "bench" { TState.Passed } else if action == "fail" { TState.Failed } else if action == "skip" { TState.Skipped } else { return out }
+    r.told += 1
+    let held = r.held.get(key) ?? ""
+    let _ = r.held.remove(key)
+    let message = ""
+    let at_file = ""
+    let at: u64 = 0
+    if state.failed() {
+        // `    calc_test.go:16: got 2, want 3` is what t.Error and its kind write.
+        for l in held.split("\n") {
+            if at == 0 {
+                let parts = [x.clone() for x in l.trim().split(":")]
+                if parts.len() >= 3 && parts[0].ends_with("_test.go") {
+                    if (try std.num.parse_u64(parts[1])).ok() is .Some(n) { at = n; at_file = if dir.is_empty() { parts[0].clone() } else { "$dir/${parts[0]}" } }
+                }
+                if at > 0 { let from = l.find(": ") ?? 0; message.push("${l[std.num.min(from + 2, l.len())..]}\n") }
+            } else if !l.trim().is_empty() { message.push("${l.trim()}\n") }
+        }
+        if message.is_empty() { message = held.clone() }
+    }
+    let ms: Option<f64> = match jnum(v, "Elapsed") { .Some(s) => .Some(s * 1000.0), .None => .None }
+    out.push(.Ended { file: "", names: [x.clone() for x in name.split("/")], key: key, state: state, ms: ms, message: message.trim().clone(), at_file: at_file, at_line: at, output: held })
+    out
+}
+
+/// A line the harness draws, from a Go too old to say so.
+priv fn go_frame(text: str) -> bool { let t = text.trim(); t.starts_with("=== ") || t.starts_with("--- ") }
+
+priv fn go_end(mut r: ToolRead, code: u8, err: str) -> Vec<ToolSays> {
+    let out: Vec<ToolSays> = []
+    if !err.trim().is_empty() { out.push(.Wrote { text: err.clone() }) }
+    for x in only_complaint(mut r, code, err) { out.push(x.clone()) }
+    out
+}

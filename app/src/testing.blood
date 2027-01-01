@@ -1,0 +1,346 @@
+/// Testing: what was found in the folder, how each test went, and the tree that makes of it. Plain
+/// data. testing_run.blood finds and runs; testing_view.blood shows. The states, their order and the
+/// words are VS Code's (`workbench/contrib/testing`, MIT, Microsoft).
+namespace codered
+
+/// In the order in which one outweighs another, as upstream's `statePriority` has it.
+@derive(Copy, Eq, Show)
+pub enum TState { Unset, Skipped, Passed, Queued, Failed, Errored, Running }
+
+pub fn TState.weight(s: TState) -> u64 { match s { .Unset => 0, .Skipped => 1, .Passed => 2, .Queued => 3, .Failed => 4, .Errored => 5, .Running => 6 } }
+pub fn heavier(a: TState, b: TState) -> TState { if b.weight() > a.weight() { b } else { a } }
+pub fn TState.failed(s: TState) -> bool { s is .Failed | .Errored }
+pub fn TState.word(s: TState) -> str { match s { .Unset => "Not yet run", .Skipped => "Skipped", .Passed => "Passed", .Queued => "Queued", .Failed => "Failed", .Errored => "Errored", .Running => "Running" } }
+
+/// A test or a suite in a file. `names` go from the file down; `key` is what the tool calls it, and
+/// is its own within a project.
+pub struct FoundTest {
+    pub names: Vec<str>
+    pub key: str
+    /// From 0, when the file's text says where it is.
+    pub line: Option<u64> = .None
+    pub suite: bool = false
+    /// A run brought it: a case of a parametrised test, or a subtest.
+    pub made: bool = false
+}
+
+/// What a failure said. `head` is the line shown under the code.
+pub struct TestNote {
+    pub head: str
+    pub text: str
+    pub path: str = ""
+    pub line: Option<u64> = .None
+    /// What that line said then: once it says otherwise, the message isn't shown beside it.
+    pub said: str = ""
+}
+
+/// How one test went the last time it ran.
+pub struct TestResult { pub state: TState = .Unset, pub ms: Option<f64> = .None, pub notes: Vec<TestNote> = [], pub output: str = "", pub run: u64 = 0 }
+
+/// A folder that one tool runs tests for.
+pub struct TestProject {
+    pub runner: u64
+    pub dir: str
+    /// The folder of the workspace it's in.
+    pub root: str = ""
+    /// The tool's program, found once.
+    pub tool: str = ""
+    /// What the runner took from the marker files: a module path, a package's name.
+    pub about: str = ""
+    /// Which of the runner's probes are there.
+    pub has: Vec<str> = []
+}
+
+pub struct TestFile {
+    pub project: u64
+    /// Below the project's folder.
+    pub rel: str
+    pub path: str
+    pub found: Vec<FoundTest> = []
+    /// Why the tool couldn't read it.
+    pub broken: str = ""
+    /// The version of the open document these lines are from.
+    pub seen: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum NodeKind { Project, Folder, File, Suite, Test }
+
+/// A line of the tree.
+pub struct TestNode {
+    pub id: str
+    pub label: str
+    pub kind: NodeKind
+    pub parent: Option<u64> = .None
+    pub kids: Vec<u64> = []
+    /// Into `Tests.files`, for a file and what's in it.
+    pub file: Option<u64> = .None
+    pub project: u64 = 0
+    /// Into that file's `found`.
+    pub found: Option<u64> = .None
+    pub state: TState = .Unset
+    pub ms: Option<f64> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum TestSort { Location, Status, Duration }
+
+/// What one run was asked for and how it's going.
+pub struct TestRunInfo {
+    pub number: u64
+    /// The ids of the nodes that were asked for, and the results it set waiting.
+    pub asked: Vec<str> = []
+    pub all: bool = false
+    pub waiting: Vec<str> = []
+    pub ran: Vec<str> = []
+    pub started: u64 = 0
+    pub took: Option<f64> = .None
+    pub output: str = ""
+    pub cancelled: bool = false
+    pub saw_failure: bool = false
+}
+
+pub fn result_key(project: u64, key: str) -> str { "$project\u{1}$key" }
+
+/// `1.5ms`, `12ms`, `3.4s`, as upstream's `formatDuration`.
+pub fn format_ms(ms: f64) -> str {
+    if ms < 10.0 { "${tenths(ms)}ms" } else if ms < 1000.0 { "${std.f64.round(ms).to_u64()}ms" } else { "${tenths(ms / 1000.0)}s" }
+}
+priv fn tenths(x: f64) -> str { let n = std.f64.round(std.f64.max(x, 0.0) * 10.0).to_u64(); "${n / 10}.${n % 10}" }
+
+/// Text from a tool, made fit to show: no escape sequences or other control characters, and no more
+/// than `most` bytes, keeping the start and the end.
+pub fn plain_output(s: str, most: u64) -> str {
+    let out = ""
+    let escape: u64 = 0
+    for ch in s.chars() {
+        let u: u32 = ch
+        if escape == 1 { escape = if u == 91u32 { 2 } else { 0 }; continue }
+        if escape == 2 { if u >= 64 && u <= 126 { escape = 0 }; continue }
+        if u == 27 { escape = 1; continue }
+        if u < 32 && u != 10 && u != 9 { continue }
+        out.push(std.text.from_scalar(ch))
+        if out.len() > most * 2 { out = cut_middle(out, most) }
+    }
+    cut_middle(out, most)
+}
+
+pub fn cut_middle(s: str, most: u64) -> str {
+    if s.len() <= most { return s.clone() }
+    let head = floor_boundary(s, most / 2)
+    let tail = floor_boundary(s, s.len() - most / 2)
+    "${s[..head]}\n[\u{2026} cut \u{2026}]\n${s[tail..]}"
+}
+
+priv fn floor_boundary(s: str, at: u64) -> u64 { let k = std.num.min(at, s.len()); while k > 0 && k < s.len() && (s.byte(k) & 0xC0) == 0x80 { k -= 1 }; k }
+
+/// The first line that says something, cut short for beside the code.
+pub fn first_said(s: str) -> str {
+    for l in s.lines() { let t = l.trim(); if !t.is_empty() { return cut_end(t, 200) } }
+    "Test Failed"
+}
+pub fn cut_end(s: str, most: u64) -> str { if s.len() <= most { s.clone() } else { "${s[..floor_boundary(s, most)]}\u{2026}" } }
+
+// --- the tree --------------------------------------------------------------------------------------------
+
+/// The nodes of projects, folders, files, suites and tests, each after its parent. `names` are the
+/// projects' labels. As a list there are only the tests.
+pub fn test_tree(names: Vec<str>, files: Vec<TestFile>, results: Map<str, TestResult>, sort: TestSort, list: bool) -> Vec<TestNode> {
+    let raw: Vec<TestNode> = []
+    let index: Map<str, u64> = Map.new()
+    let single = names.len() == 1
+    for p in 0..names.len() { add_node(mut raw, mut index, TestNode { id: "p$p", label: names[p].clone(), kind: .Project, project: p }) }
+    let order = [i for i in 0..files.len()]
+    order.sort_by({ (x: u64, y: u64) -> Ordering => files[x].rel.cmp(files[y].rel) })
+    // A folder with one folder in it is shown with it, as one line.
+    let below: Map<str, Vec<str>> = Map.new()
+    for i in order {
+        let f = files[i]
+        if f.found.is_empty() && f.broken.is_empty() { continue }
+        let at = "p${f.project}"
+        let parts = [x.clone() for x in f.rel.split("/")]
+        for k in 0..parts.len() {
+            let id = "$at/${parts[k]}"
+            let kids = match below.lookup(at) { .Some(v) => v.clone(), .None => [] }
+            if !kids.contains(id) { kids.push(id.clone()); below.insert(at.clone(), move kids) }
+            at = id
+        }
+    }
+    for i in order {
+        let f = files[i]
+        if f.found.is_empty() && f.broken.is_empty() { continue }
+        let parent = index.get("p${f.project}") ?? 0
+        let parts = [x.clone() for x in f.rel.split("/")]
+        let at = "p${f.project}"
+        let label = ""
+        for k in 0..parts.len() {
+            at = "$at/${parts[k]}"
+            label = if label.is_empty() { parts[k].clone() } else { "$label/${parts[k]}" }
+            if k + 1 == parts.len() { break }
+            let only = match below.lookup(at) { .Some(v) => v.len() == 1 && k + 2 < parts.len(), .None => false }
+            if only { continue }
+            parent = match index.lookup(at) { .Some(n) => n, .None => add_node(mut raw, mut index, TestNode { id: at.clone(), label: label.clone(), kind: .Folder, parent: .Some(parent), project: f.project }) }
+            label = ""
+        }
+        let file = add_node(mut raw, mut index, TestNode { id: at.clone(), label: label.clone(), kind: .File, parent: .Some(parent), file: .Some(i), project: f.project })
+        let found = [k for k in 0..f.found.len()]
+        found.sort_by({ (x: u64, y: u64) -> Ordering => f.found[x].names.len().cmp(f.found[y].names.len()) })
+        for k in found {
+            let one = f.found[k]
+            let up = file
+            let id = at.clone()
+            for d in 0..one.names.len() {
+                id = "$id\u{1}${one.names[d]}"
+                if d + 1 == one.names.len() { break }
+                up = match index.lookup(id) { .Some(n) => n, .None => add_node(mut raw, mut index, TestNode { id: id.clone(), label: one.names[d].clone(), kind: .Suite, parent: .Some(up), file: .Some(i), project: f.project }) }
+            }
+            if index.lookup(id) is .Some(n) { raw[n].found = .Some(k); continue }
+            let _ = add_node(mut raw, mut index, TestNode { id: id.clone(), label: one.names[one.names.len() - 1].clone(), kind: if one.suite { .Suite } else { .Test }, parent: .Some(up), file: .Some(i), project: f.project, found: .Some(k) })
+        }
+    }
+    // Each takes the worst of what's below it. Children come after their parents here.
+    let n = raw.len()
+    while n > 0 {
+        n -= 1
+        if raw[n].found is .Some(k) && raw[n].file is .Some(i) {
+            if results.lookup(result_key(raw[n].project, files[i].found[k].key)) is .Some(r) {
+                raw[n].state = heavier(raw[n].state, r.state)
+                // Its own time, where the tool gave one.
+                if r.ms is .Some(ms) { raw[n].ms = .Some(ms) }
+            }
+        }
+        if raw[n].kind is .File && raw[n].file is .Some(i) && !files[i].broken.is_empty() { raw[n].state = heavier(raw[n].state, .Errored) }
+        if raw[n].parent is .Some(p) {
+            raw[p].state = heavier(raw[p].state, raw[n].state)
+            if raw[n].ms is .Some(ms) { if raw[p].found is .None { raw[p].ms = .Some((raw[p].ms ?? 0.0) + ms) } }
+            raw[p].kids.push(n)
+        }
+    }
+    // Put in order, each after its parent.
+    let out: Vec<TestNode> = []
+    let tops = [k for k in 0..raw.len() if raw[k].parent is .None && !raw[k].kids.is_empty()]
+    if list {
+        let leaves = [k for k in 0..raw.len() if raw[k].kind is .Test && raw[k].kids.is_empty()]
+        order_nodes(mut leaves, raw, files, sort)
+        for k in leaves { let x = raw[k].clone(); x.parent = .None; x.kids = []; out.push(move x) }
+        return out
+    }
+    let stack: Vec<(u64, Option<u64>)> = []
+    // With one project its name says nothing.
+    if single && tops.len() == 1 { tops = raw[tops[0]].kids.clone() }
+    order_nodes(mut tops, raw, files, sort)
+    let t = tops.len()
+    while t > 0 { t -= 1; stack.push((tops[t], .None)) }
+    while !stack.is_empty() {
+        let got = try stack.pop()
+        let .Ok((k, up)) = move got else { break }
+        let x = raw[k].clone()
+        let kids = x.kids.clone()
+        x.kids = []
+        x.parent = up
+        let here = out.len()
+        out.push(move x)
+        if up is .Some(p) { out[p].kids.push(here) }
+        order_nodes(mut kids, raw, files, sort)
+        let m = kids.len()
+        while m > 0 { m -= 1; stack.push((kids[m], .Some(here))) }
+    }
+    out
+}
+
+priv fn add_node(mut all: Vec<TestNode>, mut index: Map<str, u64>, move node: TestNode) -> u64 {
+    let at = all.len()
+    index.insert(node.id.clone(), at)
+    all.push(move node)
+    at
+}
+
+/// Upstream's `TreeSorter`: by duration or status when that's chosen, then by where it is, then name.
+priv fn order_nodes(mut ids: Vec<u64>, all: Vec<TestNode>, files: Vec<TestFile>, sort: TestSort) {
+    ids.sort_by({ (x: u64, y: u64) -> Ordering => {
+        let a = all[x]
+        let b = all[y]
+        if sort is .Duration { let (p, q) = (a.ms ?? 0.0, b.ms ?? 0.0); if p != q { return if p > q { .Less } else { .Greater } } }
+        if sort is .Status && a.state != b.state { return b.state.weight().cmp(a.state.weight()) }
+        if a.file == b.file && a.file is .Some(i) && a.found is .Some(k) && b.found is .Some(m) {
+            if files[i].found[k].line is .Some(p) && files[i].found[m].line is .Some(q) && p != q { return p.cmp(q) }
+        }
+        std.text.ascii_lower_str(a.label).cmp(std.text.ascii_lower_str(b.label))
+    } })
+}
+
+// --- the filter ------------------------------------------------------------------------------------------
+
+/// What the box above the tree says: words to have or, after "!", not to have, and `@failed`,
+/// `@executed` and `@doc`.
+pub struct TestFilter { pub words: Vec<(str, bool)> = [], pub failed: bool = false, pub executed: bool = false, pub doc: bool = false }
+
+pub fn read_filter(text: str) -> TestFilter {
+    let f = TestFilter {}
+    let words: Vec<str> = []
+    for w in std.text.ascii_lower_str(text).split(" ") {
+        match w { "@failed" => f.failed = true, "@executed" => f.executed = true, "@doc" => f.doc = true, "" | "!" => (), _ => words.push(w.clone()) }
+    }
+    for w in words { f.words.push(if w.starts_with("!") { (w[1..].clone(), false) } else { (w.clone(), true) }) }
+    f
+}
+
+pub fn TestFilter.empty(f: TestFilter) -> bool { f.words.is_empty() && !f.failed && !f.executed && !f.doc }
+
+/// Which nodes show: those that fit, with what's above them and below them. `here` is the file that
+/// has the keyboard, for `@doc`.
+pub fn filtered(nodes: Vec<TestNode>, files: Vec<TestFile>, f: TestFilter, here: str) -> Vec<bool> {
+    let n = nodes.len()
+    if f.empty() { return Vec.filled(n, true) }
+    // Whether the words fit here or above. A later word has the last say, as upstream has it.
+    let text: Vec<bool> = []
+    let out: Vec<bool> = Vec.filled(n, false)
+    for k in 0..n {
+        let x = nodes[k]
+        let above = match x.parent { .Some(p) => text[p], .None => f.words.all({ (w: (str, bool)) -> bool => !w.1 }) }
+        let have = above
+        let label = std.text.ascii_lower_str(x.label)
+        for (word, want) in f.words { if label.contains(word) { have = want } }
+        text.push(have)
+        let state_fits = (!f.failed || x.state.failed()) && (!f.executed || !(x.state is .Unset))
+        let doc_fits = !f.doc || (x.file is .Some(i) && files[i].path == here)
+        out[k] = have && state_fits && doc_fits
+    }
+    let k = n
+    while k > 0 { k -= 1; if out[k] && nodes[k].parent is .Some(p) { out[p] = true } }
+    out
+}
+
+// --- counts ----------------------------------------------------------------------------------------------
+
+pub struct TestCounts { pub passed: u64 = 0, pub failed: u64 = 0, pub skipped: u64 = 0, pub running: u64 = 0, pub queued: u64 = 0 }
+
+pub fn counts_of(keys: Vec<str>, results: Map<str, TestResult>) -> TestCounts {
+    let c = TestCounts {}
+    for k in keys {
+        let .Some(r) = results.lookup(k) else { continue }
+        match r.state { .Passed => c.passed += 1, .Failed | .Errored => c.failed += 1, .Skipped => c.skipped += 1, .Running => c.running += 1, .Queued => c.queued += 1, .Unset => () }
+    }
+    c
+}
+
+/// Upstream's `getTestProgressText`.
+pub fn progress_text(c: TestCounts, running: bool) -> str {
+    let so_far = c.passed + c.failed
+    let all = so_far + c.queued + c.running
+    let share = if so_far == 0 { 0.0 } else { c.passed.to_f64() / so_far.to_f64() * 100.0 }
+    // Never rounded up to all of them while one has failed.
+    if c.failed > 0 { share = std.f64.min(share, 99.9) }
+    let part = precise(share)
+    if running {
+        if so_far == 0 { "Running tests..." } else if c.skipped == 0 { "Running tests, ${c.passed}/$all passed ($part%)" } else { "Running tests, ${c.passed}/$all tests passed ($part%, ${c.skipped} skipped)" }
+    } else if c.skipped == 0 { "${c.passed}/$so_far tests passed ($part%)" } else { "${c.passed}/$so_far tests passed ($part%, ${c.skipped} skipped)" }
+}
+
+/// Three figures, as `toPrecision(3)` writes a number up to 100.
+priv fn precise(x: f64) -> str {
+    if x >= 99.95 { return "100" }
+    if x >= 10.0 { return tenths(x) }
+    let n = std.f64.round(std.f64.max(x, 0.0) * 100.0).to_u64()
+    "${n / 100}.${(n / 10) % 10}${n % 10}"
+}

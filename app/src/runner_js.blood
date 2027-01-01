@@ -1,0 +1,207 @@
+/// vitest and jest, from the folder's own node_modules, through the JSON report each can write.
+/// They report in one shape, Jest's. The report goes to a file of ours: "{report}" stands for it.
+namespace codered
+
+pub fn vitest_runner() -> Runner {
+    Runner { id: "vitest", label: "Vitest", program: "node", marks: ["package.json"], probes: ["node_modules/vitest/vitest.mjs"], set_up: vitest_set_up, about: no_about, wants: js_wants, scan: js_scan, list: no_list, run: vitest_run, read: js_read, end: js_end }
+}
+
+pub fn jest_runner() -> Runner {
+    Runner { id: "jest", label: "Jest", program: "node", marks: ["package.json"], probes: ["node_modules/jest/bin/jest.js"], set_up: jest_set_up, about: no_about, wants: js_wants, scan: js_scan, list: no_list, run: jest_run, read: js_read, end: js_end }
+}
+
+/// Named in package.json and installed.
+priv fn names_tool(m: Marks, tool: str) -> bool {
+    let v = match try std.json.Value.parse(m.read("package.json")) { .Ok(v) => v, .Err(_) => return false }
+    for part in ["dependencies", "devDependencies"] { if v.get_view(part) is .Some(d) && d.get_view(tool) is .Some(_) { return true } }
+    match v.get_view("scripts") {
+        .Some(s) => s.get_view("test") is .Some(t) && (t.as_str() ?? "").split(" ").contains(tool),
+        .None => false,
+    }
+}
+priv fn vitest_set_up(m: Marks) -> bool { !m.has.is_empty() && names_tool(m, "vitest") }
+priv fn jest_set_up(m: Marks) -> bool { !m.has.is_empty() && names_tool(m, "jest") }
+
+priv fn js_wants(rel: str) -> bool {
+    let parts = [x.clone() for x in rel.split(".")]
+    let n = parts.len()
+    let exts: Vec<str> = ["js", "jsx", "ts", "tsx", "mjs", "cjs", "mts", "cts"]
+    if n < 2 || !exts.contains(parts[n - 1]) { return false }
+    rel.starts_with("__tests__/") || rel.contains("/__tests__/") || (n > 2 && (parts[n - 2] == "test" || parts[n - 2] == "spec"))
+}
+
+/// `describe`, `it` and `test` with a name written out, and what stands inside which.
+priv fn js_scan(p: TestProject, rel: str, text: str) -> Vec<FoundTest> {
+    let _ = p
+    let code = bare_code(text, .Js)
+    let out: Vec<FoundTest> = []
+    // The suites still open, with the depth of brackets each was opened at.
+    let open: Vec<(str, u64)> = []
+    let depth: u64 = 0
+    let line: u64 = 0
+    let i: u64 = 0
+    while i < code.len() {
+        let c = code[i]
+        if c == '\n' { line += 1 }
+        if c == '(' { depth += 1 }
+        if c == ')' {
+            if depth > 0 { depth -= 1 }
+            if !open.is_empty() && open[open.len() - 1].1 == depth { open = [open[k].clone() for k in 0..open.len() - 1] }
+        }
+        if !is_word(c) || (i > 0 && (is_word(code[i - 1]) || code[i - 1] == '.')) { i += 1; continue }
+        let w = word_at(code, text, i)
+        let suite = w == "describe" || w == "suite"
+        if !suite && w != "it" && w != "test" { i += std.num.max(w.len(), 1); continue }
+        // Past `.only`, `.skip` and the like, and the table of `.each`.
+        let k = past_blanks(code, i + w.len())
+        let table = false
+        while k < code.len() && code[k] == '.' {
+            let more = word_at(code, text, k + 1)
+            table = table || more == "each" || more == "for"
+            k = past_blanks(code, k + 1 + more.len())
+        }
+        if table && k < code.len() && code[k] == '(' {
+            let inner: u64 = 0
+            while k < code.len() {
+                if code[k] == '(' { inner += 1 } else if code[k] == ')' { inner -= 1; if inner == 0 { break } }
+                k += 1
+            }
+            k = past_blanks(code, k + 1)
+        } else if table && k < code.len() && code[k] == '`' {
+            k += 1
+            while k < code.len() && code[k] != '`' { k += 1 }
+            k = past_blanks(code, k + 1)
+        }
+        if k >= code.len() || code[k] != '(' { i += w.len(); continue }
+        let .Some(name) = quoted_at(text, past_blanks(code, k + 1)) else { i += w.len(); continue }
+        let names: Vec<str> = [s.0.clone() for s in open]
+        names.push(name.clone())
+        out.push(FoundTest { names: names.clone(), key: "$rel::${std.text.join(names, "::")}", line: .Some(line), suite: suite })
+        if suite { open.push((name.clone(), depth)) }
+        // Go on from the call's own bracket, past any table.
+        for j in i..k { if code[j] == '\n' { line += 1 } }
+        i = k
+    }
+    out
+}
+
+/// The names as a pattern for `-t`: a table's `%s` or `$name` stands for anything. Vitest from its
+/// fifth version puts " > " between a suite and what's in it, and Jest a space.
+pub fn js_pattern(tests: Vec<Chosen>) -> str {
+    let each: Vec<str> = []
+    for t in tests {
+        let parts: Vec<str> = []
+        for name in t.names {
+            let out = ""
+            let first = true
+            for word in name.split(" ") {
+                if !first { out.push(" ") }
+                first = false
+                if word.starts_with("$") || (word.len() >= 2 && word.starts_with("%")) { out.push(".*") } else { out.push(literally(word)) }
+            }
+            parts.push(out)
+        }
+        each.push(std.text.join(parts, "( >)? "))
+    }
+    "^(${std.text.join(each, "|")})($$| )"
+}
+
+/// One run for the files that run whole, and one for each file of which some tests are asked for.
+priv fn js_jobs(p: TestProject, what: Picked, argv: Vec<str>, by_path: str) -> Vec<TestJob> {
+    if what.all { return [TestJob { argv: argv.clone(), dir: p.dir.clone(), env: [("FORCE_COLOR", "0")] }] }
+    let out: Vec<TestJob> = []
+    let whole = [f.clone() for f in what.files]
+    if !whole.is_empty() {
+        let a = [x.clone() for x in argv]
+        if !by_path.is_empty() { a.push(by_path.clone()) }
+        for f in whole { a.push(f.clone()) }
+        out.push(TestJob { argv: a, dir: p.dir.clone(), env: [("FORCE_COLOR", "0")] })
+    }
+    let seen: Vec<str> = []
+    for t in what.tests {
+        if what.files.contains(t.file) || seen.contains(t.file) { continue }
+        seen.push(t.file.clone())
+        let of: Vec<Chosen> = []
+        for u in what.tests { if u.file == t.file { of.push(Chosen { file: u.file.clone(), names: u.names.clone(), key: u.key.clone() }) } }
+        let a = [x.clone() for x in argv]
+        a.push("-t")
+        a.push(js_pattern(of))
+        if !by_path.is_empty() { a.push(by_path.clone()) }
+        a.push(t.file.clone())
+        out.push(TestJob { argv: a, dir: p.dir.clone(), env: [("FORCE_COLOR", "0")] })
+    }
+    out
+}
+
+priv fn vitest_run(p: TestProject, what: Picked) -> Vec<TestJob> {
+    js_jobs(p, what, [p.tool.clone(), "node_modules/vitest/vitest.mjs", "run", "--reporter=json", "--outputFile={report}", "--includeTaskLocation"], "")
+}
+
+priv fn jest_run(p: TestProject, what: Picked) -> Vec<TestJob> {
+    js_jobs(p, what, [p.tool.clone(), "node_modules/jest/bin/jest.js", "--json", "--outputFile={report}", "--testLocationInResults", "--watchAll=false"], "--runTestsByPath")
+}
+
+/// The report is one JSON object. Any other line is what the tool wrote beside it.
+priv fn js_read(mut r: ToolRead, line: str) -> Vec<ToolSays> {
+    let out: Vec<ToolSays> = []
+    let v: Option<std.json.Value> = if line.starts_with("{") { match try std.json.Value.parse(line) { .Ok(v) => .Some(v), .Err(_) => .None } } else { .None }
+    let .Some(v) = v else { if !line.is_empty() { out.push(.Wrote { text: "$line\n" }) }; return out }
+    let .Some(files) = v.get_view("testResults") else { out.push(.Wrote { text: "$line\n" }); return out }
+    for i in 0..files.len() {
+        let .Some(f) = files.at_view(i) else { continue }
+        let f = f.to_owned()
+        let path = jstr(f, "name")
+        let rel = if path.starts_with("${r.dir}/") { path[r.dir.len() + 1..].clone() } else { path.clone() }
+        let n: u64 = 0
+        if f.get_view("assertionResults") is .Some(all) {
+            n = all.len()
+            for k in 0..n {
+                let .Some(a) = all.at_view(k) else { continue }
+                let a = a.to_owned()
+                let names: Vec<str> = []
+                if a.get_view("ancestorTitles") is .Some(up) { for j in 0..up.len() { if up.at_view(j) is .Some(t) { let t = t.as_str() ?? ""; if !t.is_empty() { names.push(t.clone()) } } } }
+                names.push(jstr(a, "title"))
+                let word = jstr(a, "status")
+                let state = if word == "passed" { TState.Passed } else if word == "failed" { TState.Failed } else { TState.Skipped }
+                let line_at = match a.get_view("location") { .Some(l) => (jnum(l.to_owned(), "line") ?? 0.0).to_u64(), .None => 0 }
+                let message = ""
+                if a.get_view("failureMessages") is .Some(all) { for j in 0..all.len() { if all.at_view(j) is .Some(m) { message.push("${plain_output(m.as_str() ?? "", 8000)}\n") } } }
+                let (said, at) = js_failure(message, path)
+                let key = "$rel::${std.text.join(names, "::")}"
+                r.told += 1
+                out.push(.Have { file: rel.clone(), names: names.clone(), key: key.clone(), line: line_at })
+                out.push(.Ended { file: rel.clone(), names: names, key: key, state: state, ms: jnum(a, "duration"), message: said, at_file: if at > 0 { rel.clone() } else { "" }, at_line: at, output: "" })
+            }
+        }
+        if n == 0 && jstr(f, "status") == "failed" {
+            r.told += 1
+            out.push(.Broken { file: rel, message: plain_output(jstr(f, "message"), 8000).trim().clone() })
+        }
+    }
+    out
+}
+
+/// The message without its stack, and the line of the test's own file that the stack names first.
+priv fn js_failure(message: str, path: str) -> (str, u64) {
+    let said = ""
+    let at: u64 = 0
+    let stack = false
+    for l in message.split("\n") {
+        let t = l.trim()
+        if t.starts_with("at ") { stack = true }
+        if !stack { said.push("$l\n") }
+        if at == 0 && l.contains("$path:") {
+            let from = (l.find("$path:") ?? 0) + path.len() + 1
+            let digits = word_at(bare_code(l[from..], .C), l[from..], 0)
+            at = (try std.num.parse_u64(digits)).ok() ?? 0
+        }
+    }
+    (said.trim().clone(), at)
+}
+
+priv fn js_end(mut r: ToolRead, code: u8, err: str) -> Vec<ToolSays> {
+    let out: Vec<ToolSays> = []
+    if !err.trim().is_empty() { out.push(.Wrote { text: err.clone() }) }
+    for x in only_complaint(mut r, code, err) { out.push(x.clone()) }
+    out
+}

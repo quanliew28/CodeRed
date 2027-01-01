@@ -1,0 +1,110 @@
+/// Python's tests: pytest, and unittest where there's no pytest. What runs them is a program of
+/// ours (runner_python_helper.blood), which writes a line for each thing that happens.
+namespace codered
+
+pub fn python_runner() -> Runner {
+    Runner { id: "python", label: "Python", program: "python", marks: ["pytest.ini", "conftest.py", "pyproject.toml", "setup.cfg", "tox.ini"], loose: true, whole: true, set_up: python_set_up, about: python_about, wants: python_wants, scan: python_scan, list: python_list, run: python_run, read: python_read, end: python_end }
+}
+
+/// Whether the folder says it's pytest's.
+priv fn python_about(m: Marks) -> str {
+    let says = m.names.contains("pytest.ini") || m.names.contains("conftest.py") || m.read("pyproject.toml").contains("[tool.pytest") || m.read("setup.cfg").contains("[tool:pytest]") || m.read("tox.ini").contains("[pytest]")
+    if says { "pytest" } else { "" }
+}
+priv fn python_set_up(m: Marks) -> bool { !python_about(m).is_empty() }
+priv fn python_wants(rel: str) -> bool {
+    let name = base_name(rel)
+    name.ends_with(".py") && (name.starts_with("test_") || name.ends_with("_test.py") || (name.starts_with("test") && name.len() > 7))
+}
+
+/// `def test…` at the left or in a class that holds tests, and `async def`.
+priv fn python_scan(p: TestProject, rel: str, text: str) -> Vec<FoundTest> {
+    let _ = p
+    let out: Vec<FoundTest> = []
+    // The classes that are open, each with how far in it stands and whether it may hold tests.
+    let classes: Vec<(str, u64, bool, u64)> = []
+    let inside = ""
+    let line: u64 = 0
+    for l in text.split("\n") {
+        let t = l.trim()
+        let at: u64 = 0
+        while at < l.len() && (l.byte(at) == ' ' || l.byte(at) == '\t') { at += 1 }
+        if inside.is_empty() && !t.is_empty() && !t.starts_with("#") {
+            while !classes.is_empty() && classes[classes.len() - 1].1 >= at { classes = [classes[k].clone() for k in 0..classes.len() - 1] }
+            if t.starts_with("class ") {
+                let code = bare_code(t, .C)
+                let name = word_at(code, t, 6)
+                let bases = t[std.num.min(6 + name.len(), t.len())..].clone()
+                let holds = name.starts_with("Test") || name.ends_with("Test") || name.ends_with("Tests") || bases.contains("TestCase")
+                classes.push((name, at, holds, line))
+            }
+            let def = if t.starts_with("async def ") { 10u64 } else if t.starts_with("def ") { 4u64 } else { 0u64 }
+            if def > 0 {
+                let name = word_at(bare_code(t, .C), t, def)
+                // A function inside a function isn't a test.
+                let in_class = !classes.is_empty() && classes.all({ (c: (str, u64, bool, u64)) -> bool => c.2 })
+                if name.starts_with("test") && (at == 0 || in_class) {
+                    let names: Vec<str> = [c.0.clone() for c in classes]
+                    names.push(name.clone())
+                    out.push(FoundTest { names: names.clone(), key: "$rel::${std.text.join(names, "::")}", line: .Some(line) })
+                }
+            }
+        }
+        // Skipping what's between triple quotes.
+        for q in ["\"\"\"", "'''"] {
+            if !(inside.is_empty() || inside == q) { continue }
+            if std.text.count(l, q) % 2 == 1 { inside = if inside.is_empty() { q.clone() } else { "" } }
+        }
+        line += 1
+    }
+    out
+}
+
+priv fn python_job(p: TestProject, what: str, ids: Vec<str>) -> TestJob {
+    let argv: Vec<str> = [p.tool.clone(), "-u", "{helper}", what.clone()]
+    if p.about == "pytest" { argv.push("--pytest") }
+    for id in ids { argv.push(id.clone()) }
+    TestJob { argv: argv, dir: p.dir.clone(), env: [("PYTHONDONTWRITEBYTECODE", "1"), ("PYTHONIOENCODING", "utf-8")], group: what.clone() }
+}
+
+priv fn python_list(p: TestProject, files: [str]) -> Vec<TestJob> { [python_job(p, "collect", [f.clone() for f in files])] }
+
+priv fn python_run(p: TestProject, what: Picked) -> Vec<TestJob> {
+    if what.all { return [python_job(p, "run", [])] }
+    let ids = [f.clone() for f in what.files]
+    for t in what.tests { if !what.files.contains(t.file) { ids.push(t.key.clone()) } }
+    [python_job(p, "run", ids)]
+}
+
+priv const PYTHON_MARK: str = "\u{1e}codered "
+
+priv fn python_read(mut r: ToolRead, line: str) -> Vec<ToolSays> {
+    let out: Vec<ToolSays> = []
+    let .Some(cut) = (try line.find(PYTHON_MARK)).ok() else { out.push(.Wrote { text: "$line\n" }); return out }
+    if cut > 0 { out.push(.Wrote { text: "${line[..cut]}\n" }) }
+    let v = match try std.json.Value.parse(line[cut + PYTHON_MARK.len()..]) { .Ok(v) => v, .Err(_) => return out }
+    let what = jstr(v, "e")
+    let file = jstr(v, "file")
+    let names: Vec<str> = []
+    if v.get_view("names") is .Some(all) { for i in 0..all.len() { if all.at_view(i) is .Some(n) { names.push((n.as_str() ?? "").clone()) } } }
+    let key = jstr(v, "key")
+    let at = (jnum(v, "line") ?? 0.0).to_u64()
+    if what == "have" { r.told += 1; out.push(.Have { file: file, names: names, key: key, line: at }) }
+    else if what == "began" { out.push(.Began { key: key }) }
+    else if what == "broken" { r.told += 1; out.push(.Broken { file: file, message: jstr(v, "message") }) }
+    else if what == "done" { r.told += 1 }
+    else if what == "end" {
+        r.told += 1
+        let word = jstr(v, "state")
+        let state = if word == "passed" { TState.Passed } else if word == "skipped" { TState.Skipped } else if word == "errored" { TState.Errored } else { TState.Failed }
+        out.push(.Ended { file: file, names: names, key: key, state: state, ms: jnum(v, "ms"), message: jstr(v, "message"), at_file: jstr(v, "at_file"), at_line: (jnum(v, "at_line") ?? 0.0).to_u64(), output: jstr(v, "out") })
+    }
+    out
+}
+
+priv fn python_end(mut r: ToolRead, code: u8, err: str) -> Vec<ToolSays> {
+    let out: Vec<ToolSays> = []
+    if !err.trim().is_empty() { out.push(.Wrote { text: err.clone() }) }
+    for x in only_complaint(mut r, code, err) { out.push(x.clone()) }
+    out
+}

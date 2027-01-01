@@ -1,0 +1,217 @@
+/// The Python program that runs tests for us (runner_python.blood), by pytest's hooks or by a
+/// result class of unittest's. Each event is a line of its own, marked, among what the tests print.
+namespace codered
+
+pub const PYTHON_HELPER: str = """
+import io, json, os, sys, time, traceback
+
+OUT = os.fdopen(os.dup(1), "w", encoding="utf-8", errors="replace")
+ROOT = os.getcwd()
+MOST = 16000
+
+def say(**event):
+    OUT.write(chr(10) + chr(30) + "codered " + json.dumps(event) + chr(10))
+    OUT.flush()
+
+def cut(text):
+    return text if len(text) <= MOST else text[: MOST // 2] + chr(10) + "[... cut ...]" + chr(10) + text[-MOST // 2 :]
+
+def below(path):
+    path = os.path.relpath(os.path.abspath(str(path)), ROOT)
+    return path.replace(os.sep, "/")
+
+def with_pytest(pytest, what, ids):
+    class Plugin:
+        def __init__(self):
+            self.items = {}
+            self.running = {}
+
+        def named(self, nodeid, path):
+            parts = nodeid.split("[", 1)
+            names = parts[0].split("::")[1:]
+            if len(parts) > 1:
+                names.append("[" + parts[1])
+            return {"file": path, "names": names, "key": path + "::" + nodeid.split("::", 1)[-1]}
+
+        def pytest_collection_modifyitems(self, session, config, items):
+            for item in items:
+                path = below(getattr(item, "path", None) or item.fspath)
+                named = self.named(item.nodeid, path)
+                self.items[item.nodeid] = named
+                if what == "collect":
+                    say(e="have", line=(item.location[1] or 0) + 1, **named)
+
+        def pytest_collectreport(self, report):
+            if report.failed:
+                path = report.nodeid.split("::")[0]
+                if path:
+                    path = below(os.path.join(str(self.rootpath), path))
+                say(e="broken", file=path, message=cut(report.longreprtext))
+
+        def pytest_configure(self, config):
+            self.rootpath = getattr(config, "rootpath", ROOT)
+
+        def pytest_runtest_logstart(self, nodeid, location):
+            if nodeid in self.items:
+                say(e="began", key=self.items[nodeid]["key"])
+
+        def pytest_runtest_logreport(self, report):
+            named = self.items.get(report.nodeid)
+            if named is None:
+                return
+            seen = self.running.setdefault(report.nodeid, {"state": "passed", "ms": 0.0, "message": "", "at_line": 0, "at_file": "", "out": ""})
+            seen["ms"] += report.duration * 1000.0
+            if report.when == "call" or report.failed:
+                seen["out"] = cut(report.capstdout + report.capstderr + report.caplog)
+            if report.failed:
+                seen["state"] = "failed" if report.when == "call" else "errored"
+                crash = getattr(report.longrepr, "reprcrash", None)
+                message = crash.message if crash else report.longreprtext
+                seen["message"] = cut(message)
+                if crash:
+                    seen["at_file"], seen["at_line"] = below(crash.path), crash.lineno
+                trace = getattr(report.longrepr, "reprtraceback", None)
+                for entry in getattr(trace, "reprentries", []):
+                    where = getattr(entry, "reprfileloc", None)
+                    if where and below(os.path.join(ROOT, str(where.path))) == named["file"]:
+                        seen["at_file"], seen["at_line"] = named["file"], where.lineno
+            elif report.skipped:
+                seen["state"] = "skipped"
+                if isinstance(report.longrepr, tuple):
+                    seen["message"] = str(report.longrepr[2])
+
+        def pytest_runtest_logfinish(self, nodeid, location):
+            if nodeid in self.items and nodeid in self.running:
+                say(e="end", **self.items[nodeid], **self.running.pop(nodeid))
+
+    args = list(ids) + ["-p", "no:cacheprovider", "--color=no"]
+    if what == "collect":
+        args += ["--collect-only", "-q"]
+    code = pytest.main(args, plugins=[Plugin()])
+    say(e="done")
+    return int(code)
+
+def with_unittest(what, ids):
+    import unittest
+    sys.path.insert(0, ROOT)
+    loader = unittest.defaultTestLoader
+
+    def module_of(path):
+        return path[:-3].replace("/", ".")
+
+    suite = unittest.TestSuite()
+    if not ids:
+        suite = loader.discover(ROOT, pattern="test*.py", top_level_dir=ROOT)
+    for one in ids:
+        parts = one.split("::")
+        try:
+            suite.addTests(loader.loadTestsFromName(".".join([module_of(parts[0])] + parts[1:])))
+        except Exception:
+            say(e="broken", file=parts[0], message=cut(traceback.format_exc()))
+
+    def each(tests):
+        for test in tests:
+            if isinstance(test, unittest.TestSuite):
+                yield from each(test)
+            else:
+                yield test
+
+    def named(test):
+        if type(test).__name__ == "_FailedTest":
+            return None
+        module = sys.modules.get(type(test).__module__)
+        path = below(module.__file__) if module and getattr(module, "__file__", None) else ""
+        names = [type(test).__qualname__, test._testMethodName]
+        return {"file": path, "names": names, "key": path + "::" + "::".join(names)}
+
+    tests = list(each(suite))
+    for test in tests:
+        if named(test) is None:
+            error = getattr(test, "_exception", None)
+            name = test._testMethodName.replace(".", "/") + ".py"
+            say(e="broken", file=name if os.path.exists(name) else "", message=cut(str(error)))
+    if what == "collect":
+        for test in tests:
+            one = named(test)
+            if one:
+                method = getattr(test, test._testMethodName, None)
+                fn = getattr(method, "__func__", method)
+                while hasattr(fn, "__wrapped__"):
+                    fn = fn.__wrapped__
+                code = getattr(fn, "__code__", None)
+                line = code.co_firstlineno if code and below(code.co_filename) == one["file"] else 0
+                say(e="have", line=line, **one)
+        say(e="done")
+        return 0
+
+    class Result(unittest.TextTestResult):
+        def startTest(self, test):
+            super().startTest(test)
+            self.began = time.time()
+            self.state, self.message, self.at = "passed", "", ("", 0)
+            if named(test):
+                say(e="began", key=named(test)["key"])
+
+        def note(self, test, state, err):
+            one = named(test)
+            self.state = state
+            self.message = cut("".join(traceback.format_exception_only(err[0], err[1])).strip())
+            if one:
+                for frame in traceback.extract_tb(err[2]):
+                    if below(frame.filename) == one["file"]:
+                        self.at = (one["file"], frame.lineno)
+
+        def addFailure(self, test, err):
+            super().addFailure(test, err)
+            self.note(test, "failed", err)
+
+        def addError(self, test, err):
+            super().addError(test, err)
+            self.note(test, "errored", err)
+            if not named(test):
+                say(e="broken", file="", message=self.message)
+
+        def addSkip(self, test, reason):
+            super().addSkip(test, reason)
+            self.state, self.message = "skipped", reason
+
+        def addSubTest(self, test, subtest, err):
+            super().addSubTest(test, subtest, err)
+            if err:
+                self.note(test, "failed", err)
+
+        def addUnexpectedSuccess(self, test):
+            super().addUnexpectedSuccess(test)
+            self.state, self.message = "failed", "Unexpected success"
+
+        def stopTest(self, test):
+            # What it printed is thrown away when the class above stops it.
+            out = ""
+            if getattr(self, "_stdout_buffer", None) is not None:
+                out = cut(self._stdout_buffer.getvalue() + self._stderr_buffer.getvalue())
+            super().stopTest(test)
+            one = named(test)
+            if one:
+                say(e="end", state=self.state, ms=(time.time() - self.began) * 1000.0, message=self.message, at_file=self.at[0], at_line=self.at[1], out=out, **one)
+
+    result = unittest.TextTestRunner(stream=sys.stdout, resultclass=Result, buffer=True, verbosity=1).run(suite)
+    say(e="done")
+    return 0 if result.wasSuccessful() else 1
+
+def main():
+    what, ids = sys.argv[1], sys.argv[2:]
+    wants_pytest = ids[:1] == ["--pytest"]
+    if wants_pytest:
+        ids = ids[1:]
+    sys.path[0] = ROOT
+    try:
+        import pytest
+    except ImportError:
+        if wants_pytest:
+            say(e="broken", file="", message="This folder is set up for pytest, which isn't installed for " + sys.executable + ".")
+            return 1
+        return with_unittest(what, ids)
+    return with_pytest(pytest, what, ids)
+
+sys.exit(main())
+"""

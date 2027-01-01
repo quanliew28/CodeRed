@@ -35,7 +35,7 @@ PY
 |---|---|---|---|
 | core | 61 | 58 | 95% |
 | ui | 22 | 18 | 81% |
-| workbench | 63 | 56 | 88% |
+| workbench | 65 | 56 | 86% |
 | extensions | 6 | 0 | 0% |
 | platform | 12 | 3 | 25% |
 | performance | 11 | 11 | 100% |
@@ -201,6 +201,8 @@ PY
 | `notebooks.editor` | P1 | PARTIAL | Notebook editor: code, Markdown and raw cells, outputs, cell commands and their keys, undo, hot exit | No Find, Replace, Go to Line, folding, selecting several cells, dragging cells, outline or notebook diff; No suggestions, hover or problems from a language server in cells; Undo is one list for the whole notebook; HTML output is shown as its plain text; JavaScript, widgets, LaTeX and JPEG outputs aren't shown; Markdown cells don't show pictures or tables as VS Code does; A picture partly scrolled past the top isn't drawn; Long output shows its first 30 lines with no way to see the rest; Every keystroke copies the file's text once, so very large notebooks type slower; Seen only on macOS, in pictures without a window |
 | `notebooks.execution` | P1 | PARTIAL | Running notebook cells on a Python kernel: run, run all, above, below, interrupt, restart | Run on a real kernel (ipykernel 6.31.0) only on macOS, with one small notebook; the tests use fake helpers; Python only, and no kernel picker: python3 on the PATH or python.defaultInterpreterPath from the user's own settings; input() isn't answered; update_display_data is ignored; What a running cell has put out goes into the file when it ends, and is lost if CodeRed quits first; No running-time or success marks, no variables view |
 | `workbench.editor.limit` | P2 | TESTED | workbench.editor.limit.* closes least-recently-used saved editors |  |
+| `testing.explorer` | P1 | PARTIAL | Testing view: Test Explorer tree and list modes, filtering (@failed, @executed, @doc, !exclude), sorting, counts, gutter marks, inline failure messages, Test Results panel | Built-in runners only (Python unittest/pytest, Rust cargo test, Go go test, Vitest, Jest, Blood); extension test controllers aren't supported; Debugging tests from the Testing view isn't wired (app/src/debug.blood launches only explicit launch.json configurations); No code coverage view, continuous test run, test profiles picker, or multi-run history switcher; Seen in headless screenshots on macOS only; not yet exercised in a live window on macOS, Linux or Windows |
+| `testing.execution` | P1 | PARTIAL | Discovering and running tests in trusted folders: run all, file, cursor, failed, last, cancel, testing.saveBeforeTest, testing.automaticallyOpenResults | Verified with real tools on macOS for Python unittest, Blood (`blood test`), and Rust (`cargo test`); pytest, Go (`go test -json`), Vitest and Jest are verified only by parser/scanner unit tests with recorded outputs; One test job runs at a time (serial queue); workspace discovery is bounded to 4,000 folders and 2,000 test files; Rust doctests aren't run |
 
 ## extensions
 

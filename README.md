@@ -97,6 +97,10 @@ Set `workbench.iconTheme` to a contributed icon theme ID for Explorer and tab ic
 
 `.ipynb` files open as cells, with Markdown, text, errors and PNG or SVG pictures shown. Running cells needs a trusted folder and a Python 3 with `jupyter_client` and `ipykernel`; CodeRed says so if they're missing and installs nothing. To choose the Python, set `python.defaultInterpreterPath` in your own settings. Only Python runs for now, and widgets, JavaScript and LaTeX aren't shown.
 
+## Testing
+
+The Testing view (beaker icon in the activity bar, or `Cmd+; A` / `Ctrl+; A` to run all) discovers and runs tests in trusted folders for Python (`unittest` and `pytest`), Rust (`cargo test`), Go (`go test -json`), Vitest, Jest and Blood (`blood test`). Nothing is looked for or run until the folder is trusted and Testing is opened or a test command is used. Gutter marks run tests from the editor, failures show inline under the failing line and in the Test Results panel, and cancelling stops the started process group. Debugging individual tests and coverage aren't supported yet.
+
 ## Coding agents
 
 The Chat view (Ctrl+Cmd+I, or Ctrl+Alt+I off the Mac) talks to an agent you have installed, if it speaks the [Agent Client Protocol](https://agentclientprotocol.com). Name it in your own `settings.json`; a folder's settings can't:

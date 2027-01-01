@@ -53,9 +53,9 @@ pub struct Tab { pub file: u64, pub top: f64 = 0.0, pub left: f32 = 0.0, pub dif
 pub struct Group { pub tabs: Vec<Tab> = [], pub at: u64 = 0, pub laid: Vec<Laid> = [] }
 
 @derive(Copy, Eq, Show)
-pub enum Field { Palette, Find, Replace, Name, Look, LookWith, LookOnly, LookBut, Symbol, Message, Console, Chat }
+pub enum Field { Palette, Find, Replace, Name, Look, LookWith, LookOnly, LookBut, Symbol, Message, Console, Chat, TestFilter }
 @derive(Copy, Eq)
-pub enum Focus { Editor, Peek, Tree, Dock, Scm, Debug, Term, In { field: Field } }
+pub enum Focus { Editor, Peek, Tree, Dock, Scm, Debug, Term, Tests, In { field: Field } }
 
 pub struct Row { pub path: str, pub name: str, pub depth: u64, pub dir: bool, pub open: bool, pub ignored: bool = false }
 
@@ -178,6 +178,8 @@ pub struct App {
     pub crowded: bool = false
     /// The Chat view and its agent. See agents.blood.
     pub chat: Chat = Chat.new()
+    /// Testing: discovered tests, runs, and results. See testing.blood & testing_run.blood.
+    pub tests: Tests = Tests.new()
     pub wants: Vec<Want> = []
     pub now: u64 = 0
     pub typed_at: u64 = 0
@@ -837,6 +839,7 @@ pub fn App.answer(mut a: App, n: u64) needs { std.sys.Fs, std.os.Libc } {
 pub fn App.set_root(mut a: App, path: str) needs { std.sys.Fs } {
     let was = a.roots()
     a.leave_chat()
+    a.drop_tests()
     a.drop_look()
     a.stop_git()
     while !a.terms.is_empty() { let id = a.terms[0].id; a.drop_term(id) }
@@ -1089,6 +1092,7 @@ pub fn App.edited(mut a: App, i: u64) {
     a.shift_stops(i)
     a.shift_scope(i)
     a.move_troubles(i)
+    a.test_edited(i)
     let id = a.files[i].id
     for g in 0..a.groups.len() { for k in 0..a.groups[g].tabs.len() { if a.groups[g].tabs[k].file == id { a.groups[g].tabs[k].preview = false } } }
     a.typed_at = a.now
@@ -1229,6 +1233,7 @@ pub fn App.context(a: App) -> Context {
     }
     a.more_facts(mut facts)
     a.nb_facts(mut facts)
+    a.test_facts(mut facts)
     Context { facts: move facts, collections: a.settings.collections.clone(), values: a.settings.values.clone() }
 }
 
@@ -1251,9 +1256,9 @@ priv fn App.more_facts(a: App, mut facts: Vec<(str, str)>) {
     on(mut facts, "inSnippetMode", a.filling is .Some(_))
     if a.filling is .Some(f) { on(mut facts, "hasNextTabstop", f.at + 1 < f.orders.len()); on(mut facts, "hasPrevTabstop", f.at > 0) }
     if a.list is .Some(l) { on(mut facts, "suggestWidgetHasFocusedSuggestion", l.at < l.shown.len()); on(mut facts, "suggestWidgetMultipleSuggestions", l.shown.len() > 1) }
-    if a.side_open { facts.push(("activeViewlet", match a.panel { .Files => "workbench.view.explorer", .Search => "workbench.view.search", .Scm => "workbench.view.scm", .Debug => "workbench.view.debug" })) }
-    if a.dock.open { match a.dock.tab { .Problems => facts.push(("activePanel", "workbench.panel.markers")), .Output => facts.push(("activePanel", "workbench.panel.output")), .Console => facts.push(("activePanel", "workbench.panel.repl")), .Terminal => facts.push(("activePanel", "terminal")), .Places => () } }
-    let view = match a.focus { .Tree => "workbench.explorer.fileView", .Term => "terminal", .Scm => "workbench.scm", .Dock => if a.dock.tab is .Problems { "workbench.panel.markers.view" } else { "" }, .In { field } => match field { .Console => "workbench.panel.repl.view", .Message => "workbench.scm", _ => if a.in_look() { "workbench.view.search" } else { "" } }, _ => "" }
+    if a.side_open { facts.push(("activeViewlet", match a.panel { .Files => "workbench.view.explorer", .Search => "workbench.view.search", .Scm => "workbench.view.scm", .Debug => "workbench.view.debug", .Tests => "workbench.view.testing" })) }
+    if a.dock.open { match a.dock.tab { .Problems => facts.push(("activePanel", "workbench.panel.markers")), .Output => facts.push(("activePanel", "workbench.panel.output")), .Console => facts.push(("activePanel", "workbench.panel.repl")), .TestResults => facts.push(("activePanel", "workbench.panel.testResults")), .Terminal => facts.push(("activePanel", "terminal")), .Places => () } }
+    let view = match a.focus { .Tree => "workbench.explorer.fileView", .Term => "terminal", .Scm => "workbench.scm", .Tests => "workbench.view.testing", .Dock => if a.dock.tab is .Problems { "workbench.panel.markers.view" } else if a.dock.tab is .TestResults { "workbench.panel.testResults.view" } else { "" }, .In { field } => match field { .Console => "workbench.panel.repl.view", .Message => "workbench.scm", .TestFilter => "workbench.view.testing", _ => if a.in_look() { "workbench.view.search" } else { "" } }, _ => "" }
     if !view.is_empty() { facts.push(("focusedView", view)) }
     if a.focus is .Tree && a.chosen() is .Some(r) {
         on(mut facts, "explorerResourceIsFolder", r.dir)
@@ -1316,6 +1321,7 @@ pub fn App.with_doc(mut a: App, f: (mut codered.core.Doc) -> ()) {
                 .Message => f(mut a.git.message)
                 .Console => f(mut a.debug.typed)
                 .Chat => { let v = a.chat.typed.version; f(mut a.chat.typed); if a.chat.typed.version != v { a.chat.sel = .None } }
+                .TestFilter => { let v = a.tests.filter.version; f(mut a.tests.filter); if a.tests.filter.version != v { a.refilter_tests() } }
                 .Name => {
                     let held = std.mem.take(mut a.naming)
                     let .Some(n) = move held else { return }
@@ -1344,7 +1350,7 @@ pub fn App.with_doc(mut a: App, f: (mut codered.core.Doc) -> ()) {
             a.typed_at = a.now
             a.stale = true
         }
-        .Tree | .Dock | .Scm | .Debug | .Term | .Peek => ()
+        .Tree | .Dock | .Scm | .Debug | .Term | .Peek | .Tests => ()
         .Editor => {
             if a.book_here() is .Some(k) { a.nb_with_doc(k, f); return }
             let .Some(i) = a.here() else { return }
@@ -1476,6 +1482,7 @@ pub fn App.run(mut a: App, cmd: Cmd) needs { std.sys.Fs, std.os.Libc } {
     if a.picker is .Some(_) && !(cmd is .Undo | .Redo | .Cut | .Copy | .Paste | .SelectAll) { a.close_picker() }
     a.leave_crumbs(true)
     if a.nb_run(cmd) { return }
+    if a.test_run_cmd(cmd) { return }
     match cmd {
         .NewFile => a.new_file()
         .Open => a.wants.push(.OpenFile)
@@ -1566,7 +1573,7 @@ pub fn App.run(mut a: App, cmd: Cmd) needs { std.sys.Fs, std.os.Libc } {
         .QuickOpen => a.open_picker("")
         .Palette => a.open_picker(">")
         .GoToLine => a.open_picker(":")
-        .Sidebar => { a.side_open = !a.side_open; if a.focus is .Tree | .Scm | .Debug || a.in_look() || a.focus == (Focus.In { field: .Message }) { a.focus = .Editor } }
+        .Sidebar => { a.side_open = !a.side_open; if a.focus is .Tree | .Scm | .Debug | .Tests || a.in_look() || a.focus == (Focus.In { field: .Message }) || a.focus == (Focus.In { field: .TestFilter }) { a.focus = .Editor } }
         .FindInFiles => a.open_look(false)
         .ReplaceInFiles => a.open_look(true)
         .LookDetails => a.show_details()
@@ -1647,8 +1654,8 @@ pub fn App.run(mut a: App, cmd: Cmd) needs { std.sys.Fs, std.os.Libc } {
         .GitDiscardAll => a.ask_discard(.None)
         .NextChange | .PrevChange => a.go_change(cmd is .PrevChange)
         .IndentTabs => a.edit { mut d => d.indent.tabs = true }
-        // Taken by nb_run, above.
-        .Nb { .. } => ()
+        // Taken by nb_run / test_run_cmd, above.
+        .Nb { .. } | .Test { .. } => ()
     }
 }
 
@@ -1660,6 +1667,7 @@ pub fn App.after_save(mut a: App, i: u64) needs { std.sys.Fs } {
     let path = a.files[i].path.clone()
     if path == a.space && !path.is_empty() { a.refresh_space() }
     if a.is_config(path) { a.load_config() }
+    a.test_saved(i)
 }
 
 /// Whether what's in this file decides how the editor behaves.
@@ -1729,6 +1737,7 @@ pub fn App.tick(mut a: App, now: u64) needs { std.sys.Fs, std.os.Libc } {
     a.compare()
     a.run_on_open()
     a.run_steps()
+    a.test_tick()
     a.notes_tick()
     if a.toast_until > 0 && now >= a.toast_until { a.toast = ""; a.toast_until = 0; a.stale = true }
     a.heed()
@@ -1767,6 +1776,7 @@ pub fn App.caret_on(a: App) -> bool {
 pub fn App.nap(a: App) -> u64 {
     if a.behind() || a.readying() || a.look.busy() || a.lister.busy() || a.maps_due() || !a.carry.todo.is_empty() { return 1 }
     if a.kernel_nap() is .Some(ms) && ms < 50 { return ms }
+    if a.test_nap() is .Some(ms) && ms < 50 { return ms }
     if a.running { return 8 }
     if a.chat_running() { return if a.chat_busy() { 8 } else if a.focused { 30 } else { 100 } }
     if !a.debug.talk.is_empty() { return if a.debug.stopped { 20 } else { 8 } }
@@ -1780,6 +1790,7 @@ pub fn App.nap(a: App) -> u64 {
     wait = std.num.min(wait, a.hover_nap() ?? 2000)
     wait = std.num.min(wait, a.bulb_nap() ?? 2000)
     wait = std.num.min(wait, a.kernel_nap() ?? 2000)
+    wait = std.num.min(wait, a.test_nap() ?? 2000)
     if a.lift is .Some(d) && !d.over.is_empty() { wait = std.num.min(wait, 50) }
     if a.git.due > 0 { wait = std.num.min(wait, (a.git.due - std.num.min(a.git.due, a.now)) / MS + 1) }
     if a.look.due > 0 { wait = std.num.min(wait, (a.look.due - std.num.min(a.look.due, a.now)) / MS + 1) }
