@@ -10,6 +10,8 @@ priv const FUEL: u64 = 20_000
 /// Expressions kept that came out of a back-reference.
 priv const ENDS_KEPT: u64 = 32
 priv const INJECTIONS_MAX: u64 = 64
+/// `Machine.work` for making an expression; a search of a short one is 1.
+priv const COMPILING: u64 = 150
 
 @derive(Copy, Eq)
 priv enum RuleKind { Group, Match, Pair, While }
@@ -28,6 +30,13 @@ priv struct TmRule {
     content: Scoping = Scoping {}
     begin: str = ""
     end: str = ""
+    /// Whether each of them asks for `\A` or `\G`.
+    begin_a: bool = false
+    begin_g: bool = false
+    end_a: bool = false
+    end_g: bool = false
+    /// Stands for another grammar, which `fetch` reads once the rule is reached.
+    stub: str = ""
     refers: bool = false
     end_last: bool = false
     caps: Vec<Option<TmCapture>> = []
@@ -37,7 +46,7 @@ priv struct TmRule {
     flat: Option<Vec<u64>> = .None
 }
 
-priv enum Made { Not, Bad, Good { re: regex.PcreMatcher } }
+priv enum Made { Not, Bad, Good { re: regex.PcreMatcher, needs: Vec<Need> } }
 
 /// What an expression last found, on which line and from where it looked.
 priv struct LastFound { line: u64 = 0, from: u64 = 0, got: Vec<Option<regex.Span>> = [] }
@@ -63,6 +72,62 @@ pub struct Machine {
     line: u64 = 0
     lines: u64 = 0
     fuel: u64 = 0
+    /// The scope of each grammar read, the machine's own first.
+    trees: Vec<str> = []
+    named: Map<str, u64> = Map.new()
+    /// Other grammars a line reached into, as rules to fill.
+    wanted: Vec<u64> = []
+    /// Goes up when more has been read, as lines may then come out differently.
+    pub epoch: u64 = 0
+    /// What searching and making expressions has cost so far, for those who ration it.
+    pub work: u64 = 0
+    /// How many of the outermost rules `warm` has made.
+    warmed: u64 = 0
+}
+
+/// Whether brackets in these scopes are text, as upstream's standard token types have it: the
+/// innermost scope that says counts.
+fn Machine.quiet(m: Machine, scope: u64) -> bool {
+    let path = m.scopes.path(scope)
+    for k in 0..path.len() {
+        let name = path[path.len() - 1 - k].clone()
+        if name.starts_with("meta.embedded") { return false }
+        for word in name.split(".") { if word is "comment" | "string" | "regex" | "regexp" { return true } }
+    }
+    false
+}
+
+/// The parts of the last line where brackets don't count, for `tint_line`.
+pub fn Machine.hushed(m: Machine) -> Vec<syntax.Span> {
+    let out: Vec<syntax.Span> = []
+    for p in m.scoped { if m.quiet(p.scope) { out.push(syntax.Span { start: p.start, end: p.end, tone: .Comment }) } }
+    out
+}
+
+/// Makes the outermost expressions ahead of the first line, as much as `budget` allows. True when
+/// they're all made. Without this a big grammar's first line would make hundreds at once.
+pub fn Machine.warm(mut m: Machine, budget: u64) -> bool {
+    let all = m.inside_of(0)
+    let until = m.work + budget
+    while m.warmed < all.len() {
+        if m.work >= until { return false }
+        let id = all[m.warmed]
+        while m.made.len() < m.rules.len() * 8 { m.made.push(.Not); m.found.push(LastFound {}) }
+        if m.made[id * 8] is .Not {
+            let text = m.rules[id].begin.clone()
+            m.work += COMPILING + text.len() / 2
+            m.made[id * 8] = made_of(text, false, false)
+        }
+        m.warmed += 1
+    }
+    true
+}
+
+/// What a stack says about the lines after it.
+pub fn state_of(stack: Vec<Level>) -> str {
+    let out = ""
+    for l in stack { out.push("${l.rule},${l.scope},${l.content},${if l.at_end { "." } else { "" }},${l.end};") }
+    out
 }
 
 /// A rule we're inside of.
@@ -85,15 +150,15 @@ pub fn scope_tone(names: str) -> Option<syntax.Tone> {
 }
 
 priv fn one_tone(n: str) -> Option<syntax.Tone> {
-    let known: [(str, syntax.Tone); 28] = [
+    let known: [(str, syntax.Tone); 31] = [
         ("punctuation.definition.string", .StringLit), ("punctuation.definition.comment", .Comment), ("punctuation.definition.template-expression", .Keyword)
-        ("punctuation.definition.tag", .Punctuation), ("punctuation.definition", .Plain), ("punctuation", .Punctuation)
+        ("punctuation.definition.tag", .Punctuation), ("punctuation.definition.list", .Keyword), ("punctuation.definition", .Plain), ("punctuation", .Punctuation)
         ("entity.name.function", .Function), ("support.function", .Function), ("entity.other.attribute-name", .Function)
         ("entity.name.tag", .Keyword), ("entity.name.section", .Keyword), ("markup.heading", .Keyword)
         ("entity.name.type", .Type), ("entity.name.class", .Type), ("entity.other.inherited-class", .Type), ("support.type", .Type), ("support.class", .Type)
         ("constant.numeric", .Number), ("constant", .Constant), ("support.constant", .Constant)
         ("keyword.operator", .Operator), ("keyword", .Keyword), ("storage", .Keyword)
-        ("string", .StringLit), ("comment", .Comment), ("variable", .Variable), ("markup.inline.raw", .StringLit), ("meta.embedded", .Plain)
+        ("string", .StringLit), ("comment", .Comment), ("variable", .Variable), ("markup.inline.raw", .StringLit), ("markup.underline.link", .Type), ("string.other.link", .Function), ("meta.embedded", .Plain)
     ]
     for (name, tone) in known {
         if n.starts_with(name) && (n.len() == name.len() || n.byte(name.len()) == '.') { return if name == "punctuation.definition" { .None } else { .Some(tone) } }
@@ -103,45 +168,99 @@ priv fn one_tone(n: str) -> Option<syntax.Tone> {
 
 // --- reading a grammar -----------------------------------------------------------------------------------
 
-/// Makes one list of rules out of a grammar and those it includes, which `files` finds by scope.
-priv struct Builder { files: Vec<(str, str)>, scopes: Scopes, trees: Vec<(str, std.json.Value)> = [], locals: Vec<(u64, u64, std.json.Value)> = [], rules: Vec<TmRule> = [], named: Map<str, u64> = Map.new() }
+/// Makes the rules of one grammar, and of those it includes as they're asked for.
+priv struct Builder { scopes: Scopes, tree: u64, own: str, trees: Vec<str>, locals: Vec<(u64, std.json.Value)> = [], rules: Vec<TmRule> = [], named: Map<str, u64> = Map.new() }
+
+/// The grammar of a scope: one that an extension brings, or else ours.
+priv fn grammar_of(scope: str, files: Vec<(str, str)>) -> Option<std.json.Value> needs { std.sys.Fs } {
+    for (name, path) in files { if name == scope { return read(grammar_text(path)) } }
+    let text = packed_grammar(scope)
+    if text.is_empty() { .None } else { (try std.json.Value.parse(text)).ok() }
+}
 
 /// `injectors` are (target scope, scope of the grammar that's injected there), as extensions say.
 pub fn Machine.load(path: str, files: Vec<(str, str)>, injectors: Vec<(str, str)> = []) -> Option<Machine> needs { std.sys.Fs } {
     let .Some(v) = read(grammar_text(path)) else { return .None }
-    let b = Builder { files: files.clone(), scopes: Scopes {} }
+    Machine.of(v, files, injectors)
+}
+
+/// The machine for a scope, whether it's ours or an extension's.
+pub fn Machine.load_scope(scope: str, files: Vec<(str, str)>, injectors: Vec<(str, str)> = []) -> Option<Machine> needs { std.sys.Fs } {
+    let .Some(v) = grammar_of(scope, files) else { return .None }
+    Machine.of(v, files, injectors)
+}
+
+priv fn Machine.of(v: std.json.Value, files: Vec<(str, str)>, injectors: Vec<(str, str)>) -> Option<Machine> needs { std.sys.Fs } {
     let scope = json_s(v, "scopeName")
-    b.trees.push((scope.clone(), v))
-    let _ = b.named_rule(0, "$$self", 0)
+    let b = Builder { scopes: Scopes {}, tree: 0, own: scope.clone(), trees: [scope.clone()] }
+    let _ = b.named_rule(v, "$$self", 0)
     if b.rules.len() < 2 { return .None }
-    let injections = b.injections(scope, injectors)
+    let injections = b.injections(v, scope, files, injectors)
     let root = b.scopes.push_all(0, scope)
-    .Some(Machine { rules: b.rules.clone(), scopes: b.scopes.clone(), root, injections })
+    .Some(Machine { rules: b.rules.clone(), scopes: b.scopes.clone(), root, injections, trees: b.trees.clone(), named: b.named.clone() })
+}
+
+/// Reads the other grammars that lines have reached into. True when there were any.
+pub fn Machine.fetch(mut m: Machine, files: Vec<(str, str)>) -> bool needs { std.sys.Fs } {
+    if m.wanted.is_empty() { return false }
+    let b = Builder { scopes: m.scopes.clone(), tree: 0, own: "", trees: m.trees.clone(), rules: std.mem.take(mut m.rules), named: m.named.clone() }
+    for id in std.mem.take(mut m.wanted) {
+        let what = std.mem.take(mut b.rules[id].stub)
+        if what.is_empty() { continue }
+        let parts = what.split("#")
+        let scope = parts[0].clone()
+        let .Some(v) = grammar_of(scope, files) else { continue }
+        b.into(scope)
+        b.locals.clear()
+        if b.named_rule(v, if parts.len() > 1 { parts[1].clone() } else { "$$self" }, 0) is .Some(x) { b.rules[id].patterns = [x] }
+    }
+    for i in 0..b.rules.len() { b.rules[i].flat = .None }
+    m.rules = std.mem.take(mut b.rules)
+    m.scopes = b.scopes.clone()
+    m.trees = b.trees.clone()
+    m.named = b.named.clone()
+    m.picked.clear()
+    m.epoch += 1
+    true
+}
+
+pub fn Machine.waiting_for_more(m: Machine) -> bool { !m.wanted.is_empty() }
+
+priv fn Builder.into(mut b: Builder, scope: str) {
+    let k: u64 = 0
+    while k < b.trees.len() && b.trees[k] != scope { k += 1 }
+    if k == b.trees.len() { b.trees.push(scope.clone()) }
+    b.tree = k
+    b.own = scope.clone()
 }
 
 /// As upstream's `_collectInjections`: the grammar's own, then those that extensions aim at its scope
 /// or one above it, then by priority.
-priv fn Builder.injections(mut b: Builder, scope: str, injectors: Vec<(str, str)>) -> Vec<Injection> needs { std.sys.Fs } {
+priv fn Builder.injections(mut b: Builder, root: std.json.Value, scope: str, files: Vec<(str, str)>, injectors: Vec<(str, str)>) -> Vec<Injection> needs { std.sys.Fs } {
     let out: Vec<Injection> = []
-    let root = b.trees[0].1.clone()
     if root.get_view("injections") is .Some(all) && all.is_object() {
         let held = all.to_owned()
         for key in names(held) {
             let .Some(x) = held.get_view(key) else { continue }
             let picks = selectors(key)
             if picks.is_empty() || out.len() >= INJECTIONS_MAX { continue }
-            if b.one(x.to_owned(), 0, 1) is .Some(rule) { for selector in picks { out.push(Injection { rule, selector: selector.clone() }) } }
+            if b.one(root, x.to_owned(), 1) is .Some(rule) { for selector in picks { out.push(Injection { rule, selector: selector.clone() }) } }
         }
     }
+    let all = injectors.clone()
+    for (a, b) in packed_injections() { all.push((a.clone(), b.clone())) }
     let parts = scope.split(".")
     for n in 1..parts.len() + 1 {
         let above = std.text.join([p.clone() for p in parts[..n]], ".")
-        for (target, from) in injectors {
+        for (target, from) in all {
             if target != above || out.len() >= INJECTIONS_MAX { continue }
-            let .Some(tree) = b.tree(from) else { continue }
-            let picks = selectors(json_s(b.trees[tree].1, "injectionSelector"))
+            let .Some(v) = grammar_of(from, files) else { continue }
+            let picks = selectors(json_s(v, "injectionSelector"))
             if picks.is_empty() { continue }
-            if b.named_rule(tree, "$$self", 0) is .Some(rule) { for selector in picks { out.push(Injection { rule, selector: selector.clone() }) } }
+            b.into(from)
+            b.locals.clear()
+            if b.named_rule(v, "$$self", 0) is .Some(rule) { for selector in picks { out.push(Injection { rule, selector: selector.clone() }) } }
+            b.into(scope)
         }
     }
     out.sort_by({ (x: Injection, y: Injection) -> Ordering => x.selector.rank.cmp(y.selector.rank) })
@@ -160,17 +279,16 @@ priv fn grammar_text(path: str) -> str needs { std.sys.Fs } {
     match try std.sys.Fs.stat(path) { .Ok(s) => if s.kind is .File && s.len < 8_000_000 { (try std.sys.Fs.read_text(path)).ok() ?? "" } else { "" }, .Err(_) => "" }
 }
 
-/// The rule for a whole grammar or for a name in its repository; made once, so they may go round.
-priv fn Builder.named_rule(mut b: Builder, tree: u64, name: str, depth: u64) -> Option<u64> needs { std.sys.Fs } {
+/// The rule for the whole grammar or for a name in its repository; made once, so they may go round.
+priv fn Builder.named_rule(mut b: Builder, root: std.json.Value, name: str, depth: u64) -> Option<u64> {
     let whole = name == "$$self"
     // A rule may have a repository of its own; the nearest one counts.
     let near: Option<u64> = .None
-    if !whole { for k in 0..b.locals.len() { if b.locals[k].1 == tree && b.locals[k].2.get_view(name) is .Some(_) { near = .Some(k) } } }
-    let key = "$tree ${match near { .Some(k) => b.locals[k].0, .None => 0 }} $name"
+    if !whole { for k in 0..b.locals.len() { if b.locals[k].1.get_view(name) is .Some(_) { near = .Some(k) } } }
+    let key = "${b.tree} ${match near { .Some(k) => b.locals[k].0, .None => 0 }} $name"
     if (try b.named.get(key)).ok() is .Some(id) { return .Some(id) }
-    let root = b.trees[tree].1.clone()
-    let v = if whole { root } else if near is .Some(k) {
-        let .Some(x) = b.locals[k].2.get_view(name) else { return .None }
+    let v = if whole { std.json.Value.Null } else if near is .Some(k) {
+        let .Some(x) = b.locals[k].1.get_view(name) else { return .None }
         x.to_owned()
     } else {
         let .Some(repo) = root.get_view("repository") else { return .None }
@@ -181,59 +299,55 @@ priv fn Builder.named_rule(mut b: Builder, tree: u64, name: str, depth: u64) -> 
     let id = b.rules.len()
     b.rules.push(TmRule {})
     b.named.insert(key, id)
-    if whole { let list = b.list(v, tree, depth); b.rules[id].patterns = list } else { b.fill(id, v, tree, depth) }
+    if whole { let list = b.list(root, root, depth); b.rules[id].patterns = list } else { b.fill(root, id, v, depth) }
     .Some(id)
 }
 
-priv fn Builder.tree(mut b: Builder, scope: str) -> Option<u64> needs { std.sys.Fs } {
-    for k in 0..b.trees.len() { if b.trees[k].0 == scope { return .Some(k) } }
-    for (name, path) in b.files.clone() {
-        if name != scope || b.trees.len() >= 64 { continue }
-        let .Some(v) = read(grammar_text(path)) else { return .None }
-        b.trees.push((scope.clone(), v))
-        return .Some(b.trees.len() - 1)
-    }
-    .None
-}
-
-priv fn Builder.include(mut b: Builder, what: str, tree: u64, depth: u64) -> Option<u64> needs { std.sys.Fs } {
-    if what == "$$self" { return b.named_rule(tree, "$$self", depth) }
-    if what == "$$base" { return b.named_rule(0, "$$self", depth) }
-    if what.starts_with("#") { return b.named_rule(tree, what[1..].clone(), depth) }
+priv fn Builder.include(mut b: Builder, root: std.json.Value, what: str, depth: u64) -> Option<u64> {
+    if what == "$$self" { return b.named_rule(root, "$$self", depth) }
+    if what == "$$base" { return .Some(0) }
+    if what.starts_with("#") { return b.named_rule(root, what[1..].clone(), depth) }
     let parts = what.split("#")
-    let .Some(other) = b.tree(parts[0]) else { return .None }
-    b.named_rule(other, if parts.len() > 1 { parts[1].clone() } else { "$$self" }, depth)
+    if parts[0] == b.own { return b.named_rule(root, if parts.len() > 1 { parts[1].clone() } else { "$$self" }, depth) }
+    // Another grammar, read when a line first gets there.
+    let key = "stub $what"
+    if (try b.named.get(key)).ok() is .Some(id) { return .Some(id) }
+    if b.rules.len() >= RULES_MAX { return .None }
+    let id = b.rules.len()
+    b.rules.push(TmRule { stub: what.clone() })
+    b.named.insert(key, id)
+    .Some(id)
 }
 
-priv fn Builder.list(mut b: Builder, v: std.json.Value, tree: u64, depth: u64) -> Vec<u64> needs { std.sys.Fs } {
+priv fn Builder.list(mut b: Builder, root: std.json.Value, v: std.json.Value, depth: u64) -> Vec<u64> {
     let out: Vec<u64> = []
     let .Some(all) = v.get_view("patterns") else { return out }
     if !all.is_array() || depth > 200 { return out }
     for k in 0..all.len() {
         let .Some(one) = all.at_view(k) else { continue }
-        if b.one(one.to_owned(), tree, depth + 1) is .Some(id) { out.push(id) }
+        if b.one(root, one.to_owned(), depth + 1) is .Some(id) { out.push(id) }
     }
     out
 }
 
-priv fn Builder.one(mut b: Builder, v: std.json.Value, tree: u64, depth: u64) -> Option<u64> needs { std.sys.Fs } {
+priv fn Builder.one(mut b: Builder, root: std.json.Value, v: std.json.Value, depth: u64) -> Option<u64> {
     let what = json_s(v, "include")
-    if !what.is_empty() { return b.include(what, tree, depth) }
+    if !what.is_empty() { return b.include(root, what, depth) }
     if b.rules.len() >= RULES_MAX { return .None }
     let id = b.rules.len()
     b.rules.push(TmRule {})
-    b.fill(id, v, tree, depth)
+    b.fill(root, id, v, depth)
     .Some(id)
 }
 
-priv fn Builder.fill(mut b: Builder, id: u64, v: std.json.Value, tree: u64, depth: u64) needs { std.sys.Fs } {
+priv fn Builder.fill(mut b: Builder, root: std.json.Value, id: u64, v: std.json.Value, depth: u64) {
     let known = b.locals.len()
-    if v.get_view("repository") is .Some(own) && own.is_object() { b.locals.push((id, tree, own.to_owned())) }
+    if v.get_view("repository") is .Some(own) && own.is_object() { b.locals.push((id, own.to_owned())) }
     let r = TmRule { tone: scope_tone(json_s(v, "name")), inner: scope_tone(json_s(v, "contentName")), name: b.scoped(json_s(v, "name")), content: b.scoped(json_s(v, "contentName")) }
     if v.get_view("match") is .Some(m) {
         r.kind = .Match
         r.begin = m.as_str() ?? ""
-        r.caps = b.captures(v, "captures", tree, depth)
+        r.caps = b.captures(root, v, "captures", depth)
     } else if v.get_view("begin") is .Some(m) {
         r.begin = m.as_str() ?? ""
         r.kind = if v.get_view("while") is .Some(_) { .While } else { .Pair }
@@ -241,19 +355,23 @@ priv fn Builder.fill(mut b: Builder, id: u64, v: std.json.Value, tree: u64, dept
         r.end = json_s(v, last)
         r.refers = back_refers(r.end)
         r.end_last = v.get_view("applyEndPatternLast") is .Some(x) && ((x.as_bool() ?? false) || (x.as_u64() ?? 0) > 0)
-        r.caps = b.captures(v, if v.get_view("beginCaptures") is .Some(_) { "beginCaptures" } else { "captures" }, tree, depth)
-        r.end_caps = b.captures(v, if v.get_view("${last}Captures") is .Some(_) { "${last}Captures" } else { "captures" }, tree, depth)
-        r.patterns = b.list(v, tree, depth)
+        r.caps = b.captures(root, v, if v.get_view("beginCaptures") is .Some(_) { "beginCaptures" } else { "captures" }, depth)
+        r.end_caps = b.captures(root, v, if v.get_view("${last}Captures") is .Some(_) { "${last}Captures" } else { "captures" }, depth)
+        r.patterns = b.list(root, v, depth)
     } else {
-        r.patterns = b.list(v, tree, depth)
+        r.patterns = b.list(root, v, depth)
         let what = json_s(v, "include")
-        if r.patterns.is_empty() && !what.is_empty() && depth < 200 && b.include(what, tree, depth + 1) is .Some(x) { r.patterns.push(x) }
+        if r.patterns.is_empty() && !what.is_empty() && depth < 200 && b.include(root, what, depth + 1) is .Some(x) { r.patterns.push(x) }
     }
+    r.begin_a = r.begin.contains("\\A")
+    r.begin_g = r.begin.contains("\\G")
+    r.end_a = r.end.contains("\\A")
+    r.end_g = r.end.contains("\\G")
     b.rules[id] = move r
     b.locals.truncate(known)
 }
 
-priv fn Builder.captures(mut b: Builder, v: std.json.Value, name: str, tree: u64, depth: u64) -> Vec<Option<TmCapture>> needs { std.sys.Fs } {
+priv fn Builder.captures(mut b: Builder, root: std.json.Value, v: std.json.Value, name: str, depth: u64) -> Vec<Option<TmCapture>> {
     let out: Vec<Option<TmCapture>> = []
     let .Some(all) = v.get_view(name) else { return out }
     if !all.is_object() { return out }
@@ -267,7 +385,7 @@ priv fn Builder.captures(mut b: Builder, v: std.json.Value, name: str, tree: u64
         if x.get_view("patterns") is .Some(_) && b.rules.len() < RULES_MAX {
             let id = b.rules.len()
             b.rules.push(TmRule {})
-            let list = b.list(x.to_owned(), tree, depth)
+            let list = b.list(root, x.to_owned(), depth)
             b.rules[id].patterns = list
             rule = .Some(id)
         }
@@ -350,8 +468,9 @@ priv fn made_of(pattern: str, a: bool, g: bool) -> Made {
     // A look-behind may still be too wide with a generous reach.
     for reach in [24u64, 4] {
         let .Some(p) = from_onig(pattern, a, g, reach) else { return .Bad }
+        let needs = needs_of(p)
         let made = try regex.compile_pcre(p)
-        if move made is .Ok(re) { return .Good { re: move re } }
+        if move made is .Ok(re) { return .Good { re: move re, needs } }
         if !pattern.contains("(?<") { return .Bad }
     }
     .Bad
@@ -361,17 +480,29 @@ priv fn made_of(pattern: str, a: bool, g: bool) -> Made {
 priv fn Machine.search(mut m: Machine, rule: u64, last: bool, hay: [u8], at: u64, a: bool, g: bool) -> Vec<Option<regex.Span>> {
     if m.fuel == 0 { return [] }
     m.fuel -= 1
-    if m.made.is_empty() { for _ in 0..m.rules.len() * 8 { m.made.push(.Not); m.found.push(LastFound {}) } }
-    let text = if last { m.rules[rule].end.clone() } else { m.rules[rule].begin.clone() }
-    let to_g = text.contains("\\G")
-    let k = rule * 8 + (if last { 4 } else { 0 }) + (if a && text.contains("\\A") { 1 } else { 0 }) + if g && to_g { 2 } else { 0 }
-    if m.made[k] is .Not { m.made[k] = made_of(text, a, g) }
+    while m.made.len() < m.rules.len() * 8 { m.made.push(.Not); m.found.push(LastFound {}) }
+    let to_a = if last { m.rules[rule].end_a } else { m.rules[rule].begin_a }
+    let to_g = if last { m.rules[rule].end_g } else { m.rules[rule].begin_g }
+    let k = rule * 8 + (if last { 4 } else { 0 }) + (if a && to_a { 1 } else { 0 }) + if g && to_g { 2 } else { 0 }
     // What was found further on is still the first there is.
     if !to_g && m.found[k].line == m.line && m.found[k].from <= at {
         if m.found[k].got.is_empty() { return [] }
         if m.found[k].got[0] is .Some(s) && s.lo >= at { return m.found[k].got.clone() }
     }
-    let got = match m.made[k] { .Good { re } => re.captures_at(hay, at) ?? [], _ => [] }
+    if m.made[k] is .Not {
+        let text = if last { m.rules[rule].end.clone() } else { m.rules[rule].begin.clone() }
+        m.work += COMPILING + text.len() / 2
+        m.made[k] = made_of(text, a, g)
+    }
+    let got = match m.made[k] {
+        .Good { re, needs } => if met(needs, hay, at) {
+            let size = if last { m.rules[rule].end.len() } else { m.rules[rule].begin.len() }
+            // The very long ones of the big grammars take as long as thousands of others.
+            m.work += if size > 2000 { size / 12 * (1 + (hay.len() - at) / 64) } else { 1 + size / 256 }
+            re.captures_at(hay, at) ?? []
+        } else { [] }
+        _ => []
+    }
     m.found[k] = LastFound { line: m.line, from: at, got: got.clone() }
     got
 }
@@ -387,7 +518,7 @@ priv fn Machine.search_end(mut m: Machine, end: str, hay: [u8], at: u64, a: bool
         if k >= ENDS_KEPT { m.ends.clear(); k = 0 }
         m.ends.push((key, made_of(end, a, g)))
     }
-    match m.ends[k].1 { .Good { re } => re.captures_at(hay, at) ?? [], _ => [] }
+    match m.ends[k].1 { .Good { re, needs } => if met(needs, hay, at) { re.captures_at(hay, at) ?? [] } else { [] }, _ => [] }
 }
 
 /// The rules that can match in `rule`: groups stand for what's in them.
@@ -401,6 +532,7 @@ priv fn Machine.inside_of(mut m: Machine, rule: u64) -> Vec<u64> {
         let id = next[next.len() - 1]
         next.truncate(next.len() - 1)
         if !seen.insert(id) { continue }
+        if !m.rules[id].stub.is_empty() { if !m.wanted.contains(id) { m.wanted.push(id) }; continue }
         if !(m.rules[id].kind is .Group) { out.push(id); continue }
         let n = m.rules[id].patterns.len()
         for k in 0..n { next.push(m.rules[id].patterns[n - 1 - k]) }
@@ -609,4 +741,13 @@ priv fn Machine.captures(mut m: Machine, caps: Vec<Option<TmCapture>>, got: Vec<
         }
     }
     while open.len() > 0 { let (d, to) = open[open.len() - 1]; b.paint(d, to); open.truncate(open.len() - 1) }
+}
+
+/// A line's parts with the names of their scopes, outermost first: for tests and comparisons.
+pub fn Machine.scopes_of(mut m: Machine, text: str, first: bool, mut stack: Vec<Level>) -> Vec<(u64, u64, str)> {
+    let spans: Vec<syntax.Span> = []
+    m.line(text, first, mut stack, mut spans)
+    let out: Vec<(u64, u64, str)> = []
+    for p in m.scoped { out.push((p.start, p.end, std.text.join(m.scopes.path(p.scope), " "))) }
+    out
 }
