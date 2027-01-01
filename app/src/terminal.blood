@@ -20,6 +20,8 @@ pub struct Term {
     pub shared: bool = false
     /// The terminals side by side have one number here; 0 for one by itself.
     pub group: u64 = 0
+    /// How much of the group's room this pane takes, against the others.
+    pub weight: f32 = 1.0
     started: bool = false
     /// Set once a task's program has ended: whether it went well.
     pub over: Option<bool> = .None
@@ -32,6 +34,9 @@ pub struct Shell { id: u64, pty: pty.Pty, rows: u64, cols: u64, born: u64, hung:
 
 priv const TERM_PAD: f32 = 12.0
 priv const TERM_LIST: f32 = 150.0
+/// The least room a terminal pane keeps when it is resized, and how far a key moves it.
+priv const TERM_PANE_LEAST: f32 = 120.0
+priv const TERM_RESIZE_STEP: f32 = 40.0
 /// What ends a word, as upstream has it.
 priv const TERM_ENDS: str = " ()[]{}',\"`─‘’“”|"
 
@@ -111,20 +116,24 @@ pub fn App.panes(a: App) -> Vec<u64> {
 pub fn App.term(a: App) -> Option<u64> { for i in 0..a.terms.len() { if a.terms[i].id == a.term_at { return .Some(i) } }; .None }
 
 /// Starts another shell in the folder. A shell reads files from there, so the folder has to be trusted.
-pub fn App.new_term(mut a: App, beside: bool = false) {
+/// With `use`, that profile runs instead of the default one.
+pub fn App.new_term(mut a: App, beside: bool = false, use: Option<str> = .None) {
     if !a.trusted() { a.ask_trust(true); return }
     let parent: Option<u64> = if beside { a.term() } else { .None }
     a.next_term += 1
-    let l = a.term_launch()
+    let l = a.term_launch(false, use)
     let argv: Vec<str> = [l.program.clone()]
     for x in l.args { argv.push(x.clone()) }
+    let fallback = if !a.base_root().is_empty() { a.base_root() } else { l.cwd.clone() }
     let t = Term { id: a.next_term, name: l.name.clone(), screen: vt.Terminal.with_config(vt.Config { size: a.term_grid(), scrollback: .Lines(a.settings.term_lines) }), dir: l.cwd.clone(), argv: move argv, env: l.set.clone(), unset: l.unset.clone(), or: l.or.clone() }
     t.dress(a.theme.dark, a.shades)
     if parent is .Some(i) {
-        if a.terms[i].group == 0 { a.terms[i].group = a.terms[i].id }
+        if a.terms[i].group == 0 { a.terms[i].group = a.terms[i].id; a.terms[i].weight = 1.0 }
+        // A new pane starts with the same share as one that hasn't been resized.
+        t.weight = 1.0
         t.group = a.terms[i].group
-        // It starts where the one beside it did, as upstream's `splitCwd` has it.
-        t.dir = a.terms[i].dir.clone()
+        // It starts where the one beside it is, as upstream's `splitCwd` has it.
+        t.dir = if !a.terms[i].dir.is_empty() { a.terms[i].dir.clone() } else { fallback }
         let _ = try a.terms.insert(i + 1, move t)
     } else { a.terms.push(move t) }
     a.term_at = a.next_term
@@ -197,8 +206,38 @@ priv fn App.unsplit(mut a: App) {
     if all.len() < 2 { return }
     a.next_term += 1
     a.terms[i].group = a.next_term
+    a.terms[i].weight = 1.0
     let last = all[all.len() - 1]
     if i < last { if (try a.terms.remove(i)) is .Ok(t) { let _ = try a.terms.insert(last, move t) } }
+}
+
+/// Opens the list of terminal profiles, to run one or to make one the default.
+pub fn App.pick_term_profile(mut a: App, for_default: bool) {
+    let names = a.term_profile_names()
+    let now = a.term_default_profile()
+    let picks: Vec<Pick> = []
+    for n in names {
+        picks.push(Pick { label: n.clone(), detail: if n == now { "Default" } else { "" }, choice: .TermProfile { what: if for_default { "default" } else { "new" }, name: n.clone() } })
+    }
+    let at: u64 = 0
+    for k in 0..picks.len() { if picks[k].label == now { at = k } }
+    a.picker = .Some(Picker { field: field(""), given: move picks, fixed: true, hint: if for_default { "Select Default Profile" } else { "Select Profile" } })
+    a.focus = .In { field: .Palette }
+    a.refill()
+    a.point_pick(at)
+    a.stale = true
+}
+
+/// Runs the chosen profile, or saves it as the default one.
+pub fn App.take_term_profile(mut a: App, what: str, name: str) needs { std.sys.Fs } {
+    if what == "default" {
+        let os = os_name()
+        if !a.set_setting("terminal.integrated.defaultProfile.$os", quoted(name)) { return }
+        if a.term_default_profile() != name { a.say("It's saved, but the settings of this folder name another terminal profile.") }
+        a.stale = true
+        return
+    }
+    a.new_term(false, .Some(name.clone()))
 }
 
 pub fn App.theme_terms(mut a: App) { let all = a.shades.clone(); for i in 0..a.terms.len() { a.terms[i].dress(a.theme.dark, all) } }
@@ -207,6 +246,8 @@ pub fn App.term_do(mut a: App, cmd: Cmd) {
     match cmd {
         .Terminal => { if a.focus is .Term { a.close_dock() } else { a.show_term() }; return }
         .TermNew => { a.new_term(); return }
+        .TermNewProfile => { a.pick_term_profile(false); return }
+        .TermDefaultProfile => { a.pick_term_profile(true); return }
         .TermFocus => { a.show_term(); return }
         .TermRun => { a.run_selected(); return }
         .TermSplit => { if a.terms.is_empty() { a.show_term() } else { a.new_term(true); a.fit_term() }; return }
@@ -233,6 +274,8 @@ pub fn App.term_do(mut a: App, cmd: Cmd) {
         .TermNextPane => a.turn_pane(false)
         .TermPrevPane => a.turn_pane(true)
         .TermUnsplit => a.unsplit()
+        .TermResizeLeft => a.resize_term_pane(true)
+        .TermResizeRight => a.resize_term_pane(false)
         .TermUp => a.terms[i].screen.scroll(.PageUp)
         .TermDown => a.terms[i].screen.scroll(.PageDown)
         .TermTop => a.terms[i].screen.scroll(.Top)
@@ -278,7 +321,7 @@ pub fn App.term_type(mut a: App, text: str) {
 priv fn skips_shell(cmd: Cmd) -> bool {
     match cmd {
         .TaskRun | .TaskBuild | .TaskTest | .TaskAgain | .TaskEnd | .TaskRestart => true
-        .Terminal | .TermNew | .TermKill | .TermClear | .TermNext | .TermPrev | .TermUp | .TermDown | .TermTop | .TermBottom | .TermCopy | .TermPaste | .TermFocus | .TermRun | .TermSplit | .TermNextPane | .TermPrevPane | .TermUnsplit | .TermFind | .TermFindNext | .TermFindPrev | .TermFindHide | .TermFindCase | .TermFindWord | .TermFindRegex => true
+        .Terminal | .TermNew | .TermNewProfile | .TermDefaultProfile | .TermKill | .TermClear | .TermNext | .TermPrev | .TermUp | .TermDown | .TermTop | .TermBottom | .TermCopy | .TermPaste | .TermFocus | .TermRun | .TermSplit | .TermNextPane | .TermPrevPane | .TermUnsplit | .TermResizeLeft | .TermResizeRight | .TermFind | .TermFindNext | .TermFindPrev | .TermFindHide | .TermFindCase | .TermFindWord | .TermFindRegex => true
         .QuickOpen | .Palette | .Panel | .FullScreen | .NextTab | .PrevTab | .ZoomIn | .ZoomOut | .ZoomReset | .TextIn | .TextOut | .TextReset => true
         _ => false
     }
@@ -443,11 +486,30 @@ priv fn App.serve_shell(mut a: App, mut s: Shell, t: u64) -> bool needs { pty.Pt
     s.pty.is_eof() || (ended && quiet)
 }
 
+/// The folder a `file://` address from OSC 7 names, or the path itself when it's one.
+priv fn term_cwd_path(raw: str) -> str {
+    if !raw.starts_with("file://") { return if task_absolute(raw) { raw.clone() } else { "" } }
+    let rest = raw[7..].clone()
+    if rest.starts_with("/") { return codered.lsp.from_uri(raw) ?? "" }
+    // `file://host/path`: the path begins at the first slash after the host.
+    let slash: u64 = 0
+    let found = false
+    for i in 0..rest.len() { if rest.byte(i) == '/' { slash = i; found = true; break } }
+    if !found { return "" }
+    codered.lsp.from_uri("file://${rest[slash..]}") ?? ""
+}
+
 /// What a screen has to say back. Requests to touch the clipboard and the like get no answer.
 pub fn Term.heard(mut t: Term) {
     let news: Vec<vt.Event> = []
     t.screen.drain_events(mut news)
-    for e in news { if e is .Reply(b) { t.out.push_bytes(b) } }
+    for e in news {
+        match e {
+            .Reply(b) => t.out.push_bytes(b),
+            .Cwd(c) => { let p = term_cwd_path(c.clone()); if !p.is_empty() { t.dir = p } },
+            _ => ()
+        }
+    }
 }
 
 /// At the end. Each shell is told to go and gets a moment to do so.
@@ -587,12 +649,70 @@ priv fn App.term_frame(a: App) -> ui.Rect {
     rect(d.x + TERM_PAD, d.y + DOCK_HEAD + 4.0, d.w - TERM_PAD * 2.0 - list, d.h - DOCK_HEAD - 8.0)
 }
 
-/// Where pane `k` of `n` side by side has its characters.
+/// How much of the group pane `k` takes, out of all of them.
+priv fn App.pane_share(a: App, all: Vec<u64>, k: u64) -> f32 {
+    if k < all.len() {
+        let w = a.terms[all[k]].weight
+        if w > 0.0 { return w }
+    }
+    1.0
+}
+
+/// Where pane `k` of `n` side by side has its characters, by their weights.
 priv fn App.pane_area(a: App, k: u64, n: u64) -> ui.Rect {
     let f = a.term_frame()
     let count = std.num.max(n, 1)
-    let w = std.f32.max((f.w - TERM_PAD * 2.0 * (count - 1).to_f32()) / count.to_f32(), 0.0)
-    rect(f.x + k.to_f32() * (w + TERM_PAD * 2.0), f.y, w, f.h)
+    if count <= 1 { return rect(f.x, f.y, f.w, f.h) }
+    let all = a.panes()
+    let total: f32 = 0.0
+    for j in 0..count { total += a.pane_share(all, j) }
+    let room = std.f32.max(f.w - TERM_PAD * 2.0 * (count - 1).to_f32(), 0.0)
+    let gap = TERM_PAD * 2.0
+    let from: f32 = 0.0
+    for j in 0..std.num.min(k, count) { from += room * a.pane_share(all, j) / total + gap }
+    let w = room * a.pane_share(all, k) / total
+    rect(f.x + from, f.y, w, f.h)
+}
+
+/// Sets the divider between panes `part` and `part + 1` so the left one is `left_w` wide.
+priv fn App.size_term_split(mut a: App, part: u64, left_w: f32) {
+    let all = a.panes()
+    if part + 1 >= all.len() { return }
+    let area = a.pane_area(part, all.len())
+    let next = a.pane_area(part + 1, all.len())
+    let both = area.w + next.w
+    if both <= 0.0 { return }
+    let least = std.f32.min(TERM_PANE_LEAST, both / 2.0)
+    let want = std.f32.clamp(left_w, least, both - least)
+    let wa = a.terms[all[part]].weight
+    let wb = a.terms[all[part + 1]].weight
+    let pair = wa + wb
+    if pair <= 0.0 { return }
+    let left = pair * (want / both)
+    a.terms[all[part]].weight = left
+    a.terms[all[part + 1]].weight = pair - left
+    a.fit_term()
+    a.stale = true
+}
+
+/// Drags the divider between panes `part` and `part + 1` to `divider_x`.
+pub fn App.drag_term_edge(mut a: App, part: u64, divider_x: f32) {
+    let all = a.panes()
+    if part + 1 >= all.len() { return }
+    let area = a.pane_area(part, all.len())
+    a.size_term_split(part, divider_x - TERM_PAD - area.x)
+}
+
+/// Moves the active pane's divider one step left or right.
+priv fn App.resize_term_pane(mut a: App, left: bool) {
+    let all = a.panes()
+    let .Some(i) = a.term() else { return }
+    if all.len() < 2 { return }
+    let at: u64 = 0
+    for k in 0..all.len() { if all[k] == i { at = k } }
+    let part = if left { if at > 0 { at - 1 } else { 0 } } else { if at + 1 < all.len() { at } else { all.len() - 2 } }
+    let w = a.pane_area(part, all.len()).w
+    a.size_term_split(part, if left { w - TERM_RESIZE_STEP } else { w + TERM_RESIZE_STEP })
 }
 
 /// Where the active terminal's characters are.
@@ -650,8 +770,16 @@ pub fn App.paint_term(mut a: App) {
     let panes = a.panes()
     for k in 0..panes.len() {
         let at = a.pane_area(k, panes.len())
-        // A line between two, and the scroll bar of one not past it.
-        if k > 0 { a.canvas.sheet(all, .None); a.canvas.fill(rect(at.x - TERM_PAD, all.y, 1.0, all.h), t.line) }
+        // A line between two that can be dragged, and the scroll bar of one not past it.
+        if k > 0 {
+            let part = k - 1
+            let x = at.x - TERM_PAD
+            a.canvas.sheet(all, .None)
+            let handle = rect(x - 3.0, all.y, 7.0, all.h)
+            let hot = a.canvas.spot(handle, .TermEdge { part }, .Across)
+            if hot || (a.grab is .TermEdge { part: dragged, .. } && dragged == part) { a.canvas.fill(handle, t.accent.with_alpha(0.35)) }
+            a.canvas.fill(rect(x, all.y, 1.0, all.h), t.line)
+        }
         a.paint_pane(panes[k], at, panes[k] == i)
     }
     a.paint_term_list(all)

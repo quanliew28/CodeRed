@@ -17,7 +17,7 @@ Known problems:
 
 - Once, in a scripted run of the real window, nothing after the first save arrived. Six repeats of the same steps passed. The cause isn't known; if keys or saves ever go missing, start here.
 - A shortcut on a shifted symbol, such as `shift+/`, isn't found when typed without Cmd, Option or Control.
-- The terminal starts afresh with CodeRed. A split starts where its neighbour started, panes can't be resized, and there is no command to choose a profile.
+- The terminal starts afresh with CodeRed; shells don't come back after a restart. Splits follow the shell's folder only when it reports it with OSC 7, and the profile list has the system's built-in shells plus those in settings.
 - Tasks: `${command:...}` and `command` inputs are refused, and so are task types that come from extensions. Test PowerShell and cmd quoting in real Windows shells.
 - Discarding many new files moves them to the Trash one at a time and holds up the window meanwhile.
 - Switching profiles doesn't restart language servers that run already, and a window without a folder forgets its profile. A profile's folder can't be shared with the default one, as VS Code allows part by part.
