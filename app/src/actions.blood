@@ -4,10 +4,14 @@ namespace codered
 /// What was asked for: `only` the kinds below this one, `best` just what the server prefers. With
 /// `once`, a single answer is done without choosing. `none` is said when there's nothing.
 /// `never` has kinds to leave out.
-pub struct Wanted { pub only: str, pub best: bool, pub once: bool, pub none: str, pub never: Vec<str> = [] }
+pub struct Wanted { pub only: str, pub best: bool, pub once: bool, pub none: str, pub never: Vec<str> = []
+    /// A Quick Fix, which may look nearby: where still to ask, and what's been found so far.
+    pub near: bool = false, pub asking: bool = false, pub more: Vec<u64> = [], pub had: Vec<codered.lsp.Action> = [] }
 
 /// What the server offered, for the text as it was then.
-pub struct Offered { pub items: Vec<codered.lsp.Action>, pub language: str, pub file: u64, pub versions: Vec<(u64, u64)> }
+pub struct Offered { pub items: Vec<codered.lsp.Action>, pub language: str, pub file: u64, pub versions: Vec<(u64, u64)>
+    /// `editor.codeActionWidget.showHeaders`, for the file they are for.
+    pub headers: bool = false }
 
 priv fn wanted(cmd: Cmd) -> Wanted {
     match cmd {
@@ -26,9 +30,20 @@ pub fn is_kind(kind: str, only: str) -> bool { only.is_empty() || kind == only |
 pub fn App.want_actions(mut a: App, cmd: Cmd) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
     let .Some(i) = a.here() else { return }
     if a.files[i].doc.read_only { a.say("${a.files[i].name} is read-only."); return }
+    let w = wanted(cmd)
+    w.near = cmd is .QuickFix | .AutoFix
+    let serves = a.talk_of(i) is .Some(t) && a.talks[t].session.can.contains("codeActionProvider")
+    // Snippets need no server.
+    if !serves && a.snippet_actions(i).any({ (x: codered.lsp.Action) -> bool => is_kind(x.kind, w.only) }) && !w.best {
+        a.end_work()
+        a.work = .Some(Work { id: 0, language: "", job: .Fix, file: a.files[i].id, versions: [(f.id, f.doc.version) for f in a.files] })
+        a.want = .Some(move w)
+        a.offer_actions([])
+        return
+    }
     let .Some(t) = a.able(i, "codeActionProvider", "suggest changes") else { return }
     a.end_work()
-    a.ask_actions(i, t, false, wanted(cmd), 0)
+    a.ask_actions(i, t, false, move w, 0)
 }
 
 /// Asks about what's selected, or the whole file. `save_by` is as in `Work`.
@@ -57,7 +72,11 @@ pub fn App.offer_actions(mut a: App, items: Vec<codered.lsp.Action>) needs { std
     let held = std.mem.take(mut a.work)
     let .Some(work) = move held else { return }
     let asked = std.mem.take(mut a.want)
-    let .Some(w) = move asked else { return }
+    let .Some(got) = move asked else { return }
+    let w = move got
+    let items = items.clone()
+    if a.gather_nearby(mut items, mut w, work) { a.want = .Some(move w); return }
+    if work.save_by == 0 && a.index(work.file) is .Some(i) { for x in a.snippet_actions(i) { items.push(x.clone()) } }
     let all: Vec<codered.lsp.Action> = []
     let why = ""
     for x in items {
@@ -76,10 +95,12 @@ pub fn App.offer_actions(mut a: App, items: Vec<codered.lsp.Action>) needs { std
     let order = [k for k in 0..all.len()]
     order.sort_by({ (x: u64, y: u64) -> Ordering => match rank_of(all[x]).cmp(rank_of(all[y])) { .Equal => x.cmp(y), o => o } })
     let sorted = [all[k].clone() for k in order]
+    let headers = work.save_by == 0 && a.index(work.file) is .Some(i) && a.format_of(i).lang.headers
+    if headers { sorted = by_group(move sorted) }
     let sorted_first = sorted[0].title.clone()
     let picks: Vec<Pick> = []
     for k in 0..sorted.len() { picks.push(Pick { label: sorted[k].title.replace("\n", " "), detail: "", key: kind_name(sorted[k].kind), choice: .Fix { at: k } }) }
-    a.offered = .Some(Offered { items: move sorted, language: work.language.clone(), file: work.file, versions: work.versions.clone() })
+    a.offered = .Some(Offered { items: move sorted, language: work.language.clone(), file: work.file, versions: work.versions.clone(), headers })
     if work.save_by > 0 {
         // The others are asked for again once this one is in, since they were for the text before it.
         if !a.saves.is_empty() {
@@ -112,6 +133,7 @@ priv fn App.run_action(mut a: App, at: u64, save_by: u64) needs { std.sys.Fs, st
     let .Some(o) = move held else { return }
     if at >= o.items.len() { return }
     let x = o.items[at].clone()
+    if x.command.starts_with("codered.snippet") && a.run_snippet_action(x) { return }
     let t: Option<u64> = .None
     for k in 0..a.talks.len() { if a.talks[k].language == o.language && a.talks[k].session.phase is .Ready { t = .Some(k) } }
     let .Some(k) = t else { a.say("The language server is gone, so nothing was changed."); return }

@@ -38,9 +38,6 @@ test "what is done when the definition is where the cursor is comes from the set
             lang_at(settings, "int one;\n", can) { mut a, dir =>
                 a.files[0].doc.set_cursor(5)
                 a.run(.Definition)
-                a.talks[0].session.out.clear()
-                a.talks[0].session.out.push_bytes(std.bytes.of_str("\"id\":1,"))
-                a.run(.Definition)
                 a.answers("[${lang_spot("$dir/a.c", 0, 4, 7)}]")
                 let said = std.text.from_utf8_lossy(a.talks[0].session.out)
                 if asked.is_empty() { assert !said.contains("textDocument/") } else { assert said.contains(asked) }
@@ -109,6 +106,93 @@ test "unused code fades and old code is struck through unless the settings say n
                     for r in l.rects { if r.at.h == 1.0 && r.at.w > 10.0 && r.fill == a.theme.text { struck = true } }
                 }
                 assert faded == shown && struck == shown
+            }?
+        }
+    }
+}
+
+priv fn App.lang_listed(a: App) -> str { match a.picker { .Some(p) => std.text.join([x.label.clone() for x in p.picks], "|"), .None => "closed" } }
+priv fn App.lang_said(a: App) -> str { std.text.from_utf8_lossy(a.talks[0].session.out) }
+
+test "code actions are headed by group unless the settings say not" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        let list = "[{\"title\":\"R\",\"kind\":\"refactor.inline\",\"command\":\"x\"},{\"title\":\"Q\",\"kind\":\"quickfix\",\"command\":\"x\",\"diagnostics\":[{}]}]"
+        for (settings, shown) in [("{}", "Quick Fix|Q|Inline|R"), ("{\"editor.codeActionWidget.showHeaders\":false}", "Q|R")] {
+            lang_at(settings, "one\n", ["codeActionProvider"]) { mut a, _ =>
+                a.run(.QuickFix)
+                a.answers(list)
+                assert a.lang_listed() == shown
+                // A heading is passed over, and choosing it does nothing.
+                assert a.picker is .Some(p) && p.picks[p.at].label == "Q"
+                a.keys("down down")
+                assert a.picker is .Some(p) && p.picks[p.at].label == "Q"
+                a.take_pick(0)
+                assert a.picker is .Some(_) == (shown != "Q|R")
+            }?
+        }
+    }
+}
+
+test "a quick fix with none at the cursor looks along the line, unless the settings say not" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        for (settings, looks) in [("{}", true), ("{\"editor.codeActionWidget.includeNearbyQuickFixes\":false}", false)] {
+            lang_at(settings, "one two three\n", ["codeActionProvider"]) { mut a, _ =>
+                let range = codered.lsp.Range { start: codered.lsp.Pos { ch: 8 }, end: codered.lsp.Pos { ch: 13 } }
+                a.files[0].problems = [codered.lsp.Problem { range, severity: .Error, message: "bad", source: "cc" }]
+                a.run(.QuickFix)
+                a.answers("[{\"title\":\"R\",\"kind\":\"refactor\",\"command\":\"x\"}]")
+                if looks {
+                    assert a.lang_said().contains("\"character\":13") && a.picker is .None
+                    a.answers("[{\"title\":\"Near\",\"kind\":\"quickfix\",\"command\":\"x\"}]")
+                    assert a.lang_listed() == "Quick Fix|Near|More Actions...|R"
+                } else {
+                    assert a.lang_listed() == "More Actions...|R" && !a.lang_said().contains("codeAction")
+                }
+            }?
+        }
+    }
+}
+
+test "snippets that surround are code actions unless the settings say not" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        for (settings, offered) in [("{}", true), ("{\"editor.snippets.codeActions.enabled\":false}", false)] {
+            lang_at(settings, "one\n", []) { mut a, _ =>
+                a.snippets = [Snippet { name: "Wrap", prefix: "wrap", body: "<$$TM_SELECTED_TEXT>", languages: [] }, Snippet { name: "Other", prefix: "o", body: "x", languages: [] }]
+                a.files[0].doc.set_sel(0, 3)
+                a.run(.Refactor)
+                if offered {
+                    assert a.lang_listed() == "Surround With|Wrap"
+                    a.keys("enter")
+                    assert a.files[0].doc.buf.all() == "<one>\n"
+                } else { assert a.lang_listed() == "closed" }
+            }?
+        }
+        // An empty file can start from a template.
+        lang_at("{}", "", []) { mut a, _ =>
+            a.snippets = [Snippet { name: "Main", prefix: "main", body: "int main;", languages: ["c"], template: true }]
+            a.run(.Refactor)
+            assert a.lang_listed() == "Surround With|Start with: Main"
+            a.keys("enter")
+            assert a.files[0].doc.buf.all() == "int main;"
+        }?
+    }
+}
+
+test "leaving the window runs the actions to be run always, if the settings ask for it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        let on = "\"files.autoSave\":\"afterDelay\",\"files.autoSaveDelay\":100000,\"editor.codeActionsOnSave\":{\"source.fixAll\":\"always\"}"
+        for (settings, runs) in [("{$on}", false), ("{$on,\"editor.codeActions.triggerOnFocusChange\":true}", true), ("{\"editor.codeActionsOnSave\":{\"source.fixAll\":\"always\"},\"editor.codeActions.triggerOnFocusChange\":true}", false), ("{\"files.autoSave\":\"afterDelay\",\"editor.codeActionsOnSave\":{\"source.fixAll\":\"explicit\"},\"editor.codeActions.triggerOnFocusChange\":true}", false)] {
+            lang_at(settings, "one\n", ["codeActionProvider"]) { mut a, dir =>
+                a.talks[0].session.out.clear()
+                a.files[0].doc.set_cursor(0)
+                a.put("x")
+                a.left()
+                assert a.lang_said().contains("source.fixAll") == runs
+                if runs {
+                    a.answers("[{\"title\":\"F\",\"kind\":\"source.fixAll\",\"edit\":{\"changes\":{\"${codered.lsp.to_uri("$dir/a.c")}\":[{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":1}},\"newText\":\"y\"}]}}}]")
+                    // The change is made and nothing is saved for it.
+                    assert a.files[0].doc.buf.all() == "yone\n" && a.files[0].doc.dirty()
+                }
             }?
         }
     }

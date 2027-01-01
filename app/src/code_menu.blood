@@ -1,0 +1,146 @@
+/// What's in the list of code actions besides what a server answers, and how it's set out: the group
+/// headings, quick fixes from nearby on the line, snippets as actions, and actions on changing focus.
+namespace codered
+
+/// The menu's groups in upstream's order, as codeActionMenu.ts has them. The last takes the rest.
+priv fn group_of(kind: str) -> (u64, str) {
+    let groups = [("quickfix", "Quick Fix"), ("refactor.extract", "Extract"), ("refactor.inline", "Inline"), ("refactor.rewrite", "Rewrite"), ("refactor.move", "Move"), ("refactor.surround", "Surround With"), ("source", "Source Action")]
+    for k in 0..groups.len() { if is_kind(kind, groups[k].0) { return (k, groups[k].1.clone()) } }
+    (groups.len(), "More Actions...")
+}
+
+/// `editor.codeActionWidget.showHeaders` sets the actions out by group, in the groups' order.
+pub fn by_group(move all: Vec<codered.lsp.Action>) -> Vec<codered.lsp.Action> {
+    let order = [k for k in 0..all.len()]
+    order.sort_by({ (x: u64, y: u64) -> Ordering => match group_of(all[x].kind).0.cmp(group_of(all[y].kind).0) { .Equal => x.cmp(y), o => o } })
+    [all[k].clone() for k in order]
+}
+
+/// Puts a heading before each group of the actions listed.
+pub fn App.with_headings(a: App, move picks: Vec<Pick>) -> Vec<Pick> {
+    let .Some(o) = a.offered else { return picks }
+    if !o.headers { return picks }
+    if !picks.all({ (p: Pick) -> bool => p.choice is .Fix { .. } }) { return picks }
+    let at: Vec<(u64, u64)> = []
+    for n in 0..picks.len() { if picks[n].choice is .Fix { at: k } && k < o.items.len() { at.push((group_of(o.items[k].kind).0, n)) } }
+    at.sort_by({ (x: (u64, u64), y: (u64, u64)) -> Ordering => match x.0.cmp(y.0) { .Equal => x.1.cmp(y.1), c => c } })
+    let out: Vec<Pick> = []
+    let last = std.u64.MAX
+    for (group, n) in at {
+        if group != last { if picks[n].choice is .Fix { at: k } { out.push(Pick { label: group_of(o.items[k].kind).1, detail: "", choice: .Heading }) } }
+        last = group
+        out.push(picks[n].clone())
+    }
+    out
+}
+
+/// The nearest row from `to`, going on in the direction moved, that isn't a heading.
+pub fn App.past_heading(a: App, to: u64, down: bool) -> u64 {
+    let .Some(p) = a.picker else { return to }
+    let n = p.picks.len()
+    let at = to
+    for _ in 0..n {
+        if !(at < n && p.picks[at].choice is .Heading) { break }
+        at = if down { (at + 1) % n } else { (at + n - 1) % n }
+    }
+    at
+}
+
+// --- nearby quick fixes ----------------------------------------------------------------------------------
+
+/// Where else on the cursor's line to ask for quick fixes: the ends of its problems, nearest first.
+priv fn App.nearby_spots(a: App, i: u64) -> Vec<u64> {
+    let here = a.files[i].place()
+    let found: Vec<(u64, u64)> = []
+    for p in a.files[i].problems {
+        if p.range.start.line != here.line && p.range.end.line != here.line { continue }
+        let ch = p.range.end.ch
+        found.push((if ch > here.ch { ch - here.ch } else { here.ch - ch }, a.files[i].offset(p.range.end)))
+    }
+    found.sort_by({ (x: (u64, u64), y: (u64, u64)) -> Ordering => match x.0.cmp(y.0) { .Equal => x.1.cmp(y.1), c => c } })
+    [at for (_, at) in found]
+}
+
+/// `editor.codeActionWidget.includeNearbyQuickFixes`: a Quick Fix that found none where the cursor is
+/// asks at the problems on its line. True while it's still asking; otherwise `items` is all of them.
+pub fn App.gather_nearby(mut a: App, mut items: Vec<codered.lsp.Action>, mut w: Wanted, work: Work) -> bool {
+    if !w.near || work.save_by > 0 { return false }
+    let .Some(i) = a.index(work.file) else { return false }
+    if !w.asking {
+        if !a.format_of(i).lang.nearby_fixes || items.any({ (x: codered.lsp.Action) -> bool => is_kind(x.kind, "quickfix") }) { return false }
+        w.more = a.nearby_spots(i)
+        w.had = items.clone()
+        w.asking = true
+    } else {
+        for x in items { if !w.had.any({ (y: codered.lsp.Action) -> bool => y.title == x.title }) { w.had.push(x.clone()) } }
+    }
+    let .Ok(at) = try w.more.remove(0) else { items = std.mem.take(mut w.had); return false }
+    let t: Option<u64> = .None
+    for k in 0..a.talks.len() { if a.talks[k].language == work.language { t = .Some(k) } }
+    let .Some(k) = t else { items = std.mem.take(mut w.had); return false }
+    let id = a.request_actions(i, k, at, at, "quickfix", false)
+    a.begin(k, id, .Fix, work.file, 0)
+    true
+}
+
+// --- snippets as actions ---------------------------------------------------------------------------------
+
+priv const SNIPPETS_SHOWN: u64 = 4
+
+priv fn snippet_action(title: str, command: str, at: u64) -> codered.lsp.Action { codered.lsp.Action { title: title.clone(), kind: "refactor.surround", command: command.clone(), arguments: "$at" } }
+
+/// `editor.snippets.codeActions.enabled`: snippets to surround the selection with, or to start an empty
+/// file from, as snippetCodeActionProvider.ts offers them.
+pub fn App.snippet_actions(a: App, i: u64) -> Vec<codered.lsp.Action> {
+    let out: Vec<codered.lsp.Action> = []
+    if !a.format_of(i).lang.snippet_actions || a.files[i].doc.read_only { return out }
+    let s = a.files[i].doc.cursor()
+    let empty = a.files[i].doc.buf.len() == 0
+    if s.anchor == s.head && !empty { return out }
+    let lang = language_id(a.files[i].paint.language)
+    for k in 0..a.snippets.len() {
+        let x = a.snippets[k]
+        if !(x.languages.is_empty() || x.languages.contains(lang)) { continue }
+        if !(if empty { x.template } else { x.body.contains("TM_SELECTED_TEXT") || x.body.contains("SELECTION") }) { continue }
+        if out.len() == SNIPPETS_SHOWN {
+            out.push(snippet_action(if empty { "Start with Snippet" } else { "More..." }, "codered.snippet.more", if empty { 1 } else { 0 }))
+            break
+        }
+        out.push(snippet_action(if empty { "Start with: ${x.name}" } else { x.name.clone() }, "codered.snippet", k))
+    }
+    out
+}
+
+/// Carries out one of those. False when the action is a server's.
+pub fn App.run_snippet_action(mut a: App, x: codered.lsp.Action) -> bool {
+    let n: Option<u64> = try std.num.parse_u64(x.arguments)
+    let .Some(n) = n else { return false }
+    match x.command {
+        "codered.snippet" => a.take_snippet(n)
+        "codered.snippet.more" => if n == 0 { a.pick_snippet(true) } else { a.pick_template() }
+        _ => return false
+    }
+    true
+}
+
+priv fn App.pick_template(mut a: App) {
+    let .Some(i) = a.here() else { return }
+    let lang = language_id(a.files[i].paint.language)
+    let picks: Vec<Pick> = [Pick { label: a.snippets[k].name.clone(), detail: a.snippets[k].prefix.clone(), choice: .Snip { at: k } } for k in 0..a.snippets.len() if a.snippets[k].template && (a.snippets[k].languages.is_empty() || a.snippets[k].languages.contains(lang))]
+    a.picker = .Some(Picker { field: field(""), given: move picks, fixed: true, hint: "Select a snippet" })
+    a.focus = .In { field: .Palette }
+    a.refill()
+}
+
+// --- on changing focus -----------------------------------------------------------------------------------
+
+/// `editor.codeActions.triggerOnFocusChange`: with `files.autoSave` after a delay, the actions that
+/// `editor.codeActionsOnSave` has "always" run when the window or editor changes. As saveParticipants.ts.
+pub fn App.focus_actions(mut a: App) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let .Some(i) = a.here() else { return }
+    let f = a.format_of(i)
+    if !f.lang.focus_actions || f.auto_save != "afterDelay" || f.lang.always.is_empty() || a.files[i].doc.read_only { return }
+    if a.work is .Some(_) || !a.saves.is_empty() { return }
+    a.saves.push(Saving { file: a.files[i].id, kinds: f.lang.always.clone(), never: [k.clone() for (k, on) in f.on_save if !on], format: false, keep: true })
+    a.step_saves()
+}
