@@ -243,7 +243,6 @@ PARTLY = {
     'git.defaultCloneDirectory': 'Fills in the folder typed in a box; there is no folder dialog.',
     'git.worktreeSymlinkFolders': 'On Windows a symbolic link is made, not a junction, so it needs the right to make one.',
     'git.useEditorAsCommitInput': 'Git fills the editor and CodeRed commits the file once it is closed, so a pre-commit hook runs then and prepare-commit-msg runs twice.',
-    'git.showActionButton': 'The button has no Continue form during a merge or rebase, and its menu has no Commit (Amend).',
     'git.supportCancellation': 'Cancel is in the Source Control view and the command palette, not in a notification.',
     'search.searchEditor.reusePriorSearchConfiguration': 'What the prior search editor had is remembered until the window closes, not across restarts.',
     'problems.defaultViewMode': 'The table has no quick-fix light bulb, code links or column resizing, and does not interleave two servers problems for one file by place.',
