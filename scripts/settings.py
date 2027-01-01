@@ -207,7 +207,7 @@ PARTLY = {
     'git.useEditorAsCommitInput': 'Git fills the editor and CodeRed commits the file once it is closed, so a pre-commit hook runs then and prepare-commit-msg runs twice.',
     'git.supportCancellation': 'Cancel is in the Source Control view and the command palette, not in a notification.',
     'problems.defaultViewMode': 'The table has no quick-fix light bulb, code links or column resizing, and does not interleave two servers problems for one file by place.',
-    'workbench.list.horizontalScrolling': 'Only the explorer scrolls sideways, and it shows no horizontal scroll bar.',
+    'workbench.list.horizontalScrolling': 'Only the explorer scrolls sideways; the search, debug, testing, open editors and timeline lists do not.',
     'explorer.compactFolders': 'Nothing can be dragged onto one folder of a joined row, and rows stay merged when a screen reader is in use.',
     'workbench.externalBrowser': "Outside macOS a browser that starts and then fails is not noticed, so the system's does not take over.",
     'workbench.startupEditor': '`readme` opens the file as text, not a preview; `terminal` opens in the panel, not in the editor area, and only in a trusted folder.',
