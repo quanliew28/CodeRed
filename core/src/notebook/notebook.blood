@@ -1,0 +1,422 @@
+/// A Jupyter notebook (nbformat 4) as plain data over its own text. The text is the notebook: what's
+/// read here are places in it, and every change is a splice of it, so what isn't touched stays byte
+/// for byte as it was, whatever fields, key order, indentation and spellings it has. What's written
+/// anew is laid out as upstream's `extensions/ipynb` and Jupyter write it. See nbformat.readthedocs.io.
+namespace codered.core
+
+@derive(Copy, Eq, Show)
+pub enum CellKind { Code, Markdown, Raw }
+
+@derive(Copy, Eq, Show)
+pub enum OutKind { Stream, Result, Display, Error }
+
+/// One output, as far as it can be shown. `data` is by MIME type, with lines put together.
+pub struct NbOutput {
+    pub kind: OutKind
+    /// A stream's name, or an error's.
+    pub name: str = ""
+    pub text: str = ""
+    pub data: Vec<(str, str)> = []
+}
+
+pub struct NbCell {
+    /// Where the cell's object stands in the text, and the value of its "source" within that.
+    pub from: u64
+    pub to: u64
+    pub src_from: u64
+    pub src_to: u64
+    pub kind: CellKind
+    /// Lines end in "\n" here.
+    pub source: str
+    pub outputs: Vec<NbOutput> = []
+    pub count: Option<u64> = .None
+    /// What `metadata.vscode.languageId` says, or empty.
+    pub language: str = ""
+    pub id: str = ""
+}
+
+pub struct Notebook {
+    pub cells: Vec<NbCell> = []
+    /// Just after the "[" of "cells", and its "]".
+    pub open: u64 = 0
+    pub close: u64 = 0
+    /// One step of indentation.
+    pub indent: str = " "
+    pub eol: str = "\n"
+    /// The language of its code, as VS Code names it.
+    pub language: str = "python"
+    pub minor: u64 = 5
+    /// The file holds nothing at all, which upstream reads as a notebook without cells.
+    pub blank: bool = false
+}
+
+/// More of one output than this isn't kept for showing; the file keeps all of it.
+priv const SHOWN_MAX: u64 = 100_000
+priv const PICTURE_MAX: u64 = 20_000_000
+
+pub fn Notebook.read(text: [u8]) -> Result<Notebook, str> {
+    let blank = true
+    for b in text { if !(b == ' ' || b == '\n' || b == '\r' || b == '\t') { blank = false; break } }
+    if blank { return .Ok(Notebook { blank: true }) }
+    let .Ok(root) = try std.json.Value.parse_bytes(text) else { return .Err("It isn't valid JSON.") }
+    if !(root is .Object { .. }) { return .Err("It isn't a JSON object.") }
+    let major = number(root, "nbformat") ?? 0
+    if major != 4 { return .Err(if major == 0 { "It has no \"nbformat\"." } else { "It's nbformat $major; only version 4 is read." }) }
+    if !(root.get_view("cells") is .Some(c) && c.to_owned() is .List { .. }) { return .Err("It has no list of cells.") }
+    let nb = Notebook { minor: number(root, "nbformat_minor") ?? 0, indent: indent_of(text), eol: if std.bytes.find_byte(text, 0, text.len(), '\r') < text.len() { "\r\n" } else { "\n" } }
+    nb.language = language_of(root)
+    let .Some((from, to)) = member_of(text, 0, text.len(), "cells") else { return .Err("It has no list of cells.") }
+    nb.open = from + 1
+    nb.close = to - 1
+    let c = std.json.Cursor.new(text[from..to])
+    while true {
+        let got = try c.next_elem()
+        let .Ok(.Some(e)) = move got else { break }
+        let raw = (try e.raw()).ok() ?? []
+        let end = from + c.offset()
+        let start = end - raw.len()
+        match read_cell(text, start, end) {
+            .Some(cell) => nb.cells.push(move cell)
+            .None => return .Err("One of its cells isn't a cell.")
+        }
+    }
+    .Ok(move nb)
+}
+
+/// The cell whose object is `from..to`, or nothing when that isn't one.
+pub fn read_cell(text: [u8], from: u64, to: u64) -> Option<NbCell> {
+    let .Ok(v) = try std.json.Value.parse_bytes(text[from..to]) else { return .None }
+    if !(v is .Object { .. }) { return .None }
+    let kind: CellKind = match word_of(v, "cell_type") { "code" => .Code, "markdown" => .Markdown, "" => return .None, _ => .Raw }
+    let (src_from, src_to) = member_of(text, from, to, "source") ?? (from, from)
+    let cell = NbCell { from, to, src_from: src_from - from, src_to: src_to - from, kind, source: "", id: word_of(v, "id") }
+    if v.get_view("source") is .Some(s) { cell.source = joined(s.to_owned()).replace("\r\n", "\n") }
+    if v.get_view("metadata") is .Some(m) && m.get_view("vscode") is .Some(x) && x.get_view("languageId") is .Some(l) { cell.language = l.as_str() ?? "" }
+    if kind is .Code {
+        cell.count = number(v, "execution_count")
+        if v.get_view("outputs") is .Some(all) { for i in 0..all.len() { if all.at_view(i) is .Some(o) { cell.outputs.push(read_output(o.to_owned())) } } }
+    }
+    .Some(move cell)
+}
+
+/// An output of the file or of a kernel, which have the same shape.
+pub fn read_output(v: std.json.Value) -> NbOutput {
+    let kind: OutKind = match word_of(v, "output_type") { "stream" => .Stream, "execute_result" => .Result, "error" => .Error, _ => .Display }
+    let out = NbOutput { kind }
+    match kind {
+        .Stream => { out.name = word_of(v, "name"); if v.get_view("text") is .Some(t) { out.text = cut(joined(t.to_owned())) } }
+        .Error => {
+            out.name = word_of(v, "ename")
+            let trace: Vec<str> = []
+            if v.get_view("traceback") is .Some(t) { for i in 0..t.len() { if t.at_view(i) is .Some(l) { trace.push(l.as_str() ?? "") } } }
+            out.text = cut(if trace.is_empty() { "${out.name}: ${word_of(v, "evalue")}" } else { std.text.join(trace, "\n") })
+        }
+        _ => if v.get_view("data") is .Some(data) && data.to_owned() is .Object { keys, .. } {
+            for k in 0..keys.len() {
+                let mime = keys[k].clone()
+                let .Some(x) = data.get_view(mime) else { continue }
+                let shown = if mime == "image/png" || mime == "image/jpeg" || mime == "image/svg+xml" {
+                    let s = joined(x.to_owned())
+                    if s.len() > PICTURE_MAX { "" } else { s }
+                } else if mime.starts_with("text/") { cut(joined(x.to_owned())) } else { "" }
+                out.data.push((mime, shown))
+            }
+        }
+    }
+    out
+}
+
+/// A string, or a list of them put together as upstream's `concatMultilineString` does.
+priv fn joined(v: std.json.Value) -> str {
+    if v.as_str() is .Some(s) { return s.clone() }
+    let out = ""
+    let n = v.len()
+    for i in 0..n {
+        let .Some(x) = v.at_view(i) else { continue }
+        let s = x.as_str() ?? ""
+        out.push(s)
+        if i + 1 < n && !s.ends_with("\n") { out.push("\n") }
+    }
+    out
+}
+
+priv fn cut(s: str) -> str {
+    if s.len() <= SHOWN_MAX { return s.clone() }
+    let n = SHOWN_MAX
+    while n > 0 && !s.is_char_boundary(n) { n -= 1 }
+    "${s[..n]}\n\u{2026} (cut; the file has all of it)"
+}
+
+priv fn word_of(v: std.json.Value, key: str) -> str { match v.get_view(key) { .Some(x) => x.as_str() ?? "", .None => "" } }
+priv fn number(v: std.json.Value, key: str) -> Option<u64> { match v.get_view(key) { .Some(x) => x.as_u64(), .None => .None } }
+
+/// As upstream's `getPreferredLanguage`.
+priv fn language_of(root: std.json.Value) -> str {
+    let name = ""
+    if root.get_view("metadata") is .Some(m) {
+        if m.get_view("language_info") is .Some(l) { name = word_of(l.to_owned(), "name") }
+        if name.is_empty() && m.get_view("kernelspec") is .Some(k) { name = word_of(k.to_owned(), "language") }
+    }
+    let low = std.text.ascii_lower_str(name)
+    match low { "" => "python", "c#" => "csharp", "f#" => "fsharp", "q#" => "qsharp", "c++11" | "c++12" | "c++14" => "c++", _ => low }
+}
+
+/// The blanks before the first indented line.
+priv fn indent_of(text: [u8]) -> str {
+    for i in 0..std.num.min(text.len(), 1000) {
+        if text[i] != '\n' { continue }
+        let out = ""
+        let k = i + 1
+        while k < text.len() && (text[k] == ' ' || text[k] == '\t') { out.push(if text[k] == '\t' { "\t" } else { " " }); k += 1 }
+        if !out.is_empty() { return out }
+    }
+    // One line, or no indentation: compact stays compact.
+    ""
+}
+
+/// Where the value of `key` is in the object at `from..to`.
+priv fn member_of(text: [u8], from: u64, to: u64, key: str) -> Option<(u64, u64)> {
+    let c = std.json.Cursor.new(text[from..to])
+    while true {
+        let got = try c.next_field()
+        let .Ok(.Some(f)) = move got else { break }
+        if !f.key_eq(key) { continue }
+        let raw = (try f.value.raw()).ok() ?? []
+        let end = from + c.offset()
+        return .Some((end - raw.len(), end))
+    }
+    .None
+}
+
+/// The members of the object at `from..to`: each key, and its value as written.
+priv fn members(text: [u8], from: u64, to: u64) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let c = std.json.Cursor.new(text[from..to])
+    while true {
+        let got = try c.next_field()
+        let .Ok(.Some(f)) = move got else { break }
+        let raw = (try f.value.raw()).ok() ?? []
+        out.push(((try f.key_str()).ok() ?? "", std.text.from_utf8_lossy(raw.to_vec())))
+    }
+    out
+}
+
+// --- writing ------------------------------------------------------------------------------------------
+
+priv fn hex(d: u8) -> str { let n = d.to_u64(); "0123456789abcdef"[n..n + 1].clone() }
+
+/// A string as JSON, with what isn't ASCII left as it is.
+pub fn json_string(s: str) -> str {
+    let out = "\""
+    let from: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 0x20 && b != '"' && b != '\\' { continue }
+        out.push(s[from..i])
+        from = i + 1
+        match b {
+            '"' => out.push("\\\"")
+            '\\' => out.push("\\\\")
+            '\n' => out.push("\\n")
+            '\r' => out.push("\\r")
+            '\t' => out.push("\\t")
+            8 => out.push("\\b")
+            12 => out.push("\\f")
+            _ => { out.push("\\u00"); out.push(hex(b / 16)); out.push(hex(b % 16)) }
+        }
+    }
+    out.push(s[from..])
+    out.push("\"")
+    out
+}
+
+/// An object or list laid out over lines, its parts already written. `depth` is how deep it stands.
+priv fn laid(nb: Notebook, depth: u64, open: str, parts: Vec<str>, close: str) -> str {
+    if parts.is_empty() { return "$open$close" }
+    if nb.indent.is_empty() { return "$open${std.text.join(parts, ",")}$close" }
+    let inner = nb.indent.repeat(depth + 1)
+    "$open${nb.eol}$inner${std.text.join(parts, ",${nb.eol}$inner")}${nb.eol}${nb.indent.repeat(depth)}$close"
+}
+
+priv fn colon(nb: Notebook) -> str { if nb.indent.is_empty() { ":" } else { ": " } }
+
+/// A value at `depth`, keys in order, as upstream sorts them.
+pub fn Notebook.written(nb: Notebook, v: std.json.Value, depth: u64) -> str {
+    match v {
+        .Object { keys, values } => {
+            let order = [(keys[i].clone(), i) for i in 0..keys.len()]
+            order.sort_by({ (a: (str, u64), b: (str, u64)) -> Ordering => a.0.cmp(b.0) })
+            laid(nb, depth, "{", ["${json_string(k)}${colon(nb)}${nb.written(values[i], depth + 1)}" for (k, i) in order], "}")
+        }
+        .List { items } => laid(nb, depth, "[", [nb.written(items[i], depth + 1) for i in 0..items.len()], "]")
+        .Str { value } => json_string(value)
+        _ => v.encode()
+    }
+}
+
+/// The lines of a text, each but the last with its "\n", as the format keeps them.
+priv fn lines_of(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..s.len() { if s.byte(i) == '\n' { out.push(s[from..i + 1].clone()); from = i + 1 } }
+    if from < s.len() { out.push(s[from..].clone()) }
+    out
+}
+
+/// A cell's "source", which stands two lists deep in the document.
+priv fn Notebook.source_of(nb: Notebook, s: str) -> str { nb.lines(s, 3) }
+
+/// A cell's object from its members, each already written for where it stands.
+priv fn Notebook.object(nb: Notebook, all: Vec<(str, str)>) -> str { laid(nb, 2, "{", ["${json_string(k)}${colon(nb)}$v" for (k, v) in all], "}") }
+
+/// Puts `key` where the sorted order wants it, or gives it its new value where it is.
+priv fn set(mut all: Vec<(str, str)>, key: str, value: str) {
+    let at = all.len()
+    for i in 0..all.len() {
+        if all[i].0 == key { all[i] = (key.clone(), value.clone()); return }
+        if at == all.len() && all[i].0.cmp(key) is .Greater { at = i }
+    }
+    let _ = try all.insert(at, (key.clone(), value.clone()))
+}
+
+/// An id that no cell of the notebook has, from `seed`.
+pub fn Notebook.fresh_id(nb: Notebook, seed: u64) -> str {
+    let n = seed
+    while true {
+        let h = std.hash.fnv1a(std.bytes.of_str("cell $n"))
+        let id = ""
+        for i in 0..8u64 { id.push(hex(((h >> (i * 4)) & 15).to_u8())) }
+        if !nb.cells.any({ (c: NbCell) -> bool => c.id == id }) { return id }
+        n += 1
+    }
+    ""
+}
+
+/// A new cell, written. Only format 4.5 and later has ids.
+pub fn Notebook.new_cell(nb: Notebook, kind: CellKind, source: str, seed: u64) -> str {
+    let all: Vec<(str, str)> = [("cell_type", json_string(kind_word(kind)))]
+    if kind is .Code { all.push(("execution_count", "null")) }
+    if nb.minor >= 5 { all.push(("id", json_string(nb.fresh_id(seed)))) }
+    all.push(("metadata", "{}"))
+    if kind is .Code { all.push(("outputs", "[]")) }
+    all.push(("source", nb.source_of(source)))
+    nb.object(all)
+}
+
+priv fn kind_word(kind: CellKind) -> str { match kind { .Code => "code", .Markdown => "markdown", .Raw => "raw" } }
+
+/// Cell `i` as it's written now.
+pub fn Notebook.raw_cell(nb: Notebook, text: [u8], i: u64) -> str { std.text.from_utf8_lossy(text[nb.cells[i].from..nb.cells[i].to].to_vec()) }
+
+/// Cell `i` with another source, kind or id, and all else as it was.
+pub fn Notebook.remade(nb: Notebook, text: [u8], i: u64, source: Option<str> = .None, kind: Option<CellKind> = .None, id_seed: Option<u64> = .None) -> str {
+    let c = nb.cells[i]
+    let all = members(text, c.from, c.to)
+    if source is .Some(s) { set(mut all, "source", nb.source_of(s)) }
+    if kind is .Some(k) && k != c.kind {
+        set(mut all, "cell_type", json_string(kind_word(k)))
+        if k is .Code { set(mut all, "execution_count", "null"); set(mut all, "outputs", "[]"); all.retain({ (m: (str, str)) -> bool => m.0 != "attachments" }) } else { all.retain({ (m: (str, str)) -> bool => m.0 != "outputs" && m.0 != "execution_count" }) }
+    }
+    if id_seed is .Some(n) && !c.id.is_empty() { set(mut all, "id", json_string(nb.fresh_id(n))) }
+    nb.object(all)
+}
+
+/// Cell `i` with these outputs, which come as a kernel sends them, and this count.
+pub fn Notebook.with_outputs(nb: Notebook, text: [u8], i: u64, outputs: Vec<std.json.Value>, count: Option<u64>) -> str {
+    let c = nb.cells[i]
+    let all = members(text, c.from, c.to)
+    set(mut all, "execution_count", match count { .Some(n) => "$n", .None => "null" })
+    set(mut all, "outputs", laid(nb, 3, "[", [nb.output(o) for o in outputs], "]"))
+    nb.object(all)
+}
+
+/// A kernel's output, written with its texts split into lines, as the format keeps them. Pictures in
+/// base64 stay one string.
+priv fn Notebook.output(nb: Notebook, v: std.json.Value) -> str {
+    let .Object { keys, values } = v else { return nb.written(v, 4) }
+    let order = [(keys[i].clone(), i) for i in 0..keys.len()]
+    order.sort_by({ (a: (str, u64), b: (str, u64)) -> Ordering => a.0.cmp(b.0) })
+    let parts: Vec<str> = []
+    for (k, i) in order {
+        let x = values[i].clone()
+        let value = if k == "text" && x.as_str() is .Some(s) { nb.lines(s, 5) }
+            else if k == "data" && x is .Object { keys: mimes, values: all } {
+                let inner = [(mimes[n].clone(), n) for n in 0..mimes.len()]
+                inner.sort_by({ (a: (str, u64), b: (str, u64)) -> Ordering => a.0.cmp(b.0) })
+                let pairs: Vec<str> = []
+                for (m, n) in inner {
+                    let texty = m.starts_with("text/") || m == "image/svg+xml"
+                    let one = all[n].clone()
+                    let said = if texty && one.as_str() is .Some(s) { nb.lines(s, 6) } else { nb.written(one, 6) }
+                    pairs.push("${json_string(m)}${colon(nb)}$said")
+                }
+                laid(nb, 5, "{", pairs, "}")
+            } else { nb.written(x, 5) }
+        parts.push("${json_string(k)}${colon(nb)}$value")
+    }
+    laid(nb, 4, "{", parts, "}")
+}
+
+/// A text as a list of its lines, standing at `depth`.
+priv fn Notebook.lines(nb: Notebook, s: str, depth: u64) -> str { laid(nb, depth, "[", [json_string(l) for l in lines_of(s)], "]") }
+
+// --- splices ------------------------------------------------------------------------------------------
+
+/// The change from `old`, which stands at `at`, to `new`: only what differs.
+priv fn differing(at: u64, old: [u8], new: [u8]) -> Vec<Change> {
+    let n = std.num.min(old.len(), new.len())
+    let front: u64 = 0
+    while front < n && old[front] == new[front] { front += 1 }
+    let back: u64 = 0
+    while back < n - front && old[old.len() - 1 - back] == new[new.len() - 1 - back] { back += 1 }
+    // Never inside a character.
+    while front > 0 && front < old.len() && (old[front] & 0xC0) == 0x80 { front -= 1 }
+    while back > 0 && (old[old.len() - back] & 0xC0) == 0x80 { back -= 1 }
+    if front + back >= old.len() && front + back >= new.len() { return [] }
+    [Change { from: at + front, to: at + old.len() - back, text: new[front..new.len() - back].to_vec() }]
+}
+
+/// Gives cell `i` another source, and moves what this notebook knows along with it: the text isn't
+/// read again.
+pub fn Notebook.set_source(mut nb: Notebook, text: [u8], i: u64, source: str) -> Vec<Change> {
+    let c = nb.cells[i].clone()
+    if c.source == source { return [] }
+    let from = c.from + c.src_from
+    let to = c.from + c.src_to
+    // A cell without a "source", or an unusual one, is written anew as a whole.
+    if c.src_to <= c.src_from { return nb.splice(text, i, 1, [nb.remade(text, i, Option<str>.Some(source.clone()))]) }
+    // One that was a single string stays one.
+    let new = if text[from] == '"' { json_string(source) } else { nb.source_of(source) }
+    let changes = differing(from, text[from..to], std.bytes.of_str(new))
+    let grown = new.len()
+    let had = to - from
+    nb.cells[i].source = source.clone()
+    nb.cells[i].src_to = c.src_from + new.len()
+    nb.cells[i].to = c.to + grown - had
+    for k in i + 1..nb.cells.len() { nb.cells[k].from = nb.cells[k].from + grown - had; nb.cells[k].to = nb.cells[k].to + grown - had }
+    nb.close = nb.close + grown - had
+    changes
+}
+
+/// Replaces `count` cells from `at` with the written cells `new`. The notebook has to be read again
+/// from the text afterwards.
+pub fn Notebook.splice(nb: Notebook, text: [u8], at: u64, count: u64, new: Vec<str>) -> Vec<Change> {
+    if nb.blank {
+        if new.is_empty() { return [] }
+        let blank = Notebook { indent: " ", cells: [] }
+        let cells = laid(blank, 1, "[", new.clone(), "]")
+        let doc = laid(blank, 0, "{", ["\"cells\": $cells", "\"metadata\": {}", "\"nbformat\": 4", "\"nbformat_minor\": 5"], "}")
+        return [Change { from: 0, to: text.len(), text: std.bytes.of_str("$doc\n") }]
+    }
+    let n = nb.cells.len()
+    let lead = if n > 0 { std.text.from_utf8_lossy(text[nb.open..nb.cells[0].from].to_vec()) } else if nb.indent.is_empty() { "" } else { "${nb.eol}${nb.indent.repeat(2)}" }
+    let joined = std.text.join(new, ",$lead")
+    let (from, to, put) = if n - count + new.len() == 0 { (nb.open, nb.close, "") }
+        else if n == 0 { (nb.open, nb.close, "$lead$joined${if nb.indent.is_empty() { "" } else { "${nb.eol}${nb.indent}" }}") }
+        else if count > 0 && !new.is_empty() { (nb.cells[at].from, nb.cells[at + count - 1].to, joined) }
+        else if count == 0 && at < n { (nb.cells[at].from, nb.cells[at].from, "$joined,$lead") }
+        else if count == 0 { (nb.cells[n - 1].to, nb.cells[n - 1].to, ",$lead$joined") }
+        else if at + count < n { (nb.cells[at].from, nb.cells[at + count].from, "") }
+        else { (nb.cells[at - 1].to, nb.cells[at + count - 1].to, "") }
+    differing(from, text[from..to], std.bytes.of_str(put))
+}
