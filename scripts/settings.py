@@ -277,7 +277,6 @@ PARTLY = {
     'workbench.settings.useSplitJSON': "The defaults and the user's file are two editor groups, not one split editor, and list only the settings CodeRed reads.",
     'workbench.settings.applyToAllProfiles': 'Set in settings.json only: the settings editor has no "Apply Setting to all Profiles" item, and language blocks are not shared.',
     'workbench.settings.openDefaultKeybindings': "The default shortcuts file lists CodeRed's own commands and keys, without `when` conditions or the list of unbound commands.",
-    'files.simpleDialog.enable': 'The picker has no OK button, and saving does not start with the file name selected.',
     'files.autoGuessEncoding': "CodeRed guesses with its own detector, not upstream's jschardet, so the two can differ on short or unusual text.",
     'files.candidateGuessEncodings': "CodeRed guesses with its own detector, not upstream's jschardet, so the two can differ on short or unusual text.",
     'files.simpleDialog.selectInitialPath': '`auto` never selects: CodeRed is not told whether a screen reader is on.',
