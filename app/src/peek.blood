@@ -25,6 +25,8 @@ pub struct Peeked {
     pub code_left: f32 = 0.0
     /// The chosen place is to be brought into the middle.
     pub centre: bool = false
+    /// The keyboard is on the code and not the list: `editor.peekWidgetDefaultFocus`.
+    pub in_code: bool = false
 }
 
 priv fn Peeked.lines(p: Peeked) -> u64 { let n: u64 = 0; for f in p.places { n += 1 + if f.open { f.hits.len() } else { 0 } }; n }
@@ -96,6 +98,7 @@ pub fn App.open_peek(mut a: App, title: str, places: Vec<LookFile>, only: bool) 
     let line = a.files[i].doc.buf.line_of(head)
     let (k, j) = p.nearest(a.files[i].path, line, head - a.files[i].doc.buf.line_start(line))
     p.at = p.line_for(k, j)
+    p.in_code = a.format_of(i).lang.peek_focus == "editor"
     a.peeked = .Some(move p)
     a.focus = .Peek
     a.choose_peek()
@@ -264,11 +267,18 @@ pub fn App.press_peek(mut a: App, n: u64, clicks: u64) needs { std.sys.Fs, std.s
     let p = move was
     let only = p.only
     let leaf = false
+    p.in_code = false
     if p.line(n) is .Some((k, m)) { p.at = n; if m is .Some(_) { leaf = true } else { p.places[k].open = !p.places[k].open } }
     a.peeked = .Some(move p)
     a.focus = .Peek
     a.stale = true
     if leaf { if clicks > 1 { a.enter_peek(false, only); if !only { a.pin() } } else { a.choose_peek() } }
+}
+
+/// The code was pressed on.
+pub fn App.peek_code_focus(mut a: App) {
+    let held = std.mem.take(mut a.peeked)
+    if move held is .Some(was) { let p = move was; p.in_code = true; a.peeked = .Some(move p) }
 }
 
 /// The title, or twice on the code, goes to the chosen place.
@@ -281,7 +291,14 @@ pub fn App.peek_key(mut a: App, c: str) -> bool needs { std.sys.Fs, std.sys.Proc
     let (k, m) = p.line(at) ?? (0u64, Option<u64>.None)
     let page = std.num.max((std.f32.max(a.peek_list_h(), ROW_H) / ROW_H).to_u64(), 2) - 1
     let to = match c {
-        "escape" => { a.close_peek(true); return true }
+        "escape" => { let _ = a.escape_peek(); return true }
+        // On the code the arrows move the code, not the choice.
+        "up" | "down" | "pageup" | "pagedown" | "left" | "right" if p.in_code => {
+            let q = a.line_h()
+            let (dx, dy): (f32, f32) = match c { "up" => (0.0, -q), "down" => (0.0, q), "pageup" => (0.0, -q * 12.0), "pagedown" => (0.0, q * 12.0), "left" => (-a.cell, 0.0), _ => (a.cell, 0.0) }
+            a.wheel_peek(.PeekCode, dx, dy)
+            return true
+        }
         "down" => std.num.min(at + 1, n - 1)
         "up" => at - std.num.min(at, 1)
         "pagedown" => std.num.min(at + page, n - 1)
@@ -464,7 +481,7 @@ priv fn App.paint_peek_code(mut a: App, mut p: Peeked, at: ui.Rect, area: ui.Rec
 // --- what a server found --------------------------------------------------------------------------------------
 
 /// What to do with the places a server gave for `App.question_cmd`. As `SymbolNavigationAction`.
-pub fn App.take_places(mut a: App, title: str, places: Vec<codered.lsp.Place>) needs { std.sys.Fs, std.sys.Process } {
+pub fn App.take_places(mut a: App, title: str, places: Vec<codered.lsp.Place>) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
     let cmd = a.question_cmd
     if places.is_empty() {
         a.say(match title.split(" ")[0] { "References" => "No references were found.", "Declarations" => "No declaration was found.", "Type" => "No type definition was found.", "Implementations" => "No implementation was found.", _ => "No definition was found." })
@@ -474,13 +491,14 @@ pub fn App.take_places(mut a: App, title: str, places: Vec<codered.lsp.Place>) n
     let .Some(i) = a.here() else { return }
     let here = a.files[i].path.clone()
     let at = a.files[i].place()
-    // Already at the only one: what uses it is of more use.
-    if places.len() == 1 && !(cmd is .References | .PeekReferences | .Implementation | .PeekImplementation) {
+    // Already at the only one: what else to ask is `editor.gotoLocation.alternative*Command`.
+    let there = places.len() == 1 && {
         let r = places[0].range
         let after = at.line > r.start.line || (at.line == r.start.line && at.ch >= r.start.ch)
         let before = at.line < r.end.line || (at.line == r.end.line && at.ch <= r.end.ch)
-        if after && before && real_path(places[0].path) == here { a.ask_server(.References); return }
+        after && before && real_path(places[0].path) == here
     }
+    if a.go_elsewhere(cmd, there) { return }
     let only = cmd is .PeekDefinition | .PeekDeclaration | .PeekTypeDefinition | .PeekImplementation | .PeekReferences
     let f = a.format_of(i)
     let many = match cmd { .Declaration => f.many_declarations.clone(), .TypeDefinition => f.many_types.clone(), .Implementation => f.many_implementations.clone(), .References => f.many_references.clone(), _ => f.many_definitions.clone() }

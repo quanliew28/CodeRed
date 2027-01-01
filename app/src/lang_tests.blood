@@ -1,0 +1,115 @@
+/// The settings of the language features. Each test sets a value that changes what happens.
+namespace codered
+
+priv fn lang_write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.write_atomic(path, std.bytes.of_str(text))? }
+priv fn lang_spot(path: str, l: u64, from: u64, to: u64) -> str { "{\"uri\":\"${codered.lsp.to_uri(path)}\",\"range\":{\"start\":{\"line\":$l,\"character\":$from},\"end\":{\"line\":$l,\"character\":$to}}}" }
+
+/// A folder of its own, trusted, with a server pretended for C that `can` do these.
+priv fn lang_at(settings: str, text: str, can: Vec<str>, f: (mut App, str) -> ()) needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Process } fails { std.sys.IoError } {
+    let td = std.r#test.TempDir.with_prefix("codered-lang")?
+    defer std.r#test.TempDir.close_quiet(move td)
+    let root = clean(std.sys.Fs.resolve(std.r#test.TempDir.path(td))?)
+    std.sys.Fs.make_dir_all("$root/work")?
+    std.sys.Fs.make_dir_all("$root/home")?
+    lang_write("$root/home/settings.json", settings)?
+    lang_write("$root/work/a.c", text)?
+    let a = App.new("$root/home")
+    a.trust.all = true
+    a.now = 1000 * MS
+    a.load_config()
+    a.settings.base.bulb = "off"
+    a.set_root("$root/work")
+    a.pretend("c", can)
+    let dir = real_path("$root/work")
+    assert a.open("$dir/a.c")
+    a.tick(a.now + 1000 * MS)
+    f(mut a, dir)
+}
+
+test "what is done when the definition is where the cursor is comes from the settings" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        let can: Vec<str> = ["definitionProvider", "referencesProvider", "implementationProvider"]
+        for (settings, asked) in [
+            ("{}", "textDocument/references")
+            ("{\"editor.gotoLocation.alternativeDefinitionCommand\":\"editor.action.goToImplementation\"}", "textDocument/implementation")
+            ("{\"editor.gotoLocation.alternativeDefinitionCommand\":\"\"}", "")
+            ("{\"editor.gotoLocation.alternativeDefinitionCommand\":\"nothing.there\"}", "")
+        ] {
+            lang_at(settings, "int one;\n", can) { mut a, dir =>
+                a.files[0].doc.set_cursor(5)
+                a.run(.Definition)
+                a.talks[0].session.out.clear()
+                a.talks[0].session.out.push_bytes(std.bytes.of_str("\"id\":1,"))
+                a.run(.Definition)
+                a.answers("[${lang_spot("$dir/a.c", 0, 4, 7)}]")
+                let said = std.text.from_utf8_lossy(a.talks[0].session.out)
+                if asked.is_empty() { assert !said.contains("textDocument/") } else { assert said.contains(asked) }
+            }?
+        }
+        // Each question has its own, and the alternative of the alternative doesn't come back round.
+        lang_at("{\"editor.gotoLocation.alternativeReferenceCommand\":\"editor.action.revealDefinition\"}", "int one;\n", can) { mut a, dir =>
+            a.files[0].doc.set_cursor(5)
+            a.run(.Definition)
+            a.answers("[${lang_spot("$dir/a.c", 0, 4, 7)}]")
+            a.answers("[${lang_spot("$dir/a.c", 0, 4, 7)}]")
+            assert !std.text.from_utf8_lossy(a.talks[0].session.out).contains("textDocument/")
+        }?
+    }
+}
+
+test "a click with the other modifier goes to the definition, in a peek if the settings say so" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        for (settings, peeks) in [("{}", false), ("{\"editor.definitionLinkOpensInPeek\":true}", true)] {
+            lang_at(settings, "int one;\nint use =   one;\n", ["definitionProvider"]) { mut a, dir =>
+                let m = if std.os.target() is .MacOs { ui.Mods { cmd: true } } else { ui.Mods { ctrl: true } }
+                a.paint()
+                assert a.goto_click(22, m, 1)
+                assert a.files[0].doc.cursor().head == 22
+                a.answers("[${lang_spot("$dir/a.c", 0, 4, 7)}]")
+                assert (a.peeked is .Some(_)) == peeks
+                if !peeks { assert a.files[0].doc.cursor().head == 4 }
+                // Without the key, or on a blank, it is an ordinary click.
+                assert !a.goto_click(22, ui.Mods {}, 1) && !a.goto_click(19, m, 1)
+            }?
+        }
+    }
+}
+
+test "where the keyboard is in a peek, and what closes it, come from the settings" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        let long = "int one;\n${"\n".repeat(40)}int use = one;\n"
+        for (settings, in_code, stays) in [("{}", false, false), ("{\"editor.peekWidgetDefaultFocus\":\"editor\",\"editor.stablePeek\":true}", true, true), ("{\"editor.peekWidgetDefaultFocus\":\"neither\",\"editor.stablePeek\":\"yes\"}", false, false)] {
+            lang_at(settings, long, ["referencesProvider"]) { mut a, dir =>
+                a.files[0].doc.set_cursor(5)
+                a.run(.PeekReferences)
+                a.answers("[${lang_spot("$dir/a.c", 0, 4, 7)},${lang_spot("$dir/a.c", 41, 10, 13)}]")
+                a.paint()
+                assert a.peeked is .Some(p) && p.in_code == in_code
+                let at = match a.peeked { .Some(p) => p.at, .None => 0 }
+                a.keys("down")
+                assert a.peeked is .Some(p) && (p.at == at) == in_code
+                a.keys("escape")
+                assert (a.peeked is .Some(_)) == stays
+                if stays { a.focus = .Editor; a.keys("escape"); assert a.peeked is .Some(_) }
+            }?
+        }
+    }
+}
+
+test "unused code fades and old code is struck through unless the settings say not" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        for (settings, shown) in [("{}", true), ("{\"editor.showUnused\":false,\"editor.showDeprecated\":false}", false)] {
+            lang_at(settings, "int one;\n", []) { mut a, _ =>
+                let range = codered.lsp.Range { start: codered.lsp.Pos { ch: 4 }, end: codered.lsp.Pos { ch: 7 } }
+                a.files[0].problems = [codered.lsp.Problem { range, severity: .Hint, message: "unused", source: "cc", idle: true, old: true }]
+                a.paint()
+                let (faded, struck) = (false, false)
+                for l in a.canvas.layers {
+                    for t in l.texts { if t.text == "one" && t.color.a < 0.9 { faded = true } }
+                    for r in l.rects { if r.at.h == 1.0 && r.at.w > 10.0 && r.fill == a.theme.text { struck = true } }
+                }
+                assert faded == shown && struck == shown
+            }?
+        }
+    }
+}

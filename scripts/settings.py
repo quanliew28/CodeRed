@@ -196,6 +196,9 @@ PARTLY = {
     'files.readonlyExclude': 'Remote files are not covered.',
     'files.readonlyFromPermissions': 'Remote files are not covered.',
     'files.trimTrailingWhitespaceInRegexAndStrings': "Goes by what's coloured as a string; regular expressions coloured otherwise are trimmed.",
+    'editor.definitionLinkOpensInPeek': 'The word is not underlined while the key is held, and the click has no variant that opens to the side.',
+    'editor.peekWidgetDefaultFocus': 'The code in a peek has no cursor of its own: with "editor" the arrows scroll it.',
+    'editor.gotoLocation.alternativeDefinitionCommand': '`editor.action.revealDefinitionAside` opens in the same group.',
 }
 # Where CodeRed has nothing for the setting to act on: a name or a prefix ending in a dot, and why.
 NA = [
