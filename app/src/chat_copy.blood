@@ -1,0 +1,337 @@
+/// Selecting and copying text from the Chat conversation, and copying or inserting code blocks.
+namespace codered
+
+/// A point in the laid-out conversation: item, block, visual row, and byte offset within that row.
+@derive(Copy, Eq, Show)
+pub struct ChatPos { pub item: u64, pub block: u64, pub row: u64, pub byte: u64 }
+
+pub fn ChatPos.before(p: ChatPos, q: ChatPos) -> bool {
+    if p.item != q.item { return p.item < q.item }
+    if p.block != q.block { return p.block < q.block }
+    if p.row != q.row { return p.row < q.row }
+    p.byte < q.byte
+}
+
+@derive(Copy, Eq, Show)
+pub struct ChatSel { pub anchor: ChatPos, pub head: ChatPos }
+
+pub fn ChatSel.is_empty(s: ChatSel) -> bool { s.anchor == s.head }
+pub fn ChatSel.from(s: ChatSel) -> ChatPos { if s.head.before(s.anchor) { s.head } else { s.anchor } }
+pub fn ChatSel.to(s: ChatSel) -> ChatPos { if s.head.before(s.anchor) { s.anchor } else { s.head } }
+
+/// One visual row painted in the conversation, kept for clicks and drags.
+pub struct ChatRowHit {
+    pub item: u64
+    pub block: u64
+    pub row: u64
+    pub x: f32
+    pub y: f32
+    pub h: f32
+    pub text: str
+    pub code: bool
+    /// For `.Inks` rows: `(x_offset, byte_from, byte_to, ty)` in left-to-right order.
+    pub runs: Vec<(f32, u64, u64, Type)> = []
+}
+
+priv fn App.chat_measure(a: App, text: str, ty: Type) -> f32 {
+    if ty.face != a.code_face() { return a.canvas.width(text, ty) }
+    codered.core.visual_len(text, 4).to_f32() * a.cell * ty.pt / std.f32.max(a.settings.font_size, 1.0)
+}
+
+/// The plain text of a laid row and, for `.Inks`, each span's position in it.
+pub fn chat_row_data(row: PageRow) -> (str, bool, Vec<(f32, u64, u64, Type)>) {
+    match row {
+        .Code { text, part, .. } => {
+            let lo = std.num.min(part.lo, text.len())
+            let hi = std.num.min(std.num.max(part.hi, lo), text.len())
+            (text[lo..hi].clone(), true, [])
+        }
+        .Inks { all } => {
+            let sorted = all.clone()
+            sorted.sort_by_key({ (k: Inked) -> i64 => (k.x * 100.0).to_i64() })
+            let out = ""
+            let runs: Vec<(f32, u64, u64, Type)> = []
+            for k in sorted {
+                let from = out.len()
+                out.push(k.said.text)
+                runs.push((k.x, from, out.len(), k.ty))
+            }
+            (out, false, runs)
+        }
+        .Rule | .Acts => ("", false, [])
+    }
+}
+
+/// Screen x offset (relative to the row's left edge) of `byte` within a row.
+pub fn App.chat_x_at(a: App, text: str, code: bool, runs: Vec<(f32, u64, u64, Type)>, byte: u64) -> f32 {
+    let at = std.text.floor_char_boundary(text, std.num.min(byte, text.len()))
+    if code { return codered.core.visual_len(text[..at], 4).to_f32() * a.cell }
+    if runs.is_empty() { return 0.0 }
+    for r in runs {
+        if at <= r.1 { return r.0 }
+        if at <= r.2 { return r.0 + a.chat_measure(text[r.1..at], r.3) }
+    }
+    let last = runs[runs.len() - 1]
+    last.0 + a.chat_measure(text[last.1..last.2], last.3)
+}
+
+/// Byte offset within a painted row nearest to screen `x`.
+priv fn App.chat_byte_at(a: App, h: ChatRowHit, x: f32) -> u64 {
+    let rel = x - h.x
+    if rel <= 0.0 || h.text.is_empty() { return 0 }
+    if h.code {
+        let at: u64 = 0
+        let col: u64 = 0
+        while at < h.text.len() {
+            let next = std.text.next_grapheme(h.text, at)
+            let w = if h.text.byte(at) == '\t' { 4 - col % 4 } else { std.text.grapheme_width(h.text[at..next]) }
+            if (col.to_f32() + w.to_f32() * 0.5) * a.cell > rel { break }
+            col += w
+            at = next
+        }
+        return at
+    }
+    for r in h.runs {
+        if rel <= r.0 { return r.1 }
+        let span_w = a.chat_measure(h.text[r.1..r.2], r.3)
+        if rel < r.0 + span_w {
+            let at = r.1
+            while at < r.2 {
+                let next = std.text.next_grapheme(h.text, at)
+                let end_x = r.0 + a.chat_measure(h.text[r.1..next], r.3)
+                let mid = end_x - a.chat_measure(h.text[at..next], r.3) * 0.5
+                if mid > rel { return at }
+                at = next
+            }
+            return r.2
+        }
+    }
+    h.text.len()
+}
+
+priv fn App.chat_hit_at(a: App, y: f32) -> Option<u64> {
+    if a.chat.hits.is_empty() { return .None }
+    if y < a.chat.hits[0].y { return .Some(0) }
+    for k in 0..a.chat.hits.len() {
+        let h = a.chat.hits[k]
+        if y >= h.y && y < h.y + h.h { return .Some(k) }
+        if k + 1 < a.chat.hits.len() && y >= h.y + h.h && y < a.chat.hits[k + 1].y {
+            return .Some(if y - (h.y + h.h) < a.chat.hits[k + 1].y - y { k } else { k + 1 })
+        }
+    }
+    .Some(a.chat.hits.len() - 1)
+}
+
+pub fn App.chat_pos_at(a: App, x: f32, y: f32) -> Option<ChatPos> {
+    let .Some(k) = a.chat_hit_at(y) else { return .None }
+    let h = a.chat.hits[k]
+    let byte = a.chat_byte_at(h, x)
+    .Some(ChatPos { item: h.item, block: h.block, row: h.row, byte })
+}
+
+pub fn App.chat_item_at(a: App, x: f32, y: f32) -> Option<u64> {
+    let _ = x
+    match a.chat_hit_at(y) { .Some(k) => .Some(a.chat.hits[k].item), .None => .None }
+}
+
+priv fn is_chat_word(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b >= 0x80 }
+
+priv fn App.chat_row_text(a: App, item: u64, block: u64, row: u64) -> str {
+    if item >= a.chat.laid.len() || block >= a.chat.laid[item].blocks.len() || row >= a.chat.laid[item].blocks[block].page.rows.len() { return "" }
+    chat_row_data(a.chat.laid[item].blocks[block].page.rows[row].2).0
+}
+
+priv fn App.chat_unit_at(a: App, pos: ChatPos, unit: u64) -> (ChatPos, ChatPos) {
+    if unit <= 1 { return (pos, pos) }
+    let text = a.chat_row_text(pos.item, pos.block, pos.row)
+    if unit >= 3 { return (ChatPos { item: pos.item, block: pos.block, row: pos.row, byte: 0 }, ChatPos { item: pos.item, block: pos.block, row: pos.row, byte: text.len() }) }
+    let at = std.text.floor_char_boundary(text, std.num.min(pos.byte, text.len()))
+    if text.is_empty() { return (pos, pos) }
+    let probe = if at == text.len() { std.text.prev_grapheme(text, at) } else { at }
+    let word = is_chat_word(text.byte(probe))
+    let lo = probe
+    while lo > 0 {
+        let p = std.text.prev_grapheme(text, lo)
+        if is_chat_word(text.byte(p)) != word { break }
+        lo = p
+    }
+    let hi = probe
+    while hi < text.len() {
+        if is_chat_word(text.byte(hi)) != word { break }
+        hi = std.text.next_grapheme(text, hi)
+    }
+    (ChatPos { item: pos.item, block: pos.block, row: pos.row, byte: lo }, ChatPos { item: pos.item, block: pos.block, row: pos.row, byte: hi })
+}
+
+pub fn App.press_chat_talk(mut a: App, x: f32, y: f32, m: ui.Mods, clicks: u64) {
+    a.focus = .In { field: .Chat }
+    a.chat.picking = .None
+    a.chat.clicked_item = .None
+    let caret = a.chat.typed.cursor().head
+    a.chat.typed.set_cursor(caret)
+    let .Some(pos) = a.chat_pos_at(x, y) else { a.chat.sel = .None; return }
+    let unit = (clicks + 2) % 3 + 1
+    if m.shift && a.chat.sel is .Some(prev) {
+        a.chat.sel = .Some(ChatSel { anchor: prev.anchor, head: pos })
+        a.grab = .ChatText { unit: 1, from: prev.anchor, to: prev.anchor }
+        a.stale = true
+        return
+    }
+    let (from, to) = a.chat_unit_at(pos, unit)
+    a.chat.sel = .Some(ChatSel { anchor: from, head: to })
+    a.grab = .ChatText { unit, from, to }
+    a.stale = true
+}
+
+pub fn App.drag_chat_talk(mut a: App, x: f32, y: f32, unit: u64, from: ChatPos, to: ChatPos) {
+    if y < a.chat.talk_at.y { a.chat.back += 16.0 } else if y > a.chat.talk_at.y + a.chat.talk_at.h { a.chat.back = std.f32.max(a.chat.back - 16.0, 0.0) }
+    let .Some(pos) = a.chat_pos_at(x, y) else { return }
+    let (lo, hi) = a.chat_unit_at(pos, unit)
+    let sel = if lo.before(from) { ChatSel { anchor: to, head: lo } } else { ChatSel { anchor: from, head: if to.before(hi) { hi } else { to } } }
+    a.chat.sel = .Some(sel)
+    a.stale = true
+}
+
+/// Selects the whole conversation when the user is interacting with it (or when the input is empty).
+pub fn App.chat_select_all(mut a: App) -> bool {
+    if a.chat.laid.is_empty() || (a.chat.sel is .None && a.chat.clicked_item is .None && a.chat.typed.buf.len() > 0) { return false }
+    a.chat.clicked_item = .None
+    let first: Option<ChatPos> = .None
+    let last: Option<ChatPos> = .None
+    for i in 0..a.chat.laid.len() {
+        for b in 0..a.chat.laid[i].blocks.len() {
+            let rows = a.chat.laid[i].blocks[b].page.rows
+            for r in 0..rows.len() {
+                let text = chat_row_data(rows[r].2).0
+                if first is .None { first = .Some(ChatPos { item: i, block: b, row: r, byte: 0 }) }
+                last = .Some(ChatPos { item: i, block: b, row: r, byte: text.len() })
+            }
+        }
+    }
+    if first is .Some(lo) && last is .Some(hi) {
+        a.chat.sel = .Some(ChatSel { anchor: lo, head: hi })
+        a.stale = true
+        return true
+    }
+    false
+}
+
+/// What's currently selected in the conversation, as plain text.
+pub fn App.chat_selected_text(a: App) -> str {
+    let .Some(sel) = a.chat.sel else { return "" }
+    if sel.is_empty() || a.chat.laid.is_empty() { return "" }
+    let lo = sel.from()
+    let hi = sel.to()
+    let out = ""
+    let prev_item: Option<u64> = .None
+    let prev_block: Option<u64> = .None
+    let prev_code_last = false
+    let prev_code = false
+    for i in lo.item..std.num.min(hi.item + 1, a.chat.laid.len()) {
+        let blocks = a.chat.laid[i].blocks
+        let b_from = if i == lo.item { lo.block } else { 0 }
+        let b_to = if i == hi.item { std.num.min(hi.block + 1, blocks.len()) } else { blocks.len() }
+        for b in b_from..b_to {
+            let rows = blocks[b].page.rows
+            let r_from = if i == lo.item && b == lo.block { lo.row } else { 0 }
+            let r_to = if i == hi.item && b == hi.block { std.num.min(hi.row + 1, rows.len()) } else { rows.len() }
+            for r in r_from..r_to {
+                let (text, is_code, _) = chat_row_data(rows[r].2)
+                let code_last = match rows[r].2 { .Code { part, .. } => part.last, _ => false }
+                let from_b = if i == lo.item && b == lo.block && r == lo.row { std.text.floor_char_boundary(text, std.num.min(lo.byte, text.len())) } else { 0 }
+                let to_b = if i == hi.item && b == hi.block && r == hi.row { std.text.floor_char_boundary(text, std.num.min(hi.byte, text.len())) } else { text.len() }
+                if to_b < from_b { to_b = from_b }
+                let piece = text[from_b..to_b]
+                if prev_item is .Some(pi) {
+                    if pi != i { out.push("\n\n") } else if prev_block != Option<u64>.Some(b) { out.push("\n") } else if prev_code { if prev_code_last { out.push("\n") } } else if !out.ends_with(" ") && !out.ends_with("\n") && !piece.starts_with(" ") && !piece.is_empty() { out.push(" ") }
+                }
+                out.push(piece)
+                prev_item = .Some(i)
+                prev_block = .Some(b)
+                prev_code = is_code
+                prev_code_last = code_last
+            }
+        }
+    }
+    out
+}
+
+priv fn App.copy_chat_text(mut a: App, text: str) {
+    if text.is_empty() { return }
+    a.wants.push(.ClipSet { text: text.clone() })
+    a.clip = .Some(codered.core.Clip { text: text.clone(), whole_line: false, parts: [] })
+}
+
+/// Copies the conversation selection (or the right-clicked message when there is none).
+pub fn App.chat_copy_selected(mut a: App) -> bool {
+    let text = a.chat_selected_text()
+    if !text.is_empty() { a.copy_chat_text(text); return true }
+    if a.chat.clicked_item is .Some(i) {
+        a.chat.clicked_item = .None
+        let msg = a.chat_item_text(i)
+        if !msg.is_empty() { a.copy_chat_text(msg); return true }
+    }
+    false
+}
+
+/// One conversation item as plain text, for copying or screen readers.
+pub fn App.chat_item_text(a: App, i: u64) -> str {
+    if a.chat.talk.is_empty() || i >= a.chat.talk[0].session.items.len() { return "" }
+    let item = a.chat.talk[0].session.items[i]
+    match item.who {
+        .You | .Agent | .Thought | .Note | .Wrong => item.text.clone()
+        .Tool => {
+            let c = item.call
+            let lines: Vec<str> = [if c.title.is_empty() { c.kind.clone() } else { c.title.clone() }]
+            if !c.input.is_empty() { lines.push(c.input.clone()) }
+            for part in c.content {
+                match part {
+                    .Words { text } => if !text.is_empty() { lines.push(text.clone()) }
+                    .Diff { path, new, .. } => lines.push("$path\n$new")
+                    .Other { what } => lines.push("[$what]")
+                }
+            }
+            std.text.join(lines, "\n")
+        }
+    }
+}
+
+pub fn App.copy_chat_all(mut a: App) {
+    if a.chat.talk.is_empty() { return }
+    let parts: Vec<str> = []
+    for i in 0..a.chat.talk[0].session.items.len() {
+        let t = a.chat_item_text(i)
+        if !t.is_empty() { parts.push(move t) }
+    }
+    a.copy_chat_text(std.text.join(parts, "\n\n"))
+}
+
+// --- code blocks --------------------------------------------------------------------------------------
+
+/// The raw text of a fenced or indented code block in the conversation.
+pub fn App.chat_code(a: App, item: u64, block: u64) -> Option<str> {
+    if item >= a.chat.laid.len() || block >= a.chat.laid[item].blocks.len() { return .None }
+    if !a.chat.laid[item].blocks[block].is_code { return .None }
+    .Some(a.chat.laid[item].blocks[block].code.clone())
+}
+
+pub fn App.copy_chat_code(mut a: App, item: u64, block: u64) {
+    let .Some(code) = a.chat_code(item, block) else { return }
+    a.copy_chat_text(code)
+    a.say_brief("Copied")
+}
+
+/// Inserts a code block at the active editor's cursor(s) through `Doc.apply` so it can be undone.
+pub fn App.insert_chat_code(mut a: App, item: u64, block: u64) needs { std.sys.Fs } {
+    let .Some(code) = a.chat_code(item, block) else { return }
+    let .Some(i) = a.here() else { a.say("Open a file to insert into."); return }
+    if a.files[i].doc.read_only || a.files[i].damaged { a.say("This editor is read-only."); return }
+    a.files[i].doc.seal()
+    if a.files[i].doc.insert(code) {
+        a.files[i].doc.seal()
+        a.edited(i)
+        a.show_at(a.files[i].doc.cursor().head, false)
+        a.focus = .Editor
+        a.stale = true
+    }
+}

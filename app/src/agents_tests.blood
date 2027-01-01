@@ -458,7 +458,11 @@ priv fn App.agent_tells(mut a: App, update: str) needs { std.sys.Fs, std.os.Libc
     a.agent_says("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":$update}}")
 }
 
-priv fn chunk(who: str, text: str) -> str { "{\"sessionUpdate\":\"${who}_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"$text\"}}" }
+priv fn chunk(who: str, text: str) -> str {
+    let w = std.json.Writer.new()
+    w.str(text)
+    "{\"sessionUpdate\":\"${who}_message_chunk\",\"content\":{\"type\":\"text\",\"text\":${std.json.Writer.finish(move w)}}}"
+}
 
 /// A whole turn: `ask` is typed and `answer` comes back.
 priv fn App.chat_turn(mut a: App, ask: str, answer: str, id: u64) needs { std.sys.Fs, std.os.Libc } {
@@ -896,6 +900,131 @@ test "chat: nothing is sent when what's attached can't be read" {
             a.types("go")
             a.keys("enter")
             assert a.to_agent().is_empty() && a.chat.typed.buf.all() == "go" && a.chat.attached.len() == 1
+        }?
+    }
+}
+
+// --- selecting, copying and inserting code blocks -----------------------------------------------------
+
+priv fn last_clip(a: App) -> str {
+    let out = ""
+    for w in a.wants { if w is .ClipSet { text } { out = text.clone() } }
+    out
+}
+
+test "chat: text in the conversation can be dragged, selected and copied" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.ready()
+            a.chat_turn("ask one", "Hello brave world\n\nSecond paragraph here", 3)
+            a.paint()
+            // Find the painted row containing "Hello brave world".
+            let hit: Option<ChatRowHit> = .None
+            for h in a.chat.hits { if h.text.contains("Hello brave world") { hit = .Some(h.clone()); break } }
+            let .Some(r) = hit else { assert false; return }
+            let mid_y = r.y + r.h * 0.5
+            // Drag from start of row across "Hello brave".
+            let x1 = r.x + 1.0
+            let x2 = r.x + a.chat_x_at(r.text, r.code, r.runs, 11)
+            a.input(ui.InputEvent { kind: .Down { button: .Left, clicks: 1 }, x: x1, y: mid_y, rect: rect(0.0, 0.0, a.w, a.h), mods: ui.Mods {}, time_ns: 0 })
+            a.input(ui.InputEvent { kind: .Move, x: x2, y: mid_y, rect: rect(0.0, 0.0, a.w, a.h), mods: ui.Mods {}, time_ns: 0 })
+            a.input(ui.InputEvent { kind: .Up { button: .Left }, x: x2, y: mid_y, rect: rect(0.0, 0.0, a.w, a.h), mods: ui.Mods {}, time_ns: 0 })
+            assert a.chat_selected_text() == "Hello brave"
+            a.wants.clear()
+            a.keys("cmd+c")
+            assert last_clip(a) == "Hello brave"
+            // Escape clears the selection while keeping focus in Chat; a second Escape leaves Chat.
+            a.keys("escape")
+            assert a.chat.sel is .None && a.focus == (Focus.In { field: .Chat })
+            a.keys("escape")
+            assert a.focus is .Editor
+            // Double-clicking a word selects it.
+            let x_brave = r.x + a.chat_x_at(r.text, r.code, r.runs, 8)
+            a.input(ui.InputEvent { kind: .Down { button: .Left, clicks: 2 }, x: x_brave, y: mid_y, rect: rect(0.0, 0.0, a.w, a.h), mods: ui.Mods {}, time_ns: 0 })
+            a.input(ui.InputEvent { kind: .Up { button: .Left }, x: x_brave, y: mid_y, rect: rect(0.0, 0.0, a.w, a.h), mods: ui.Mods {}, time_ns: 0 })
+            assert a.chat_selected_text() == "brave"
+            // Cmd+A in the conversation selects all items.
+            a.keys("cmd+a")
+            let all = a.chat_selected_text()
+            assert all.contains("ask one") && all.contains("Hello brave world") && all.contains("Second paragraph here")
+            a.wants.clear()
+            a.keys("cmd+c")
+            assert last_clip(a) == all
+            // Typing in the input box clears conversation selection, and Cmd+A/Cmd+C act on the input.
+            a.types("draft")
+            assert a.chat.sel is .None
+            a.keys("cmd+a")
+            a.wants.clear()
+            a.keys("cmd+c")
+            assert last_clip(a) == "draft"
+            // Right-click menu offers Copy, Copy All and Select All.
+            a.open_menu(x_brave, mid_y, .Chat { act: .Talk })
+            assert a.menu is .Some(m) && m.items.len() == 3 && m.items[0].0 == "Copy" && m.items[1].0 == "Copy All"
+            a.wants.clear()
+            a.take_item(0)
+            assert last_clip(a) == "Hello brave world\n\nSecond paragraph here"
+            a.wants.clear()
+            a.run(.ChatCopyAll)
+            assert last_clip(a) == "ask one\n\nHello brave world\n\nSecond paragraph here"
+        }?
+    }
+}
+
+test "chat: code blocks have Copy and Insert at Cursor through Doc.apply" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.rs", "fn main() {\n    \n}\n")).is_ok()
+            assert a.open("$dir/a.rs")
+            let i = a.here() ?? 0
+            a.files[i].doc.set_cursor(16)
+            a.ready()
+            a.chat_turn("write code", "Try this:\n```rust\nlet x = 1;\nlet y = 2;\n```\nDone.", 3)
+            a.paint()
+            let words = a.canvas.words()
+            assert words.contains("rust") && words.contains("Copy") && words.contains("Insert")
+            // Find the code block in item 1 (the agent's reply).
+            let code_block: Option<u64> = .None
+            for b in 0..a.chat.laid[1].blocks.len() { if a.chat.laid[1].blocks[b].is_code { code_block = .Some(b) } }
+            let .Some(bi) = code_block else { assert false; return }
+            assert a.chat_name(.CopyCode { item: 1, block: bi }) == "Copy rust code"
+            assert a.chat_name(.InsertCode { item: 1, block: bi }) == "Insert rust code at Cursor"
+            // Dragging inside a code block selects exact code lines.
+            let c1: Option<ChatRowHit> = .None
+            let c2: Option<ChatRowHit> = .None
+            for h in a.chat.hits {
+                if h.code && h.text.contains("let x = 1;") { c1 = .Some(h.clone()) }
+                if h.code && h.text.contains("let y = 2;") { c2 = .Some(h.clone()) }
+            }
+            if c1 is .Some(r1) && c2 is .Some(r2) {
+                let sx = r1.x + a.chat_x_at(r1.text, true, [], 4)
+                let ex = r2.x + a.chat_x_at(r2.text, true, [], 5)
+                a.input(ui.InputEvent { kind: .Down { button: .Left, clicks: 1 }, x: sx, y: r1.y + r1.h * 0.5, rect: rect(0.0, 0.0, a.w, a.h), mods: ui.Mods {}, time_ns: 0 })
+                a.input(ui.InputEvent { kind: .Move, x: ex, y: r2.y + r2.h * 0.5, rect: rect(0.0, 0.0, a.w, a.h), mods: ui.Mods {}, time_ns: 0 })
+                a.input(ui.InputEvent { kind: .Up { button: .Left }, x: ex, y: r2.y + r2.h * 0.5, rect: rect(0.0, 0.0, a.w, a.h), mods: ui.Mods {}, time_ns: 0 })
+                assert a.chat_selected_text() == "x = 1;\nlet y"
+            } else { assert false }
+            // Copy button puts exact code on clipboard.
+            a.wants.clear()
+            assert a.press_on(.Chat { act: .CopyCode { item: 1, block: bi } })
+            assert last_clip(a) == "let x = 1;\nlet y = 2;"
+            // Insert button inserts at cursor through Doc.apply, undoable in one step.
+            assert a.press_on(.Chat { act: .InsertCode { item: 1, block: bi } })
+            assert a.focus is .Editor && a.files[i].doc.buf.all() == "fn main() {\n    let x = 1;\nlet y = 2;\n}\n" && a.files[i].doc.dirty()
+            a.keys("cmd+z")
+            assert a.files[i].doc.buf.all() == "fn main() {\n    \n}\n"
+            a.keys("cmd+shift+z")
+            assert a.files[i].doc.buf.all() == "fn main() {\n    let x = 1;\nlet y = 2;\n}\n"
+            // Refuses cleanly on a read-only editor.
+            a.files[i].doc.read_only = true
+            a.insert_chat_code(1, bi)
+            assert a.files[i].doc.buf.all() == "fn main() {\n    let x = 1;\nlet y = 2;\n}\n"
+            // And when no editor is open.
+            a.files[i].doc.read_only = false
+            a.close_tab(0, 0)
+            a.question = .None
+            a.groups[0].tabs.clear()
+            a.insert_chat_code(1, bi)
+            assert a.toast.contains("Open a file")
         }?
     }
 }
