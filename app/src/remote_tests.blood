@@ -1,0 +1,346 @@
+/// Remote-SSH, tried against a fake `ssh` that runs the remote shell commands on this computer.
+namespace codered
+
+/// A stand-in for `ssh` on POSIX: skip the options, then run the remote script with `sh`.
+priv const FAKE_SH: str = r#"#!/bin/sh
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --) shift 2; break ;;
+    -o|-p|-l|-i|-F) shift 2 ;;
+    -*) shift ;;
+    *) shift; break ;;
+  esac
+done
+here=$(dirname "$0")
+printf '%s\n' "$*" >> "$here/ssh.log"
+HOME="$here/home" exec /bin/sh -c "$1"
+"#
+
+/// The same on Windows: run the remote command's markers with PowerShell file operations.
+priv const FAKE_PS: str = r#"$ErrorActionPreference = 'Stop'
+$rest = @($args)
+$i = 0
+while ($i -lt $rest.Length) {
+  $a = [string]$rest[$i]
+  if ($a -eq '--') { $i += 2; break }
+  if ($a -eq '-o' -or $a -eq '-p' -or $a -eq '-l' -or $a -eq '-i' -or $a -eq '-F') { $i += 2; continue }
+  if ($a.StartsWith('-')) { $i += 1; continue }
+  $i += 1
+  break
+}
+$cmd = ''
+if ($i -lt $rest.Length) { $cmd = ($rest[$i..($rest.Length - 1)] -join ' ') }
+$here = Split-Path -Parent $MyInvocation.MyCommand.Path
+$homeDir = (Join-Path $here 'home').Replace('\','/')
+Add-Content -LiteralPath (Join-Path $here 'ssh.log') -Value ($args -join ' ')
+function Write-Err([string]$m) { [Console]::Error.WriteLine($m) }
+function Unquote-Sh([string]$s) {
+  $t = $s.Trim()
+  if ($t.Length -ge 2 -and $t.StartsWith("'") -and $t.EndsWith("'")) {
+    return $t.Substring(1, $t.Length - 2).Replace("'\''", "'")
+  }
+  return $t
+}
+function Get-Field([string]$name) {
+  $m = [regex]::Match($cmd, "(?m)^" + [regex]::Escape($name) + "=(.+)$")
+  if (-not $m.Success) { return '' }
+  return Unquote-Sh $m.Groups[1].Value
+}
+function Out-Bytes([byte[]]$b) { $o = [Console]::OpenStandardOutput(); $o.Write($b, 0, $b.Length); $o.Flush() }
+function Out-Text([string]$s) { $b = [Text.Encoding]::UTF8.GetBytes($s); Out-Bytes $b }
+function File-Stamp([string]$p) {
+  $fi = New-Object IO.FileInfo($p)
+  $sec = [DateTimeOffset]::new($fi.LastWriteTimeUtc).ToUnixTimeSeconds()
+  return "$sec $($fi.Length)"
+}
+if ($cmd.Contains('# codered-home')) {
+  Out-Text ($homeDir + "`n")
+  exit 0
+}
+if ($cmd.Contains('# codered-isdir')) {
+  $d = Get-Field 'd'
+  if ([IO.Directory]::Exists($d)) { exit 0 } else { Write-Err 'Not a folder.'; exit 4 }
+}
+if ($cmd.Contains('# codered-list')) {
+  $d = Get-Field 'd'
+  if (-not [IO.Directory]::Exists($d)) { Write-Err 'Not a folder.'; exit 4 }
+  $n = 0
+  $o = [Console]::OpenStandardOutput()
+  foreach ($e in [IO.Directory]::GetFileSystemEntries($d)) {
+    $name = [IO.Path]::GetFileName($e)
+    if ($name -eq '.git') { continue }
+    $n += 1
+    if ($n -gt 5000) { break }
+    $kind = if ([IO.Directory]::Exists($e)) { 'd' } else { 'f' }
+    $o.WriteByte([byte][char]$kind); $o.WriteByte(0)
+    $b = [Text.Encoding]::UTF8.GetBytes($name)
+    $o.Write($b, 0, $b.Length); $o.WriteByte(0)
+  }
+  $o.Flush()
+  exit 0
+}
+if ($cmd.Contains('# codered-read')) {
+  $f = Get-Field 'f'
+  if (-not [IO.File]::Exists($f)) { Write-Err 'Not a file.'; exit 4 }
+  $fi = New-Object IO.FileInfo($f)
+  if ($fi.Length -gt 5000000) { Write-Err 'It is too large to open from a remote host.'; exit 6 }
+  Out-Text ("CODERED1 " + (File-Stamp $f) + "`n")
+  Out-Bytes ([IO.File]::ReadAllBytes($f))
+  exit 0
+}
+if ($cmd.Contains('# codered-write')) {
+  $f = Get-Field 'f'
+  $expect = Get-Field 'expect'
+  $ms = New-Object IO.MemoryStream
+  $in = [Console]::OpenStandardInput()
+  $buf = New-Object byte[] 65536
+  while (($nread = $in.Read($buf, 0, $buf.Length)) -gt 0) { $ms.Write($buf, 0, $nread) }
+  $bytes = $ms.ToArray()
+  if ($expect -ne '*') {
+    if (-not [IO.File]::Exists($f)) { Write-Err 'It is no longer on the remote host.'; exit 3 }
+    if ((File-Stamp $f) -ne $expect) { Write-Err 'It changed on the remote host.'; exit 3 }
+  }
+  $tmp = $f + '.codered-tmp-' + $PID
+  [IO.File]::WriteAllBytes($tmp, $bytes)
+  if ([IO.File]::Exists($f)) { [IO.File]::Replace($tmp, $f, $null) } else { [IO.File]::Move($tmp, $f) }
+  Out-Text ("CODERED1 " + (File-Stamp $f) + "`n")
+  exit 0
+}
+Write-Err 'Unknown remote command.'
+exit 2
+"#
+
+/// Writes the fake ssh and points the window at it.
+priv fn App.with_fake_ssh(mut a: App, dir: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    assert (try std.sys.Fs.make_dir_all("$dir/home")).is_ok()
+    if std.os.target() is .Windows {
+        assert (try write("$dir/fake-ssh.ps1", FAKE_PS)).is_ok()
+        let pw = std.sys.which("pwsh.exe", std.sys.WhichMode.AllowScripts) ?? "powershell.exe"
+        a.ssh_command = [pw, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", "$dir/fake-ssh.ps1"]
+    } else {
+        assert (try write("$dir/fake-ssh.sh", FAKE_SH)).is_ok()
+        a.ssh_command = ["/bin/sh", "$dir/fake-ssh.sh"]
+    }
+}
+
+priv fn pick_at(a: App, label: str) -> Option<u64> {
+    match a.picker {
+        .Some(p) => { for k in 0..p.picks.len() { if p.picks[k].label == label { return .Some(k) } }; return .None }
+        .None => return .None
+    }
+}
+
+priv fn row_at(a: App, name: str) -> Option<u64> {
+    for i in 0..a.rows.len() { if a.rows[i].name == name { return .Some(i) } }
+    .None
+}
+
+priv fn has_named(a: App, act: Act, text: str) -> bool {
+    for n in a.names() { if n.act == act && n.label.contains(text) { return true } }
+    false
+}
+
+test "remote: ssh config lists hosts with details, skips wildcards and follows includes" {
+    let text = r#"
+# a comment
+Host box
+  HostName 192.0.2.10
+  User dev
+  Port 2222
+Host alpha beta
+  HostName alpha.example.com
+Host *.internal !bad
+  User no
+Host -oProxyCommand=evil
+  HostName evil
+Host *
+  User star
+"#
+    let hosts = parse_ssh_config(text)
+    assert hosts.len() == 3
+    assert hosts[0].alias == "box" && hosts[0].hostname == "192.0.2.10" && hosts[0].user == "dev" && hosts[0].port == 2222
+    assert hosts[0].detail() == "dev@192.0.2.10:2222"
+    assert hosts[1].alias == "alpha" && hosts[1].hostname == "alpha.example.com" && hosts[1].detail() == "alpha.example.com"
+    assert hosts[2].alias == "beta" && hosts[2].hostname == "alpha.example.com"
+    assert valid_target("box") && valid_target("deploy@box.example") && valid_target("user@10.0.0.2") && valid_target("[::1]") && valid_target("user@[::1]")
+    assert !valid_target("") && !valid_target("-oProxyCommand=id") && !valid_target("user@-host") && !valid_target("two@@hosts")
+    assert !valid_target("host name") && !valid_target("host;rm") && !valid_target("host$(id)") && !valid_target("host/path")
+    assert split_target("user@box:/srv/app") == ("user@box", "/srv/app")
+    assert split_target("user@box") == ("user@box", "")
+    assert split_target("user@[::1]:/x") == ("user@[::1]", "/x")
+    let hosts_round = parse_ssh_config("")
+    assert hosts_round.is_empty()
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.user_home = dir.clone()
+            assert (try std.sys.Fs.make_dir_all("$dir/.ssh/other")).is_ok()
+            assert (try write("$dir/.ssh/config", "Include other/*.conf\nInclude config\nHost main\n  HostName main.example.com\n  User me\n  Port 22\n")).is_ok()
+            assert (try write("$dir/.ssh/other/included.conf", "Host side\n  HostName 10.0.0.7\n  User admin\n  Port 2200\n")).is_ok()
+            let got = a.ssh_hosts()
+            assert got.len() == 2
+            assert got[0].alias == "main" && got[0].detail() == "me@main.example.com:22"
+            assert got[1].alias == "side" && got[1].detail() == "admin@10.0.0.7:2200"
+            assert a.find_ssh_host("side") is .Some(h) && h.hostname == "10.0.0.7"
+            assert a.find_ssh_host("absent") is .None
+        }?
+    }
+}
+
+test "remote: connect with a fake ssh, browse, edit, save, report conflicts, and close" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.with_fake_ssh(dir)
+            let remote_root = "$dir/remote/proj"
+            assert (try std.sys.Fs.make_dir_all("$remote_root/sub")).is_ok()
+            assert (try std.sys.Fs.make_dir_all("$remote_root/.git")).is_ok()
+            assert (try std.sys.Fs.make_dir_all("$dir/.ssh")).is_ok()
+            assert (try write("$remote_root/a.txt", "one\ntwo\n")).is_ok()
+            assert (try write("$remote_root/sub/b.txt", "b\n")).is_ok()
+            assert (try write("$remote_root/.git/HEAD", "ref: x\n")).is_ok()
+            assert (try write("$dir/.ssh/config", "Host box\n  HostName 127.0.0.1\n  User dev\n  Port 2222\nHost other\n  HostName 10.0.0.9\n")).is_ok()
+            a.user_home = dir.clone()
+            a.run(.Remote { act: .Connect })
+            assert a.picker is .Some(p) && p.picks.len() == 2
+            let box_at = pick_at(a, "box") ?? 99
+            assert box_at < 2
+            a.take_pick(box_at)
+            assert a.picker is .Some(p) && p.remote == "path"
+            a.types(remote_root)
+            a.take_pick(0)
+            assert a.remote.connected() && a.remote.host == "box" && a.remote.target == "box" && a.remote.root == remote_root
+            assert a.remote.user == "dev" && a.remote.port == 2222 && a.root == remote_root
+            assert a.rows.len() == 2 && a.rows[0].name == "sub" && a.rows[0].dir && a.rows[1].name == "a.txt"
+            assert row_at(a, ".git") is .None
+            let sub = row_at(a, "sub") ?? 9
+            a.row = .Some(sub)
+            a.pick_row(sub)
+            assert a.rows.len() == 3 && row_at(a, "b.txt") is .Some(i) && a.rows[i].depth == 1
+            let a_at = row_at(a, "a.txt") ?? 9
+            a.row = .Some(a_at)
+            a.pick_row(a_at)
+            a.focus = .Editor
+            assert a.files.len() == 1 && a.files[0].path == "$remote_root/a.txt" && a.text() == "one\ntwo\n"
+            assert a.files[0].paint.language == "Plain Text"
+            // The title and status badge carry the remote name, and screen readers hear it.
+            a.settings = Settings.parse("{ \"window.title\": \"$${remoteName}$${separator}$${activeEditorShort}\" }")
+            assert a.title() == "SSH: box — a.txt"
+            a.settings = Settings.parse("")
+            assert a.title().contains("[SSH: box]")
+            a.paint()
+            assert a.canvas.words().contains("SSH: box") && a.remote_badge_w() > ACTIVITY_W
+            assert has_named(a, .Remote, "SSH: box")
+            assert a.names().any({ (n: Named) -> bool => n.kind is .Note && n.label.contains("SSH: box") })
+            // Typing is local, saving goes back over ssh, and undo keeps working.
+            a.types("X")
+            assert a.text() == "Xone\ntwo\n" && a.files[0].doc.dirty()
+            a.keys("cmd+s")
+            assert !a.files[0].doc.dirty() && a.question is .None
+            assert (try std.sys.Fs.read_text("$remote_root/a.txt")).ok() == .Some("Xone\ntwo\n")
+            a.keys("cmd+z")
+            assert a.text() == "one\ntwo\n"
+            a.keys("cmd+shift+z")
+            assert a.text() == "Xone\ntwo\n"
+            // Somebody else wrote it: the save asks first and keeps both until answered.
+            assert (try write("$remote_root/a.txt", "theirs\n")).is_ok()
+            a.types("mine ")
+            a.keys("cmd+s")
+            assert a.question is .Some(q) && q.title.contains("remote host")
+            assert (try std.sys.Fs.read_text("$remote_root/a.txt")).ok() == .Some("theirs\n")
+            assert a.text() == "Xmine one\ntwo\n" && a.files[0].doc.dirty()
+            a.keys("escape")
+            assert a.question is .None && a.files[0].doc.dirty()
+            a.keys("cmd+s")
+            assert a.question is .Some(_)
+            a.answer(0)
+            assert (try std.sys.Fs.read_text("$remote_root/a.txt")).ok() == .Some("Xmine one\ntwo\n") && !a.files[0].doc.dirty()
+            // Choosing the version on the remote host reloads it and clears the conflict.
+            assert (try write("$remote_root/a.txt", "other\n")).is_ok()
+            a.types("zz")
+            a.keys("cmd+s")
+            assert a.question is .Some(_)
+            a.answer(1)
+            assert a.text() == "other\n" && !a.files[0].doc.dirty() && a.question is .None
+            assert (try write("$remote_root/a.txt", "Xmine one\ntwo\n")).is_ok()
+            a.reload(0)
+            assert a.text() == "Xmine one\ntwo\n" && !a.files[0].doc.dirty()
+            // A terminal on the host is `ssh -t`.
+            let fake_cmd = a.ssh_command.clone()
+            a.ssh_command = []
+            a.new_term()
+            let argv = a.terms[0].argv
+            assert argv.len() >= 5 && argv[0] == "ssh" && argv[1] == "-t" && argv[2] == "--" && argv[3] == "box"
+            assert argv[4].contains("cd -- ") && argv[4].contains(remote_root)
+            a.ssh_command = fake_cmd
+            // Closing asks about unsaved text, and cancelling keeps the connection and the text.
+            a.focus = .Editor
+            a.files[0].doc.set_cursor(0)
+            a.types("dirty ")
+            a.run(.Remote { act: .Close })
+            assert a.question is .Some(q) && q.title.contains("Do you want to save the changes")
+            a.keys("escape")
+            assert a.remote.connected() && a.files.len() == 1 && a.files[0].doc.dirty()
+            a.run(.Remote { act: .Close })
+            assert a.question is .Some(_)
+            a.answer(0)
+            assert !a.remote.connected() && a.root.is_empty() && a.files.is_empty()
+            assert (try std.sys.Fs.read_text("$remote_root/a.txt")).ok() == .Some("dirty Xmine one\ntwo\n")
+            // Typed user@host:/path connects without a second question, and user@host defaults to home.
+            a.user_home = dir.clone()
+            a.run(.Remote { act: .Connect })
+            a.types("deploy@box:$remote_root")
+            let typed = pick_at(a, "Connect to deploy@box:$remote_root") ?? 99
+            assert typed < 9
+            a.take_pick(typed)
+            assert a.remote.connected() && a.remote.host == "deploy@box" && a.remote.target == "deploy@box" && a.remote.root == remote_root
+            assert a.remote_name() == "SSH: deploy@box"
+            a.run(.Remote { act: .Close })
+            assert !a.remote.connected()
+            a.run(.Remote { act: .Connect })
+            a.types("deploy@box")
+            let by_hand = pick_at(a, "Connect to deploy@box") ?? 99
+            assert by_hand < 9
+            a.take_pick(by_hand)
+            assert a.picker is .Some(p) && p.remote == "path" && p.remote_host == "deploy@box"
+            a.keys("enter")
+            assert a.remote.connected() && a.remote.root == "$dir/home"
+        }?
+    }
+}
+
+test "remote: quoting and validation keep shell input safe, and odd paths work" {
+    assert quote_posix("plain") == "'plain'"
+    assert quote_posix("a'b") == "'a'\\''b'"
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.with_fake_ssh(dir)
+            let remote = "$dir/remote/proj"
+            assert (try std.sys.Fs.make_dir_all(remote)).is_ok()
+            assert (try write("$remote/a.txt", "ok\n")).is_ok()
+            // A host that would be an option to ssh is refused before anything runs.
+            a.connect_remote("-oProxyCommand=touch $dir/pwned", remote)
+            assert !a.remote.connected()
+            assert (try std.sys.Fs.stat("$dir/pwned")).is_err()
+            assert (try std.sys.Fs.stat("$dir/ssh.log")).is_err()
+            a.connect_remote("user@-host", remote)
+            assert !a.remote.connected()
+            // A hostile remote path is a path, never a command.
+            let marker = "$dir/escaped"
+            a.connect_remote("box", "$remote/'; touch $marker; echo '")
+            assert !a.remote.connected()
+            assert (try std.sys.Fs.stat(marker)).is_err()
+            // Apostrophes and spaces in a folder and file name still work.
+            let odd = "$dir/remote/it's a box"
+            assert (try std.sys.Fs.make_dir_all(odd)).is_ok()
+            let file = "$odd/file name's.txt"
+            assert (try write(file, "quoted\n")).is_ok()
+            a.connect_remote("box", odd)
+            assert a.remote.connected() && a.remote.root == odd
+            assert a.rows.len() == 1 && a.rows[0].name == "file name's.txt"
+            assert a.open(file) && a.text() == "quoted\n"
+            a.focus = .Editor
+            a.types("ok ")
+            a.keys("cmd+s")
+            assert (try std.sys.Fs.read_text(file)).ok() == .Some("ok quoted\n")
+        }?
+    }
+}
