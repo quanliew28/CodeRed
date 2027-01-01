@@ -9,42 +9,60 @@ pub struct Halt { pub path: str, pub line: u64, pub on: bool = true, pub when: s
 /// A line among the variables: a scope, a variable or a part of one.
 pub struct Node { pub depth: u64, pub name: str, pub value: str = "", pub inside: u64 = 0, pub open: bool = false, pub filled: bool = false, pub scope: bool = false, pub path: str = "" }
 
-pub struct Watch { pub text: str, pub value: str = "", pub asked: u64 = 0, pub bad: bool = false }
+pub struct Watch { pub text: str, pub value: str = "", pub asked: u64 = 0, pub bad: bool = false, pub whose: u64 = 0 }
 
 @derive(Copy, Eq, Show)
 pub enum Part4 { Variables, Watch, Calls, Halts }
 
 @derive(Copy, Eq)
-pub enum BugRow { Head { part: Part4 }, Node { at: u64 }, Watch { at: u64 }, Thread { at: u64 }, Frame { at: u64 }, Halt { at: u64 }, Hint { part: Part4 } }
+pub enum BugRow { Head { part: Part4 }, Session { at: u64 }, Node { at: u64 }, Watch { at: u64 }, Thread { at: u64 }, Frame { at: u64 }, Halt { at: u64 }, Hint { part: Part4 } }
 
-pub struct Debug {
-    pub halts: Vec<Halt> = []
-    /// The conversation, or nothing when none is going on.
-    pub talk: Vec<codered.dap.Session> = []
-    pub command: Vec<str> = []
+/// One running debug session: its own adapter, threads, stack, scopes and variables.
+pub struct BugSession {
+    pub id: u64,
+    pub talk: codered.dap.Session,
+    pub command: Vec<str> = [],
     pub dir: str = ""
-    /// Goes up with every session, so the window's loop knows which program belongs to it.
-    pub gen: u64 = 0
     pub name: str = ""
     pub kind: str = ""
     pub plain: bool = false
-    pub last: str = ""
-    /// Start again once this one has ended.
-    again: bool = false
+    pub config: str = ""
+    pub how: str = "launch"
+    pub after: str = ""
     /// The task that has to go well first.
-    first: str = ""
-    after: str = ""
-    config: str = ""
-    how: str = "launch"
-    pub threads: Vec<(u64, str)> = []
-    pub thread: u64 = 0
+    pub first: str = ""
+    /// Start again once this one has ended.
+    pub again: bool = false
     pub stopped: bool = false
     pub why: str = ""
+    pub threads: Vec<(u64, str)> = []
+    pub thread: u64 = 0
     pub frames: Vec<codered.dap.Frame> = []
     pub frame: u64 = 0
     pub nodes: Vec<Node> = []
     /// What was open, by path, so it opens again after a step.
-    opened: Vec<str> = []
+    pub opened: Vec<str> = []
+    asked: Vec<u64> = []
+    /// Which compound started this session, and whether stopping one stops all of it.
+    pub compound: u64 = 0
+    pub stop_all: bool = false
+}
+
+/// A compound configuration: several configurations started together.
+pub struct Compound { pub name: str, pub configurations: Vec<str> = [], pub stop_all: bool = false }
+
+pub struct Debug {
+    pub halts: Vec<Halt> = []
+    /// The active conversations, in the order they started.
+    pub sessions: Vec<BugSession> = []
+    /// The id of the session shown in Variables, Watch and the Debug Console.
+    pub active: u64 = 0
+    /// Goes up with every session, so the window's loop knows which program belongs to it.
+    pub gen: u64 = 0
+    /// The last launch, for starting again when nothing is running.
+    pub plain: bool = false
+    pub last: str = ""
+    next_compound: u64 = 0
     pub watches: Vec<Watch> = []
     /// The console: what kind of output each line is, and its text.
     pub lines: Vec<(str, str)> = []
@@ -53,7 +71,6 @@ pub struct Debug {
     pub typed: codered.core.Doc
     past: Vec<str> = []
     past_at: u64 = 0
-    asked: Vec<u64> = []
     /// Lines the console is scrolled up from its end.
     pub back: f32 = 0.0
     pub at: Option<u64> = .None
@@ -67,9 +84,31 @@ priv const LINES_MAX: u64 = 5000
 
 pub fn Debug.new() -> Debug { Debug { typed: codered.core.Doc.from_str("") } }
 
-pub fn App.debugging(a: App) -> bool { !a.debug.talk.is_empty() || !a.debug.first.is_empty() }
+pub fn App.debugging(a: App) -> bool { !a.debug.sessions.is_empty() }
 
-pub fn App.debug_state(a: App) -> str { if a.debug.talk.is_empty() { if a.debug.first.is_empty() { "inactive" } else { "initializing" } } else if a.debug.stopped { "stopped" } else if a.debug.talk[0].phase is .Starting { "initializing" } else { "running" } }
+pub fn App.bug_index(a: App, id: u64) -> Option<u64> {
+    for k in 0..a.debug.sessions.len() { if a.debug.sessions[k].id == id { return .Some(k) } }
+    .None
+}
+
+pub fn App.bug_active(a: App) -> Option<u64> { a.bug_index(a.debug.active) }
+
+pub fn App.debug_stopped(a: App) -> bool { match a.bug_active() { .Some(k) => a.debug.sessions[k].stopped, .None => false } }
+
+pub fn App.debug_kind(a: App) -> str { match a.bug_active() { .Some(k) => a.debug.sessions[k].kind.clone(), .None => "" } }
+
+pub fn App.bug_words(a: App, k: u64) -> str {
+    if k >= a.debug.sessions.len() { return "" }
+    if a.debug.sessions[k].stopped { if a.debug.sessions[k].why.is_empty() { "paused" } else { "paused: ${a.debug.sessions[k].why}" } }
+    else if !a.debug.sessions[k].first.is_empty() || a.debug.sessions[k].talk.phase is .Starting { "starting" }
+    else if a.debug.sessions[k].talk.phase is .Closing { "stopping" } else { "running" }
+}
+
+pub fn App.debug_state(a: App) -> str {
+    if a.debug.sessions.is_empty() { return "inactive" }
+    let .Some(k) = a.bug_active() else { return "inactive" }
+    if a.debug.sessions[k].stopped { "stopped" } else if !a.debug.sessions[k].first.is_empty() || a.debug.sessions[k].talk.phase is .Starting { "initializing" } else { "running" }
+}
 
 // --- breakpoints ---------------------------------------------------------------------------------------
 
@@ -78,14 +117,22 @@ pub fn App.halt_at(a: App, path: str, line: u64) -> Option<u64> {
     .None
 }
 
-/// Tells the debugger about a file's breakpoints again.
-priv fn App.send_halts(mut a: App, path: str) {
-    a.stale = true
-    if a.debug.talk.is_empty() || a.debug.plain { return }
+priv fn App.points_at(a: App, path: str) -> Vec<codered.dap.Point> {
     let points: Vec<codered.dap.Point> = []
     for h in a.debug.halts { if h.path == path && h.on { points.push(codered.dap.Point { line: h.line + 1, condition: h.when.clone(), hits: h.hits.clone(), log: h.log.clone() }) } }
     if a.debug.once is .Some(x) && x.0 == path { points.push(codered.dap.Point { line: x.1 + 1 }) }
-    a.debug.talk[0].points(path, points)
+    points
+}
+
+/// Tells every debugger about a file's breakpoints again.
+priv fn App.send_halts(mut a: App, path: str) {
+    a.stale = true
+    for k in 0..a.debug.sessions.len() {
+        if a.debug.sessions[k].plain || !a.debug.sessions[k].first.is_empty() { continue }
+        if a.debug.sessions[k].talk.phase is .Down { continue }
+        let points = a.points_at(path)
+        a.debug.sessions[k].talk.points(path, points)
+    }
 }
 
 priv fn App.sort_halts(mut a: App) {
@@ -155,14 +202,40 @@ pub fn Halt.say(h: Halt) -> str {
 
 priv fn quoted(s: str) -> str { let w = std.json.Writer.new(); w.str(s); std.json.Writer.finish(move w) }
 
+/// The configurations and compounds of a launch.json, and what's wrong with it.
+priv fn parse_launch(text: str) -> (Vec<(str, std.json.Value)>, Vec<Compound>, str) {
+    let out: Vec<(str, std.json.Value)> = []
+    let comps: Vec<Compound> = []
+    if text.trim().is_empty() { return (out, comps, "") }
+    let parsed = try std.json.Value.parse(plain_json(text))
+    let .Ok(all) = move parsed else { return (out, comps, "launch.json has syntax errors. Correct them before debugging.") }
+    if all.get_view("configurations") is .Some(list) { for i in 0..list.len() { if list.at_view(i) is .Some(v) && !json_s(v, "name").is_empty() { out.push((json_s(v, "name"), v.to_owned())) } } }
+    if all.get_view("compounds") is .Some(list) {
+        for i in 0..list.len() {
+            let .Some(v) = list.at_view(i) else { continue }
+            let name = json_s(v, "name")
+            if name.is_empty() { continue }
+            let names: Vec<str> = []
+            if v.get_view("configurations") is .Some(cs) {
+                for k in 0..cs.len() { if cs.at_view(k) is .Some(x) && x.as_str() is .Some(s) && !s.is_empty() { names.push(s.clone()) } }
+            }
+            let stop = match v.get_view("stopAll") { .Some(x) => x.as_bool() ?? false, .None => false }
+            comps.push(Compound { name, configurations: names, stop_all: stop })
+        }
+    }
+    (out, comps, "")
+}
+
 /// The configurations of a launch.json: their names and what's in them, and what's wrong with it.
 pub fn read_launch(text: str) -> (Vec<(str, std.json.Value)>, str) {
-    let out: Vec<(str, std.json.Value)> = []
-    if text.trim().is_empty() { return (out, "") }
-    let parsed = try std.json.Value.parse(plain_json(text))
-    let .Ok(all) = move parsed else { return (out, "launch.json has syntax errors. Correct them before debugging.") }
-    if all.get_view("configurations") is .Some(list) { for i in 0..list.len() { if list.at_view(i) is .Some(v) && !json_s(v, "name").is_empty() { out.push((json_s(v, "name"), v.to_owned())) } } }
-    (out, "")
+    let (out, _comps, wrong) = parse_launch(text)
+    (out, wrong)
+}
+
+/// The compound configurations of a launch.json.
+pub fn read_compounds(text: str) -> (Vec<Compound>, str) {
+    let (_out, comps, wrong) = parse_launch(text)
+    (comps, wrong)
 }
 
 /// A value as JSON again, with `$${...}` filled in everywhere.
@@ -234,53 +307,129 @@ pub fn App.launches(mut a: App) -> Vec<(str, std.json.Value, str)> needs { std.s
     out
 }
 
+/// What can be debugged: the compounds of the workspace file and each folder's.
+pub fn App.compounds(mut a: App) -> Vec<(Compound, str)> needs { std.sys.Fs } {
+    let out: Vec<(Compound, str)> = []
+    let from: Vec<(str, str)> = [(a.space_part("launch"), "")]
+    for r in a.roots() { from.push((small_text(join(r, ".vscode/launch.json")), r.clone())) }
+    for (text, root) in from {
+        let (all, _wrong) = read_compounds(text)
+        for c in all {
+            let shown = c.name.clone()
+            if out.any({ (x: (Compound, str)) -> bool => x.0.name == shown }) && a.root_at(root) is .Some(k) { let shown2 = "$shown (${a.folders[k].name})"; out.push((Compound { name: shown2, configurations: c.configurations.clone(), stop_all: c.stop_all }, root.clone())) } else { out.push((Compound { name: shown, configurations: c.configurations.clone(), stop_all: c.stop_all }, root.clone())) }
+        }
+    }
+    out
+}
+
+/// A configuration made ready to start: its debugger, its filled-in parameters and its tasks.
+priv struct Plan { pub kind: str, pub command: Vec<str>, pub dir: str, pub text: str, pub how: str, pub after: str, pub first: str, pub plain: bool }
+
+priv fn App.plan_debug(mut a: App, label: str, v: std.json.Value, root: str, plain: bool) -> (Option<Plan>, str) needs { std.sys.Fs } {
+    let kind = json_s(v, "type")
+    let command = a.debugger(kind)
+    if command.is_empty() { return (.None, "CodeRed doesn't know a debugger for \"$kind\". Name its program in the codered.debugAdapters setting.") }
+    let why = ""
+    a.meant = root.clone()
+    let text = a.launch_text(v, kind, plain, mut why)
+    a.meant = ""
+    if !why.is_empty() { return (.None, "\"$label\" can't start: $why.") }
+    (.Some(Plan { kind, command, dir: a.base_root(), text, how: if json_s(v, "request") == "attach" { "attach" } else { "launch" }, after: json_s(v, "postDebugTask"), first: json_s(v, "preLaunchTask"), plain }), "")
+}
+
+/// Where a compound's child configuration is: its own launch.json first, then anywhere.
+priv fn App.child_config(mut a: App, root: str, child: str) -> Option<(str, std.json.Value, str)> needs { std.sys.Fs } {
+    let text = if root.is_empty() { a.space_part("launch") } else { small_text(join(root, ".vscode/launch.json")) }
+    let (own, _) = read_launch(text)
+    for (n, v) in own { if n == child { return .Some((n.clone(), v.clone(), root.clone())) } }
+    let all = a.launches()
+    for (n, v, r) in all { if n == child && (root.is_empty() || r == root) { return .Some((n.clone(), v.clone(), r.clone())) } }
+    .None
+}
+
 /// Starts debugging, or with `plain` only runs the program. Without a name, the one used last or
 /// the only one; else it's asked.
 pub fn App.start_debug(mut a: App, name: str, plain: bool) needs { std.sys.Fs, std.os.Libc } {
-    if a.debugging() { return }
     if a.root.is_empty() { a.say("Open a folder first."); return }
     if !a.trusted() { a.ask_trust(true); return }
+    if name.is_empty() && a.debugging() { return }
     let all = a.launches()
-    if all.is_empty() { a.say("There's nothing to debug yet. Debug: Open launch.json makes a configuration."); return }
+    let comps = a.compounds()
+    if all.is_empty() && comps.is_empty() { a.say("There's nothing to debug yet. Debug: Open launch.json makes a configuration."); return }
     let want = if name.is_empty() { a.debug.last.clone() } else { name.clone() }
-    let at: Option<u64> = if all.len() == 1 { .Some(0) } else { .None }
-    for k in 0..all.len() { if all[k].0 == want { at = .Some(k) } }
-    let .Some(k) = at else { a.pick_launch(plain); return }
+    let cfg: Option<u64> = .None
+    for k in 0..all.len() { if all[k].0 == want { cfg = .Some(k) } }
+    let cmp: Option<u64> = .None
+    for k in 0..comps.len() { if comps[k].0.name == want { cmp = .Some(k) } }
+    if cfg is .None && cmp is .None {
+        if all.len() + comps.len() == 1 {
+            if all.len() == 1 { cfg = .Some(0) } else { cmp = .Some(0) }
+        } else { a.pick_launch(plain); return }
+    }
     for i in 0..a.files.len() { if a.files[i].doc.dirty() && !a.files[i].path.is_empty() && a.question is .None { let _ = a.save(i, false) } }
     if a.question is .Some(_) { return }
-    let v = all[k].1.clone()
-    let kind = json_s(v, "type")
-    let command = a.debugger(kind)
-    if command.is_empty() { a.say("CodeRed doesn't know a debugger for \"$kind\". Name its program in the codered.debugAdapters setting."); return }
-    let why = ""
-    a.meant = all[k].2.clone()
-    let text = a.launch_text(v, kind, plain, mut why)
-    let dir = a.base_root()
-    a.meant = ""
-    if !why.is_empty() { a.say("\"${all[k].0}\" can't start: $why."); return }
-    a.debug.last = all[k].0.clone()
-    a.debug.name = all[k].0.clone()
-    a.debug.kind = kind
+    if cfg is .Some(k) {
+        let label = all[k].0.clone()
+        let v = all[k].1.clone()
+        let root = all[k].2.clone()
+        let (plan, why) = a.plan_debug(label.clone(), v, root, plain)
+        let .Some(p) = move plan else { a.say(why); return }
+        a.debug.last = label.clone()
+        a.debug.plain = plain
+        a.debug.lines = []
+        a.debug.partial = false
+        a.debug.back = 0.0
+        let _ = a.start_plan(label, p, 0, false)
+        return
+    }
+    let .Some(ci) = cmp else { return }
+    let comp = comps[ci].0.clone()
+    let root = comps[ci].1.clone()
+    a.start_compound(comp, root, plain)
+}
+
+priv fn App.start_compound(mut a: App, c: Compound, root: str, plain: bool) needs { std.sys.Fs, std.os.Libc } {
+    if c.configurations.is_empty() { a.say("Compound \"${c.name}\" has no configurations."); return }
+    let ready: Vec<(str, Plan)> = []
+    for child in c.configurations {
+        let found = a.child_config(root, child.clone())
+        let .Some((shown, v, cfg_root)) = found else { a.say("Compound \"${c.name}\" names \"$child\", which isn't in launch.json."); return }
+        let (plan, why) = a.plan_debug(shown.clone(), v, cfg_root, plain)
+        let .Some(p) = move plan else { a.say(why); return }
+        ready.push((shown, move p))
+    }
+    if ready.is_empty() { return }
+    a.debug.next_compound += 1
+    let cid = a.debug.next_compound
+    a.debug.last = c.name.clone()
     a.debug.plain = plain
-    a.debug.command = command
-    a.debug.how = if json_s(v, "request") == "attach" { "attach" } else { "launch" }
-    a.debug.config = text
-    a.debug.after = json_s(v, "postDebugTask")
-    a.debug.dir = dir
     a.debug.lines = []
     a.debug.partial = false
     a.debug.back = 0.0
-    let first = json_s(v, "preLaunchTask")
-    if first.is_empty() { a.open_talk(); return }
-    a.debug.first = first.clone()
-    a.run_task(first)
+    let first_id: u64 = 0
+    for (shown, p) in ready {
+        let id = a.start_plan(shown, p, cid, c.stop_all)
+        if first_id == 0 { first_id = id }
+    }
+    a.debug.active = first_id
+    for w in 0..a.debug.watches.len() { a.debug.watches[w].value = ""; a.debug.watches[w].asked = 0; a.debug.watches[w].bad = false; a.debug.watches[w].whose = 0 }
     a.stale = true
 }
 
-priv fn App.open_talk(mut a: App) {
-    a.debug.first = ""
+priv fn App.start_plan(mut a: App, name: str, p: Plan, compound: u64, stop_all: bool) -> u64 needs { std.sys.Fs, std.os.Libc } {
     a.debug.gen += 1
-    a.debug.talk = [codered.dap.Session.new(a.debug.kind, a.debug.how, a.debug.config)]
+    let id = a.debug.gen
+    let talk = codered.dap.Session.new(p.kind.clone(), p.how.clone(), p.text.clone())
+    let first = p.first.clone()
+    a.debug.sessions.push(BugSession { id, talk, command: p.command.clone(), dir: p.dir.clone(), name: name.clone(), kind: p.kind.clone(), plain: p.plain, config: p.text.clone(), how: p.how.clone(), after: p.after.clone(), first: first.clone(), compound, stop_all })
+    a.debug.active = id
+    for w in 0..a.debug.watches.len() { a.debug.watches[w].value = ""; a.debug.watches[w].asked = 0; a.debug.watches[w].bad = false; a.debug.watches[w].whose = 0 }
+    if !first.is_empty() { a.run_task(first) } else { a.open_talk_ui() }
+    a.stale = true
+    id
+}
+
+priv fn App.open_talk_ui(mut a: App) {
     let was = a.focus
     a.open_dock(.Console)
     a.focus = if was is .Dock | .Term { .Editor } else { was }
@@ -289,7 +438,11 @@ priv fn App.open_talk(mut a: App) {
 
 pub fn App.pick_launch(mut a: App, plain: bool) needs { std.sys.Fs } {
     let all = a.launches()
-    a.picker = .Some(Picker { field: field(""), given: [Pick { label: n.clone(), detail: json_s(v, "type"), choice: .Launch { name: n.clone(), plain } } for (n, v, _) in all], fixed: true, hint: "Select what to debug" })
+    let comps = a.compounds()
+    let picks: Vec<Pick> = []
+    for (n, v, _) in all { picks.push(Pick { label: n.clone(), detail: json_s(v, "type"), choice: .Launch { name: n.clone(), plain } }) }
+    for (c, _) in comps { picks.push(Pick { label: c.name.clone(), detail: "compound", choice: .Launch { name: c.name.clone(), plain } }) }
+    a.picker = .Some(Picker { field: field(""), given: move picks, fixed: true, hint: "Select what to debug" })
     a.focus = .In { field: .Palette }
     a.refill()
 }
@@ -325,166 +478,294 @@ pub fn App.print(mut a: App, kind: str, text: str) {
     a.stale = true
 }
 
-/// Goes on with whatever is due, and takes in what the debugger said.
+/// Goes on with whatever is due, and takes in what every debugger said.
 pub fn App.step_debug(mut a: App) needs { std.sys.Fs, std.os.Libc } {
-    if !a.debug.first.is_empty() {
+    let waiting: Vec<u64> = []
+    for s in a.debug.sessions { if !s.first.is_empty() { waiting.push(s.id) } }
+    for id in waiting {
+        let .Some(k) = a.bug_index(id) else { continue }
+        let task = a.debug.sessions[k].first.clone()
         let state: Option<StepState> = .None
-        for s in a.steps { if s.task.label == a.debug.first { state = .Some(if s.task.background && s.calm && s.state is .Running { .Good } else { s.state }) } }
+        for s in a.steps { if s.task.label == task { state = .Some(if s.task.background && s.calm && s.state is .Running { .Good } else { s.state }) } }
         match state {
-            .Some(.Good) => a.open_talk()
-            .Some(.Bad) | .None => if a.question is .None { let n = std.mem.take(mut a.debug.first); a.say("Debugging didn't start, because the task \"$n\" failed.") }
+            .Some(.Good) => { a.debug.sessions[k].first = ""; a.open_talk_ui(); a.stale = true }
+            .Some(.Bad) | .None => if a.question is .None {
+                let _ = a.remove_bug(k)
+                a.say("Debugging didn't start, because the task \"$task\" failed.")
+            }
             _ => ()
         }
     }
-    if a.debug.talk.is_empty() { return }
-    for e in std.mem.take(mut a.debug.talk[0].events) {
-        a.stale = true
-        match e {
-            .Ready => {
-                let paths: Vec<str> = []
-                for h in a.debug.halts { if !paths.contains(h.path) { paths.push(h.path.clone()) } }
-                for p in paths { a.send_halts(p) }
-                a.debug.talk[0].go()
-            }
-            .Points { path, points } => {
-                let k: u64 = 0
-                for n in 0..a.debug.halts.len() {
-                    if a.debug.halts[n].path != path || !a.debug.halts[n].on || k >= points.len() { continue }
-                    let (good, line) = points[k]
-                    a.debug.halts[n].good = .Some(good)
-                    a.debug.halts[n].real = if good && line > 0 && line - 1 != a.debug.halts[n].line { .Some(line - 1) } else { .None }
-                    k += 1
-                }
-            }
-            .Stopped { thread, why, text } => {
-                a.debug.stopped = true
-                a.debug.thread = thread
-                a.debug.why = if text.is_empty() { why.clone() } else { "$why: $text" }
-                if a.debug.once is .Some(x) { let p = x.0.clone(); a.debug.once = .None; a.send_halts(p) }
-                a.debug.talk[0].threads()
-                a.debug.talk[0].frames(thread)
-                a.show_debug(false)
-            }
-            .Running { thread } => if thread is .None || thread == Option<u64>.Some(a.debug.thread) { a.now_runs() }
-            .Threads { threads } => a.debug.threads = threads.clone()
-            .Frames { thread, frames } => if thread == a.debug.thread && a.debug.stopped {
-                a.debug.frames = frames.clone()
-                // The first with a text to show, as upstream picks it.
-                let at: u64 = 0
-                for k in 0..a.debug.frames.len() { let p = a.debug.frames[k].path.clone(); if !p.is_empty() && (try std.sys.Fs.stat(p)).is_ok() { at = k; break } }
-                if !a.debug.frames.is_empty() { a.take_frame(at) }
-            }
-            .Scopes { frame, scopes } => if a.debug.frame < a.debug.frames.len() && a.debug.frames[a.debug.frame].id == frame {
-                a.debug.nodes = [Node { depth: 0, name: s.name.clone(), inside: s.inside, scope: true, path: s.name.clone() } for s in scopes]
-                for k in 0..scopes.len() { if (k == 0 && !scopes[k].costly) || a.debug.opened.contains(scopes[k].name) { a.debug.nodes[k].open = true; a.debug.talk[0].variables(scopes[k].inside) } }
-            }
-            .Variables { of, variables } => a.take_variables(of, variables)
-            .Value { id, text, inside } => {
-                let _ = inside
-                for k in 0..a.debug.watches.len() { if a.debug.watches[k].asked == id { a.debug.watches[k].value = text.clone(); a.debug.watches[k].bad = false } }
-                if a.debug.asked.contains(id) { a.debug.asked = [x for x in a.debug.asked if x != id]; if !text.is_empty() { a.print("result", "$text\n") } }
-            }
-            .Refused { id, why } => {
-                let watch = false
-                for k in 0..a.debug.watches.len() { if a.debug.watches[k].asked == id { watch = true; a.debug.watches[k].value = "not available"; a.debug.watches[k].bad = true } }
-                if watch { continue }
-                a.print("stderr", "$why\n")
-                if a.debug.asked.contains(id) { a.debug.asked = [x for x in a.debug.asked if x != id] } else { a.say(why) }
-            }
-            .Output { kind, text } => a.print(kind, text)
-            .Terminal { id, title, dir, argv, env } => {
-                a.next_term += 1
-                a.step_ids += 1
-                let x = Term { id: a.next_term, name: if title.is_empty() { a.debug.name.clone() } else { title.clone() }, screen: vt.Terminal.with_config(vt.Config { size: a.term_grid(), scrollback: .Lines(a.settings.term_lines) }), dir: if dir.is_empty() { a.root.clone() } else { dir.clone() }, argv: argv.clone(), env: env.clone(), step: a.step_ids }
-                x.dress(a.theme.dark, a.shades)
-                a.terms.push(move x)
-                a.term_at = a.next_term
-                a.dock_opens()
-                a.dock.tab = .Terminal
-                a.debug.talk[0].started(id, "")
-            }
-            .Down { why } => { a.end_debug(why.clone()); return }
+    if a.debug.sessions.is_empty() { return }
+    let ids: Vec<u64> = []
+    for s in a.debug.sessions { ids.push(s.id) }
+    for id in ids {
+        let .Some(k) = a.bug_index(id) else { continue }
+        let events = std.mem.take(mut a.debug.sessions[k].talk.events)
+        for e in events {
+            let .Some(k2) = a.bug_index(id) else { break }
+            a.stale = true
+            if a.bug_event(k2, e) { break }
         }
     }
 }
 
-priv fn App.now_runs(mut a: App) {
-    a.debug.stopped = false
-    a.debug.frames = []
-    a.debug.nodes = []
-    a.debug.why = ""
+priv fn App.bug_event(mut a: App, k: u64, e: codered.dap.Event) -> bool needs { std.sys.Fs, std.os.Libc } {
+    match e {
+        .Ready => {
+            let paths: Vec<str> = []
+            for h in a.debug.halts { if !paths.contains(h.path) { paths.push(h.path.clone()) } }
+            for p in paths { let points = a.points_at(p); a.debug.sessions[k].talk.points(p, points) }
+            a.debug.sessions[k].talk.go()
+        }
+        .Points { path, points } => {
+            let n: u64 = 0
+            for i in 0..a.debug.halts.len() {
+                if a.debug.halts[i].path != path || !a.debug.halts[i].on || n >= points.len() { continue }
+                let (good, line) = points[n]
+                a.debug.halts[i].good = .Some(good)
+                a.debug.halts[i].real = if good && line > 0 && line - 1 != a.debug.halts[i].line { .Some(line - 1) } else { .None }
+                n += 1
+            }
+        }
+        .Stopped { thread, why, text } => {
+            a.debug.sessions[k].stopped = true
+            a.debug.sessions[k].thread = thread
+            a.debug.sessions[k].why = if text.is_empty() { why.clone() } else { "$why: $text" }
+            if a.debug.once is .Some(x) { let p = x.0.clone(); a.debug.once = .None; a.send_halts(p) }
+            a.debug.sessions[k].talk.threads()
+            a.debug.sessions[k].talk.frames(thread)
+            a.show_debug(false)
+        }
+        .Running { thread } => if thread is .None || thread == Option<u64>.Some(a.debug.sessions[k].thread) { a.now_runs(k) }
+        .Threads { threads } => a.debug.sessions[k].threads = threads.clone()
+        .Frames { thread, frames } => if thread == a.debug.sessions[k].thread && a.debug.sessions[k].stopped {
+            a.debug.sessions[k].frames = frames.clone()
+            // The first with a text to show, as upstream picks it.
+            let at: u64 = 0
+            for i in 0..a.debug.sessions[k].frames.len() { let p = a.debug.sessions[k].frames[i].path.clone(); if !p.is_empty() && (try std.sys.Fs.stat(p)).is_ok() { at = i; break } }
+            if !a.debug.sessions[k].frames.is_empty() { let focus = a.debug.active == a.debug.sessions[k].id; a.load_frame(k, at, focus) }
+        }
+        .Scopes { frame, scopes } => if a.debug.sessions[k].frame < a.debug.sessions[k].frames.len() && a.debug.sessions[k].frames[a.debug.sessions[k].frame].id == frame {
+            let nodes: Vec<Node> = [Node { depth: 0, name: s.name.clone(), inside: s.inside, scope: true, path: s.name.clone() } for s in scopes]
+            a.debug.sessions[k].nodes = move nodes
+            for i in 0..scopes.len() {
+                if (i == 0 && !scopes[i].costly) || a.debug.sessions[k].opened.contains(scopes[i].name) {
+                    a.debug.sessions[k].nodes[i].open = true
+                    let inside = scopes[i].inside
+                    a.debug.sessions[k].talk.variables(inside)
+                }
+            }
+        }
+        .Variables { of, variables } => a.take_variables(k, of, variables),
+        .Value { id, text, inside } => {
+            let _ = inside
+            let who = a.debug.sessions[k].id
+            if who == a.debug.active {
+                for w in 0..a.debug.watches.len() { if a.debug.watches[w].whose == who && a.debug.watches[w].asked == id { a.debug.watches[w].value = text.clone(); a.debug.watches[w].bad = false } }
+            }
+            if a.debug.sessions[k].asked.contains(id) {
+                let rest = [x for x in a.debug.sessions[k].asked if x != id]
+                a.debug.sessions[k].asked = move rest
+                if !text.is_empty() { a.print("result", "$text\n") }
+            }
+        }
+        .Refused { id, why } => {
+            let watch = false
+            if a.debug.sessions[k].id == a.debug.active {
+                for w in 0..a.debug.watches.len() { if a.debug.watches[w].whose == a.debug.sessions[k].id && a.debug.watches[w].asked == id { watch = true; a.debug.watches[w].value = "not available"; a.debug.watches[w].bad = true } }
+            }
+            if watch { return false }
+            if a.debug.sessions[k].asked.contains(id) {
+                let rest = [x for x in a.debug.sessions[k].asked if x != id]
+                a.debug.sessions[k].asked = move rest
+                a.print("stderr", "$why\n")
+            } else if a.debug.sessions[k].id == a.debug.active { a.say(why) }
+        }
+        .Output { kind, text } => a.print(kind, text),
+        .Terminal { id, title, dir, argv, env } => {
+            a.next_term += 1
+            a.step_ids += 1
+            let shown = if title.is_empty() { a.debug.sessions[k].name.clone() } else { title.clone() }
+            let x = Term { id: a.next_term, name: shown, screen: vt.Terminal.with_config(vt.Config { size: a.term_grid(), scrollback: .Lines(a.settings.term_lines) }), dir: if dir.is_empty() { a.root.clone() } else { dir.clone() }, argv: argv.clone(), env: env.clone(), step: a.step_ids }
+            x.dress(a.theme.dark, a.shades)
+            a.terms.push(move x)
+            a.term_at = a.next_term
+            a.dock_opens()
+            a.dock.tab = .Terminal
+            a.debug.sessions[k].talk.started(id, "")
+        }
+        .Down { why } => { a.end_bug(k, why.clone()); return true }
+    }
+    false
+}
+
+priv fn App.now_runs(mut a: App, k: u64) {
+    a.debug.sessions[k].stopped = false
+    a.debug.sessions[k].frames = []
+    a.debug.sessions[k].nodes = []
+    a.debug.sessions[k].why = ""
+    if a.debug.active == a.debug.sessions[k].id { a.clear_watches() }
     a.stale = true
 }
 
-priv fn App.end_debug(mut a: App, why: str) needs { std.sys.Fs, std.os.Libc } {
-    a.now_runs()
-    a.debug.talk = []
-    a.debug.threads = []
-    a.debug.once = .None
-    a.debug.asked = []
-    for k in 0..a.debug.halts.len() { a.debug.halts[k].good = .None; a.debug.halts[k].real = .None }
-    for k in 0..a.debug.watches.len() { a.debug.watches[k].value = ""; a.debug.watches[k].asked = 0 }
+priv struct Gone { pub was_active: bool, pub again: bool, pub name: str, pub plain: bool, pub after: str, pub compound: u64, pub stop_all: bool }
+
+priv fn App.clear_watches(mut a: App) {
+    for k in 0..a.debug.watches.len() { a.debug.watches[k].value = ""; a.debug.watches[k].asked = 0; a.debug.watches[k].bad = false; a.debug.watches[k].whose = 0 }
+}
+
+priv fn App.freshen_active(mut a: App) {
+    let .Some(k) = a.bug_active() else { a.clear_watches(); return }
+    if a.debug.sessions[k].stopped && !a.debug.sessions[k].frames.is_empty() {
+        let at = std.num.min(a.debug.sessions[k].frame, a.debug.sessions[k].frames.len() - 1)
+        a.debug.sessions[k].frame = at
+        let fid = a.debug.sessions[k].frames[at].id
+        a.debug.sessions[k].talk.scopes(fid)
+        a.ask_watches()
+    } else { a.clear_watches() }
+    a.stale = true
+}
+
+/// Removes a session and picks another one to show, when it was the active one.
+priv fn App.remove_bug(mut a: App, k: u64) -> Gone {
+    let id = a.debug.sessions[k].id
+    let was_active = a.debug.active == id
+    let gone = Gone { was_active, again: a.debug.sessions[k].again, name: a.debug.sessions[k].name.clone(), plain: a.debug.sessions[k].plain, after: a.debug.sessions[k].after.clone(), compound: a.debug.sessions[k].compound, stop_all: a.debug.sessions[k].stop_all }
+    let _ = try a.debug.sessions.remove(k)
+    if was_active {
+        if a.debug.sessions.is_empty() {
+            a.debug.active = 0
+            a.debug.once = .None
+            for h in 0..a.debug.halts.len() { a.debug.halts[h].good = .None; a.debug.halts[h].real = .None }
+            a.clear_watches()
+        } else {
+            a.debug.active = if k < a.debug.sessions.len() { a.debug.sessions[k].id } else { a.debug.sessions[a.debug.sessions.len() - 1].id }
+            a.freshen_active()
+        }
+    }
+    a.stale = true
+    gone
+}
+
+/// Stops one session: a waiting task is let go, otherwise its adapter is told to disconnect.
+priv fn App.stop_bug(mut a: App, id: u64) {
+    let .Some(k) = a.bug_index(id) else { return }
+    a.debug.sessions[k].again = false
+    if !a.debug.sessions[k].first.is_empty() { let _ = a.remove_bug(k) }
+    else if !(a.debug.sessions[k].talk.phase is .Closing) && !(a.debug.sessions[k].talk.phase is .Down) { a.debug.sessions[k].talk.stop() }
+}
+
+/// Stops every session, as revoking trust or quitting does.
+pub fn App.stop_debug_all(mut a: App) {
+    let ids: Vec<u64> = []
+    for s in a.debug.sessions { ids.push(s.id) }
+    for id in ids { a.stop_bug(id) }
+}
+
+/// Switches the session whose stack and variables are shown.
+pub fn App.switch_bug(mut a: App, id: u64) {
+    if a.debug.active == id { a.stale = true; return }
+    if a.bug_index(id) is .None { return }
+    a.debug.active = id
+    a.freshen_active()
+    a.stale = true
+}
+
+priv fn App.step_bug(mut a: App, next: bool) {
+    let n = a.debug.sessions.len()
+    if n == 0 { return }
+    let .Some(k) = a.bug_active() else { a.switch_bug(a.debug.sessions[0].id); return }
+    let to = if next { if k + 1 < n { k + 1 } else { 0 } } else { if k > 0 { k - 1 } else { n - 1 } }
+    a.switch_bug(a.debug.sessions[to].id)
+}
+
+priv fn App.end_bug(mut a: App, k: u64, why: str) needs { std.sys.Fs, std.os.Libc } {
+    let gone = a.remove_bug(k)
     if !why.is_empty() { a.print("stderr", "$why\n"); a.say(why) }
-    let after = std.mem.take(mut a.debug.after)
-    if a.debug.again { a.debug.again = false; let (n, plain) = (a.debug.last.clone(), a.debug.plain); a.start_debug(n, plain); return }
-    if !after.is_empty() { a.run_task(after) }
+    if gone.stop_all && gone.compound != 0 {
+        let ids: Vec<u64> = []
+        for s in a.debug.sessions { if s.compound == gone.compound { ids.push(s.id) } }
+        for id in ids { a.stop_bug(id) }
+    }
+    if gone.again { a.start_debug(gone.name.clone(), gone.plain); return }
+    if !gone.after.is_empty() { a.run_task(gone.after) }
 }
 
 /// Shows a place on the stack and asks what's in it.
-pub fn App.take_frame(mut a: App, k: u64) needs { std.sys.Fs } {
-    if k >= a.debug.frames.len() || a.debug.talk.is_empty() { return }
-    a.debug.frame = k
-    let f = a.debug.frames[k].clone()
-    a.debug.talk[0].scopes(f.id)
-    a.ask_watches()
+pub fn App.take_frame(mut a: App, at: u64) needs { std.sys.Fs } {
+    let .Some(k) = a.bug_active() else { return }
+    a.load_frame(k, at, true)
+}
+
+priv fn App.load_frame(mut a: App, k: u64, at: u64, focus: bool) needs { std.sys.Fs } {
+    if k >= a.debug.sessions.len() || at >= a.debug.sessions[k].frames.len() { return }
+    a.debug.sessions[k].frame = at
+    let f = a.debug.sessions[k].frames[at].clone()
+    a.debug.sessions[k].talk.scopes(f.id)
+    let is_active = a.debug.active == a.debug.sessions[k].id
+    if is_active { a.ask_watches() }
+    if !focus || !is_active { return }
     if f.path.is_empty() || (try std.sys.Fs.stat(f.path)).is_err() || !a.peek(f.path) { return }
     a.focus = .Editor
     if f.line > 0 { a.go_to(f.line - 1, std.num.max(f.col, 1)) }
 }
 
 priv fn App.ask_watches(mut a: App) {
-    if a.debug.talk.is_empty() || !a.debug.stopped || a.debug.frame >= a.debug.frames.len() { return }
-    let f = a.debug.frames[a.debug.frame].id
-    for k in 0..a.debug.watches.len() { let t = a.debug.watches[k].text.clone(); a.debug.watches[k].asked = a.debug.talk[0].evaluate(t, .Some(f), "watch") }
+    if a.debug.watches.is_empty() { return }
+    let .Some(k) = a.bug_active() else { a.clear_watches(); return }
+    if !a.debug.sessions[k].stopped || a.debug.sessions[k].frame >= a.debug.sessions[k].frames.len() { a.clear_watches(); return }
+    let f = a.debug.sessions[k].frames[a.debug.sessions[k].frame].id
+    let who = a.debug.sessions[k].id
+    for w in 0..a.debug.watches.len() {
+        let t = a.debug.watches[w].text.clone()
+        let id = a.debug.sessions[k].talk.evaluate(t, .Some(f), "watch")
+        a.debug.watches[w].asked = id
+        a.debug.watches[w].whose = who
+        a.debug.watches[w].value = ""
+        a.debug.watches[w].bad = false
+    }
 }
 
-priv fn App.take_variables(mut a: App, of: u64, all: Vec<codered.dap.Variable>) {
-    for k in 0..a.debug.nodes.len() {
-        if a.debug.nodes[k].inside != of || !a.debug.nodes[k].open || a.debug.nodes[k].filled { continue }
-        a.debug.nodes[k].filled = true
-        let path = a.debug.nodes[k].path.clone()
-        let depth = a.debug.nodes[k].depth + 1
-        let out = a.debug.nodes[..k + 1].to_vec()
+priv fn App.take_variables(mut a: App, k: u64, of: u64, all: Vec<codered.dap.Variable>) {
+    if k >= a.debug.sessions.len() { return }
+    for i in 0..a.debug.sessions[k].nodes.len() {
+        if a.debug.sessions[k].nodes[i].inside != of || !a.debug.sessions[k].nodes[i].open || a.debug.sessions[k].nodes[i].filled { continue }
+        a.debug.sessions[k].nodes[i].filled = true
+        let path = a.debug.sessions[k].nodes[i].path.clone()
+        let depth = a.debug.sessions[k].nodes[i].depth + 1
+        let out = a.debug.sessions[k].nodes[..i + 1].to_vec()
         for v in all {
             let p = "$path/${v.name}"
-            let open = v.inside > 0 && a.debug.opened.contains(p)
+            let open = v.inside > 0 && a.debug.sessions[k].opened.contains(p)
             out.push(Node { depth, name: v.name.clone(), value: v.value.clone(), inside: v.inside, open, path: p })
-            if open { a.debug.talk[0].variables(v.inside) }
+            if open { let inside = v.inside; a.debug.sessions[k].talk.variables(inside) }
         }
-        for n in a.debug.nodes[k + 1..] { out.push(n.clone()) }
-        a.debug.nodes = move out
+        for n in a.debug.sessions[k].nodes[i + 1..] { out.push(n.clone()) }
+        a.debug.sessions[k].nodes = move out
         return
     }
 }
 
 /// Opens or closes a line among the variables.
 priv fn App.flip_node(mut a: App, k: u64) {
-    if k >= a.debug.nodes.len() || a.debug.nodes[k].inside == 0 || a.debug.talk.is_empty() { return }
-    let path = a.debug.nodes[k].path.clone()
-    a.debug.opened = [p.clone() for p in a.debug.opened if p != path]
-    if a.debug.nodes[k].open {
+    let .Some(si) = a.bug_active() else { return }
+    if k >= a.debug.sessions[si].nodes.len() || a.debug.sessions[si].nodes[k].inside == 0 { return }
+    let path = a.debug.sessions[si].nodes[k].path.clone()
+    a.debug.sessions[si].opened = [p.clone() for p in a.debug.sessions[si].opened if p != path]
+    if a.debug.sessions[si].nodes[k].open {
         let end = k + 1
-        while end < a.debug.nodes.len() && a.debug.nodes[end].depth > a.debug.nodes[k].depth { end += 1 }
-        let out = a.debug.nodes[..k + 1].to_vec()
-        for n in a.debug.nodes[end..] { out.push(n.clone()) }
+        while end < a.debug.sessions[si].nodes.len() && a.debug.sessions[si].nodes[end].depth > a.debug.sessions[si].nodes[k].depth { end += 1 }
+        let out = a.debug.sessions[si].nodes[..k + 1].to_vec()
+        for n in a.debug.sessions[si].nodes[end..] { out.push(n.clone()) }
         out[k].open = false
         out[k].filled = false
-        a.debug.nodes = move out
+        a.debug.sessions[si].nodes = move out
     } else {
-        a.debug.opened.push(path)
-        a.debug.nodes[k].open = true
-        let of = a.debug.nodes[k].inside
-        a.debug.talk[0].variables(of)
+        a.debug.sessions[si].opened.push(path)
+        a.debug.sessions[si].nodes[k].open = true
+        let of = a.debug.sessions[si].nodes[k].inside
+        a.debug.sessions[si].talk.variables(of)
     }
     a.stale = true
 }
@@ -502,10 +783,10 @@ pub fn App.console_enter(mut a: App) {
 pub fn App.console_ask(mut a: App, text: str) {
     a.debug.back = 0.0
     a.print("asked", "$text\n")
-    if a.debug.talk.is_empty() { a.print("stderr", "Start debugging to evaluate expressions.\n"); return }
-    let f: Option<u64> = if a.debug.stopped && a.debug.frame < a.debug.frames.len() { .Some(a.debug.frames[a.debug.frame].id) } else { .None }
-    let id = a.debug.talk[0].evaluate(text, f, "repl")
-    a.debug.asked.push(id)
+    let .Some(k) = a.bug_active() else { a.print("stderr", "Start debugging to evaluate expressions.\n"); return }
+    let f: Option<u64> = if a.debug.sessions[k].stopped && a.debug.sessions[k].frame < a.debug.sessions[k].frames.len() { .Some(a.debug.sessions[k].frames[a.debug.sessions[k].frame].id) } else { .None }
+    let id = a.debug.sessions[k].talk.evaluate(text, f, "repl")
+    a.debug.sessions[k].asked.push(id)
 }
 
 pub fn App.console_key(mut a: App, c: str) -> bool {
@@ -533,30 +814,46 @@ pub fn App.show_debug(mut a: App, focus: bool) { a.side_open = true; a.panel = .
 pub fn App.debug_do(mut a: App, cmd: Cmd) needs { std.sys.Fs, std.os.Libc } {
     match cmd {
         .Debug => a.show_debug(true)
-        .DebugStart => if a.debug.stopped { a.debug_do(.DebugOn) } else { a.start_debug("", false) }
+        .DebugStart => if a.debug_stopped() { a.debug_do(.DebugOn) } else { a.start_debug("", false) }
         .DebugRun => a.start_debug("", true)
-        .DebugPick => if !a.debugging() { if a.trusted() { a.pick_launch(false) } else { a.ask_trust(true) } }
+        .DebugPick => if a.trusted() { a.pick_launch(false) } else { a.ask_trust(true) }
         .DebugSetup => a.edit_launch()
         .Console => { a.open_dock(.Console) }
         .DebugStop => {
-            a.debug.again = false
-            if !a.debug.first.is_empty() { a.debug.first = ""; a.stale = true }
-            if !a.debug.talk.is_empty() { a.debug.talk[0].stop() }
+            let .Some(k) = a.bug_active() else { return }
+            let compound = a.debug.sessions[k].compound
+            let stop_all = a.debug.sessions[k].stop_all
+            let ids: Vec<u64> = []
+            if stop_all && compound != 0 { for s in a.debug.sessions { if s.compound == compound { ids.push(s.id) } } } else { ids.push(a.debug.sessions[k].id) }
+            for id in ids { a.stop_bug(id) }
         }
-        .DebugAgain => if !a.debug.talk.is_empty() { a.debug.again = true; a.debug.talk[0].stop() } else { let (n, plain) = (a.debug.last.clone(), a.debug.plain); a.start_debug(n, plain) }
-        .DebugOn | .StepOver | .StepInto | .StepOut => if !a.debug.talk.is_empty() && a.debug.stopped {
-            let t = a.debug.thread
-            a.debug.talk[0].step(match cmd { .DebugOn => "continue", .StepOver => "next", .StepInto => "stepIn", _ => "stepOut" }, t)
-            a.now_runs()
+        .DebugAgain => {
+            if a.bug_active() is .Some(k) {
+                if !a.debug.sessions[k].first.is_empty() { let id = a.debug.sessions[k].id; a.stop_bug(id); a.start_debug(a.debug.last.clone(), a.debug.plain) }
+                else { a.debug.sessions[k].again = true; a.debug.sessions[k].talk.stop() }
+            } else { let (n, plain) = (a.debug.last.clone(), a.debug.plain); a.start_debug(n, plain) }
         }
-        .DebugPause => if !a.debug.talk.is_empty() && !a.debug.stopped {
-            // Nothing has stopped yet, so the first thread has to do.
-            if a.debug.thread == 0 && !a.debug.threads.is_empty() { a.debug.thread = a.debug.threads[0].0 }
-            let t = a.debug.thread
-            a.debug.talk[0].step("pause", t)
+        .DebugNextSession => a.step_bug(true)
+        .DebugPrevSession => a.step_bug(false)
+        .DebugOn | .StepOver | .StepInto | .StepOut => {
+            let .Some(k) = a.bug_active() else { return }
+            if a.debug.sessions[k].stopped {
+                let t = a.debug.sessions[k].thread
+                a.debug.sessions[k].talk.step(match cmd { .DebugOn => "continue", .StepOver => "next", .StepInto => "stepIn", _ => "stepOut" }, t)
+                a.now_runs(k)
+            }
         }
-        .FrameUp => a.take_frame(a.debug.frame + 1)
-        .FrameDown => if a.debug.frame > 0 { a.take_frame(a.debug.frame - 1) }
+        .DebugPause => {
+            let .Some(k) = a.bug_active() else { return }
+            if !a.debug.sessions[k].stopped {
+                // Nothing has stopped yet, so the first thread has to do.
+                if a.debug.sessions[k].thread == 0 && !a.debug.sessions[k].threads.is_empty() { a.debug.sessions[k].thread = a.debug.sessions[k].threads[0].0 }
+                let t = a.debug.sessions[k].thread
+                a.debug.sessions[k].talk.step("pause", t)
+            }
+        }
+        .FrameUp => { let .Some(k) = a.bug_active() else { return }; a.take_frame(a.debug.sessions[k].frame + 1) }
+        .FrameDown => { let .Some(k) = a.bug_active() else { return }; if a.debug.sessions[k].frame > 0 { a.take_frame(a.debug.sessions[k].frame - 1) } }
         .Halt => if a.focus is .Debug { let _ = a.debug_key("space") } else if a.here() is .Some(i) { let l = a.files[i].doc.buf.line_of(a.files[i].doc.cursor().head); a.flip_halt(i, l) }
         .HaltWhen => a.ask_halt("when")
         .HaltLog => a.ask_halt("log")
@@ -576,7 +873,7 @@ pub fn App.debug_do(mut a: App, cmd: Cmd) needs { std.sys.Fs, std.os.Libc } {
             }
             a.go_halt(to ?? (if cmd is .HaltPrev { n - 1 } else { 0 }))
         }
-        .RunHere => if a.here() is .Some(i) && a.debug.stopped {
+        .RunHere => if a.here() is .Some(i) && a.debug_stopped() {
             let path = a.files[i].path.clone()
             a.debug.once = .Some((path.clone(), a.files[i].doc.buf.line_of(a.files[i].doc.cursor().head)))
             a.send_halts(path)
@@ -608,11 +905,17 @@ pub fn App.bug_rows(a: App) -> Vec<BugRow> {
         out.push(.Head { part })
         if a.debug.shut.contains(part) { continue }
         match part {
-            .Variables => for k in 0..a.debug.nodes.len() { out.push(.Node { at: k }) }
+            .Variables => if a.bug_active() is .Some(k) { for i in 0..a.debug.sessions[k].nodes.len() { out.push(.Node { at: i }) } }
             .Watch => { for k in 0..a.debug.watches.len() { out.push(.Watch { at: k }) }; if a.debug.watches.is_empty() { out.push(.Hint { part }) } }
-            .Calls => for k in 0..a.debug.threads.len() {
-                if a.debug.threads.len() > 1 || !a.debug.stopped { out.push(.Thread { at: k }) }
-                if a.debug.stopped && a.debug.threads[k].0 == a.debug.thread { for f in 0..a.debug.frames.len() { out.push(.Frame { at: f }) } }
+            .Calls => {
+                for k in 0..a.debug.sessions.len() { out.push(.Session { at: k }) }
+                if a.bug_active() is .Some(k) {
+                    let n = a.debug.sessions[k].threads.len()
+                    for t in 0..n {
+                        if n > 1 || !a.debug.sessions[k].stopped { out.push(.Thread { at: t }) }
+                        if a.debug.sessions[k].stopped && a.debug.sessions[k].threads[t].0 == a.debug.sessions[k].thread { for f in 0..a.debug.sessions[k].frames.len() { out.push(.Frame { at: f }) } }
+                    }
+                }
             }
             .Halts => { for k in 0..a.debug.halts.len() { out.push(.Halt { at: k }) }; if a.debug.halts.is_empty() { out.push(.Hint { part }) } }
         }
@@ -623,19 +926,36 @@ pub fn App.bug_rows(a: App) -> Vec<BugRow> {
 /// A line of the panel: what it is, and what goes with it.
 pub fn App.bug_text(a: App, r: BugRow) -> (str, str) {
     match r {
-        .Head { part } => (match part { .Variables => "VARIABLES", .Watch => "WATCH", .Calls => "CALL STACK", .Halts => "BREAKPOINTS" }, if part is .Calls && a.debug.stopped { "Paused: ${a.debug.why}" } else if part is .Calls && a.debugging() { "Running" } else { "" })
+        .Head { part } => {
+            let title = match part { .Variables => "VARIABLES", .Watch => "WATCH", .Calls => "CALL STACK", .Halts => "BREAKPOINTS" }
+            let more = if part is .Calls {
+                match a.bug_active() {
+                    .Some(k) => if a.debug.sessions[k].stopped { if a.debug.sessions[k].why.is_empty() { "Paused" } else { "Paused: ${a.debug.sessions[k].why}" } } else if a.debugging() { "Running" } else { "" }
+                    .None => if a.debugging() { "Running" } else { "" }
+                }
+            } else { "" }
+            (title, more)
+        }
         .Hint { part } => (if part is .Watch { "Add an expression with +" } else { "F9 sets one on the current line" }, "")
-        .Node { at } => (a.debug.nodes[at].name.clone(), a.debug.nodes[at].value.replace("\n", " "))
+        .Session { at: k } => if k < a.debug.sessions.len() { (a.debug.sessions[k].name.clone(), a.bug_words(k)) } else { ("", "") }
+        .Node { at } => match a.bug_active() { .Some(k) => (a.debug.sessions[k].nodes[at].name.clone(), a.debug.sessions[k].nodes[at].value.replace("\n", " ")), .None => ("", "") }
         .Watch { at } => (a.debug.watches[at].text.clone(), a.debug.watches[at].value.replace("\n", " "))
-        .Thread { at } => (a.debug.threads[at].1.clone(), if a.debug.stopped && a.debug.threads[at].0 == a.debug.thread { "paused" } else if a.debug.stopped { "" } else { "running" })
-        .Frame { at } => { let f = a.debug.frames[at]; (f.name.clone(), if f.path.is_empty() { "" } else { "${base_name(f.path)}:${f.line}" }) }
+        .Thread { at } => match a.bug_active() { .Some(k) => if at < a.debug.sessions[k].threads.len() { (a.debug.sessions[k].threads[at].1.clone(), if a.debug.sessions[k].stopped && a.debug.sessions[k].threads[at].0 == a.debug.sessions[k].thread { "paused" } else if a.debug.sessions[k].stopped { "" } else { "running" }) } else { ("", "") }, .None => ("", "") }
+        .Frame { at } => match a.bug_active() { .Some(k) => if at < a.debug.sessions[k].frames.len() { let f = a.debug.sessions[k].frames[at]; (f.name.clone(), if f.path.is_empty() { "" } else { "${base_name(f.path)}:${f.line}" }) } else { ("", "") }, .None => ("", "") }
         .Halt { at } => { let h = a.debug.halts[at]; ("${base_name(h.path)}:${(h.real ?? h.line) + 1}", if !h.log.is_empty() { h.log.clone() } else { h.when.clone() }) }
     }
+}
+
+pub fn App.say_session(a: App, k: u64) -> str {
+    if k >= a.debug.sessions.len() { return "" }
+    let active = a.debug.sessions[k].id == a.debug.active
+    "Session ${a.debug.sessions[k].name.clone()}, ${if active { "active, " } else { "" }}${a.bug_words(k)}"
 }
 
 pub fn App.say_bug(a: App, at: u64) -> str {
     let rows = a.bug_rows()
     if at >= rows.len() { return "" }
+    if rows[at] is .Session { at: k } { return a.say_session(k) }
     let (name, more) = a.bug_text(rows[at])
     let what = match rows[at] { .Halt { at: k } => "${a.debug.halts[k].say()}, ", .Head { part } => if a.debug.shut.contains(part) { "closed, " } else { "" }, _ => "" }
     "$what$name${if more.is_empty() { "" } else { ", $more" }}"
@@ -649,8 +969,15 @@ pub fn App.take_bug(mut a: App, at: u64) needs { std.sys.Fs } {
     a.stale = true
     match rows[at] {
         .Head { part } => if a.debug.shut.contains(part) { a.debug.shut = [p for p in a.debug.shut if p != part] } else { a.debug.shut.push(part) }
+        .Session { at: k } => if k < a.debug.sessions.len() { let id = a.debug.sessions[k].id; a.switch_bug(id) }
         .Node { at: k } => a.flip_node(k)
-        .Thread { at: k } => if a.debug.stopped && !a.debug.talk.is_empty() { let t = a.debug.threads[k].0; a.debug.thread = t; a.debug.frames = []; a.debug.nodes = []; a.debug.talk[0].frames(t) }
+        .Thread { at: k } => if a.bug_active() is .Some(i) && a.debug.sessions[i].stopped && k < a.debug.sessions[i].threads.len() {
+            let t = a.debug.sessions[i].threads[k].0
+            a.debug.sessions[i].thread = t
+            a.debug.sessions[i].frames = []
+            a.debug.sessions[i].nodes = []
+            a.debug.sessions[i].talk.frames(t)
+        }
         .Frame { at: k } => { a.take_frame(k); a.focus = .Debug }
         .Halt { at: k } => { a.go_halt(k); a.focus = .Debug }
         .Watch { .. } | .Hint { .. } => ()
@@ -685,7 +1012,11 @@ pub fn App.debug_key(mut a: App, c: str) -> bool needs { std.sys.Fs } {
             return true
         }
         "right" | "left" => {
-            let open = match rows[at] { .Head { part } => !a.debug.shut.contains(part), .Node { at: k } => a.debug.nodes[k].open || a.debug.nodes[k].inside == 0, _ => c == "right" }
+            let open = match rows[at] {
+                .Head { part } => !a.debug.shut.contains(part)
+                .Node { at: k } => match a.bug_active() { .Some(i) => a.debug.sessions[i].nodes[k].open || a.debug.sessions[i].nodes[k].inside == 0, .None => true }
+                _ => c == "right"
+            }
             if open != (c == "right") { a.take_bug(at) }
             return true
         }
@@ -735,13 +1066,14 @@ pub fn App.paint_debug(mut a: App, at: ui.Rect) {
                 }
             }
             .Hint { .. } => ink = t.dim
-            .Node { at: k } => {
-                x += a.debug.nodes[k].depth.to_f32() * 12.0
-                if a.debug.nodes[k].inside > 0 { a.canvas.icon(rect(x - 16.0, r.y, 14.0, ROW_H), if a.debug.nodes[k].open { "chevron.down" } else { "chevron.right" }, 8.0, t.dim) }
-                if !a.debug.nodes[k].scope { ink = t.function }
+            .Session { at: k } => if k < a.debug.sessions.len() { if a.debug.sessions[k].id == a.debug.active { ty = T_BOLD; ink = t.text } else { ink = t.dim } }
+            .Node { at: k } => if a.bug_active() is .Some(si) {
+                x += a.debug.sessions[si].nodes[k].depth.to_f32() * 12.0
+                if a.debug.sessions[si].nodes[k].inside > 0 { a.canvas.icon(rect(x - 16.0, r.y, 14.0, ROW_H), if a.debug.sessions[si].nodes[k].open { "chevron.down" } else { "chevron.right" }, 8.0, t.dim) }
+                if !a.debug.sessions[si].nodes[k].scope { ink = t.function }
             }
             .Watch { .. } => { ink = t.function; gone = true }
-            .Frame { at: k } => if k == a.debug.frame { ty = T_BOLD }
+            .Frame { at: k } => if a.bug_active() is .Some(si) && k == a.debug.sessions[si].frame { ty = T_BOLD }
             .Halt { at: k } => { let h = a.debug.halts[k].clone(); a.paint_halt(rect(r.x + 8.0, r.y, 14.0, ROW_H), h); if !a.debug.halts[k].on { ink = t.dim }; gone = true }
             _ => ()
         }
@@ -771,23 +1103,44 @@ pub fn App.paint_halt(mut a: App, at: ui.Rect, h: Halt) {
 
 /// The line the program stands on, when it's in this file, and whether it's the top of the stack.
 pub fn App.paused_at(a: App, path: str) -> Option<(u64, bool)> {
-    if !a.debug.stopped || a.debug.frame >= a.debug.frames.len() { return .None }
-    let f = a.debug.frames[a.debug.frame]
-    if f.path != path || f.line == 0 { .None } else { .Some((f.line - 1, a.debug.frame == 0)) }
+    let .Some(k) = a.bug_active() else { return .None }
+    if !a.debug.sessions[k].stopped || a.debug.sessions[k].frame >= a.debug.sessions[k].frames.len() { return .None }
+    let f = a.debug.sessions[k].frames[a.debug.sessions[k].frame]
+    if f.path != path || f.line == 0 { .None } else { .Some((f.line - 1, a.debug.sessions[k].frame == 0)) }
 }
 
-/// The buttons over the text while something is being debugged.
+/// The buttons over the text while something is being debugged, and a chip for every session.
 pub fn App.paint_debug_bar(mut a: App, over: ui.Rect) {
     let t = a.theme
-    let stopped = a.debug.stopped
+    let .Some(ak) = a.bug_active() else { return }
+    let stopped = a.debug.sessions[ak].stopped
     let all = [(if stopped { "play" } else { "pause" }, if stopped { Cmd.DebugOn } else { Cmd.DebugPause }, true), ("arrow.turn.up.right", Cmd.StepOver, stopped), ("arrow.down.to.line", Cmd.StepInto, stopped), ("arrow.up.to.line", Cmd.StepOut, stopped), ("arrow.clockwise", Cmd.DebugAgain, true), ("stop", Cmd.DebugStop, true)]
-    let w = all.len().to_f32() * 28.0 + 12.0
+    let chips_w = 0.0
+    for k in 0..a.debug.sessions.len() {
+        let cw = std.f32.min(std.f32.max(a.canvas.width(a.debug.sessions[k].name.clone(), T_SMALL) + 24.0, 48.0), 140.0)
+        chips_w += cw + 4.0
+    }
+    if !a.debug.sessions.is_empty() { chips_w += 6.0 }
+    let w = all.len().to_f32() * 28.0 + 12.0 + chips_w
     let box = rect(over.x + std.f32.max((over.w - w) / 2.0, 0.0), over.y + 4.0, w, 30.0)
     a.canvas.sheet(box, .None)
     a.canvas.outline(box, t.panel, t.line, 6.0)
+    let off = 0.0
+    for k in 0..a.debug.sessions.len() {
+        let id = a.debug.sessions[k].id
+        let name = a.debug.sessions[k].name.clone()
+        let cw = std.f32.min(std.f32.max(a.canvas.width(name, T_SMALL) + 24.0, 48.0), 140.0)
+        let r = rect(box.x + 6.0 + off, box.y + 3.0, cw, 24.0)
+        let on = id == a.debug.active
+        let hover = a.canvas.spot(r, .BugSession { id }, .Hand)
+        if on { a.canvas.fill(r, t.active, 4.0) } else if hover { a.canvas.fill(r, t.hover, 4.0) }
+        let _ = a.canvas.label(rect(r.x + 10.0, r.y, cw - 16.0, r.h), name, T_SMALL, if on || hover { t.text } else { t.dim })
+        off += cw + 4.0
+    }
+    let cx = box.x + 6.0 + chips_w
     for k in 0..all.len() {
         let (icon, cmd, on) = all[k]
-        let r = rect(box.x + 6.0 + k.to_f32() * 28.0, box.y + 2.0, 28.0, 26.0)
+        let r = rect(cx + k.to_f32() * 28.0, box.y + 2.0, 28.0, 26.0)
         let hot = on && a.canvas.spot(r, .Run { cmd }, .Hand)
         if hot { a.canvas.fill(r, t.active, 4.0) }
         a.canvas.icon(r, icon, 12.0, if !on { t.faint } else if cmd is .DebugStop { t.accent } else { t.text })
@@ -814,7 +1167,7 @@ pub fn App.paint_console(mut a: App, at: ui.Rect) {
         let _ = a.canvas.label(rect(list.x + 24.0, y, list.w - 34.0, row), text.replace("\t", "    "), a.code_type(), ink)
     }
     a.canvas.sheet(rect(at.x, at.y + at.h - 34.0, at.w, 34.0), .None)
-    a.paint_field(rect(at.x + 12.0, at.y + at.h - 30.0, at.w - 24.0, 24.0), .Console, if a.debug.talk.is_empty() { "Start debugging to evaluate expressions" } else { "Evaluate an expression" })
+    a.paint_field(rect(at.x + 12.0, at.y + at.h - 30.0, at.w - 24.0, 24.0), .Console, if a.bug_active() is .None { "Start debugging to evaluate expressions" } else { "Evaluate an expression" })
 }
 
 // --- the debugger's program ----------------------------------------------------------------------------
@@ -822,49 +1175,60 @@ pub fn App.paint_console(mut a: App, at: ui.Rect) {
 /// A running debugger and the session it belongs to.
 pub struct LiveBug { gen: u64, adapter: codered.dap.Adapter }
 
-/// Keep the old protocol session until disconnect is acknowledged. Its events
+/// Keep the old protocol sessions until disconnect is acknowledged. Their events
 /// must never reach the next folder, including requests to run a terminal.
 pub fn App.retire_debug(mut a: App) {
-    for s in std.mem.take(mut a.debug.talk) {
-        let old = s.clone()
+    a.debug.active = 0
+    for s in std.mem.take(mut a.debug.sessions) {
+        let old = s.talk.clone()
         old.stop()
-        a.retiring.push((a.debug.gen, move old, a.now))
+        a.retiring.push((s.id, move old, a.now))
     }
 }
 
 pub fn App.close_debug(mut a: App, mut live: Vec<LiveBug>) needs { std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.Clock } {
     a.retire_debug()
-    a.debug.first = ""
     for _ in 0..500 {
         if live.is_empty() { break }
         a.now = std.sys.Clock.now()
         a.pump_debug(mut live)
         std.sys.Clock.sleep(std.time.millis(2))
     }
+    a.retiring = []
 }
 
-/// Starts the debugger for a new session, carries the bytes both ways, and ends it after.
+/// Starts a debugger for every new session, carries the bytes both ways, and ends it after.
 pub fn App.pump_debug(mut a: App, mut live: Vec<LiveBug>) needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
     a.step_debug()
-    if !a.debug.talk.is_empty() {
-        let gen = a.debug.gen
-        let at: Option<u64> = .None
-        for i in 0..live.len() { if live[i].gen == gen { at = .Some(i) } }
-        if at is .None && !(a.debug.talk[0].phase is .Down) {
-            match try codered.dap.Adapter.start(a.debug.command, a.debug.dir) {
-                .Ok(s) => { live.push(LiveBug { gen, adapter: move s }); at = .Some(live.len() - 1) }
-                .Err(e) => a.debug.talk[0].fail("Couldn't start the debugger ${a.debug.command[0]}. ${explain(e)}")
+    if a.debugging() && !a.trusted() { a.stop_debug_all() }
+    if !a.debug.sessions.is_empty() {
+        let ids: Vec<u64> = []
+        for s in a.debug.sessions { ids.push(s.id) }
+        for id in ids {
+            let .Some(k) = a.bug_index(id) else { continue }
+            if !a.debug.sessions[k].first.is_empty() || a.debug.sessions[k].talk.phase is .Down { continue }
+            let at: Option<u64> = .None
+            for i in 0..live.len() { if live[i].gen == id { at = .Some(i) } }
+            if at is .None {
+                if a.debug.sessions[k].talk.phase is .Closing { a.debug.sessions[k].talk.fail(""); continue }
+                let command = a.debug.sessions[k].command.clone()
+                let dir = a.debug.sessions[k].dir.clone()
+                match try codered.dap.Adapter.start(command, dir) {
+                    .Ok(s) => { live.push(LiveBug { gen: id, adapter: move s }); at = .Some(live.len() - 1) }
+                    .Err(e) => a.debug.sessions[k].talk.fail("Couldn't start the debugger ${a.debug.sessions[k].command[0]}. ${explain(e)}")
+                }
             }
+            if at is .Some(i) { live[i].adapter.pump(mut a.debug.sessions[k].talk) }
         }
-        if at is .Some(i) { live[i].adapter.pump(mut a.debug.talk[0]) }
         a.step_debug()
     }
     let i: u64 = 0
     while i < live.len() {
-        if !a.debug.talk.is_empty() && live[i].gen == a.debug.gen { i += 1; continue }
+        let gen = live[i].gen
+        if a.bug_index(gen) is .Some(_) { i += 1; continue }
         let waiting = false
         for k in 0..a.retiring.len() {
-            if a.retiring[k].0 != live[i].gen { continue }
+            if a.retiring[k].0 != gen { continue }
             live[i].adapter.pump(mut a.retiring[k].1)
             waiting = !(a.retiring[k].1.phase is .Down) && a.now < a.retiring[k].2 + 1000 * MS
             break
