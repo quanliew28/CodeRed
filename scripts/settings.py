@@ -169,6 +169,14 @@ PARTLY = {
     'window.title': '`${remoteName}` and `${folderLocation}` are empty',
     'search.quickAccess.preserveInput': 'Quick Search (the `%` quick access provider) is not implemented; the name is read and scoped, but there is no Quick Search input to restore',
     'search.useIgnoreFilesInFindFiles': 'CodeRed has no extension host or `workspace.findFiles` API; the name is read and scoped and `App.find_files_heeds_ignores` mirrors the policy, but no API call uses it',
+    'workbench.editor.decorations.badges': 'Only Git status and problem marks decorate tabs; there are no extension decorations.',
+    'workbench.editor.decorations.colors': 'Only Git status and problem marks decorate tabs; there are no extension decorations.',
+    'workbench.editor.untitled.labelFormat': 'Names untitled editors in their tabs and the window title; other lists keep Untitled-N.',
+    'workbench.editor.restoreViewState': 'Keeps the main cursor and scroll position of closed editors until CodeRed quits, not folds or further cursors, and not across restarts; session restore keeps the places of open tabs whatever the setting says.',
+    'workbench.editor.sharedViewState': 'Shares the main cursor and scroll position of editors closed since CodeRed started, and nothing else.',
+    'workbench.editor.titleScrollbarSizing': 'Applies to the tab scroll bar; breadcrumbs have no scroll bar.',
+    'workbench.editor.titleScrollbarVisibility': 'Applies to the tab scroll bar, which in auto shows while the pointer is over the tabs and does not fade; breadcrumbs have none.',
+    'workbench.editor.centeredLayoutFixedWidth': 'The centred column cannot be resized by dragging, so a fixed width is always the initial 900 points.',
 }
 # Where CodeRed has nothing for the setting to act on: a name or a prefix ending in a dot, and why.
 NA = [

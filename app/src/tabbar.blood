@@ -1,0 +1,579 @@
+/// A group's tabs: what each one says, how wide and in which row it is, and drawing them. As
+/// upstream's multiEditorTabsControl.ts, multiEditorTabsControl.css and multiRowEditorTabsControl.ts.
+/// Everything that can be pressed is a spot registered while painting, and the room the tabs take is
+/// worked out by the same function, so clicks and the text below agree with what's seen.
+namespace codered
+
+/// Upstream's `TAB_WIDTH`, and the most a tab gets when it's sized to fit.
+priv const COMPACT_W: f32 = 38.0
+priv const SHRINK_W: f32 = 80.0
+priv const FIT_LEAST: f32 = 120.0
+priv const FIT_MOST: f32 = 400.0
+/// `SCROLLBAR_SIZES`.
+priv const BAR_THIN: f32 = 3.0
+priv const BAR_LARGE: f32 = 10.0
+
+/// What one tab says: the name, what tells it from others of that name, and what's marked after it.
+pub struct TabLabel { pub name: str, pub desc: str, pub badge: str = "", pub ink: Option<ui.Color> = .None }
+
+@derive(Copy)
+pub struct TabPlace { pub k: u64, pub r: ui.Rect, pub stuck: bool = false }
+
+/// The pinned tabs' row, or the rest's, or all of them. With wrapping it may be several lines high.
+pub struct TabStrip {
+    pub at: ui.Rect
+    pub places: Vec<TabPlace>
+    /// How much the tabs need side by side, and how much of the left the pinned ones that stay put take.
+    pub all: f32 = 0.0
+    pub stuck: f32 = 0.0
+    pub scroll: f32 = 0.0
+    pub wrapped: bool = false
+    pub upper: bool = false
+}
+
+pub struct TabBar { pub strips: Vec<TabStrip>, pub h: f32 }
+
+// --- what they say -------------------------------------------------------------------------------------------
+
+/// The name of file `i` as its editors show it. `untitled.labelFormat` may take it from the first line.
+pub fn App.file_title(a: App, i: u64) -> str {
+    let f = a.files[i].name.clone()
+    if a.settings.tabbing.untitled != "content" || !a.files[i].path.is_empty() || !a.files[i].view.is_empty() || !f.starts_with("Untitled-") { return f }
+    let doc = a.files[i].doc.buf.read(0, std.num.min(a.files[i].doc.buf.len(), 1600))
+    match name_from_text(std.text.from_utf8_lossy(doc)) { .Some(n) => n, .None => f }
+}
+
+/// Upstream's `updateNameFromFirstLine`: the first line with blanks closed up, at most 40
+/// characters, and only if there's a word in it.
+pub fn name_from_text(text: str) -> Option<str> {
+    let line = text[..(text.find("\n") ?? text.len())].clone()
+    let out = ""
+    let count: u64 = 0
+    let blank = false
+    let word = false
+    for ch in line.chars() {
+        let u: u32 = ch
+        if u == 0x202E { continue }
+        if u == 32 || u == 9 || u == 13 || u == 0xA0 { blank = !out.is_empty(); continue }
+        if count + (if blank { 1 } else { 0 }) >= 40 { break }
+        if blank { out.push(" "); count += 1; blank = false }
+        let one = std.text.from_scalar(ch)
+        if !"`~!@#$%^&*()-=+[{]}\\|;:'\",.<>/?".contains(one) { word = true }
+        out.push(one)
+        count += 1
+    }
+    if word { .Some(out) } else { .None }
+}
+
+/// The folder a tab's file is in, as `labelFormat` says it.
+priv fn App.tab_folder(a: App, i: u64, how: str) -> str {
+    let path = a.files[i].path.clone()
+    if path.is_empty() { return "" }
+    let dir = parent_of(path)
+    match how { "short" => base_name(dir), "long" => dir, _ => a.dir_label(dir) }
+}
+
+/// Upstream's `computeTabLabels` and `shortenTabLabels` for the names of group `g`.
+pub fn App.tab_names_of(a: App, g: u64) -> Vec<TabLabel> {
+    let how = a.settings.tabbing.labels.clone()
+    let single = a.tabs_mode() == "single"
+    let out: Vec<TabLabel> = []
+    let long: Vec<str> = []
+    for k in 0..a.groups[g].tabs.len() {
+        let name = a.tab_name(g, k)
+        let desc = ""
+        let whole = ""
+        if a.index(a.groups[g].tabs[k].file) is .Some(i) {
+            // A single tab says where its file is, but only in the group being worked in.
+            if !single { desc = a.tab_folder(i, how); whole = a.tab_folder(i, "long") }
+            else if k == a.groups[g].at && (how != "default" || g == a.group) { desc = a.tab_folder(i, how) }
+        }
+        out.push(TabLabel { name, desc })
+        long.push(whole)
+    }
+    if how != "default" || single { return out }
+    // Only names that are there twice say more, and only as much as tells them apart.
+    let n = out.len()
+    let done = [false for _ in 0..n]
+    for first in 0..n {
+        if done[first] { continue }
+        let same = [k for k in first..n if out[k].name == out[first].name]
+        for k in same { done[k] = true }
+        if same.len() == 1 { out[first].desc = ""; continue }
+        let clash = false
+        for x in same { for y in same { if x != y && out[x].desc == out[y].desc && long[x] != long[y] { clash = true } } }
+        if clash { for k in same { out[k].desc = long[k].clone() } }
+        let all: Vec<str> = []
+        for k in same { if !all.contains(out[k].desc) { all.push(out[k].desc.clone()) } }
+        if all.len() == 1 { for k in same { out[k].desc = "" }; continue }
+        let short = shorten_paths(all)
+        for k in same { for j in 0..all.len() { if out[k].desc == all[j] { out[k].desc = short[j].clone(); break } } }
+    }
+    out
+}
+
+/// `tab_names_of` with the marks and colours that problems and Git give the files.
+pub fn App.tab_labels(a: App, g: u64) -> Vec<TabLabel> {
+    let out = a.tab_names_of(g)
+    let t = a.settings.tabbing
+    if !t.badges && !t.colours { return out }
+    let wrong = a.marks_of_trouble()
+    for k in 0..a.groups[g].tabs.len() {
+        let .Some(i) = a.index(a.groups[g].tabs[k].file) else { continue }
+        let path = a.files[i].path.clone()
+        if path.is_empty() { continue }
+        let git = if a.settings.git_marks { a.git.marks.lookup(path) ?? "" } else { "" }
+        let (bad, warned) = trouble_at(wrong, path, false)
+        let found = badge_of(bad, warned, git, false)
+        if found.is_empty() { continue }
+        // Compact pinned tabs have no room for a mark.
+        if t.badges && !(a.groups[g].tabs[k].sticky && t.pinned_sizing == "compact") { out[k].badge = found.clone() }
+        if t.colours { out[k].ink = .Some(if bad > 0 { a.theme.bad } else if warned > 0 { a.theme.warn } else { a.git_ink(git) }) }
+    }
+    out
+}
+
+// --- shortening paths ----------------------------------------------------------------------------------------
+
+/// Upstream's `shorten` from `base/common/labels.ts`, for "/" paths: each path as the shortest part
+/// of it that no other has.
+pub fn shorten_paths(paths: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let more = false
+    for p in 0..paths.len() {
+        let original = paths[p].clone()
+        if original.is_empty() { out.push("./"); continue }
+        more = true
+        let prefix = ""
+        let trimmed = original.clone()
+        let at = original.find("://") ?? 0
+        if at > 0 && !original[..at].contains("/") { prefix = original[..at + 3].clone(); trimmed = original[at + 3..].clone() }
+        else if original.starts_with("/") { prefix = "/"; trimmed = original[1..].clone() }
+        else if original.starts_with("~") { prefix = "~"; trimmed = original[1..].clone() }
+        let segments: Vec<str> = [x.clone() for x in trimmed.split("/")]
+        let found = ""
+        let n = segments.len()
+        let size: u64 = 1
+        while more && size <= n {
+            let start = n - size + 1
+            while more && start > 0 {
+                start -= 1
+                more = false
+                let from = start
+                let long = size
+                if from + long > n { long = n - from }
+                let sub = std.text.join([segments[k].clone() for k in from..from + long], "/")
+                let o: u64 = 0
+                while !more && o < paths.len() {
+                    if o != p && !paths[o].is_empty() && paths[o].contains(sub) {
+                        let ending = from + long == n
+                        let with = if from > 0 && paths[o].contains("/") { "/$sub" } else { sub.clone() }
+                        more = !ending || paths[o].ends_with(with)
+                    }
+                    o += 1
+                }
+                if more { continue }
+                let result = ""
+                if segments[0].ends_with(":") || !prefix.is_empty() {
+                    if from == 1 { from = 0; long += 1; sub = "${segments[0]}/$sub" }
+                    if from > 0 { result = "${segments[0]}/" }
+                    result = "$prefix$result"
+                }
+                if from > 0 { result.push("\u{2026}/") }
+                result.push(sub)
+                if from + long < n { result.push(if from + long + 1 == n && segments[n - 1].is_empty() { "/" } else { "/\u{2026}" }) }
+                found = result
+            }
+            size += 1
+        }
+        out.push(if more { original } else { found })
+    }
+    out
+}
+
+// --- where they are ------------------------------------------------------------------------------------------
+
+/// How many of the group's tabs are pinned; they're the first ones.
+pub fn App.pinned_count(a: App, g: u64) -> u64 { let n: u64 = 0; while n < a.groups[g].tabs.len() && a.groups[g].tabs[n].sticky { n += 1 }; n }
+
+priv fn App.icon_room(a: App) -> f32 { if a.settings.tab_icons && a.file_icons.glyphs.len() > 0 { 20.0 } else { 0.0 } }
+
+priv fn App.prefix_of(a: App, k: u64) -> str { if a.settings.tabbing.index { "${k + 1}: " } else { "" } }
+
+/// Whether tab `k` is pinned and shown small, and so the same size whatever else.
+priv fn App.small_pin(a: App, g: u64, k: u64) -> Option<f32> {
+    if !a.groups[g].tabs[k].sticky { return .None }
+    match a.settings.tabbing.pinned_sizing { "compact" => .Some(COMPACT_W), "shrink" => .Some(SHRINK_W), _ => .None }
+}
+
+/// As wide as what it says.
+priv fn App.natural_w(a: App, k: u64, l: TabLabel) -> f32 {
+    let w = 44.0 + a.icon_room() + a.canvas.width("${a.prefix_of(k)}${l.name}", T_UI)
+    if !l.desc.is_empty() { w += 6.0 + a.canvas.width(l.desc, T_SMALL) }
+    if !l.badge.is_empty() { w += 8.0 + a.canvas.width(l.badge, T_SMALL) }
+    std.f32.ceil(w)
+}
+
+/// `min-width` over `max-width`, as CSS has it.
+priv fn within_w(x: f32, least: f32, most: f32) -> f32 { std.f32.max(least, std.f32.min(x, most)) }
+
+/// Tabs that share `room` evenly, none narrower than 80 or wider than what it says.
+priv fn shared_out(naturals: Vec<f32>, room: f32) -> Vec<f32> {
+    let (low, high) = (0.0f32, room)
+    for _ in 0..24 {
+        let mid = (low + high) / 2.0
+        let sum: f32 = 0.0
+        for n in naturals { sum += within_w(mid, SHRINK_W, n) }
+        if sum > room { high = mid } else { low = mid }
+    }
+    [std.f32.floor(within_w(low, SHRINK_W, n)) for n in naturals]
+}
+
+/// The widths of tabs `from` to `to` on one line of width `room`.
+priv fn App.widths_of(a: App, g: u64, labels: Vec<TabLabel>, from: u64, to: u64, room: f32) -> Vec<f32> {
+    let s = a.settings.tabbing
+    let out: Vec<f32> = []
+    let rest = room
+    let free: Vec<u64> = []
+    let naturals: Vec<f32> = []
+    for k in from..to {
+        if a.small_pin(g, k) is .Some(w) { out.push(w); rest -= w; continue }
+        out.push(0.0)
+        free.push(k - from)
+        naturals.push(a.natural_w(k, labels[k]))
+    }
+    if free.is_empty() { return out }
+    let widths = match s.sizing {
+        "shrink" => shared_out(naturals, std.f32.max(rest, 0.0))
+        "fixed" => {
+            // While the pointer is over them they keep their size, so closing one brings the next's
+            // button under it.
+            let each = if a.groups[g].frozen > 0.0 { a.groups[g].frozen } else { within_w(std.f32.floor(rest / free.len().to_f32()), s.fixed_min, s.fixed_max) }
+            [each for _ in naturals]
+        }
+        _ => [within_w(n, std.f32.min(FIT_LEAST, room), std.f32.min(FIT_MOST, room)) for n in naturals]
+    }
+    for j in 0..free.len() { out[free[j]] = widths[j] }
+    out
+}
+
+/// Tabs `from` to `to` in lines, as `wrapTabs` breaks them; nothing when they fit on one line or
+/// can't be broken up that way.
+priv fn App.wrapped(a: App, g: u64, labels: Vec<TabLabel>, from: u64, to: u64, at: ui.Rect, most_h: f32) -> Option<TabStrip> {
+    let s = a.settings.tabbing
+    // What each takes before any room left over is shared.
+    let basis: Vec<f32> = []
+    for k in from..to {
+        basis.push(match a.small_pin(g, k) {
+            .Some(w) => w
+            .None => match s.sizing { "shrink" => SHRINK_W, "fixed" => s.fixed_min, _ => within_w(a.natural_w(k, labels[k]), std.f32.min(FIT_LEAST, at.w), std.f32.min(FIT_MOST, at.w)) }
+        })
+    }
+    let side_by_side: f32 = 0.0
+    for w in basis { side_by_side += w; if w > at.w { return .None } }
+    if side_by_side <= at.w + 1.0 { return .None }
+    let starts: Vec<u64> = [0]
+    let used: f32 = 0.0
+    for j in 0..basis.len() {
+        if used + basis[j] > at.w + 0.5 && j > starts[starts.len() - 1] { starts.push(j); used = 0.0 }
+        used += basis[j]
+    }
+    let h = starts.len().to_f32() * TABS_H
+    if h > most_h { return .None }
+    let places: Vec<TabPlace> = []
+    for line in 0..starts.len() {
+        let first = starts[line]
+        let end = if line + 1 < starts.len() { starts[line + 1] } else { basis.len() }
+        let widths = [basis[j] for j in first..end]
+        let sum: f32 = 0.0
+        for w in widths { sum += w }
+        if s.sizing == "shrink" || s.sizing == "fixed" {
+            let free = [j for j in 0..widths.len() if a.small_pin(g, from + first + j) is .None]
+            if !free.is_empty() {
+                let rest = at.w
+                for j in 0..widths.len() { if a.small_pin(g, from + first + j) is .Some(w) { rest -= w } }
+                let grown = if s.sizing == "shrink" { shared_out([a.natural_w(from + first + j, labels[from + first + j]) for j in free], rest) } else { let each = within_w(std.f32.floor(rest / free.len().to_f32()), s.fixed_min, s.fixed_max); [each for _ in free] }
+                for j in 0..free.len() { widths[free[j]] = grown[j] }
+            }
+        } else if line + 1 < starts.len() && a.small_pin(g, from + end - 1) is .None {
+            // The last of a line grows to fill it, but not on the last line.
+            let n = widths.len() - 1
+            widths[n] += at.w - sum
+        }
+        let x = at.x
+        for j in 0..widths.len() {
+            places.push(TabPlace { k: from + first + j, r: rect(x, at.y + line.to_f32() * TABS_H, widths[j], TABS_H) })
+            x += widths[j]
+        }
+    }
+    .Some(TabStrip { at: rect(at.x, at.y, at.w, h), places: move places, all: at.w, wrapped: true })
+}
+
+/// One row of tabs, scrolled, or wrapped into several.
+priv fn App.strip(a: App, g: u64, labels: Vec<TabLabel>, from: u64, to: u64, at: ui.Rect, most_h: f32, scroll: f32, upper: bool) -> TabStrip {
+    if a.settings.tabbing.wrap && a.wrapped(g, labels, from, to, at, most_h) is .Some(w) {
+        let TabStrip { at: where, places, all, .. } = move w
+        return TabStrip { at: where, places: move places, all, wrapped: true, upper }
+    }
+    let widths = a.widths_of(g, labels, from, to, at.w)
+    let all: f32 = 0.0
+    for w in widths { all += w }
+    // Small pinned tabs stay put while the others go past, unless that leaves too little room.
+    let stuck: f32 = 0.0
+    for k in from..to { if a.small_pin(g, k) is .Some(w) { stuck += w } }
+    if at.w - stuck < FIT_LEAST { stuck = 0.0 }
+    let scroll = std.f32.clamp(scroll, 0.0, std.f32.max(all - at.w, 0.0))
+    let places: Vec<TabPlace> = []
+    let x: f32 = 0.0
+    for k in from..to {
+        let w = widths[k - from]
+        let stays = stuck > 0.0 && a.small_pin(g, k) is .Some(_)
+        places.push(TabPlace { k, r: rect(at.x + x - if stays { 0.0 } else { scroll }, at.y, w, TABS_H), stuck: stays })
+        x += w
+    }
+    TabStrip { at: rect(at.x, at.y, at.w, TABS_H), places: move places, all, stuck, scroll, upper }
+}
+
+/// Whether the pinned tabs of group `g` have a row of their own.
+priv fn App.two_rows(a: App, g: u64) -> bool {
+    let n = a.pinned_count(g)
+    a.tabs_mode() == "multiple" && a.settings.tabbing.pinned_row && n > 0 && n < a.groups[g].tabs.len()
+}
+
+/// Where the tabs of group `g` are, with the group at `all`.
+pub fn App.tab_bar(a: App, g: u64, all: ui.Rect) -> TabBar {
+    let mode = a.tabs_mode()
+    let n = a.groups[g].tabs.len()
+    if mode == "none" { return TabBar { strips: [], h: 0.0 } }
+    if n == 0 { return TabBar { strips: [], h: TABS_H } }
+    let labels = a.tab_labels(g)
+    if mode == "single" {
+        let k = a.groups[g].at
+        let w = within_w(a.natural_w(k, labels[k]), std.f32.min(FIT_LEAST, all.w), std.f32.min(FIT_MOST, all.w))
+        let r = rect(all.x, all.y, w, TABS_H)
+        return TabBar { strips: [TabStrip { at: rect(all.x, all.y, all.w, TABS_H), places: [TabPlace { k, r }], all: w }], h: TABS_H }
+    }
+    let strips: Vec<TabStrip> = []
+    let y = all.y
+    let from: u64 = 0
+    if a.two_rows(g) {
+        let pinned = a.pinned_count(g)
+        let s = a.strip(g, labels, 0, pinned, rect(all.x, y, all.w, TABS_H), all.h, a.groups[g].scroll_up, true)
+        y += s.at.h
+        strips.push(move s)
+        from = pinned
+    }
+    let s = a.strip(g, labels, from, n, rect(all.x, y, all.w, TABS_H), all.h, a.groups[g].scroll, false)
+    y += s.at.h
+    strips.push(move s)
+    TabBar { strips: move strips, h: y - all.y }
+}
+
+/// How high the tabs of group `g` are, with the group at `all`.
+pub fn App.tab_bar_h(a: App, g: u64, all: ui.Rect) -> f32 {
+    let mode = a.tabs_mode()
+    if mode == "none" { return 0.0 }
+    // Only wrapping needs the widths for this.
+    if !a.settings.tabbing.wrap || mode != "multiple" { return if a.two_rows(g) { TABS_H * 2.0 } else { TABS_H } }
+    a.tab_bar(g, all).h
+}
+
+/// Scrolls so that the tab in front can be seen, when another came to the front or the room changed.
+priv fn App.reveal_tab(mut a: App, g: u64, all: ui.Rect) {
+    let n = a.groups[g].tabs.len()
+    if n == 0 { return }
+    let (file, at, w) = (a.groups[g].tabs[a.groups[g].at].file, a.groups[g].at * 10_000 + n, all.w.to_u64())
+    if a.groups[g].seen_file == file && a.groups[g].seen_at == at && a.groups[g].seen_w == w { return }
+    a.groups[g].seen_file = file
+    a.groups[g].seen_at = at
+    a.groups[g].seen_w = w
+    let bar = a.tab_bar(g, all)
+    for s in bar.strips {
+        if s.wrapped { continue }
+        for p in s.places {
+            if p.k != a.groups[g].at || p.stuck { continue }
+            let left = p.r.x - s.at.x + s.scroll
+            let to = s.scroll
+            if left + p.r.w > to + s.at.w { to = left + p.r.w - s.at.w }
+            if left - s.stuck < to { to = left - s.stuck }
+            let to = std.f32.max(to, 0.0)
+            if s.upper { a.groups[g].scroll_up = to } else { a.groups[g].scroll = to }
+        }
+    }
+}
+
+// --- drawing them --------------------------------------------------------------------------------------------
+
+/// `highlightModifiedTabs`: the line over an unsaved tab, by upstream's theme.ts.
+priv fn App.modified_ink(a: App, active: bool, focused: bool) -> ui.Color {
+    let named = match (focused, active) {
+        (true, true) => "tab.activeModifiedBorder"
+        (true, false) => "tab.inactiveModifiedBorder"
+        (false, true) => "tab.unfocusedActiveModifiedBorder"
+        (false, false) => "tab.unfocusedInactiveModifiedBorder"
+    }
+    if shade(a.shades, named) is .Some((rgb, solid)) { return ui.Color.from_rgb(rgb, solid) }
+    // The others are the focused, active one's colour, fainter.
+    let (rgb, solid) = shade(a.shades, "tab.activeModifiedBorder") ?? (if a.theme.dark { 0x3399CCu32 } else { 0x33AAEEu32 }, 1.0f32)
+    let part: f32 = match (focused, active) { (true, true) => 1.0, (true, false) => 0.5, (false, true) => if a.theme.dark { 0.5 } else { 0.7 }, (false, false) => 0.25 }
+    ui.Color.from_rgb(rgb, solid * part)
+}
+
+priv fn App.paint_tab(mut a: App, g: u64, k: u64, r: ui.Rect, l: TabLabel) {
+    let t = a.skin(.Tabs)
+    let s = a.settings.tabbing
+    let .Some(i) = a.index(a.groups[g].tabs[k].file) else { return }
+    let tab = a.groups[g].tabs[k]
+    let on = k == a.groups[g].at
+    let dirty = a.files[i].doc.dirty()
+    let hot = a.canvas.spot(r, .Tab { group: g, at: k }, .Arrow)
+    let lined = s.modified && dirty && a.tabs_mode() == "multiple"
+    if on { a.canvas.fill(r, t.bg); if !lined { a.canvas.fill(rect(r.x, r.y, r.w, 2.0), if g == a.group { t.accent } else { t.faint }) } } else if hot { a.canvas.fill(rect(r.x, r.y, r.w, r.h - 1.0), t.hover) } else if t.idle is .Some(c) { a.canvas.fill(rect(r.x, r.y, r.w, r.h - 1.0), c) }
+    if lined { a.canvas.fill(rect(r.x, r.y, r.w, 2.0), a.modified_ink(on, g == a.group)) }
+    a.canvas.fill(rect(r.x + r.w - 1.0, r.y, 1.0, r.h), t.line)
+    let ink = if a.files[i].conflict { t.bad } else if l.ink is .Some(c) { c } else if tab.preview { if on { t.dim } else { t.faint } } else if on { t.text } else { t.dim }
+    if tab.sticky && s.pinned_sizing == "compact" {
+        // Only the icon, or the first letter.
+        let room = a.icon_room()
+        if room > 0.0 { let _ = a.file_glyph(a.files[i].path.clone(), a.files[i].name.clone(), false, false, r.x + (r.w - 16.0) / 2.0, r.y, r.h) } else {
+            let letter = ""
+            for ch in l.name.chars() { letter = std.text.from_scalar(ch).upper(); break }
+            let _ = a.canvas.label(rect(r.x + (r.w - a.canvas.width(letter, T_UI)) / 2.0, r.y, r.w, r.h), letter, T_UI, ink)
+        }
+        if dirty { a.canvas.fill(rect(r.x + r.w - 12.0, r.y + 5.0, 8.0, 8.0), t.text, 4.0) }
+        return
+    }
+    // `workbench.editor.tabActionLocation` puts the button before the name.
+    let left = a.settings.tab_close_left
+    let unpin = tab.sticky && s.unpin_button
+    let button = unpin || a.settings.tab_close
+    let lead: f32 = if left && button { 18.0 } else { 0.0 }
+    let pad = if r.w >= 70.0 && a.settings.tab_icons { a.file_glyph(a.files[i].path.clone(), a.files[i].name.clone(), false, false, r.x + 12.0 + lead, r.y, r.h) } else { 0.0 }
+    // Where tabs get small, the button's room is only kept where it shows.
+    let kept = a.settings.tabbing.sizing == "fit" || on || hot || dirty || tab.sticky
+    let end = r.x + r.w - if kept { 30.0 } else { 6.0 }
+    let x = r.x + 14.0 + lead + pad
+    if !l.badge.is_empty() {
+        let w = a.canvas.width(l.badge, T_SMALL)
+        end -= w + 8.0
+        if end > x { let _ = a.canvas.label(rect(end + 6.0, r.y, w + 1.0, r.h), l.badge, T_SMALL, ink) }
+    }
+    let name = "${a.prefix_of(k)}${l.name}"
+    let used = a.canvas.label(rect(x, r.y, std.f32.max(end - x, 0.0), r.h), name, T_UI, ink)
+    if !l.desc.is_empty() && end - x - used > 20.0 { let _ = a.canvas.label(rect(x + used + 6.0, r.y, end - x - used - 6.0, r.h), l.desc, T_SMALL, t.dim) }
+    let x_at = rect(if left { r.x + 6.0 } else { r.x + r.w - 27.0 }, r.y + 8.0, 19.0, 19.0)
+    // With no button there's only the mark for what isn't saved.
+    if !button {
+        if dirty { a.canvas.fill(rect(x_at.x + 5.5, x_at.y + 5.5, 8.0, 8.0), t.text, 4.0) }
+        return
+    }
+    let over = a.canvas.spot(x_at, if unpin { Act.UnpinTab { group: g, at: k } } else { Act.CloseTab { group: g, at: k } }, .Hand)
+    if over { a.canvas.fill(x_at, t.active, 4.0) }
+    if dirty && !over { a.canvas.fill(rect(x_at.x + 5.5, x_at.y + 5.5, 8.0, 8.0), t.text, 4.0) } else if unpin { a.canvas.icon(x_at, "pin", 10.0, t.dim) } else if on || hot || over { a.canvas.icon(x_at, "xmark", 9.0, t.dim) }
+}
+
+/// The thumb of a row's scroll bar: how it lies, and how far it and the tabs can go.
+priv fn App.tab_thumb(a: App, s: TabStrip) -> (ui.Rect, f32, f32) {
+    let h = if a.settings.tabbing.scrollbar_large { BAR_LARGE } else { BAR_THIN }
+    let track = std.f32.max(s.at.w - s.stuck, 1.0)
+    let seen = std.f32.max(s.at.w - s.stuck, 1.0)
+    let most = std.f32.max(s.all - s.at.w, 0.0)
+    let w = if most <= 0.0 { track } else { std.f32.min(std.f32.max(track * seen / (s.all - s.stuck), 20.0), track) }
+    let x = s.at.x + s.stuck + if most <= 0.0 { 0.0 } else { s.scroll / most * (track - w) }
+    (rect(x, s.at.y + s.at.h - h, w, h), track - w, most)
+}
+
+pub fn App.paint_tabs(mut a: App, g: u64, all: ui.Rect, h: f32) {
+    let t = a.skin(.Tabs)
+    let at = rect(all.x, all.y, all.w, h)
+    let over = inside(at, a.canvas.mouse_x, a.canvas.mouse_y)
+    // Fixed tabs keep their size until the pointer leaves.
+    if !over { a.groups[g].frozen = 0.0 }
+    if at.h <= 0.0 { return }
+    a.reveal_tab(g, all)
+    a.canvas.sheet(at, .Some(t.side))
+    a.canvas.fill(rect(at.x, at.y + at.h - 1.0, at.w, 1.0), t.line)
+    let bar = a.tab_bar(g, all)
+    let labels = a.tab_labels(g)
+    for s in bar.strips {
+        if s.upper { a.canvas.fill(rect(s.at.x, s.at.y + s.at.h - 1.0, s.at.w, 1.0), t.line) }
+        // What scrolls is cut off where the tabs that stay put begin.
+        a.canvas.sheet(rect(s.at.x + s.stuck, s.at.y, s.at.w - s.stuck, s.at.h), .None)
+        for p in s.places { if !p.stuck && p.r.x < s.at.x + s.at.w && p.r.x + p.r.w > s.at.x + s.stuck { a.paint_tab(g, p.k, p.r, labels[p.k]) } }
+        if s.stuck > 0.0 {
+            a.canvas.sheet(rect(s.at.x, s.at.y, s.stuck, s.at.h), .Some(t.side))
+            for p in s.places { if p.stuck { a.paint_tab(g, p.k, p.r, labels[p.k]) } }
+        }
+        let shown = a.settings.tabbing.scrollbar != "hidden" && !s.wrapped && a.tabs_mode() == "multiple" && s.all > s.at.w && (a.settings.tabbing.scrollbar == "visible" || over)
+        if shown {
+            a.canvas.sheet(s.at, .None)
+            let (thumb, _, _) = a.tab_thumb(s)
+            let hot = a.canvas.spot(thumb, .TabScroll { group: g, upper: s.upper }, .Arrow)
+            a.canvas.fill(thumb, if hot { t.dim } else { t.faint })
+        }
+    }
+    if over && a.settings.tabbing.sizing == "fixed" && a.tabs_mode() == "multiple" && a.groups[g].frozen == 0.0 && !bar.strips.is_empty() {
+        let last = bar.strips.len() - 1
+        for p in bar.strips[last].places { if !a.groups[g].tabs[p.k].sticky { a.groups[g].frozen = p.r.w; break } }
+    }
+    a.canvas.sheet(all, .None)
+}
+
+// --- the pointer on them -------------------------------------------------------------------------------------
+
+/// The row of group `g` under `y`.
+priv fn App.strip_under(a: App, g: u64, y: f32) -> Option<TabStrip> {
+    let bar = a.tab_bar(g, a.frame().groups[g].all)
+    for s in bar.strips { if y < s.at.y + s.at.h { return .Some(s.copied()) } }
+    .None
+}
+
+priv fn TabStrip.copied(s: TabStrip) -> TabStrip { TabStrip { at: s.at, places: [p for p in s.places], all: s.all, stuck: s.stuck, scroll: s.scroll, wrapped: s.wrapped, upper: s.upper } }
+
+/// The wheel over the tabs: it scrolls them, or with `scrollToSwitchTabs` goes from one to the next.
+/// Shift does the other of the two.
+pub fn App.wheel_tabs(mut a: App, g: u64, y: f32, dx: f32, dy: f32, shift: bool) needs { std.sys.Fs, std.sys.Process } {
+    let n = a.groups[g].tabs.len()
+    if a.settings.tabbing.wheel_switches != shift {
+        if n < 2 { return }
+        let since = (a.now - std.num.min(a.tab_wheeled, a.now)) / MS
+        let wait = std.f32.max(150.0 - 2.0 * (std.f32.abs(dx) + std.f32.abs(dy)), 0.0).to_u64()
+        if since < wait || std.f32.abs(dx + dy) <= 1.5 { return }
+        a.tab_wheeled = a.now
+        let k = a.groups[g].at
+        if dx + dy < 0.0 && k == 0 { return }
+        let to = if dx + dy < 0.0 { k - 1 } else { k + 1 }
+        if to >= n { return }
+        a.group = g
+        a.groups[g].at = to
+        a.take_view()
+        a.focus = .Editor
+        a.auto_reveal_active(false)
+        a.stale = true
+        return
+    }
+    let .Some(s) = a.strip_under(g, y) else { return }
+    if s.wrapped { return }
+    let by = if std.f32.abs(dx) > std.f32.abs(dy) { dx } else { dy }
+    let to = std.f32.clamp(s.scroll + by, 0.0, std.f32.max(s.all - s.at.w, 0.0))
+    if to == s.scroll { return }
+    if s.upper { a.groups[g].scroll_up = to } else { a.groups[g].scroll = to }
+    a.stale = true
+}
+
+/// Where in the thumb it was taken hold of.
+pub fn App.grab_tab_scroll(mut a: App, g: u64, upper: bool, x: f32) {
+    let bar = a.tab_bar(g, a.frame().groups[g].all)
+    for s in bar.strips { if s.upper == upper { let (thumb, _, _) = a.tab_thumb(s); a.grab = .TabScroll { group: g, upper, by: x - thumb.x } } }
+}
+
+pub fn App.drag_tab_scroll(mut a: App, g: u64, upper: bool, x: f32) {
+    let bar = a.tab_bar(g, a.frame().groups[g].all)
+    for s in bar.strips {
+        if s.upper != upper { continue }
+        let (_, room, most) = a.tab_thumb(s)
+        let to = if room <= 0.0 { 0.0 } else { std.f32.clamp((x - s.at.x - s.stuck) / room, 0.0, 1.0) * most }
+        if upper { a.groups[g].scroll_up = to } else { a.groups[g].scroll = to }
+        a.stale = true
+    }
+}

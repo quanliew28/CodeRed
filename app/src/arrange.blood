@@ -1,0 +1,164 @@
+/// How much room each group gets, and where closed editors were. As upstream's editorPart.ts,
+/// gridview.ts and the editors' view state in editorPane.ts.
+namespace codered
+
+/// The least room upstream's groups can have, as grid.blood has it.
+priv const LEAST_W: f32 = 120.0
+priv const LEAST_H: f32 = 90.0
+
+/// Where a closed editor was: which group, which file, and the view and main cursor in it.
+pub struct ViewMemo { pub group: u64, pub path: str, pub top: f64, pub left: f32, pub anchor: u64, pub head: u64 }
+
+// --- sizes of groups -----------------------------------------------------------------------------------------
+
+/// The least a cell can be along one direction.
+priv fn Cell.least(c: Cell, down: bool) -> f32 {
+    let .Row { down: way, parts, .. } = c else { return if down { LEAST_H } else { LEAST_W } }
+    let out: f32 = 0.0
+    for p in parts { let one = p.least(down); out = if way == down { out + one } else { std.f32.max(out, one) } }
+    out
+}
+
+/// With group `n` as large as can be, and all beside it as small as they go.
+pub fn Cell.expanded(c: Cell, n: u64, w: f32, h: f32) -> Cell {
+    let .Row { down, parts, share } = c else { return .One }
+    let room = if down { h } else { w }
+    let left = n
+    let mine: Option<(u64, u64)> = .None
+    for k in 0..parts.len() { let many = parts[k].count(); if mine is .None { if left >= many { left -= many } else { mine = .Some((k, left)) } } }
+    let .Some((at, within)) = mine else { return c.clone() }
+    let rest: f32 = 0.0
+    let sizes = [0.0f32 for _ in parts]
+    for k in 0..parts.len() { if k != at { sizes[k] = std.f32.min(parts[k].least(down) / std.f32.max(room, 1.0), 1.0 / parts.len().to_f32()); rest += sizes[k] } }
+    sizes[at] = 1.0 - rest
+    let out: Vec<Cell> = []
+    for k in 0..parts.len() {
+        if k != at { out.push(parts[k].clone()); continue }
+        out.push(parts[k].expanded(within, if down { w } else { w * sizes[k] }, if down { h * sizes[k] } else { h }))
+    }
+    .Row { down, parts: move out, share: move sizes }
+}
+
+/// Whether two trees give the same room to the same groups.
+priv fn Cell.sized_like(c: Cell, other: Cell) -> bool {
+    match (c, other) {
+        (.One, .One) => true
+        (.Row { parts, share, .. }, .Row { parts: theirs, share: sizes, .. }) => {
+            if parts.len() != theirs.len() { return false }
+            for k in 0..parts.len() { if std.f32.abs(share[k] - sizes[k]) > 0.005 || !parts[k].sized_like(theirs[k]) { return false } }
+            true
+        }
+        _ => false
+    }
+}
+
+/// The room all the groups share.
+priv fn App.editor_room(a: App) -> (f32, f32) {
+    let f = a.frame()
+    (std.f32.max(f.edit.w - a.margin(f.edit.w) * 2.0, 50.0), f.edit.h)
+}
+
+priv fn App.whole_grid(mut a: App) { if a.grid.count() != a.groups.len() { a.grid = even_row(a.groups.len()) } }
+
+/// `doubleClickTabToToggleEditorGroupSizes`: "expand" or "maximize" the group, or put them back.
+pub fn App.toggle_group_size(mut a: App, how: str) {
+    if a.groups.len() < 2 || how == "off" { return }
+    a.stale = true
+    if how == "maximize" {
+        a.maximized = if a.maxed() is .Some(_) { .None } else { .Some(a.group) }
+        return
+    }
+    a.whole_grid()
+    let (w, h) = a.editor_room()
+    let wide = a.grid.expanded(a.group, w, h)
+    a.grid = if a.grid.sized_like(wide) { a.grid.evened() } else { wide }
+}
+
+/// The group that fills the editor area by itself, if one does.
+pub fn App.maxed(a: App) -> Option<u64> { if a.maximized == Option<u64>.Some(a.group) && a.groups.len() > 1 { .Some(a.group) } else { .None } }
+
+pub fn App.group_hidden(a: App, g: u64) -> bool { a.maxed() is .Some(only) && only != g }
+
+/// Called when another group gets the keyboard. A maximized one gives its room back, and with
+/// `autoExpandMinimizedGroups` one that was as small as it goes takes what it can.
+pub fn App.wake_group(mut a: App) {
+    if a.group == a.group_was || a.group >= a.groups.len() { a.group_was = a.group; return }
+    a.group_was = a.group
+    if a.maximized is .Some(m) && m != a.group { a.maximized = .None }
+    if !a.settings.tabbing.expand_minimized || a.groups.len() < 2 { return }
+    let r = a.frame().groups[a.group].all
+    if !(r.w <= LEAST_W + 1.0 || r.h <= LEAST_H + 1.0) { return }
+    a.whole_grid()
+    let (w, h) = a.editor_room()
+    a.grid = a.grid.expanded(a.group, w, h)
+    a.stale = true
+}
+
+// --- where editors were --------------------------------------------------------------------------------------
+
+priv fn App.group_id(mut a: App, g: u64) -> u64 {
+    if a.groups[g].id == 0 { a.uses += 1; a.groups[g].id = a.uses }
+    a.groups[g].id
+}
+
+/// Keeps where tab `at` of group `g` is, as it's about to go.
+pub fn App.remember_view(mut a: App, g: u64, at: u64) {
+    if g >= a.groups.len() || at >= a.groups[g].tabs.len() { return }
+    let t = a.groups[g].tabs[at]
+    let .Some(i) = a.index(t.file) else { return }
+    let path = a.files[i].path.clone()
+    if path.is_empty() || !a.files[i].view.is_empty() { return }
+    let sel = a.files[i].doc.cursor()
+    if t.view != 0 && t.view != a.files[i].held_by { for x in a.files[i].doc.asides { if x.id == t.view && x.main < x.sels.len() { sel = x.sels[x.main] } } }
+    let group = a.group_id(g)
+    a.memos = [ViewMemo { group: m.group, path: m.path.clone(), top: m.top, left: m.left, anchor: m.anchor, head: m.head } for m in a.memos if !(m.group == group && m.path == path)]
+    // A few hundred is more than anybody goes back to.
+    if a.memos.len() >= 500 { let _ = try a.memos.remove(0) }
+    a.memos.push(ViewMemo { group, path, top: t.top, left: t.left, anchor: sel.anchor, head: sel.head })
+}
+
+/// What `remember_view` kept is lost with its group, unless views are shared between groups.
+pub fn App.forget_views(mut a: App, g: u64) {
+    let group = a.groups[g].id
+    if group == 0 || a.settings.tabbing.share_view { return }
+    a.memos = [ViewMemo { group: m.group, path: m.path.clone(), top: m.top, left: m.left, anchor: m.anchor, head: m.head } for m in a.memos if m.group != group]
+}
+
+/// Puts the new tab in front of group `g` back where its file was left: in this group, or with
+/// `sharedViewState` in whichever had it last.
+pub fn App.recall_view(mut a: App, g: u64) {
+    if a.groups[g].tabs.is_empty() { return }
+    let at = a.groups[g].at
+    let .Some(i) = a.index(a.groups[g].tabs[at].file) else { return }
+    if !a.format_of(i).keep_view { return }
+    let path = a.files[i].path.clone()
+    let group = a.group_id(g)
+    let found: Option<u64> = .None
+    for k in 0..a.memos.len() { if a.memos[k].path == path && a.memos[k].group == group { found = .Some(k) } }
+    if found is .None && a.settings.tabbing.share_view { for k in 0..a.memos.len() { if a.memos[k].path == path { found = .Some(k) } } }
+    let .Some(k) = found else { return }
+    let end = a.files[i].doc.buf.len()
+    a.groups[g].tabs[at].top = a.memos[k].top
+    a.groups[g].tabs[at].left = a.memos[k].left
+    let (anchor, head) = (std.num.min(a.memos[k].anchor, end), std.num.min(a.memos[k].head, end))
+    a.files[i].doc.set_sel(anchor, head)
+}
+
+// --- opening where it is already -----------------------------------------------------------------------------
+
+/// `revealIfOpen`: the group to open file `id` in, when another already has it. One showing it
+/// comes first, then the one used last.
+pub fn App.group_with(a: App, id: u64) -> Option<u64> {
+    if !a.settings.tabbing.reveal_open || a.groups.len() < 2 { return .None }
+    let best: Option<(bool, u64, u64)> = .None
+    for g in 0..a.groups.len() {
+        for k in 0..a.groups[g].tabs.len() {
+            if a.groups[g].tabs[k].file != id { continue }
+            let front = k == a.groups[g].at
+            let used = if g == a.group { a.uses + 1 } else if a.groups[g].tabs.is_empty() { 0 } else { a.groups[g].tabs[a.groups[g].at].used }
+            let better = match best { .Some(b) => (front && !b.0) || (front == b.0 && used > b.1), .None => true }
+            if better { best = .Some((front, used, g)) }
+        }
+    }
+    match best { .Some(b) => .Some(b.2), .None => .None }
+}

@@ -50,8 +50,15 @@ pub struct File {
 @derive(Copy)
 /// With `diff` the text Git has stands beside the file. `raw_text` shows a notebook's JSON as text.
 /// A `preview` makes way for the next one.
-pub struct Tab { pub file: u64, pub top: f64 = 0.0, pub left: f32 = 0.0, pub diff: bool = false, pub diff_ready: bool = false, pub raw_text: bool = false, pub preview: bool = false, pub view: u64 = 0, pub used: u64 = 0 }
-pub struct Group { pub tabs: Vec<Tab> = [], pub at: u64 = 0, pub laid: Vec<Laid> = [] }
+pub struct Tab { pub file: u64, pub top: f64 = 0.0, pub left: f32 = 0.0, pub diff: bool = false, pub diff_ready: bool = false, pub raw_text: bool = false, pub preview: bool = false, pub view: u64 = 0, pub used: u64 = 0,
+    /// Pinned; these come first. Upstream calls it sticky.
+    pub sticky: bool = false }
+pub struct Group { pub tabs: Vec<Tab> = [], pub at: u64 = 0, pub laid: Vec<Laid> = [],
+    /// A number of its own once something is remembered for it; see arrange.blood.
+    pub id: u64 = 0,
+    /// How far the tabs and the row of pinned ones are scrolled, what was last scrolled into view, and
+    /// the size fixed tabs keep while the pointer is over them.
+    pub scroll: f32 = 0.0, pub scroll_up: f32 = 0.0, pub seen_file: u64 = 0, pub seen_at: u64 = 0, pub seen_w: u64 = 0, pub frozen: f32 = 0.0 }
 
 @derive(Copy, Eq, Show)
 pub enum Field { Palette, Find, Replace, Name, Look, LookWith, LookOnly, LookBut, Symbol, Message, Console, Chat, TestFilter }
@@ -92,7 +99,7 @@ pub struct Question { pub file: u64, pub title: str, pub detail: str, pub answer
 pub enum Want { ClipSet { text: str }, ClipGet, ClipSee, FilesSet { paths: Vec<str> }, FilesGet, OpenFile, OpenFolder, OpenSpace, AddFolder, SaveSpace, Window { path: str, profile: Option<str> = .None }, SaveAs { file: u64 }, FullScreen, Raise, Font, Trash { path: str }, Reveal { path: str }, Link { url: str } }
 
 @derive(Copy)
-pub enum Grab { None, Cell, Text { group: u64, unit: u64, from: u64, to: u64 }, Side, Dock, Thumb { group: u64, by: f32 }, Map { group: u64, y: f32, top: f64 }, Across { group: u64, by: f32 }, Box { group: u64, from: (u64, u64) }, Edge { row: u64, part: u64, down: bool }, Term { unit: u64, line: u64, from: u64, to: u64 }, TermMouse, TermEdge { part: u64, by: f32 }, Chat, ChatText { unit: u64, from: ChatPos, to: ChatPos }, Lifted { group: u64, file: u64, version: u64, from: u64, to: u64, x: f32, y: f32, over: u64, at: u64, moved: bool } }
+pub enum Grab { None, Cell, Text { group: u64, unit: u64, from: u64, to: u64 }, Side, Dock, Thumb { group: u64, by: f32 }, Map { group: u64, y: f32, top: f64 }, Across { group: u64, by: f32 }, Box { group: u64, from: (u64, u64) }, Edge { row: u64, part: u64, down: bool }, Term { unit: u64, line: u64, from: u64, to: u64 }, TermMouse, TermEdge { part: u64, by: f32 }, Chat, ChatText { unit: u64, from: ChatPos, to: ChatPos }, Lifted { group: u64, file: u64, version: u64, from: u64, to: u64, x: f32, y: f32, over: u64, at: u64, moved: bool }, TabScroll { group: u64, upper: bool, by: f32 } }
 
 pub struct App {
     pub root: str = ""
@@ -186,6 +193,12 @@ pub struct App {
     /// Counts editors coming to the front, and whether one more may be open than allowed.
     pub uses: u64 = 0
     pub crowded: bool = false
+    /// When the wheel last went from one tab to the next, the group that fills the editor area, the one
+    /// that had the text last, and where closed editors were.
+    pub tab_wheeled: u64 = 0
+    pub maximized: Option<u64> = .None
+    pub group_was: u64 = 0
+    pub memos: Vec<ViewMemo> = []
     /// The Chat view and its agent. See agents.blood.
     pub chat: Chat = Chat.new()
     /// Testing: discovered tests, runs, and results. See testing.blood & testing_run.blood.
@@ -403,15 +416,19 @@ pub fn App.show(mut a: App, id: u64) {
     a.dock.max = a.dock.max && !a.dock.open
     a.stale = true
     a.focus = .Editor
+    if a.group_with(id) is .Some(there) { a.to_group(there) }
     let g = a.group
     for i in 0..a.groups[g].tabs.len() { if a.groups[g].tabs[i].file == id { a.groups[g].at = i; a.groups[g].tabs[i].preview = false; a.take_view(); return } }
     // `workbench.editor.openPositioning`.
     let n = a.groups[g].tabs.len()
     let at = if n == 0 { 0 } else { match a.settings.open_at { "left" => a.groups[g].at, "first" => 0, "last" => n, _ => a.groups[g].at + 1 } }
+    // Pinned ones stay first.
+    let at = std.num.max(at, a.pinned_count(g))
     let _ = try a.groups[g].tabs.insert(at, Tab { file: id })
     a.groups[g].at = at
     a.crowded = true
     a.take_view()
+    a.recall_view(g)
 }
 
 pub fn App.add(mut a: App, path: str, name: str, move doc: codered.core.Doc) -> u64 {
@@ -481,6 +498,7 @@ pub fn App.peek(mut a: App, given: str) -> bool needs { std.sys.Fs, std.sys.Proc
 
 /// Puts an open file in front for a look.
 pub fn App.peek_at(mut a: App, id: u64) {
+    if a.group_with(id) is .Some(there) { a.to_group(there) }
     let g = a.group
     a.stale = true
     a.focus = .Editor
@@ -490,10 +508,12 @@ pub fn App.peek_at(mut a: App, id: u64) {
         let was = a.groups[g].tabs[k].file
         // Unsaved text never makes way.
         if a.index(was) is .Some(i) && a.files[i].doc.dirty() { a.groups[g].tabs[k].preview = false; continue }
+        a.remember_view(g, k)
         a.groups[g].tabs[k] = Tab { file: id, preview: true }
         a.groups[g].at = k
         if !a.is_shown(was) && a.index(was) is .Some(i) { a.untell(i); let _ = try a.files.remove(i) }
         a.take_view()
+        a.recall_view(g)
         return
     }
     a.show(id)
@@ -730,9 +750,12 @@ pub fn App.check_disk(mut a: App) needs { std.sys.Fs, std.sys.Process } {
 
 pub fn App.drop_tab(mut a: App, g: u64, at: u64) {
     let id = a.groups[g].tabs[at].file
+    a.remember_view(g, at)
+    let front = a.groups[g].at
     let _ = try a.groups[g].tabs.remove(at)
-    if a.groups[g].at > at || a.groups[g].at >= a.groups[g].tabs.len() { a.groups[g].at = if a.groups[g].at > 0 { a.groups[g].at - 1 } else { 0 } }
-    if a.groups[g].tabs.is_empty() && a.groups.len() > 1 { a.drop_group(g) }
+    if at < front { a.groups[g].at = front - 1 } else if at == front || front >= a.groups[g].tabs.len() { a.groups[g].at = a.next_front(g, at) }
+    // `workbench.editor.closeEmptyGroups`.
+    if a.groups[g].tabs.is_empty() && a.groups.len() > 1 && a.settings.tabbing.close_empty { a.drop_group(g) }
     if !a.is_shown(id) && a.index(id) is .Some(i) { a.untell(i); let _ = try a.files.remove(i) }
     a.take_view()
     a.stale = true
@@ -1373,6 +1396,7 @@ priv fn App.more_facts(a: App, mut facts: Vec<(str, str)>) {
     on(mut facts, "activeEditorIsDirty", a.files[i].doc.dirty())
     on(mut facts, "activeEditorIsReadonly", a.files[i].doc.read_only)
     on(mut facts, "activeEditorIsNotPreview", !g.tabs[g.at].preview)
+    on(mut facts, "activeEditorIsPinned", g.tabs[g.at].sticky)
     on(mut facts, "activeEditorIsFirstInGroup", g.at == 0)
     on(mut facts, "activeEditorIsLastInGroup", g.at + 1 == g.tabs.len())
     on(mut facts, "canUndo", a.files[i].doc.can_undo())
@@ -1588,7 +1612,10 @@ pub fn App.run(mut a: App, cmd: Cmd) needs { std.sys.Fs, std.os.Libc, std.sys.Pr
         .SaveAll => a.save_all()
         .Revert => if a.here() is .Some(i) { a.reload(i) }
         .KeepTab => a.pin()
-        .CloseTab => { let g = a.group; let at = a.groups[g].at; a.close_tab(g, at); a.auto_reveal_active(false) }
+        .CloseTab => a.close_by_key()
+        .CloseThis => { let g = a.group; let at = a.groups[g].at; a.close_tab(g, at); a.auto_reveal_active(false) }
+        .PinTab => { let g = a.group; let at = a.groups[g].at; a.pin_tab(g, at) }
+        .UnpinTab => { let g = a.group; let at = a.groups[g].at; a.unpin_tab(g, at) }
         .NextTab | .PrevTab => {
             let g = a.group
             let n = a.groups[g].tabs.len()
