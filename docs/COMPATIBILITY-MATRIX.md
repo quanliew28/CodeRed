@@ -39,7 +39,7 @@ PY
 | extensions | 6 | 0 | 0% |
 | platform | 12 | 3 | 25% |
 | performance | 11 | 11 | 100% |
-| editor | 5 | 5 | 100% |
+| editor | 6 | 6 | 100% |
 
 ## core
 
@@ -258,3 +258,4 @@ PY
 | `editor.settings.suggest-kinds` | P1 | TESTED | editor.suggest.show... for each kind, and editor.snippetSuggestions | editor.suggest.showDeprecated and insertMode aren't read; snippetSuggestions top and bottom order within CodeRed's own ranking, not upstream's fuzzy score |
 | `editor.format-as-you-edit` | P1 | TESTED | editor.formatOnPaste and editor.formatOnType via the language server | Only runs when an active language server advertises range or on-type formatting |
 | `editor.tab-completion-and-drag` | P1 | TESTED | editor.tabCompletion and editor.dragAndDrop for selected text |  |
+| `editor.settings.find` | P2 | TESTED | editor.find.findOnType, cursorMoveOnType and closeOnResult |  |

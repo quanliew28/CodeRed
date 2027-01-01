@@ -20,6 +20,10 @@ pub struct Finder {
     pub replacing: bool = false
     pub what: codered.core.Doc
     pub with: codered.core.Doc
+    /// The text last searched, which `what` may run ahead of while findOnType is off.
+    pub committed: str = ""
+    /// Changes whenever `committed` does, so searches redo when the query changes.
+    pub asked: u64 = 0
     pub case: bool = false
     pub word: bool = false
     pub regex: bool = false
@@ -36,7 +40,13 @@ pub struct Finder {
     priv seen: Seen = Seen {}
 }
 
-priv fn Finder.query(f: Finder, marks: Option<str>) -> codered.core.Query { codered.core.Query { text: f.what.buf.all(), match_case: f.case, whole_word: f.word, regex: f.regex, marks: marks.clone() } }
+priv fn Finder.query(f: Finder, marks: Option<str>) -> codered.core.Query { codered.core.Query { text: f.committed.clone(), match_case: f.case, whole_word: f.word, regex: f.regex, marks: marks.clone() } }
+
+/// Takes what's in the find box as the search text, when findOnType and at Enter.
+pub fn App.commit_find(mut a: App) {
+    let text = a.finder.what.buf.all()
+    if text != a.finder.committed { a.finder.committed = move text; a.finder.asked += 1 }
+}
 priv fn Finder.swap(f: Finder) -> codered.core.Swap { codered.core.Swap.of(f.with.buf.all(), f.regex, f.keep) }
 
 /// Every match in file `i`, or in the parts of it that are looked through.
@@ -57,8 +67,9 @@ pub fn App.refind(mut a: App) {
     if a.book_here() is .Some(k) { a.nb_refind(k); return }
     let .Some(i) = a.here() else { a.finder.hits.clear(); a.finder.seen = Seen {}; return }
     if !a.finder.scope.is_empty() && a.finder.file != a.files[i].id { a.finder.scope.clear(); a.finder.scoped += 1 }
+    if a.ways(i).find_on_type { a.commit_find() }
     let flags: u64 = (if a.finder.case { 1 } else { 0 }) + (if a.finder.word { 2 } else { 0 }) + if a.finder.regex { 4 } else { 0 }
-    let now = Seen { file: a.files[i].id, text: a.files[i].doc.version, query: a.finder.what.version * 8 + flags, scope: a.finder.scoped, marks: marks_id(a.ways(i).marks.clone()) }
+    let now = Seen { file: a.files[i].id, text: a.files[i].doc.version, query: a.finder.asked * 8 + flags, scope: a.finder.scoped, marks: marks_id(a.ways(i).marks.clone()) }
     if now == a.finder.seen { return }
     a.finder.seen = now
     let s = a.finder.query(a.ways(i).marks.clone()).compile()
@@ -116,24 +127,45 @@ priv fn App.find_from(mut a: App, at: u64, back: bool) {
 priv fn App.ways(a: App, i: u64) -> Format { a.format_of(i) }
 
 /// Selects the next match after the cursor, or the one before it.
-pub fn App.find_step(mut a: App, back: bool) {
-    if a.book_here() is .Some(k) { a.nb_find_step(k, back); return }
+pub fn App.find_step(mut a: App, back: bool, by_user: bool = true) {
+    if a.book_here() is .Some(k) { a.nb_find_step(k, back, by_user); return }
     let .Some(i) = a.here() else { return }
     let s = a.files[i].doc.cursor()
+    let before = s
     a.find_from(if back { s.from() } else { s.to() }, back)
+    let after = a.files[i].doc.cursor()
+    if by_user && after != before && a.ways(i).find_close_on_result && a.finder.open && a.focus == (Focus.In { field: .Find }) { a.close_find() }
 }
 
 /// While the query is being typed: the first match from the start of the selection.
-pub fn App.find_typed(mut a: App) {
-    if a.book_here() is .Some(k) { a.nb_find_typed(k); return }
+/// `typed` is false for a setting toggled while the box is open, which searches even
+/// with findOnType off, though only for the text already committed then.
+pub fn App.find_typed(mut a: App, typed: bool = true) {
+    if a.book_here() is .Some(k) { a.nb_find_typed(k, typed); return }
+    let .Some(i) = a.here() else { return }
+    let fmt = a.ways(i)
+    if typed && !fmt.find_on_type { return }
     a.refind()
     let .Some(i) = a.here() else { return }
+    if !a.ways(i).find_move_on_type { return }
     let from = a.files[i].doc.cursor().from()
     if a.finder.hits.is_empty() { a.files[i].doc.set_cursor(from); return }
     let to = a.finder.hits[0]
     for h in a.finder.hits { if h.from >= from { to = h; break } }
     a.files[i].doc.set_sel(to.from, to.to)
     a.center()
+}
+
+/// With findOnType off, Enter in the find box commits what is there and searches it
+/// before the Find Next or Find Previous action runs.
+pub fn App.find_enter(mut a: App) {
+    if a.book_here() is .Some(k) {
+        let .Some(i) = a.index(a.books[k].file) else { return }
+        if !a.format_of(i).find_on_type { a.commit_find(); a.nb_find_typed(k, false) }
+        return
+    }
+    let .Some(i) = a.here() else { return }
+    if !a.ways(i).find_on_type { a.commit_find(); a.find_typed(false) }
 }
 
 /// Replaces the match that's selected, and goes on to the next.
@@ -149,10 +181,17 @@ pub fn App.replace_one(mut a: App) {
             let one = all[k].clone()
             let swap = a.finder.swap()
             let after = a.files[i].doc.buf.len() - s.to()
-            if a.files[i].doc.replace_found([one], swap) { a.edited(i); let end = a.files[i].doc.buf.len() - after; a.files[i].doc.set_cursor(end) }
+            if a.files[i].doc.replace_found([one], swap) {
+                a.edited(i)
+                let end = a.files[i].doc.buf.len() - after
+                a.files[i].doc.set_cursor(end)
+                a.refind()
+                if a.ways(i).find_move_on_type { a.find_step(false, false) }
+                return
+            }
         }
     }
-    a.find_step(false)
+    a.find_step(false, false)
 }
 
 pub fn App.replace_all(mut a: App) {
@@ -194,7 +233,7 @@ pub fn App.flip_find(mut a: App, n: u64) {
         3 => { a.finder.keep = !a.finder.keep; return }
         _ => if a.book_here() is .Some(_) { return } else if a.finder.scope.is_empty() { a.scope_here() } else { a.finder.scope.clear(); a.finder.scoped += 1 }
     }
-    if a.finder.open { a.find_typed() }
+    if a.finder.open { a.find_typed(false) }
 }
 
 /// Looks only through what's selected from now on. The start of a last line isn't part of it.
@@ -232,7 +271,13 @@ pub fn App.open_find(mut a: App, replacing: bool) {
     if a.book_here() is .Some(k) { a.nb_open_find(k, replacing); return }
     let .Some(i) = a.here() else { return }
     let text = a.seed(i)
-    if text.is_empty() { a.finder.what.select_all() } else { a.finder.what = field(if a.finder.regex { codered.core.escape(text) } else { text }) }
+    if text.is_empty() {
+        a.finder.what.select_all()
+        if a.ways(i).find_on_type { a.commit_find() }
+    } else {
+        a.finder.what = field(if a.finder.regex { codered.core.escape(text) } else { text })
+        a.commit_find()
+    }
     let s = a.files[i].doc.cursor()
     let many = a.files[i].doc.buf.line_of(s.from()) != a.files[i].doc.buf.line_of(s.to())
     if !(a.focus is .In { .. }) { match a.ways(i).find_inside { "always" => a.scope_here(), "multiline" => if many { a.scope_here() }, _ => () } }
