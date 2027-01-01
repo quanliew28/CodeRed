@@ -199,7 +199,7 @@ CodeRed is built with the help of several coding agents and models:
 | **Claude Code** | Claude Opus 5.6, Claude Sonnet 5.6 | Core editor, workbench, LSP, Git, terminal, tasks, debugging, themes, TextMate grammars, Chat view (ACP), notebooks, settings coverage, and Testing view foundations |
 | **Codex** | GPT-6.3 Astra | Named profiles (`--profile`), JSON themes, icon glyphs, declarative extensions & Open VSX installer, keymaps, `task.saveBeforeRun`, and Windows shell/path support |
 | **Antigravity** | Gemini Neon | Breadcrumbs & editor gaps, built-in TextMate grammars integration, Chat view completion, Testing view integration, Windows & Linux CI fixes, and multi-agent coordination |
-| **OpenCode** | DeepSeek v4.1 Flash | Resizable terminal splits, terminal profile picker & OSC 7 split cwd, Notebooks v2 (Find, multi-cell selection, kernel picker, run marks), multi-session & compound debugging, and `.code-profile` export/import & Settings Sync |
+| **OpenCode** | DeepSeek v4.1 Flash | Resizable terminal splits, terminal profile picker & OSC 7 split cwd, Notebooks v2 (Find, multi-cell selection, kernel picker, run marks), multi-session & compound debugging, `.code-profile` export/import & Settings Sync, Remote-SSH workspaces, compact menu bar, `editor.wordSeparators` in Find/smart select, shifted shortcuts, and live LSP reload |
 
 Loading is about four times as fast as VS Code's: a small file is on screen 0.17 s after launch, against 0.62 s, on an Apple M5 with VS Code 1.147.0 and no extensions. [How that was measured](docs/BENCHMARKS.md#loading-beside-vs-code).
 

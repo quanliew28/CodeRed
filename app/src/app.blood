@@ -60,7 +60,7 @@ pub enum Focus { Editor, Peek, Tree, Dock, Scm, Debug, Term, Tests, In { field: 
 pub struct Row { pub path: str, pub name: str, pub depth: u64, pub dir: bool, pub open: bool, pub ignored: bool = false }
 
 @derive(Eq)
-pub enum Choice { Channel { at: u64 }, Snip { at: u64 }, Theme { name: str }, Icons { name: str }, Leave { path: str }, File { path: str }, Into { path: str }, Chosen { path: str }, Do { cmd: Cmd }, Line { line: u64, col: u64 }, Symbol { path: str, line: u64, ch: u64 }, Branch { name: str, remote: bool }, NewBranch { name: str }, RunTask { name: str }, Launch { name: str, plain: bool }, Fix { at: u64 }, Encoding { save: bool, to: str }, Profile { what: str, name: str }, TermProfile { what: str, name: str }, Typed { what: str, text: str }, Kernel { path: str }, ProfileImportInto { name: str }, SyncAct { what: str } }
+pub enum Choice { Channel { at: u64 }, Snip { at: u64 }, Theme { name: str }, Icons { name: str }, Leave { path: str }, File { path: str }, Into { path: str }, Chosen { path: str }, Do { cmd: Cmd }, Line { line: u64, col: u64 }, Symbol { path: str, line: u64, ch: u64 }, Branch { name: str, remote: bool }, NewBranch { name: str }, RunTask { name: str }, Launch { name: str, plain: bool }, Fix { at: u64 }, Encoding { save: bool, to: str }, Profile { what: str, name: str }, TermProfile { what: str, name: str }, Typed { what: str, text: str }, Kernel { path: str }, ProfileImportInto { name: str }, SyncAct { what: str }, Remote { host: str, path: str } }
 /// `lit` are the letters that fit what's typed, in bytes of the name and of what's behind it.
 pub struct Pick { pub label: str, pub detail: str, pub key: str = "", pub choice: Choice, pub lit: Vec<(u64, u64)> = [], pub lit_detail: Vec<(u64, u64)> = [] }
 pub struct Picker { pub field: codered.core.Doc, pub browse: Option<Browse> = .None, pub picks: Vec<Pick> = [], pub at: u64 = 0, pub top: u64 = 0
@@ -70,11 +70,14 @@ pub struct Picker { pub field: codered.core.Doc, pub browse: Option<Browse> = .N
     pub new_branch: bool = false
     /// What's typed is itself the answer, to this.
     pub asking: str = ""
-    pub hint: str = "" }
+    pub hint: str = ""
+    /// Remote-SSH pickers: "host" or "path", and the host a path is for.
+    pub remote: str = ""
+    pub remote_host: str = "" }
 
 /// Things that wait until unsaved files are dealt with.
 @derive(Eq)
-pub enum Then { Close, Quit, Folder { path: str } }
+pub enum Then { Close, Quit, Folder { path: str }, Remote { host: str, path: str } }
 /// `dropped` are the ones whose changes may go. They keep them until everything really closes, so
 /// calling it off halfway loses nothing.
 /// `space_settled` once it's known what becomes of a workspace without a name.
@@ -326,6 +329,9 @@ pub struct App {
     pub errands: Vec<Errand> = []
     pub errand_ids: u64 = 0
     pub running: bool = false
+    /// The remote SSH folder this window is connected to, and a test's ssh program.
+    pub remote: Remote = Remote {}
+    pub ssh_command: Vec<str> = []
     /// What a question about discarding is about: files Git has, and new ones.
     pub terms: Vec<Term> = []
     /// The terminal that shows, by its number.
@@ -409,10 +415,10 @@ pub fn App.add(mut a: App, path: str, name: str, move doc: codered.core.Doc) -> 
     a.files.len() - 1
 }
 
-priv fn Format.indent(f: Format) -> codered.core.Indent { codered.core.Indent { tabs: !f.insert_spaces, size: f.tab_size } }
+pub fn Format.indent(f: Format) -> codered.core.Indent { codered.core.Indent { tabs: !f.insert_spaces, size: f.tab_size } }
 
 /// Sets up a document with nothing in it yet.
-priv fn Format.start(f: Format, mut d: codered.core.Doc) {
+pub fn Format.start(f: Format, mut d: codered.core.Doc) {
     d.indent = f.indent()
     if f.eol == "\r\n" || (f.eol == "auto" && std.os.target() is .Windows) { d.eol = .CrLf }
 }
@@ -434,7 +440,8 @@ pub fn App.new_file(mut a: App) {
 }
 
 /// Opens a file, or goes to it when it's open already. False when it couldn't be read.
-pub fn App.open(mut a: App, given: str) -> bool needs { std.sys.Fs } {
+pub fn App.open(mut a: App, given: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if a.remote_file(given) { return a.open_remote(given) }
     let path = real_path(given)
     for f in a.files { if f.path == path { let id = f.id; a.show(id); return true } }
     let .Some(i) = a.load_file(path) else { return false }
@@ -446,7 +453,8 @@ pub fn App.open(mut a: App, given: str) -> bool needs { std.sys.Fs } {
 
 /// Opens a file for a look: its tab makes way for the next one opened like this, until the file is
 /// changed or somebody asks to keep it.
-pub fn App.peek(mut a: App, given: str) -> bool needs { std.sys.Fs } {
+pub fn App.peek(mut a: App, given: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if a.remote_file(given) { return a.peek_remote(given) }
     if !a.settings.preview { return a.open(given) }
     let path = real_path(given)
     let id: u64 = 0
@@ -491,7 +499,7 @@ pub fn App.pin(mut a: App) {
 }
 
 /// Going on to other code keeps the file it started from, unless the settings say otherwise.
-pub fn App.follow(mut a: App, path: str) -> bool needs { std.sys.Fs } {
+pub fn App.follow(mut a: App, path: str) -> bool needs { std.sys.Fs, std.sys.Process } {
     if !a.settings.preview_code { a.pin() }
     a.peek(path)
 }
@@ -534,7 +542,7 @@ priv fn App.remember(mut a: App, path: str) {
 
 /// Writes a file. False when it wasn't: there's a question to answer, a place to choose, or a
 /// problem that has been said.
-pub fn App.save(mut a: App, i: u64, force: bool) -> bool needs { std.sys.Fs, std.os.Libc } { a.put_away(i, force, false) }
+pub fn App.save(mut a: App, i: u64, force: bool) -> bool needs { std.sys.Fs, std.os.Libc, std.sys.Process } { a.put_away(i, force, false) }
 
 /// Cleans up as the settings ask, in upstream's order. `spare` leaves the cursors' surroundings.
 priv fn App.groom(mut a: App, i: u64, spare: bool) {
@@ -545,7 +553,7 @@ priv fn App.groom(mut a: App, i: u64, spare: bool) {
 }
 
 /// Saves without being asked. Never puts a question in the way of somebody typing.
-priv fn App.auto_save(mut a: App, i: u64, spare: bool) needs { std.sys.Fs, std.os.Libc } {
+priv fn App.auto_save(mut a: App, i: u64, spare: bool) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
     // A notebook's text is kept from everything but its cells, so it isn't read-only for that.
     let kept = a.book_of(a.files[i].id) is .Some(k) && a.books[k].bad.is_empty() && !a.books[k].locked
     if a.question is .Some(_) || a.files[i].path.is_empty() || !a.files[i].doc.dirty() || a.files[i].conflict || a.files[i].damaged || (a.files[i].doc.read_only && !kept) { return }
@@ -573,7 +581,7 @@ priv fn App.rest(a: App, i: u64) -> Option<u64> {
     .Some(f.auto_save_delay - std.num.min(gone, f.auto_save_delay))
 }
 
-priv fn App.auto_saves(mut a: App) needs { std.sys.Fs, std.os.Libc } {
+priv fn App.auto_saves(mut a: App) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
     let id = if a.focus is .Editor { match a.tab() { .Some(t) => t.file, .None => 0 } } else { 0 }
     if id != a.was_in {
         if a.index(a.was_in) is .Some(i) && a.format_of(i).auto_save == "onFocusChange" { a.auto_save(i, false) }
@@ -586,14 +594,14 @@ priv fn App.auto_saves(mut a: App) needs { std.sys.Fs, std.os.Libc } {
 }
 
 /// The window lost the keyboard to another program.
-pub fn App.left(mut a: App) needs { std.sys.Fs, std.os.Libc } {
+pub fn App.left(mut a: App) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
     for i in 0..a.files.len() {
         let mode = a.format_of(i).auto_save
         if mode == "onFocusChange" || mode == "onWindowChange" { a.auto_save(i, false) }
     }
 }
 
-priv fn App.put_away(mut a: App, i: u64, force: bool, spare: bool) -> bool needs { std.sys.Fs, std.os.Libc } {
+priv fn App.put_away(mut a: App, i: u64, force: bool, spare: bool) -> bool needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
     if a.files[i].path.is_empty() { a.wants.push(.SaveAs { file: a.files[i].id }); return false }
     if !a.files[i].doc.dirty() && !a.files[i].conflict && !force { return true }
     a.groom(i, spare)
@@ -603,9 +611,11 @@ priv fn App.put_away(mut a: App, i: u64, force: bool, spare: bool) -> bool needs
     if a.files[i].damaged { a.say("$name isn't ${encoding_name(a.files[i].encoding)}, so saving it would damage it."); return false }
     let raw = match codered.core.encode(a.files[i].encoding, text) { .Ok(r) => r, .Err(at) => { a.unwritable(i, at); return false } }
     // A new file has nothing to compare with, unless somebody made one meanwhile.
-    let first = a.files[i].unborn && (try std.sys.Fs.stat(path)).is_err()
+    let on_remote = a.remote_file(path)
+    let first = if on_remote { a.files[i].unborn } else { a.files[i].unborn && (try std.sys.Fs.stat(path)).is_err() }
     let expect: Option<Stamp> = if force || first { .None } else { .Some(a.files[i].stamp) }
-    let done = try save(path, raw, expect)
+    let written = a.files[i].stamp
+    let done = if on_remote { a.save_remote(path, raw, force || first, written) } else { try save(path, raw, expect) }
     a.stale = true
     match move done {
         .Ok(stamp) => {
@@ -618,7 +628,8 @@ priv fn App.put_away(mut a: App, i: u64, force: bool, spare: bool) -> bool needs
             true
         }
         .Err(.Changed) => {
-            a.question = .Some(Question { file: a.files[i].id, title: "$name has changed on disk.", detail: "Saving now replaces what was written there since you opened it.", answers: [("Overwrite", .Overwrite), ("Use Version on Disk", .Reload), ("Cancel", .Cancel)] })
+            let where = if on_remote { "on the remote host" } else { "on disk" }
+            a.question = .Some(Question { file: a.files[i].id, title: "$name has changed $where.", detail: "Saving now replaces what was written there since you opened it.", answers: [("Overwrite", .Overwrite), ("Use Version on Disk", .Reload), ("Cancel", .Cancel)] })
             false
         }
         .Err(.ReadOnly) => { a.say("$name is read-only."); false }
@@ -627,7 +638,7 @@ priv fn App.put_away(mut a: App, i: u64, force: bool, spare: bool) -> bool needs
 }
 
 /// The answer to `Want.SaveAs`; `.None` when it was called off.
-pub fn App.save_to(mut a: App, id: u64, path: Option<str>) needs { std.sys.Fs, std.os.Libc } {
+pub fn App.save_to(mut a: App, id: u64, path: Option<str>) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
     let .Some(i) = a.index(id) else { return }
     let .Some(p) = path else { a.leaving = .None; return }
     let full = real_path(p)
@@ -658,9 +669,10 @@ pub fn App.save_to(mut a: App, id: u64, path: Option<str>) needs { std.sys.Fs, s
 }
 
 /// Reads a file again, dropping what was changed here. The cursor stays about where it was.
-pub fn App.reload(mut a: App, i: u64) needs { std.sys.Fs } {
+pub fn App.reload(mut a: App, i: u64) needs { std.sys.Fs, std.sys.Process } {
     let path = a.files[i].path.clone()
     if path.is_empty() { return }
+    if a.remote_file(path) { a.reload_remote(i); return }
     let usual = a.format_of(i).encoding
     let want = if a.files[i].chosen { a.files[i].encoding.clone() } else { "" }
     let l = try { load(path, want, usual)? } catch { e => { a.say("Can't read ${base_name(path)}. ${explain(e)}"); return } }
@@ -685,11 +697,11 @@ pub fn App.reload(mut a: App, i: u64) needs { std.sys.Fs } {
 }
 
 /// Looks for files changed by somebody else: takes the new text if there's nothing to lose here.
-pub fn App.check_disk(mut a: App) needs { std.sys.Fs } {
+pub fn App.check_disk(mut a: App) needs { std.sys.Fs, std.sys.Process } {
     // `workbench.editor.closeOnFileDelete`: these have nothing to lose.
     let closing: Vec<u64> = []
     for i in 0..a.files.len() {
-        if a.files[i].path.is_empty() || a.files[i].conflict || a.files[i].unborn { continue }
+        if a.files[i].path.is_empty() || a.remote_file(a.files[i].path) || a.files[i].conflict || a.files[i].unborn { continue }
         let s = try { stamp_of(a.files[i].path)? } catch { _ => {
             if a.settings.close_deleted && !a.files[i].doc.dirty() && (try std.sys.Fs.exists(a.files[i].path)) is .Ok(false) { closing.push(a.files[i].id); continue }
             // Gone or out of reach: this may be the only copy now, so it mustn't close unasked.
@@ -717,7 +729,7 @@ pub fn App.drop_tab(mut a: App, g: u64, at: u64) {
 
 priv fn App.is_shown(a: App, id: u64) -> bool { for g in a.groups { for t in g.tabs { if t.file == id { return true } } }; false }
 
-pub fn App.close_tab(mut a: App, g: u64, at: u64) needs { std.sys.Fs, std.os.Libc } {
+pub fn App.close_tab(mut a: App, g: u64, at: u64) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
     if g >= a.groups.len() || at >= a.groups[g].tabs.len() { return }
     let id = a.groups[g].tabs[at].file
     let shown: u64 = 0
@@ -727,20 +739,20 @@ pub fn App.close_tab(mut a: App, g: u64, at: u64) needs { std.sys.Fs, std.os.Lib
     a.go_on()
 }
 
-pub fn App.quit(mut a: App) needs { std.sys.Fs, std.os.Libc } {
+pub fn App.quit(mut a: App) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
     // Nothing to ask when everything unsaved will be there again at the next start.
     if a.settings.hot_exit && a.keep(true) { a.note_root(); a.quitting = true; return }
     a.leaving = .Some(Leaving { files: [f.id for f in a.files], then: .Quit })
     a.go_on()
 }
 
-pub fn App.open_folder(mut a: App, path: str) needs { std.sys.Fs, std.os.Libc } {
+pub fn App.open_folder(mut a: App, path: str) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
     a.leaving = .Some(Leaving { files: [f.id for f in a.files], then: .Folder { path: path.clone() } })
     a.go_on()
 }
 
 /// Takes the next step of leaving: asks about the first unsaved file, or leaves.
-pub fn App.go_on(mut a: App) needs { std.sys.Fs, std.os.Libc } {
+pub fn App.go_on(mut a: App) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
     let held = std.mem.take(mut a.leaving)
     let .Some(l) = move held else { return }
     a.stale = true
@@ -769,6 +781,12 @@ pub fn App.go_on(mut a: App) needs { std.sys.Fs, std.os.Libc } {
             a.take_up(a.settings.restore)
             a.note_root()
         }
+        .Remote { host, path } => {
+            a.let_go(l.dropped)
+            let _ = a.keep(true)
+            for id in l.files { a.forget(id) }
+            a.begin_remote(host, path)
+        }
     }
 }
 
@@ -784,7 +802,7 @@ pub fn App.forget(mut a: App, id: u64) {
     }
 }
 
-pub fn App.answer(mut a: App, n: u64) needs { std.sys.Fs, std.os.Libc } {
+pub fn App.answer(mut a: App, n: u64) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
     let held = std.mem.take(mut a.question)
     a.stale = true
     let .Some(q) = move held else { return }
@@ -840,8 +858,9 @@ pub fn App.answer(mut a: App, n: u64) needs { std.sys.Fs, std.os.Libc } {
 // --- the folder --------------------------------------------------------------------------------------
 
 /// Opens a folder, or the workspace a file describes. Nothing is open with an empty path.
-pub fn App.set_root(mut a: App, path: str) needs { std.sys.Fs } {
+pub fn App.set_root(mut a: App, path: str) needs { std.sys.Fs, std.sys.Process } {
     let was = a.roots()
+    a.remote = Remote {}
     a.leave_chat()
     a.drop_tests()
     a.drop_look()
@@ -874,7 +893,8 @@ pub fn App.set_root(mut a: App, path: str) needs { std.sys.Fs } {
 
 /// Below the folder that's open, with "/" between the parts.
 /// Reads the folders that are open in the explorer, and no others.
-pub fn App.load_tree(mut a: App) needs { std.sys.Fs } {
+pub fn App.load_tree(mut a: App) needs { std.sys.Fs, std.sys.Process } {
+    if a.remote.connected() { a.load_remote_tree(); return }
     let keep: Option<str> = match a.row { .Some(i) => if i < a.rows.len() { .Some(a.rows[i].path.clone()) } else { .None }, .None => .None }
     let rows: Vec<Row> = []
     if a.space.is_empty() {
@@ -940,7 +960,7 @@ priv fn App.list_into(a: App, dir: str, depth: u64, up: Option<u64>, ignored: bo
 }
 
 /// Shows what's in a folder, and in the ones on the way to it.
-pub fn App.open_dir(mut a: App, dir: str) needs { std.sys.Fs } {
+pub fn App.open_dir(mut a: App, dir: str) needs { std.sys.Fs, std.sys.Process } {
     let d = dir.clone()
     while a.holds(d) { let _ = a.opened.insert(d.clone()); d = parent_of(d) }
     if !a.space.is_empty() && a.is_root(d) { let _ = a.opened.insert(d) }
@@ -954,7 +974,7 @@ pub fn App.reopen_dirs(mut a: App, was: str, now: str) {
     a.opened = move all
 }
 
-pub fn App.pick_row(mut a: App, i: u64) needs { std.sys.Fs } {
+pub fn App.pick_row(mut a: App, i: u64) needs { std.sys.Fs, std.sys.Process } {
     if i >= a.rows.len() { return }
     a.row = .Some(i)
     let path = a.rows[i].path.clone()
@@ -987,6 +1007,23 @@ pub fn App.refill(mut a: App) {
     if p.fixed {
         let want = p.field.buf.all().trim()
         let picks: Vec<Pick> = []
+        if p.remote == "host" {
+            let host_picks: Vec<Pick> = []
+            if want.is_empty() { host_picks = p.given.clone() } else {
+                let names = [x.label.clone() for x in p.given]
+                let seeker = fuzzy.Matcher.new(.Smart)
+                for r in seeker.rank_lines(want, names, 200, .Fuzzy) { host_picks.push(p.given[r.index].clone()) }
+                let exact = p.given.any({ (x: Pick) -> bool => x.label == want })
+                if !exact { host_picks.push(Pick { label: "Connect to $want", detail: "Enter to connect", choice: .Remote { host: want.clone(), path: "" } }) }
+            }
+            a.set_picks(move host_picks)
+            return
+        }
+        if p.remote == "path" {
+            let path = want.clone()
+            a.set_picks([Pick { label: if path.is_empty() { "Use home folder (~)" } else { path.clone() }, detail: "Enter to connect", choice: .Remote { host: p.remote_host.clone(), path: if path.is_empty() { "~" } else { path } } }])
+            return
+        }
         if want.is_empty() { picks = p.given.clone() } else {
             let names = [x.label.clone() for x in p.given]
             let seeker = fuzzy.Matcher.new(.Smart)
@@ -1045,7 +1082,7 @@ pub fn App.file_pick(a: App, path: str) -> Pick {
 
 pub fn App.key_of(a: App, c: Command) -> str { a.keys.of(c.cmd) }
 
-pub fn App.take_pick(mut a: App, n: u64) needs { std.sys.Fs, std.os.Libc } {
+pub fn App.take_pick(mut a: App, n: u64) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
     if a.picker is .Some(p) && n < p.picks.len() && p.picks[n].choice is .Into { path } { let to = path.clone(); a.browse_into(to); return }
     // Nothing to choose: the box stays, to be put right.
     if a.picker is .Some(p) && p.browse is .Some(_) && n >= p.picks.len() { return }
@@ -1076,6 +1113,7 @@ pub fn App.take_pick(mut a: App, n: u64) needs { std.sys.Fs, std.os.Libc } {
         .Leave { path } => { a.focus = .Editor; a.remove_folders([path.clone()]) }
         .RunTask { name } => { a.focus = .Editor; a.run_task(name) }
         .Kernel { path } => a.take_kernel(path)
+        .Remote { host, path } => a.take_remote(host, path)
     }
 }
 
@@ -1390,7 +1428,7 @@ pub fn App.pasted(mut a: App, text: str) {
 pub fn App.config(a: App, name: str) -> str { join(a.home, name) }
 
 /// Reads the settings, the keys and the files opened lately.
-pub fn App.load_config(mut a: App) needs { std.sys.Fs } {
+pub fn App.load_config(mut a: App) needs { std.sys.Fs, std.sys.Process } {
     a.told.config = a.config_stamps()
     let font = (a.settings.font_size, a.settings.font_family.clone(), a.settings.term.size, a.settings.term.family.clone())
     let had_git = a.settings.git
@@ -1476,7 +1514,7 @@ pub fn App.show_text(mut a: App, name: str, text: str) {
     a.show(id)
 }
 
-priv fn App.open_config(mut a: App, name: str, start: str) needs { std.sys.Fs } {
+priv fn App.open_config(mut a: App, name: str, start: str) needs { std.sys.Fs, std.sys.Process } {
     let path = a.config(name)
     if (try std.sys.Fs.stat(path)).is_err() {
         let _ = try std.sys.Fs.make_dir_all(a.home)
@@ -1486,12 +1524,13 @@ priv fn App.open_config(mut a: App, name: str, start: str) needs { std.sys.Fs } 
     let _ = a.open(path)
 }
 
-pub fn App.run(mut a: App, cmd: Cmd) needs { std.sys.Fs, std.os.Libc } {
+pub fn App.run(mut a: App, cmd: Cmd) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
     a.stale = true
     // Editing keys belong to the picker's own field; any other command leaves it.
     if a.picker is .Some(_) && !(cmd is .Undo | .Redo | .Cut | .Copy | .Paste | .SelectAll) { a.close_picker() }
     a.leave_crumbs(true)
     if a.nb_run(cmd) { return }
+    if cmd is .Remote { act } { match act { .Connect => a.remote_connect_prompt(), .Close => a.close_remote() }; return }
     if a.test_run_cmd(cmd) { return }
     match cmd {
         .NewFile => a.new_file()
@@ -1667,7 +1706,7 @@ pub fn App.run(mut a: App, cmd: Cmd) needs { std.sys.Fs, std.os.Libc } {
         .NextChange | .PrevChange => a.go_change(cmd is .PrevChange)
         .IndentTabs => a.edit { mut d => d.indent.tabs = true }
         // Taken by nb_run / test_run_cmd, above.
-        .Nb { .. } | .Test { .. } => ()
+        .Nb { .. } | .Test { .. } | .Remote { .. } => ()
     }
 }
 
@@ -1675,7 +1714,7 @@ pub fn App.run(mut a: App, cmd: Cmd) needs { std.sys.Fs, std.os.Libc } {
 priv fn App.edit(mut a: App, f: (mut codered.core.Doc) -> ()) { if a.focus is .Editor { a.with_doc(f) } }
 
 /// Settings take effect when they're saved.
-pub fn App.after_save(mut a: App, i: u64) needs { std.sys.Fs } {
+pub fn App.after_save(mut a: App, i: u64) needs { std.sys.Fs, std.sys.Process } {
     let path = a.files[i].path.clone()
     if path == a.space && !path.is_empty() { a.refresh_space() }
     if a.is_config(path) { a.load_config() }
@@ -1718,7 +1757,7 @@ priv fn App.copy_out(mut a: App, cut: bool) {
 }
 
 /// Whatever is due by now.
-pub fn App.tick(mut a: App, now: u64) needs { std.sys.Fs, std.os.Libc } {
+pub fn App.tick(mut a: App, now: u64) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
     let was = a.caret_on()
     a.now = now
     a.hold_limit()
