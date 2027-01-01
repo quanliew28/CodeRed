@@ -1,0 +1,104 @@
+/// `editor.dragAndDrop`: selected text is moved by dragging it, or copied with Option (Control off
+/// the Mac). As upstream's dnd.ts and dragAndDropCommand.ts. Dragging it into another editor is
+/// ours as well: there it leaves one file and joins another.
+namespace codered
+
+/// How far the pointer goes before a press on the selection is a drag rather than a click.
+priv const DRAG_SLACK: f32 = 3.0
+
+/// A press on selected text holds on to it instead of moving the cursor. False when this press is
+/// something else.
+pub fn App.lift_text(mut a: App, g: u64, x: f32, y: f32) -> bool {
+    let .Some(i) = a.here() else { return false }
+    let f = a.format_of(i)
+    if !f.drag_drop || f.boxes || a.files[i].doc.read_only { return false }
+    let at = a.offset_at(g, x, y)
+    // Only over the text itself, not past the end of a line.
+    let .Some((_, k)) = a.lay(g) else { return false }
+    let (_, col) = a.files[i].doc.place(a.groups[g].laid[k].rows, at)
+    if a.place_at(g, x, y).1 > col && at == a.files[i].doc.buf.line_end(a.files[i].doc.buf.line_of(at)) { return false }
+    let found: Vec<codered.core.Sel> = [s for s in a.files[i].doc.sels if !s.is_empty() && s.from() <= at && at <= s.to()]
+    if found.len() != 1 { return false }
+    a.grab = .Lifted { group: g, file: a.files[i].id, version: a.files[i].doc.version, from: found[0].from(), to: found[0].to(), x, y, over: g, at, moved: false }
+    true
+}
+
+/// The group whose text is under a point.
+priv fn App.text_under(a: App, x: f32, y: f32) -> Option<u64> {
+    let f = a.frame()
+    for g in 0..f.groups.len() {
+        let r = f.groups[g].text
+        let all = f.groups[g].all
+        // The line numbers beside it count, as upstream has it.
+        if !a.groups[g].tabs.is_empty() && x >= all.x && x < r.x + r.w && y >= r.y && y < r.y + r.h { return .Some(g) }
+    }
+    .None
+}
+
+/// The pointer has moved with the text held.
+pub fn App.carry_text(mut a: App, x: f32, y: f32) {
+    let .Lifted { group, file, version, from, to, x: px, y: py, over, at, moved } = a.grab else { return }
+    let went = moved || std.f32.abs(x - px) > DRAG_SLACK || std.f32.abs(y - py) > DRAG_SLACK
+    if !went { return }
+    let now = a.text_under(x, y)
+    // Beyond the top or bottom of where it came from, that scrolls.
+    let f = a.frame()
+    if now is .None && group < f.groups.len() {
+        let r = f.groups[group].text
+        if x >= r.x && x < r.x + r.w && (y < r.y || y >= r.y + r.h) {
+            let n = a.groups[group].at
+            a.groups[group].tabs[n].top += (if y < r.y { 0.0 - a.line_h() } else { a.line_h() }).to_f64()
+            a.clamp(group)
+        }
+    }
+    let (over_now, at_now): (u64, u64) = match now { .Some(g) => (g, a.offset_at(g, x, y)), .None => (a.groups.len(), 0u64) }
+    a.grab = .Lifted { group, file, version, from, to, x: px, y: py, over: over_now, at: at_now, moved: true }
+    a.stale = true
+}
+
+/// The button was let go.
+pub fn App.drop_text(mut a: App, x: f32, y: f32, m: ui.Mods) {
+    let .Lifted { group, file, version, from, to, x: px, y: py, moved } = a.grab else { return }
+    a.grab = .None
+    a.stale = true
+    let .Some(si) = a.index(file) else { return }
+    if a.files[si].doc.version != version { return }
+    if !moved {
+        // It was only a click: the cursor goes there.
+        if group < a.groups.len() { let at = a.offset_at(group, px, py); a.files[si].doc.set_cursor(at) }
+        return
+    }
+    let .Some(g) = a.text_under(x, y) else { return }
+    let at = a.offset_at(g, x, y)
+    let copy = if std.os.target() is .MacOs { m.opt } else { m.ctrl }
+    let tab = a.groups[g].tabs[a.groups[g].at]
+    let .Some(ti) = a.index(tab.file) else { return }
+    if tab.diff || a.files[ti].doc.read_only { return }
+    let text = a.files[si].doc.buf.text(from, to)
+    if ti == si {
+        if at >= from && at <= to && !(copy && (at == from || at == to)) { return }
+        a.to_group(g)
+        a.focus = .Editor
+        let len = to - from
+        let bytes = std.bytes.of_str(text)
+        let changes: Vec<codered.core.Change> = []
+        let start = at
+        if copy { changes.push(codered.core.Change { from: at, to: at, text: bytes }) }
+        else if at < from { changes.push(codered.core.Change { from: at, to: at, text: bytes }); changes.push(codered.core.Change { from, to, text: Vec.new() }) }
+        else { changes.push(codered.core.Change { from, to, text: Vec.new() }); changes.push(codered.core.Change { from: at, to: at, text: bytes }); start = at - len }
+        a.with_doc { mut d => { d.seal(); let _ = d.apply(changes.clone(), [codered.core.Sel { anchor: start, head: start + len }], 0, .Other); d.seal() } }
+        return
+    }
+    // Into another file: it goes in there first, and only then does it leave here.
+    a.to_group(g)
+    a.focus = .Editor
+    let put = a.files[ti].doc.with_eol(text)
+    let was = a.files[ti].doc.version
+    let len = put.len()
+    a.with_doc { mut d => { d.seal(); let _ = d.apply([codered.core.Change { from: at, to: at, text: put.clone() }], [codered.core.Sel { anchor: at, head: at + len }], 0, .Other); d.seal() } }
+    if copy || a.files[ti].doc.version == was { return }
+    a.files[si].doc.seal()
+    let _ = a.files[si].doc.apply([codered.core.Change { from, to, text: Vec.new() }], [codered.core.Sel { anchor: from, head: from }], 0, .Other)
+    a.files[si].doc.seal()
+    a.edited(si)
+}

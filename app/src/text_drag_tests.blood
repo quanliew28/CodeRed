@@ -1,0 +1,115 @@
+/// `editor.dragAndDrop`.
+namespace codered
+
+/// Where a column of a line is on screen, in group `g`.
+priv fn App.dnd_spot(a: App, g: u64, line: u64, col: u64) -> (f32, f32) {
+    let f = a.frame().groups[g].text
+    (f.x + col.to_f32() * a.cell, f.y + (line.to_f32() + 0.5) * a.line_h())
+}
+
+priv fn App.dnd_mouse(mut a: App, move kind: ui.InputKind, at: (f32, f32), m: ui.Mods) needs { std.sys.Fs, std.os.Libc } {
+    a.input(ui.InputEvent { kind, x: at.0, y: at.1, rect: rect(0.0, 0.0, 0.0, 0.0), mods: m, time_ns: 0 })
+    a.paint()
+}
+
+priv fn App.dnd_drag(mut a: App, from: (f32, f32), to: (f32, f32), m: ui.Mods) needs { std.sys.Fs, std.os.Libc } {
+    a.dnd_mouse(.Down { button: .Left, clicks: 1 }, from, ui.Mods {})
+    a.dnd_mouse(.Move, to, m)
+    a.dnd_mouse(.Up { button: .Left }, to, m)
+}
+
+priv fn copying() -> ui.Mods { if std.os.target() is .MacOs { ui.Mods { opt: true } } else { ui.Mods { ctrl: true } } }
+
+test "selected text is dragged to move it, or copied with a modifier, in one undo step" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.txt", "one two three\nfour\n")).is_ok()
+            assert a.open("$dir/a.txt")
+            a.paint()
+            a.files[0].doc.set_sel(0, 4)
+            a.paint()
+            // Forwards, past what was taken out.
+            let (s, t) = (a.dnd_spot(0, 0, 1), a.dnd_spot(0, 0, 8))
+            a.dnd_drag(s, t, ui.Mods {})
+            assert a.text() == "two one three\nfour\n"
+            assert a.files[0].doc.cursor().from() == 4 && a.files[0].doc.cursor().to() == 8
+            // Backwards, and onto another line.
+            let (s, t) = (a.dnd_spot(0, 0, 5), a.dnd_spot(0, 1, 4))
+            a.dnd_drag(s, t, ui.Mods {})
+            assert a.text() == "two three\nfourone \n"
+            a.keys("cmd+z")
+            assert a.text() == "two one three\nfour\n"
+            a.keys("cmd+z")
+            assert a.text() == "one two three\nfour\n"
+            // A copy leaves the first where it was, and may go right beside itself.
+            a.files[0].doc.set_sel(0, 4)
+            a.paint()
+            let (s, t) = (a.dnd_spot(0, 0, 1), a.dnd_spot(0, 0, 4))
+            a.dnd_drag(s, t, copying())
+            assert a.text() == "one one two three\nfour\n"
+            a.keys("cmd+z")
+            // Dropped on itself, nothing happens.
+            a.files[0].doc.set_sel(0, 7)
+            a.paint()
+            let (s, t) = (a.dnd_spot(0, 0, 1), a.dnd_spot(0, 0, 6))
+            a.dnd_drag(s, t, ui.Mods {})
+            assert a.text() == "one two three\nfour\n" && a.files[0].doc.cursor().to() == 7
+            // A click that goes nowhere places the cursor.
+            let s = a.dnd_spot(0, 0, 2)
+            a.dnd_mouse(.Down { button: .Left, clicks: 1 }, s, ui.Mods {})
+            assert a.files[0].doc.cursor().to() == 7
+            a.dnd_mouse(.Up { button: .Left }, s, ui.Mods {})
+            assert a.files[0].doc.cursor().head == 2 && a.files[0].doc.cursor().is_empty()
+            // Escape lets go.
+            a.files[0].doc.set_sel(0, 4)
+            a.paint()
+            let (s, t) = (a.dnd_spot(0, 0, 1), a.dnd_spot(0, 1, 2))
+            a.dnd_mouse(.Down { button: .Left, clicks: 1 }, s, ui.Mods {})
+            a.dnd_mouse(.Move, t, ui.Mods {})
+            a.keys("escape")
+            a.dnd_mouse(.Up { button: .Left }, t, ui.Mods {})
+            assert a.text() == "one two three\nfour\n"
+            // Off, a drag over the selection selects anew.
+            a.settings = Settings.parse("{ \"editor.dragAndDrop\": false }")
+            a.paint()
+            let (s, t) = (a.dnd_spot(0, 0, 1), a.dnd_spot(0, 0, 6))
+            a.dnd_drag(s, t, ui.Mods {})
+            assert a.text() == "one two three\nfour\n" && a.files[0].doc.cursor().from() == 1 && a.files[0].doc.cursor().to() == 6
+        }?
+    }
+}
+
+test "dragged to another editor, text leaves one file only once it is in the other" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.txt", "abc def\n")).is_ok()
+            assert (try write("$dir/b.txt", "xy\n")).is_ok()
+            assert a.open("$dir/a.txt")
+            a.keys("cmd+\\")
+            assert a.open("$dir/b.txt")
+            a.paint()
+            a.to_group(0)
+            a.files[0].doc.set_sel(0, 4)
+            a.paint()
+            let (s, t) = (a.dnd_spot(0, 0, 1), a.dnd_spot(1, 0, 1))
+            // A file that may not be changed takes nothing, and nothing is lost.
+            a.files[1].doc.read_only = true
+            a.dnd_drag(s, t, ui.Mods {})
+            assert a.files[0].doc.buf.text(0, a.files[0].doc.buf.len()) == "abc def\n" && a.files[1].doc.buf.len() == 3
+            a.files[1].doc.read_only = false
+            a.to_group(0)
+            a.files[0].doc.set_sel(0, 4)
+            a.paint()
+            a.dnd_drag(s, t, ui.Mods {})
+            assert a.files[0].doc.buf.text(0, a.files[0].doc.buf.len()) == "def\n"
+            assert a.files[1].doc.buf.text(0, a.files[1].doc.buf.len()) == "xabc y\n"
+            assert a.group == 1 && a.files[0].doc.dirty() && a.files[1].doc.dirty()
+            // Each file can take its own half back.
+            a.keys("cmd+z")
+            assert a.files[1].doc.buf.len() == 3
+            a.to_group(0)
+            a.keys("cmd+z")
+            assert a.files[0].doc.buf.text(0, a.files[0].doc.buf.len()) == "abc def\n"
+        }?
+    }
+}
