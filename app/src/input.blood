@@ -8,9 +8,11 @@ pub fn App.input(mut a: App, move e: ui.InputEvent) needs { std.sys.Fs, std.os.L
     let before: u64 = if hand && a.here() is .Some(i) { a.files[i].doc.version } else { 0 }
     match move e.kind {
         .Down { button, clicks } => { a.by_key = false; a.alt_broken(true); if !a.click_swallowed() { a.press(e.x, e.y, e.mods, clicks.to_u64(), button) } }
-        .Move => { if a.tab_drag is .Some(_) || a.grab is .CentreEdge { .. } { a.held_mods = e.mods }; a.drag(e.x, e.y); if a.grab is .None { a.point_term(e.x, e.y) }; if a.grab is .None && a.lift is .None { a.point_over(e.x, e.y, e.mods) } else if !a.tip.is_empty() { a.hush_tip() } }
+        .Move if a.color_dragging() => a.drag_color(e.x, e.y)
+        .Move => { a.point_color(e.x, e.y); a.point_define(e.x, e.y, e.mods); if a.tab_drag is .Some(_) || a.grab is .CentreEdge { .. } { a.held_mods = e.mods }; a.drag(e.x, e.y); if a.grab is .None { a.point_term(e.x, e.y) }; if a.grab is .None && a.lift is .None { a.point_over(e.x, e.y, e.mods) } else if !a.tip.is_empty() { a.hush_tip() } }
         // `editor.inlayHints.enabled` can turn on the modifiers that are held.
-        .Mods => { a.held_mods = e.mods; a.alt_mods(e.mods); a.stale = true }
+        .Mods => { a.held_mods = e.mods; a.alt_mods(e.mods); a.point_define(a.canvas.mouse_x, a.canvas.mouse_y, e.mods); a.stale = true }
+        .Up { .. } if a.color_dragging() => a.drop_color()
         .Up { .. } if a.lift is .Some(_) => { a.grab = .None; a.drop_rows(e.x, e.y, e.mods) }
         .Up { .. } if a.grab is .Lifted { .. } => a.drop_text(e.x, e.y, e.mods)
         .Up { .. } if a.tab_drag is .Some(_) => { a.grab = .None; a.drop_tab_drag(e.x, e.y, e.mods) }
@@ -18,7 +20,7 @@ pub fn App.input(mut a: App, move e: ui.InputEvent) needs { std.sys.Fs, std.os.L
         .Leave => { a.point_away(); a.canvas.mouse_x = -1.0; a.canvas.mouse_y = -1.0; a.stale = true }
         .Wheel { dx, dy, precise } => { a.alt_broken(false); a.item_hover_hush(); a.wheel_precise = precise; let k: f32 = if precise { 1.0 } else { a.line_h() * 3.0 }; a.wheel(e.x, e.y, dx * k, dy * k, e.mods) }
         .Key { key, .. } => { a.item_hover_hush(); a.by_key = e.mods.cmd || e.mods.ctrl || e.mods.opt; a.press_key(key, e.mods) }
-        .Text { text } => { a.alt_broken(false); if a.alt_text(text) { a.follow_list(); return }; let composed = !a.preedit.is_empty(); a.preedit = ""; if a.focus is .Term && a.question is .None && a.menu is .None { a.term_type(text) } else if composed || !a.letter_key(text) { if a.typing_in_tree() { a.tree_typed(text) } else if a.typing_list() is .Some(l) { a.list_typed(l, text) } else { a.put(text) } } }
+        .Text { text } => { a.alt_broken(false); if a.alt_text(text) { a.follow_list(); return }; let composed = !a.preedit.is_empty(); a.preedit = ""; if a.focus is .Term && a.question is .None && a.menu is .None { a.term_type(text) } else if composed || !a.letter_key(text) { if a.typing_in_tree() { a.tree_typed(text) } else if a.toc_has_keys() { a.toc_typed(text) } else if a.typing_list() is .Some(l) { a.list_typed(l, text) } else { a.put(text) } } }
         .Composing { text, .. } => { a.preedit = text; a.typed_at = a.now; a.stale = true }
         .Focus => { if !a.focused { a.woken_at = a.now }; a.show_self(); a.focused = true; a.stale = true; a.focus_actions(); a.check_disk(); a.load_tree(); a.git_soon() }
         .Blur => { a.alt_broken(true); a.stop_quick(); if a.settings.picking.close_on_blur && a.picker is .Some(p) && p.browse is .None { a.cancel_picker() }; if a.grab is .Lifted { .. } { a.grab = .None }; a.tab_drag = .None; a.focused = false; a.pressed = ""; a.preedit = ""; a.stale = true; a.left() }
@@ -145,6 +147,7 @@ priv fn App.key_in(mut a: App, key: ui.KeyIn, m: ui.Mods) needs { std.sys.Fs, st
         return
     }
     let c = chord(key, m)
+    if a.colorbox is .Some(_) { a.close_color(); if c == "escape" { return } }
     if c == "escape" { a.suggest_closed = .None }
     // A key lets dragged text go where it was.
     if a.grab is .Lifted { .. } { a.grab = .None; if c == "escape" { return } }
@@ -152,8 +155,9 @@ priv fn App.key_in(mut a: App, key: ui.KeyIn, m: ui.Mods) needs { std.sys.Fs, st
     if a.tab_drag is .Some(t) && t.on { if c == "escape" { a.tab_drag = .None }; return }
     if a.menu is .Some(_) { a.menu_key(c); return }
     if a.picker is .None && !a.waiting() && a.prefs_key(c) { return }
+    if a.picker is .None && !a.waiting() && a.page_key(c) { return }
     // The breadcrumbs keep the keyboard: other keys are commands or nothing.
-    if a.crumbing is .Some(_) { if !a.waiting() && a.crumb_key(c) { return }; let _ = a.bound(c); return }
+    if a.crumbing is .Some(_) { if !a.waiting() && ((a.typing_list() == Option<ListId>.Some(.Crumbs) && a.list_find_key(.Crumbs, c)) || a.crumb_key(c)) { return }; let _ = a.bound(c); return }
     // Messages go away with Escape, which still does what else it does.
     if c == "escape" && a.picker is .None { if a.notes_open { a.run(.Notes); return }; a.hush_notes() }
     if a.focus == (Focus.In { field: .Name }) { match c { "enter" => { a.finish_name(); return }, "escape" => { a.stop_naming(); return }, _ => () } }
@@ -169,10 +173,12 @@ priv fn App.key_in(mut a: App, key: ui.KeyIn, m: ui.Mods) needs { std.sys.Fs, st
     if !a.waiting() && a.focus == (Focus.In { field: .Chat }) && a.chat_key(c) { return }
     // The list's find box comes before the editor's own F3.
     if a.typing_in_tree() && a.tree_find_key(c) { return }
+    if !a.typing_in_tree() && a.typing_list() is .Some(l) && a.list_find_key(l, c) { return }
     if a.bound(c) { return }
     // A shortcut comes before a menu's letter, as upstream has it.
     if a.bar_key(c) { return }
     if a.focus is .Tree && a.tree_key(c) { return }
+    if a.mark_keys(c) { return }
     if a.focus is .Dock && a.dock_key(c) { return }
     if a.focus is .Peek { let _ = a.peek_key(c); return }
     if a.focus is .Editor && c == "escape" && a.change.file != 0 { a.change = ChangePeek {}; a.stale = true; return }
@@ -182,13 +188,15 @@ priv fn App.key_in(mut a: App, key: ui.KeyIn, m: ui.Mods) needs { std.sys.Fs, st
     // Escape ends linked editing.
     if a.focus is .Editor && c == "escape" && !a.linked.ranges.is_empty() { a.linked.ranges.clear(); a.stale = true; return }
     if a.focus is .Debug && a.debug_key(c) { return }
+    if a.history_list_key(c) { return }
     if (a.focus is .Tests || a.focus == (Focus.In { field: .TestFilter })) && a.test_key(c) { return }
     if a.focus == (Focus.In { field: .Console }) && a.console_key(c) { return }
     if a.focus == (Focus.In { field: .ConsoleFilter }) && c == "escape" { a.focus = .Editor; a.stale = true; return }
     if (a.focus is .Scm || a.focus == (Focus.In { field: .Message })) && a.scm_key(c) { return }
     if a.in_look() && c == (if std.os.target() is .MacOs { "cmd+enter" } else { "alt+enter" }) { a.search_view_to_editor(); return }
     if a.search_ed_key(c) { return }
-    if a.in_look() && a.look_key(c) { return }
+    if a.mark_keys(c) { return }
+    if (a.in_look() || a.focus is .Results) && a.look_key(c) { return }
     let find = a.focus == (Focus.In { field: .Find })
     let with = a.focus == (Focus.In { field: .Replace })
     if find || with {
@@ -206,6 +214,7 @@ priv fn App.key_in(mut a: App, key: ui.KeyIn, m: ui.Mods) needs { std.sys.Fs, st
             _ => ()
         }
     }
+    if !a.waiting() && a.modal_escape(c) { return }
     a.edit_key(key, m, c)
 }
 
@@ -312,6 +321,7 @@ priv fn App.tree_key(mut a: App, c: str) -> bool needs { std.sys.Fs, std.os.Libc
     let n = a.rows.len()
     let at = a.row ?? 0
     if n == 0 { return false }
+    if a.compact_key(c) { return true }
     let to = match c {
         "shift+down" => { a.pick_to(std.num.min(at + 1, n - 1)); a.show_row(); return true }
         "shift+up" => { a.pick_to(if at > 0 { at - 1 } else { 0 }); a.show_row(); return true }
@@ -383,6 +393,7 @@ priv fn App.press(mut a: App, x: f32, y: f32, m: ui.Mods, clicks: u64, button: u
     a.stale = true
     a.typed_at = a.now
     if a.end_autoscroll() { return }
+    a.press_side(x, y)
     let .Some(s) = a.canvas.hit(x, y) else {
         // Where a tab bar has no tab, the group can be taken hold of. It's no control of its own.
         if button is .Left && a.menu is .None { a.lift_bar(x, y) }
@@ -405,8 +416,16 @@ priv fn App.press(mut a: App, x: f32, y: f32, m: ui.Mods, clicks: u64, button: u
     if !(button is .Left) { return }
     a.lists.alt = m.opt
     a.lists.mods = m
+    if !(s.act is .Swatch { .. } | .ColorPart { .. } | .ColorForm) { a.close_color() }
+    if a.press_mark(s.act) { return }
     match s.act {
         .Pref { hit } => a.prefs_click(hit)
+        .Swatch { at: byte } => { let square = s.at; a.click_swatch(byte, square) }
+        .InlayPart { file, at, part } => a.press_hint(file, at, part, if std.os.target() is .MacOs { m.cmd } else { m.ctrl }, clicks)
+        .ColorPart { part } => if part > 0 { a.press_color(part, x, y) }
+        .ColorForm => a.cycle_color()
+        .PageButton { file, limit } => a.page_button(file, limit)
+        .ChatTitle => ()
         .ListSticky { which, at } => a.click_kept(which, at, x - s.at.x, clicks)
         .ListTrack { which } => a.press_bar(which, s.at, y, false)
         .ListThumb { which } => for s2 in a.canvas.spots { if s2.act == (Act.ListTrack { which }) { a.press_bar(which, s2.at, y, true) } }
@@ -439,6 +458,7 @@ priv fn App.press(mut a: App, x: f32, y: f32, m: ui.Mods, clicks: u64, button: u
         .TabScroll { group, upper } => a.grab_tab_scroll(group, upper, x)
         .CrumbThumb { group } => a.grab_crumb_bar(group, x)
         .CentreEdge { left } => a.grab_centre(left, x, clicks)
+        .ListAcross { which } => a.grab = .ListAcross { which, by: x - s.at.x }
         .Across { group } => for s2 in a.canvas.spots { if s2.act == (Act.Across { group }) { a.grab = .Across { group, by: x - s2.at.x } } }
         .Row { at } => { a.open_view.keys = false; a.press_row(at, x, y, m, clicks) }
         .Bug { at } => a.click_bug(at, x, clicks)
@@ -459,6 +479,9 @@ priv fn App.press(mut a: App, x: f32, y: f32, m: ui.Mods, clicks: u64, button: u
 pub fn App.do_act(mut a: App, act: Act, clicks: u64) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
     match act {
         .Pref { .. } => ()
+        .Modal { what } => if what == 1 { a.modal_to_editors() } else if what == 2 { a.close_modal() }
+        .PageButton { .. } => ()
+        .ChatTitle => ()
         .TermPick { at } => { a.term_at = a.terms[at].id; a.focus = .Term }
         .TermEnd { at } => { let id = a.terms[at].id; a.drop_term(id) }
         .PeekLine { at } => a.press_peek(at, clicks)
@@ -466,14 +489,15 @@ pub fn App.do_act(mut a: App, act: Act, clicks: u64) needs { std.sys.Fs, std.os.
         .PeekCode => { a.focus = .Peek; a.peek_code_focus(); if clicks > 1 && !a.peek_options().stable_peek { a.leave_peek_for() } }
         .PeekList => a.focus = .Peek
         .PeekClose => a.close_peek(true)
-        .None | .PeekBody | .GroupEdge { .. } | .SideEdge | .DockEdge | .ReposEdge | .OpenEdge | .TermText | .TermEdge { .. } | .Text { .. } | .Gutter { .. } | .Thumb { .. } | .Map { .. } | .Across { .. } | .TabScroll { .. } | .CrumbThumb { .. } | .CentreEdge { .. } | .Track { .. } => ()
+        .None | .PeekBody | .GroupEdge { .. } | .SideEdge | .DockEdge | .ReposEdge | .OpenEdge | .TermText | .TermEdge { .. } | .Text { .. } | .Gutter { .. } | .Thumb { .. } | .Map { .. } | .Across { .. } | .TabScroll { .. } | .CrumbThumb { .. } | .CentreEdge { .. } | .Track { .. } | .ListAcross { .. } => ()
         .UnpinTab { group, at } => a.unpin_tab(group, at)
         .EmptyGroup { group } => { a.to_group(group); a.focus = .Editor }
         .GroupDo { group, cmd } => { a.to_group(group); a.focus = .Editor; a.run(cmd) }
         .GroupMore { group } => a.open_group_menu(group)
         .NewTab { group } => a.open_new_tab_menu(group)
         .Shade => if a.settings.picking.close_on_blur || a.picker is .Some(p) && p.browse is .Some(_) { a.cancel_picker() }
-        .Tip => ()
+        .Tip | .Swatch { .. } | .InlayPart { .. } | .ColorPart { .. } => ()
+        .ColorForm => a.cycle_color()
         .TipLink { at } => a.take_link(at)
         .Lens { file, at } => a.run_lens(file, at)
         .TipFix => a.fix_over()
@@ -505,6 +529,9 @@ pub fn App.do_act(mut a: App, act: Act, clicks: u64) needs { std.sys.Fs, std.os.
         .Pick { at } => a.take_pick(at)
         .Suggestion { at } => a.accept(at)
         .SuggestBar { insert } => a.suggest_bar(insert)
+        .SuggestAlt => if a.list is .Some(l) && l.at < l.shown.len() { a.accept(l.at, false, true) }
+        .SuggestMore => a.toggle_suggest_details()
+        .SuggestDocs => ()
         .Item { at } => a.take_item(at)
         .TreeSpace => { a.focus = .Tree; a.row = .None; a.pick_one() }
         // Reached by pressing, which knows where.
@@ -512,6 +539,7 @@ pub fn App.do_act(mut a: App, act: Act, clicks: u64) needs { std.sys.Fs, std.os.
         .ListSticky { which, at } => a.press_kept(which, at)
         .ListTrack { .. } | .ListThumb { .. } => ()
         .TreeFindSwitch { filter } => a.tree_find_switch(filter)
+        .ListFindSwitch { filter } => a.list_find_switch(filter)
         .OpenHead => { a.open_view.collapsed = !a.open_view.collapsed }
         .OpenLine { at } => if a.press_open_pick(at) { () } else if a.click_opens(clicks) { a.take_open(at, clicks > 1, clicks < 2) } else { a.open_view.at = at; a.open_view.keys = true; a.focus = .Tree }
         .OpenClose { at } => { if !a.close_open_picked(at) { let rows = a.open_rows(); if at < rows.len() && rows[at].tab is .Some(t) { a.close_tab(rows[at].group, t) } } }
@@ -538,13 +566,13 @@ pub fn App.do_act(mut a: App, act: Act, clicks: u64) needs { std.sys.Fs, std.os.
         .BlameCopy => a.copy_blamed()
         .BlameSettings => { a.open_prefs(); a.prefs_edit { mut d => { let _ = d.insert("git.blame") } } }
         .BlameLink { at } => if at < a.blame.links.len() { a.open_address(a.blame.links[at].clone(), false) }
-        .GraphItem { at } => a.toggle_graph_row(at)
-        .GraphFile { at } => a.open_graph_file(at)
         .GraphOpen { at } => a.open_graph_changes(at)
         .MultiHead { at } => a.multi_fold(at)
         .MultiMore { at } => a.multi_widen(at)
+        .GraphItem { at } => { a.point_history(act); a.toggle_graph_row(at); a.focus = .Graph }
+        .GraphFile { at } => { a.point_history(act); a.open_graph_file(at); a.focus = .Graph }
         .TimelineHead => { a.timeline.open = !a.timeline.open; a.timeline.key = "" }
-        .Time { at } => a.take_time(at)
+        .Time { at } => if !a.press_time_pick(at) { a.take_time(at); a.point_history(act) }
         .MessageFix { all } => a.fix_message(all)
         .ChangeMark { group, at } => { a.to_group(group); a.take_mark(at) }
         .ChangeClose => a.change = ChangePeek {}
@@ -566,7 +594,7 @@ pub fn App.do_act(mut a: App, act: Act, clicks: u64) needs { std.sys.Fs, std.os.
         .CrumbType { group } => a.open_editor_menu(group)
         .CrumbSpace => ()
         .DockTab { tab } => a.open_dock(tab)
-        .DockLine { at } => { a.take_dock(at, clicks < 2); if clicks > 1 { a.pin() } }
+        .DockLine { at } => { if a.dock.tab is .Refactor { a.preview_take(at, false) } else { a.take_dock(at, clicks < 2); if clicks > 1 { a.pin() } } }
         .CloseFind => a.close_find()
         .ReplaceOne => a.replace_one()
         .ReplaceAll => a.replace_all()
@@ -670,6 +698,7 @@ priv fn App.drag(mut a: App, x: f32, y: f32) {
         .Thumb { group, by } => if group >= a.groups.len() || a.groups[group].tabs.is_empty() { a.grab = .None } else { a.drag_thumb(group, y - by) }
         .List { which, by, track_y, track_h } => a.drag_bar(which, y - by, track_y, track_h)
         .Map { group, y: from, top } => if group >= a.groups.len() || a.groups[group].tabs.is_empty() { a.grab = .None } else { a.drag_map(group, from, top, y) }
+        .ListAcross { which, by } => a.drag_list_across(which, by, x)
         .Across { group, by } => if group >= a.groups.len() || a.groups[group].tabs.is_empty() { a.grab = .None } else { a.drag_across(group, x - by) }
         .CentreEdge { left, x: from, l, r } => a.drag_centre(left, x - from, l, r, a.held_mods.opt)
         .CrumbScroll { group, x: from, back, per } => if group >= a.groups.len() { a.grab = .None } else { a.drag_crumb_bar(group, x, from, back, per) }
@@ -688,13 +717,24 @@ priv fn App.drag(mut a: App, x: f32, y: f32) {
 }
 
 priv fn App.wheel(mut a: App, x: f32, y: f32, dx: f32, dy: f32, m: ui.Mods) needs { std.sys.Fs, std.sys.Process } {
+    // The side without the keyboard scrolls where it is.
+    if !a.painting_other && a.other_side_at(x, y) is .Some(g) {
+        a.make_other(g)
+        a.trade(g)
+        a.painting_other = true
+        a.wheel(x, y, dx, dy, m)
+        a.painting_other = false
+        a.trade(g)
+        return
+    }
     let f = a.frame()
     if a.question is .Some(_) { return }
     if a.picker is .Some(p) {
         if inside(a.lists.pick_area, x, y) { a.list_wheel(.Pick, dx, dy, m); return }
         if a.settings.picking.close_on_blur || p.browse is .Some(_) { return }
     }
-    if a.prefs is .Some(_) { a.prefs_wheel(dy); return }
+    if a.prefs is .Some(_) && (!a.prefs_tabbed() || (a.canvas.hit(x, y) is .Some(s) && s.act is .Pref { .. })) { a.prefs_wheel(dy); return }
+    if a.list is .Some(_) && a.canvas.hit(x, y) is .Some(s) && s.act is .SuggestDocs { a.scroll_suggest_details(a.list_step(dy, m)); return }
     if !a.tip.is_empty() && a.wheel_tip(x, y, dy) { return }
     a.over = Over {}
     if a.peeked is .Some(_) && a.canvas.hit(x, y) is .Some(s) && s.act is .PeekLine { .. } | .PeekList | .PeekCode { if s.act is .PeekCode { a.wheel_peek(s.act, dx, a.list_step(dy, m)) } else { a.list_wheel(.Peek, dx, dy, m) }; return }
@@ -705,7 +745,7 @@ priv fn App.wheel(mut a: App, x: f32, y: f32, dx: f32, dy: f32, m: ui.Mods) need
     if a.side_open && inside(f.side, x, y) && a.panel is .Scm && inside(a.graph.area, x, y) { a.list_wheel(.Graph, dx, dy, m); return }
     if a.side_open && inside(f.side, x, y) && a.panel is .Files && inside(a.timeline.area, x, y) { a.list_wheel(.Timeline, dx, dy, m); return }
     if a.side_open && inside(f.side, x, y) { a.list_wheel(match a.panel { .Search => .Search, .Scm => .Scm, .Debug => .Debug, .Tests => .Tests, .Files => if a.open_view.shown && y < f.side.y + TABS_H + a.open_h() { .Open } else { .Tree } }, dx, dy, m); return }
-    if a.dock.open && inside(f.dock, x, y) { if a.dock.tab is .Terminal { a.wheel_term(x, y, dy); return }; if a.dock.tab is .Console { a.list_wheel(.Console, dx, dy, m); return }; if a.dock.tab is .Output { a.scroll_log(0.0 - dy) }; if a.dock.tab is .TestResults { let split = f.dock.x + std.f32.clamp(f.dock.w * 0.38, 180.0, std.f32.max(f.dock.w - 160.0, 180.0)); if x <= split { a.tests.results_top += a.list_step(dy, m) } else { a.tests.results_out_top += dy }; a.stale = true; return }; a.list_wheel(.Dock, dx, dy, m); return }
+    if a.dock.open && inside(f.dock, x, y) { if a.dock.tab is .Terminal { a.wheel_term(x, y, dy); return }; if a.dock.tab is .Console { a.list_wheel(.Console, dx, dy, m); return }; if a.dock.tab is .Output { a.scroll_log(0.0 - dy) }; if a.dock.tab is .Refactor { let by = a.list_step(dy, m); a.preview_scroll(by); return }; if a.dock.tab is .TestResults { let split = f.dock.x + std.f32.clamp(f.dock.w * 0.38, 180.0, std.f32.max(f.dock.w - 160.0, 180.0)); if x <= split { a.tests.results_top += a.list_step(dy, m) } else { a.tests.results_out_top += dy }; a.stale = true; return }; a.list_wheel(.Dock, dx, dy, m); return }
     if a.wheel_crumb_bar(x, y, dx, dy) { return }
     if a.tabs_mode() == "multiple" { for g in 0..f.groups.len() { if inside(f.groups[g].tabs, x, y) && !a.groups[g].tabs.is_empty() && !a.group_hidden(g) { a.wheel_tabs(g, y, dx, dy, m.shift); return } } }
     for g in 0..f.groups.len() {
@@ -733,7 +773,7 @@ priv fn App.wheel(mut a: App, x: f32, y: f32, dx: f32, dy: f32, m: ui.Mods) need
 
 pub fn App.pointer(a: App) -> Pointer {
     match a.grab {
-        .Side => .Across, .CentreEdge { .. } => .Across, .Chat => .Across, .TermEdge { .. } => .Across, .Edge { down, .. } => if down { .Down } else { .Across }, .Dock => if a.dock_at() is .Left | .Right { .Across } else { .Down }, .Text { .. } | .Box { .. } | .Term { .. } | .Cell | .ChatText { .. } => .Beam, .Thumb { .. } | .Map { .. } | .Across { .. } | .TermMouse | .Lifted { .. } | .TabScroll { .. } | .CrumbScroll { .. } | .List { .. } => .Arrow, .OpenEdge => .Down, .Repos => .Down
+        .Side => .Across, .CentreEdge { .. } => .Across, .Chat => .Across, .TermEdge { .. } => .Across, .Edge { down, .. } => if down { .Down } else { .Across }, .Dock => if a.dock_at() is .Left | .Right { .Across } else { .Down }, .Text { .. } | .Box { .. } | .Term { .. } | .Cell | .ChatText { .. } => .Beam, .Thumb { .. } | .Map { .. } | .Across { .. } | .ListAcross { .. } | .TermMouse | .Lifted { .. } | .TabScroll { .. } | .CrumbScroll { .. } | .List { .. } => .Arrow, .OpenEdge => .Down, .Repos => .Down
         .None => match a.canvas.hit(a.canvas.mouse_x, a.canvas.mouse_y) { .Some(s) => if s.act is .TermText && a.term_link is .Some(_) { .Hand } else { s.pointer }, .None => .Arrow }
     }
 }

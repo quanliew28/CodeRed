@@ -1,0 +1,171 @@
+/// Split Editor in Group: two views of one file in one tab, each with its own cursors and scroll
+/// position (upstream's sideBySideEditor.ts, with both sides the same input). The side that has the
+/// keyboard lives in the tab's `view`, `top` and `left`, so everything else sees a plain editor;
+/// the other waits in `other_view`, `other_top` and `other_left`. `Tab.split` says which side the
+/// first of those is: 1 the first (left or top), 2 the second, 0 not split.
+namespace codered
+
+/// Whether the tab in front of group `g` shows two sides: a file's text, not a page, notebook or comparison.
+pub fn App.is_split(a: App, g: u64) -> bool {
+    if g >= a.groups.len() || a.groups[g].tabs.is_empty() { return false }
+    let t = a.groups[g].tabs[a.groups[g].at]
+    if t.split == 0 || t.diff || a.book_in(g) is .Some(_) { return false }
+    a.index(t.file) is .Some(i) && a.files[i].page.is_empty()
+}
+
+/// `workbench.editor.splitInGroupLayout`.
+pub fn App.split_downward(a: App) -> bool { a.settings.shell.split_in_group == "vertical" }
+
+/// The room of one side of a split tab's text, `second` being the right or bottom one.
+pub fn App.side_room(a: App, body: ui.Rect, second: bool) -> ui.Rect {
+    if a.split_downward() {
+        let h = std.f32.floor((body.h - 1.0) / 2.0)
+        if second { rect(body.x, body.y + h + 1.0, body.w, std.f32.max(body.h - h - 1.0, 0.0)) } else { rect(body.x, body.y, body.w, std.f32.max(h, 0.0)) }
+    } else {
+        let w = std.f32.floor((body.w - 1.0) / 2.0)
+        if second { rect(body.x + w + 1.0, body.y, std.f32.max(body.w - w - 1.0, 0.0), body.h) } else { rect(body.x, body.y, std.f32.max(w, 0.0), body.h) }
+    }
+}
+
+/// Gives the other side what the active one has and the other way round.
+fn App.trade(mut a: App, g: u64) {
+    let n = a.groups[g].at
+    let t = a.groups[g].tabs[n]
+    t.view = a.groups[g].tabs[n].other_view
+    t.other_view = a.groups[g].tabs[n].view
+    t.top = a.groups[g].tabs[n].other_top
+    t.other_top = a.groups[g].tabs[n].top
+    t.left = a.groups[g].tabs[n].other_left
+    t.other_left = a.groups[g].tabs[n].left
+    t.split = 3 - t.split
+    a.groups[g].tabs[n] = t
+}
+
+/// The other side's cursors, made from the active ones the first time it is wanted.
+fn App.make_other(mut a: App, g: u64) {
+    let n = a.groups[g].at
+    if a.groups[g].tabs[n].other_view != 0 { return }
+    let .Some(i) = a.index(a.groups[g].tabs[n].file) else { return }
+    a.views += 1
+    let view = a.views
+    a.files[i].doc.put_aside(view)
+    a.groups[g].tabs[n].other_view = view
+}
+
+/// Moves the keyboard to the other side of group `g`.
+pub fn App.other_side(mut a: App, g: u64) {
+    if !a.is_split(g) { return }
+    a.take_view()
+    a.make_other(g)
+    a.trade(g)
+    if g == a.group { a.take_view() }
+    a.stale = true
+}
+
+/// `workbench.action.splitEditorInGroup`.
+pub fn App.split_in_group(mut a: App) {
+    a.take_view()
+    let g = a.group
+    if g >= a.groups.len() || a.groups[g].tabs.is_empty() { return }
+    let n = a.groups[g].at
+    let t = a.groups[g].tabs[n]
+    let plain = !t.diff && a.book_in(g) is .None && a.index(t.file) is .Some(i) && a.files[i].page.is_empty()
+    if t.split != 0 || !plain { return }
+    a.groups[g].tabs[n].split = 1
+    a.groups[g].tabs[n].other_view = 0
+    a.groups[g].tabs[n].other_top = t.top
+    a.groups[g].tabs[n].other_left = t.left
+    a.make_other(g)
+    // As upstream, the second side gets the keyboard.
+    a.trade(g)
+    a.take_view()
+    a.focus = .Editor
+    a.stale = true
+}
+
+/// `workbench.action.joinEditorInGroup`: the side with the keyboard stays.
+pub fn App.join_in_group(mut a: App) {
+    let g = a.group
+    if g >= a.groups.len() || a.groups[g].tabs.is_empty() { return }
+    let n = a.groups[g].at
+    if a.groups[g].tabs[n].split == 0 { return }
+    a.take_view()
+    a.groups[g].tabs[n].split = 0
+    a.groups[g].tabs[n].other_view = 0
+    a.stale = true
+}
+
+pub fn App.split_group_do(mut a: App, cmd: Cmd) needs { std.sys.Fs, std.sys.Process } {
+    let g = a.group
+    let second = g < a.groups.len() && !a.groups[g].tabs.is_empty() && a.groups[g].tabs[a.groups[g].at].split == 2
+    match cmd {
+        .SplitInGroup => a.split_in_group()
+        .JoinInGroup => a.join_in_group()
+        .ToggleSplitInGroup => if g < a.groups.len() && !a.groups[g].tabs.is_empty() && a.groups[g].tabs[a.groups[g].at].split != 0 { a.join_in_group() } else { a.split_in_group() }
+        .SplitLayout => a.flip_split_layout()
+        .FirstSide => if second { a.other_side(g) }
+        .SecondSide => if !second { a.other_side(g) }
+        .OtherSide => a.other_side(g)
+        _ => ()
+    }
+}
+
+/// A press on the side that hasn't the keyboard gives it to that side, before anything asks where
+/// the press was.
+pub fn App.press_side(mut a: App, x: f32, y: f32) {
+    let .Some(g) = a.other_side_at(x, y) else { return }
+    a.to_group(g)
+    a.other_side(g)
+    a.focus = .Editor
+}
+
+/// What a group has under its tabs and breadcrumbs.
+pub fn App.body_of(a: App, f: GroupFrame) -> ui.Rect {
+    let y = f.crumbs.y + f.crumbs.h
+    rect(f.all.x, y, f.tabs.w, std.f32.max(f.all.y + f.all.h - y, 0.0))
+}
+
+/// Runs `f` with the other side of group `g` as its active one, and puts things back.
+pub fn App.with_other_side(mut a: App, g: u64, f: (mut App) -> ()) {
+    a.make_other(g)
+    a.trade(g)
+    a.painting_other = true
+    f(mut a)
+    a.painting_other = false
+    a.trade(g)
+}
+
+/// The other side's text, and the line between the two.
+pub fn App.paint_other_side(mut a: App, g: u64) {
+    let .Some(i) = a.index(a.groups[g].tabs[a.groups[g].at].file) else { return }
+    a.with_other_side(g) { mut a => {
+        a.clamp(g)
+        let f = a.frame().groups[g]
+        let tab = a.groups[g].tabs[a.groups[g].at]
+        a.paint_text(g, i, tab, f)
+        a.paint_lenses(g, i)
+        a.paint_sticky(g)
+        a.paint_map(g)
+    } }
+    let f = a.frame().groups[g]
+    let body = a.body_of(f)
+    let first = a.side_room(body, false)
+    if a.split_downward() { a.canvas.fill(rect(body.x, first.y + first.h, body.w, 1.0), a.theme.line) } else { a.canvas.fill(rect(first.x + first.w, body.y, 1.0, body.h), a.theme.line) }
+}
+
+/// The group whose side without the keyboard is under the pointer.
+pub fn App.other_side_at(a: App, x: f32, y: f32) -> Option<u64> {
+    if a.menu is .Some(_) || a.picker is .Some(_) || a.question is .Some(_) { return .None }
+    let f = a.frame()
+    for g in 0..f.groups.len() {
+        if !a.is_split(g) || a.group_hidden(g) || (a.modal_at() is .Some(m) && g != m) { continue }
+        if inside(a.side_room(a.body_of(f.groups[g]), a.groups[g].tabs[a.groups[g].at].split == 1), x, y) { return .Some(g) }
+    }
+    .None
+}
+
+/// `workbench.action.toggleSplitEditorInGroupLayout` writes the setting, as upstream does.
+priv fn App.flip_split_layout(mut a: App) needs { std.sys.Fs, std.sys.Process } {
+    let now = if a.split_downward() { "\"horizontal\"" } else { "\"vertical\"" }
+    if a.set_setting("workbench.editor.splitInGroupLayout", now) { a.load_config() }
+}

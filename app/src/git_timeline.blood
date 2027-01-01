@@ -1,11 +1,14 @@
-/// The Timeline under the explorer: the commits of the file in front.
+/// The Timeline under the explorer: the commits of the file in front, and what local history kept
+/// of it.
 namespace codered
 
 /// A commit that changed the file, and what the file was called in it.
 pub struct TimeCommit { pub hash: str, pub author: str = "", pub authored: i64 = 0, pub committed: i64 = 0, pub subject: str = "", pub path: str = "" }
 
 /// A line of the timeline: what it says, and what it compares when chosen.
-pub struct TimeItem { pub label: str, pub detail: str = "", pub when: i64 = 0, pub commit: Option<u64> = .None, pub staged: bool = false }
+pub struct TimeItem { pub label: str, pub detail: str = "", pub when: i64 = 0, pub commit: Option<u64> = .None, pub staged: bool = false,
+    /// The local history entry it is.
+    pub past: str = "" }
 
 pub struct Timeline {
     /// Upstream's view starts shut.
@@ -14,7 +17,15 @@ pub struct Timeline {
     /// The file, from the repository's folder.
     pub path: str = ""
     pub commits: Vec<TimeCommit> = []
+    /// The local history of the file at `past_path`, the oldest first, and what it was read for.
+    pub past_path: str = ""
+    pub pasts: Vec<Entry> = []
+    priv past_key: str = ""
     pub top: f32 = 0.0
+    /// The lines chosen together.
+    pub picked: Vec<str> = []
+    /// The line the keys are on.
+    pub at: Option<u64> = .None
     pub area: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
 }
 
@@ -28,7 +39,26 @@ priv fn App.timeline_file(a: App) -> str {
     a.files[i].path[join(a.git.root, "").len()..].clone()
 }
 
-pub fn App.timeline_tick(mut a: App) {
+/// Reads the local history of the file in front again when either has changed.
+priv fn App.timeline_pasts(mut a: App) needs { std.sys.Fs } {
+    if !a.side_open || !(a.panel is .Files) { return }
+    let path = match a.here() {
+        // A comparison opened from here keeps the file it's about.
+        .Some(i) => if a.files[i].view.is_empty() { a.files[i].path.clone() } else { a.timeline.past_path.clone() }
+        .None => ""
+    }
+    // `workbench.localHistory.enabled`.
+    let on = !path.is_empty() && a.history_settings(path).on
+    let key = "$on ${a.past.changes} $path"
+    if key == a.timeline.past_key { return }
+    a.timeline.past_key = key
+    a.timeline.past_path = path.clone()
+    a.timeline.pasts = if on { a.history_of(path) } else { [] }
+    a.stale = true
+}
+
+pub fn App.timeline_tick(mut a: App) needs { std.sys.Fs } {
+    a.timeline_pasts()
     if !a.timeline.open || !a.side_open || !(a.panel is .Files) { return }
     let path = a.timeline_file()
     let key = if path.is_empty() { "" } else { "${a.git.root}\n${a.git.now.commit}\n$path" }
@@ -69,6 +99,21 @@ priv fn App.timeline_change(a: App, staged: bool) -> Option<u64> {
 /// What's listed: what isn't committed, then the commits, by `git.timeline.date`, `showAuthor` and
 /// `showUncommitted`.
 pub fn App.timeline_items(a: App) -> Vec<TimeItem> {
+    let out = a.git_timeline_items()
+    // The entries go among the commits by when they were made.
+    for e in a.timeline.pasts {
+        let when = (e.at / 1000).to_i64()
+        let item = TimeItem { label: e.source.clone(), when, past: e.id.clone() }
+        let at: u64 = 0
+        while at < out.len() && out[at].when > when { at += 1 }
+        let _ = try out.insert(at, move item)
+    }
+    // Finding in the list, while it filters.
+    if a.list_sifts(.Timeline) is .Some(_) { return [TimeItem { label: x.label.clone(), detail: x.detail.clone(), when: x.when, commit: x.commit, staged: x.staged, past: x.past.clone() } for x in out if a.fits(x.label)] }
+    out
+}
+
+priv fn App.git_timeline_items(a: App) -> Vec<TimeItem> {
     let out: Vec<TimeItem> = []
     let g = a.settings.git_opts.more.clone()
     if a.timeline.path.is_empty() { return out }
@@ -86,6 +131,7 @@ pub fn App.timeline_items(a: App) -> Vec<TimeItem> {
 pub fn App.take_time(mut a: App, at: u64) needs { std.sys.Fs, std.sys.Process } {
     let items = a.timeline_items()
     if at >= items.len() { return }
+    if !items[at].past.is_empty() { a.show_past(a.timeline.past_path.clone(), items[at].past.clone()); return }
     let .Some(k) = items[at].commit else {
         if a.timeline_change(items[at].staged) is .Some(c) { a.open_changes(c) }
         return
@@ -102,7 +148,7 @@ pub fn App.take_time(mut a: App, at: u64) needs { std.sys.Fs, std.sys.Process } 
 
 /// How much of the explorer the timeline takes.
 pub fn App.timeline_h(a: App, side: f32) -> f32 {
-    if a.git.root.is_empty() || a.git.now.commit.is_empty() { return 0.0 }
+    if (a.git.root.is_empty() || a.git.now.commit.is_empty()) && a.timeline.pasts.is_empty() { return 0.0 }
     if !a.timeline.open { return ROW_H }
     std.f32.min(std.f32.max(side * 0.35, ROW_H * 3.0), std.f32.max(side - TABS_H - ROW_H * 3.0, ROW_H))
 }
@@ -122,21 +168,27 @@ pub fn App.paint_timeline(mut a: App, at: ui.Rect) {
     a.canvas.sheet(list, .None)
     let items = a.timeline_items()
     a.timeline.top = std.f32.clamp(a.timeline.top, 0.0, std.f32.max(items.len().to_f32() * ROW_H - list.h, 0.0))
-    if items.is_empty() { let _ = a.canvas.label(rect(list.x + 14.0, list.y, list.w - 20.0, ROW_H), if a.timeline.path.is_empty() { "The file in front has no timeline." } else { "No history found." }, T_UI, t.dim) }
+    if items.is_empty() { let _ = a.canvas.label(rect(list.x + 14.0, list.y, list.w - 20.0, ROW_H), if a.timeline.path.is_empty() && a.timeline.past_path.is_empty() { "The file in front has no timeline." } else { "No history found." }, T_UI, t.dim) }
     let first = (a.timeline.top / ROW_H).to_u64()
+    a.across_begin()
     for i in first..std.num.min(items.len(), first + (list.h / ROW_H).to_u64() + 2) {
-        let r = rect(list.x, list.y + i.to_f32() * ROW_H - a.timeline.top, list.w, ROW_H)
+        let r = a.across_row(.Timeline, rect(list.x, list.y + i.to_f32() * ROW_H - a.timeline.top, list.w, ROW_H))
         if a.canvas.spot(r, .Time { at: i }, .Hand) { a.canvas.fill(r, t.hover) }
-        a.canvas.icon(rect(r.x + 8.0, r.y, 14.0, ROW_H), if items[i].commit is .Some(_) { "clock.arrow.circlepath" } else { "circle" }, 9.0, t.dim)
+        if a.timeline.picked.contains(a.time_key(items[i])) { a.canvas.fill(r, t.active) }
+        a.paint_history_at(.Timeline, i, r)
+        a.canvas.icon(rect(r.x + 8.0, r.y, 14.0, ROW_H), if items[i].commit is .Some(_) { "clock.arrow.circlepath" } else if !items[i].past.is_empty() { "doc" } else { "circle" }, 9.0, t.dim)
         let ago = a.ago(items[i].when, false)
         let aw = a.canvas.width(ago, T_SMALL)
         let _ = a.canvas.label(rect(r.x + r.w - aw - 8.0, r.y, aw + 1.0, ROW_H), ago, T_SMALL, t.dim)
         let edge = r.x + r.w - aw - 14.0
         let x = r.x + 26.0
+        // "Rename" on an entry of local history types over its name.
+        if a.naming is .Some(n) && n.what is .Past { id, .. } && id == items[i].past { a.paint_field(rect(x - 2.0, r.y + 1.0, r.x + r.w - x - 6.0, ROW_H - 2.0), .Name, "Name"); continue }
         let used = a.canvas.label(rect(x, r.y, std.f32.max(edge - x, 0.0), ROW_H), items[i].label, T_UI, t.text)
         if edge - x - used > 40.0 { let _ = a.canvas.label(rect(x + used + 8.0, r.y, edge - x - used - 8.0, ROW_H), items[i].detail, T_SMALL, t.dim) }
     }
     a.list_bar(.Timeline, list, items.len().to_f32() * ROW_H)
+    a.across_done(.Timeline, list)
     a.canvas.sheet(at, .None)
 }
 

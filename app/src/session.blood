@@ -119,7 +119,7 @@ priv fn App.session_text(a: App, exact: bool) -> str {
     w.begin_array()
     for f in a.files {
         let kept = f.doc.dirty() && a.kept_version(f.id) > 0
-        if f.path.is_empty() && !kept { continue }
+        if f.path.is_empty() && !kept && f.page.is_empty() { continue }
         w.begin_object()
         w.key("id")
         w.u64(f.id)
@@ -127,6 +127,7 @@ priv fn App.session_text(a: App, exact: bool) -> str {
         w.str(f.path)
         w.key("name")
         w.str(f.name)
+        if !f.page.is_empty() { w.key("page"); w.str(f.page) }
         if kept {
             w.key("text")
             w.str("b${f.id}")
@@ -175,6 +176,7 @@ priv fn App.session_text(a: App, exact: bool) -> str {
         w.key("at")
         w.u64(g.at)
         if g.locked { w.key("locked"); w.bool(true) }
+        if g.modal { w.key("modal"); w.bool(true) }
         w.key("tabs")
         w.begin_array()
         for t in g.tabs {
@@ -184,6 +186,20 @@ priv fn App.session_text(a: App, exact: bool) -> str {
             if exact { w.key("top"); w.f64(t.top) }
             if t.preview { w.key("preview"); w.bool(true) }
             if t.sticky { w.key("sticky"); w.bool(true) }
+            if t.split != 0 {
+                w.key("split")
+                w.u64(t.split.to_u64())
+                if exact {
+                    w.key("otherTop")
+                    w.f64(t.other_top)
+                    for f in a.files { if f.id == t.file { for x in f.doc.asides { if x.id == t.other_view && x.main < x.sels.len() {
+                        w.key("otherAnchor")
+                        w.u64(x.sels[x.main].anchor)
+                        w.key("otherHead")
+                        w.u64(x.sels[x.main].head)
+                    } } } }
+                }
+            }
             w.end_object()
         }
         w.end_array()
@@ -268,6 +284,20 @@ priv fn App.restore(mut a: App, dir: str, tabs: bool) -> Option<u64> needs { std
             let path = word(f, "path")
             let text = word(f, "text")
             let was = num(f, "id")
+            if word(f, "page") == "settings" {
+                if tabs && a.settings.tabbing.restore_editors { a.open_prefs_view(true); if a.here() is .Some(i) { ids.push((was, a.files[i].id)) } }
+                continue
+            }
+            if word(f, "page") == "welcome" {
+                if tabs && a.settings.tabbing.restore_editors { a.open_welcome(); if a.here() is .Some(i) { ids.push((was, a.files[i].id)) } }
+                continue
+            }
+            if !page_path(word(f, "page")).is_empty() {
+                // Asked again: the file may have changed since.
+                let there = page_path(word(f, "page"))
+                if tabs && a.settings.tabbing.restore_editors && !a.gate_open(there, false) && a.here() is .Some(i) { ids.push((was, a.files[i].id)) }
+                continue
+            }
             if text.is_empty() {
                 // One that's gone since then isn't worth a message.
                 // Without `restoreEditors` only what has unsaved text comes back.
@@ -309,6 +339,19 @@ priv fn App.restore(mut a: App, dir: str, tabs: bool) -> Option<u64> needs { std
     if whole { .Some(count) } else { .None }
 }
 
+/// A view of its own for the other side of a split tab, with the cursor it had.
+priv fn App.other_cursor(mut a: App, id: u64, anchor: u64, head: u64) -> u64 {
+    let .Some(i) = a.index(id) else { return 0 }
+    let had = a.files[i].doc.cursor()
+    let end = a.files[i].doc.buf.len()
+    a.views += 1
+    let view = a.views
+    a.files[i].doc.set_sel(std.num.min(anchor, end), std.num.min(head, end))
+    a.files[i].doc.put_aside(view)
+    a.files[i].doc.set_sel(had.anchor, had.head)
+    view
+}
+
 priv fn num(v: std.json.Value, name: str) -> u64 { match v.get_view(name) { .Some(x) => x.as_u64() ?? 0, .None => 0 } }
 
 priv fn App.place(mut a: App, i: u64, f: std.json.Value) {
@@ -345,23 +388,28 @@ priv fn App.arrange(mut a: App, v: std.json.Value, ids: Vec<(u64, u64)>) {
                     if was != num(t, "file") { continue }
                     if k == num(g, "at") { at = out.len() }
                     let top = match t.get_view("top") { .Some(x) => x.as_f64() ?? 0.0, .None => 0.0 }
-                    out.push(Tab { file: id, top, preview: t.get_view("preview") is .Some(_), sticky: t.get_view("sticky") is .Some(_) })
+                    let split: u8 = if num(t, "split") == 1 { 1 } else if num(t, "split") == 2 { 2 } else { 0 }
+                    let other_top = match t.get_view("otherTop") { .Some(x) => x.as_f64() ?? 0.0, .None => 0.0 }
+                    let other_view = if split != 0 && t.get_view("otherHead") is .Some(_) { a.other_cursor(id, num(t, "otherAnchor"), num(t, "otherHead")) } else { 0 }
+                    out.push(Tab { file: id, top, preview: t.get_view("preview") is .Some(_), sticky: t.get_view("sticky") is .Some(_), split, other_top, other_view })
                     placed.push(id)
                 }
             }
             // Pinned ones go first, whatever the file says.
             let ordered = [x for x in out if x.sticky]
             for x in out { if !x.sticky { ordered.push(x) } }
-            if !ordered.is_empty() || !a.settings.tabbing.close_empty { groups.push(Group { tabs: move ordered, at, locked: g.get_view("locked") is .Some(_) }) }
+            if !ordered.is_empty() || !a.settings.tabbing.close_empty { groups.push(Group { tabs: move ordered, at, locked: g.get_view("locked") is .Some(_), modal: g.get_view("modal") is .Some(_) }) }
         }
     }
     if groups.is_empty() { groups.push(Group {}) }
     for f in a.files { if !placed.contains(f.id) { groups[0].tabs.push(Tab { file: f.id }) } }
+    // The overlay is the last group, and only with another under it.
+    for k in 0..groups.len() { if groups[k].modal && (k + 1 < groups.len() || k == 0) { groups[k].modal = false } }
     a.group = std.num.min(num(v, "group"), groups.len() - 1)
     a.grid = match v.get_view("grid") { .Some(x) => read_cell(x.as_str() ?? "") ?? even_row(groups.len()), .None => even_row(groups.len()) }
     a.groups = move groups
     // A group whose files are gone leaves the others side by side.
-    if a.grid.count() != a.groups.len() { a.grid = even_row(a.groups.len()) }
+    if a.grid.count() != a.main_groups() { a.grid = even_row(a.main_groups()) }
     a.refold_all()
     a.restore_zen(v)
     a.stale = true

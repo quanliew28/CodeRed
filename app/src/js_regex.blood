@@ -1,0 +1,135 @@
+/// An expression written for JavaScript, without the `u` flag, in PCRE's terms: for settings that
+/// upstream hands to `new RegExp`. None where JavaScript wouldn't take it.
+namespace codered
+
+/// What JavaScript's `\s` takes, as the inside of a class.
+priv const JS_BLANKS: str = "\\t\\n\\x0B\\f\\r \\x{a0}\\x{1680}\\x{2000}-\\x{200a}\\x{2028}\\x{2029}\\x{202f}\\x{205f}\\x{3000}\\x{feff}"
+
+priv fn js_hex(b: u8) -> bool { (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') }
+priv fn js_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+priv fn js_letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+
+/// Whether `p` has `n` hex digits at `at`.
+priv fn hex_run(p: str, at: u64, n: u64) -> bool {
+    if at + n > p.len() { return false }
+    for k in at..at + n { if !js_hex(p.byte(k)) { return false } }
+    true
+}
+
+/// Where `{n}`, `{n,}` or `{n,m}` that starts at `at` ends; None where the brace is only a brace.
+priv fn counted_end(p: str, at: u64) -> Option<u64> {
+    let k = at + 1
+    while k < p.len() && js_digit(p.byte(k)) { k += 1 }
+    if k == at + 1 { return .None }
+    if k < p.len() && p.byte(k) == ',' { k += 1; while k < p.len() && js_digit(p.byte(k)) { k += 1 } }
+    if k < p.len() && p.byte(k) == '}' { .Some(k + 1) } else { .None }
+}
+
+/// The escape that starts at the `\` at `at`, put on `out`; where it ends.
+priv fn js_escape(p: str, at: u64, in_class: bool, mut out: str) -> Option<u64> {
+    if at + 1 >= p.len() { return .None }
+    let c = p.byte(at + 1)
+    let next = at + 2
+    if c == 's' { if in_class { out.push(JS_BLANKS) } else { out.push("["); out.push(JS_BLANKS); out.push("]") }; return .Some(next) }
+    if c == 'S' { if in_class { out.push("\\S") } else { out.push("[^"); out.push(JS_BLANKS); out.push("]") }; return .Some(next) }
+    if c == 'v' { out.push("\\x0B"); return .Some(next) }
+    if c == 'b' && in_class { out.push("\\x08"); return .Some(next) }
+    if c == 'x' {
+        if hex_run(p, next, 2) { out.push("\\x{${p[next..next + 2]}}"); return .Some(next + 2) }
+        out.push("x")
+        return .Some(next)
+    }
+    if c == 'u' {
+        if hex_run(p, next, 4) { out.push("\\x{${p[next..next + 4]}}"); return .Some(next + 4) }
+        out.push("u")
+        return .Some(next)
+    }
+    if c == '0' && (next >= p.len() || !js_digit(p.byte(next))) { out.push("\\x00"); return .Some(next) }
+    if c == 'c' && next < p.len() && js_letter(p.byte(next)) { out.push("\\c${p[next..next + 1]}"); return .Some(next + 1) }
+    if c == 'k' && next < p.len() && p.byte(next) == '<' { out.push("\\k"); return .Some(next) }
+    if js_digit(c) || c == 'd' || c == 'D' || c == 'w' || c == 'W' || c == 'b' || c == 'B' || c == 'f' || c == 'n' || c == 'r' || c == 't' { out.push(p[at..next].clone()); return .Some(next) }
+    // Any other letter stands for itself; what isn't a letter keeps its escape.
+    let end = std.text.next_grapheme(p, at + 1)
+    if js_letter(c) { out.push(p[at + 1..end].clone()) } else { out.push(p[at..end].clone()) }
+    .Some(end)
+}
+
+/// `source` as PCRE reads it, to be compiled with `m` and, for `multiline`, `s`.
+pub fn js_to_pcre(source: str, multiline: bool) -> Option<str> {
+    let out = ""
+    let at: u64 = 0
+    let in_class = false
+    // Whether the last thing written is a quantifier, which may only be followed by `?`.
+    let counted = false
+    while at < source.len() {
+        let c = source.byte(at)
+        if c == '\\' {
+            let .Some(to) = js_escape(source, at, in_class, mut out) else { return .None }
+            at = to
+            counted = false
+            continue
+        }
+        if in_class {
+            if c == ']' { in_class = false; out.push("]"); at += 1; continue }
+            // PCRE reads `[:alpha:]` in a class, JavaScript doesn't.
+            if c == '[' { out.push("\\["); at += 1; continue }
+            let to = std.text.next_grapheme(source, at)
+            out.push(source[at..to].clone())
+            at = to
+            continue
+        }
+        if c == '[' {
+            let negated = at + 1 < source.len() && source.byte(at + 1) == '^'
+            let from = at + (if negated { 2u64 } else { 1 })
+            // `[^]` is anything at all and `[]` nothing.
+            if from < source.len() && source.byte(from) == ']' { out.push(if negated { "(?s:.)" } else { "(?!)" }); at = from + 1 }
+            else { out.push(if negated { "[^" } else { "[" }); in_class = true; at = from }
+            counted = false
+            continue
+        }
+        if c == '*' || c == '+' || c == '?' {
+            if counted && c != '?' { return .None }
+            counted = !counted
+            out.push(source[at..at + 1].clone())
+            at += 1
+            continue
+        }
+        if c == '{' {
+            if counted_end(source, at) is .Some(to) {
+                if counted { return .None }
+                out.push(source[at..to].clone())
+                at = to
+                counted = true
+            } else { out.push("\\{"); at += 1; counted = false }
+            continue
+        }
+        counted = false
+        if c == '(' && at + 1 < source.len() && source.byte(at + 1) == '?' {
+            let rest = source[at + 2..]
+            if !(rest.starts_with(":") || rest.starts_with("=") || rest.starts_with("!") || rest.starts_with("<")) { return .None }
+            out.push("(?")
+            at += 2
+            continue
+        }
+        if c == '.' { out.push(if multiline { "(?s:.)" } else { "[^\\n\\r\\x{2028}\\x{2029}]" }); at += 1; continue }
+        let to = std.text.next_grapheme(source, at)
+        out.push(source[at..to].clone())
+        at = to
+    }
+    if in_class { return .None }
+    .Some(out)
+}
+
+/// Whether upstream lets `.` run over lines in `source`: its `isMultilineRegexSource`.
+pub fn js_over_lines(source: str) -> bool {
+    let at: u64 = 0
+    while at < source.len() {
+        if source.byte(at) == '\n' { return true }
+        if source.byte(at) == '\\' {
+            at += 1
+            if at < source.len() && (source.byte(at) == 'n' || source.byte(at) == 'r' || source.byte(at) == 'W') { return true }
+        }
+        at += 1
+    }
+    false
+}

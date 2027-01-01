@@ -1,0 +1,95 @@
+/// Text that isn't saved, on its way to a new window. It is written under the shared folder, the
+/// new window takes it over and says so with a `.taken` file, and only then does the tab here go.
+/// A window that never starts, or can't read it, leaves the editor where it was.
+namespace codered
+
+/// How long a new window has to take the text over, in ms.
+pub const HANDOFF_PATIENCE: u64 = 30000
+
+/// Text written for another window, and the editor it came from.
+pub struct Handoff { pub at: str, pub file: u64, pub version: u64, pub until: u64 }
+
+priv fn handoff_json(s: str) -> str { let w = std.json.Writer.new(); w.str(s); std.json.Writer.finish(move w) }
+
+/// Writes file `i` down for another window; where it stands, or nothing when that failed.
+pub fn App.write_handoff(mut a: App, i: u64) -> str needs { std.sys.Fs } {
+    let dir = join(a.shared(), "handoff")
+    let name = "${if a.kept.owner.is_empty() { "window" } else { a.kept.owner.clone() }}-${a.files[i].id}-${a.now}"
+    let text = a.files[i].doc.buf.all()
+    let about = "{\"path\": ${handoff_json(a.files[i].path)}, \"name\": ${handoff_json(a.files[i].name)}, \"encoding\": ${handoff_json(a.files[i].encoding)}, \"chosen\": ${a.files[i].chosen}, \"modified\": ${a.files[i].stamp.modified}, \"len\": ${a.files[i].stamp.len}}"
+    if (try std.sys.Fs.make_dir_all(dir)).is_err() { return "" }
+    let at = join(dir, "$name.json")
+    if (try std.sys.Fs.write_atomic(join(dir, "$name.text"), std.bytes.of_str(text))).is_err() { return "" }
+    if (try std.sys.Fs.write_atomic(at, std.bytes.of_str(about))).is_err() { let _ = try std.sys.Fs.remove(join(dir, "$name.text")); return "" }
+    a.handoffs.push(Handoff { at: at.clone(), file: a.files[i].id, version: a.files[i].doc.version, until: a.now + HANDOFF_PATIENCE * MS })
+    at
+}
+
+priv fn beside(at: str, end: str) -> str { if at.ends_with(".json") { "${at[..at.len() - 5]}$end" } else { "$at$end" } }
+
+priv fn clear_handoff(at: str) needs { std.sys.Fs } {
+    for p in [at.clone(), beside(at, ".text"), beside(at, ".taken")] { let _ = try std.sys.Fs.remove(p) }
+}
+
+/// Once a turn of the loop: editors whose text the other window has taken go, and those nobody
+/// took stay.
+pub fn App.handoffs_tick(mut a: App) needs { std.sys.Fs } {
+    let n: u64 = 0
+    while n < a.handoffs.len() {
+        let at = a.handoffs[n].at.clone()
+        let (file, version, until) = (a.handoffs[n].file, a.handoffs[n].version, a.handoffs[n].until)
+        let taken = (try std.sys.Fs.stat(beside(at, ".taken"))).is_ok()
+        if !taken && a.now < until { n += 1; continue }
+        let _ = try a.handoffs.remove(n)
+        clear_handoff(at)
+        let .Some(i) = a.index(file) else { continue }
+        let name = a.files[i].name.clone()
+        if !taken { a.say_error("The new window didn't take over $name, so it stays here."); continue }
+        // Typed into since it was written down: the other window has less than this one.
+        if a.files[i].doc.version != version { a.say("$name was changed here after it went to the other window, so it stays here too."); continue }
+        a.forget(file)
+    }
+}
+
+priv fn handoff_word(v: std.json.Value, key: str) -> str { match v.get_view(key) { .Some(x) => (x.as_str() ?? "").clone(), .None => "" } }
+
+/// In the new window: takes over what was written for it.
+pub fn App.take_handoff(mut a: App, at: str) needs { std.sys.Fs, std.sys.Process } {
+    let got: Option<str> = try std.sys.Fs.read_text(at)
+    let .Some(about) = got else { return }
+    let read = try std.sys.Fs.read(beside(at, ".text"))
+    let .Ok(bytes) = move read else { return }
+    let parsed = try std.json.Value.parse(about)
+    let .Ok(v) = move parsed else { return }
+    let path = handoff_word(v, "path")
+    let name = handoff_word(v, "name")
+    let encoding = handoff_word(v, "encoding")
+    let modified = match v.get_view("modified") { .Some(x) => x.as_i64() ?? 0, .None => 0 }
+    let len = match v.get_view("len") { .Some(x) => x.as_u64() ?? 0, .None => 0 }
+    let chosen = v.get_view("chosen") is .Some(b) && (b.as_bool() ?? false)
+    let found: Option<u64> = .None
+    if !path.is_empty() { for k in 0..a.files.len() { if a.files[k].path == path { found = .Some(k) } } }
+    let i = match found {
+        .Some(k) => {
+            // Never over text of this window's own that isn't saved.
+            if a.files[k].doc.dirty() { return }
+            let text = std.text.from_utf8_lossy(bytes)
+            a.files[k].doc.select_all()
+            let _ = a.files[k].doc.insert(text)
+            a.files[k].doc.set_sel(0, 0)
+            k
+        }
+        .None => {
+            let doc = codered.core.Doc.new(move bytes)
+            doc.mark_unsaved()
+            a.add(path, name, move doc)
+        }
+    }
+    a.files[i].stamp = Stamp { modified, len }
+    if codered.core.encoding(encoding) is .Some(_) { a.files[i].encoding = encoding; a.files[i].chosen = chosen }
+    let id = a.files[i].id
+    a.show(id)
+    // Safe here before the other window lets go of it.
+    let _ = a.keep(true)
+    let _ = try std.sys.Fs.write_atomic(beside(at, ".taken"), [])
+}

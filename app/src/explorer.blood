@@ -1,7 +1,9 @@
 /// Creating, renaming and deleting in the explorer, and the menu on the right mouse button.
 namespace codered
 
-pub enum Naming { File { dir: str }, Folder { dir: str }, Rename { path: str } }
+pub enum Naming { File { dir: str }, Folder { dir: str }, Rename { path: str },
+    /// An entry of local history, renamed in the Timeline.
+    Past { path: str, id: str } }
 /// A name being typed in the tree.
 pub struct NameField { pub field: codered.core.Doc, pub what: Naming }
 
@@ -24,7 +26,14 @@ pub fn Menu.place(m: Menu, k: u64) -> f32 { let n: u64 = 0; for l in m.lines { i
 pub fn Menu.high(m: Menu) -> f32 { m.items.len().to_f32() * PICK_H + m.lines.len().to_f32() * 9.0 }
 
 /// The row the explorer's commands are about.
-pub fn App.chosen(a: App) -> Option<Row> { match a.row { .Some(i) => if i < a.rows.len() { .Some(a.rows[i].clone()) } else { .None }, .None => .None } }
+pub fn App.chosen(a: App) -> Option<Row> {
+    let .Some(i) = a.row else { return .None }
+    if i >= a.rows.len() { return .None }
+    let r = a.rows[i].clone()
+    let up = a.compact_up(i)
+    if up > 0 { r.path = a.compact_at.clone(); r.name = base_name(r.path); r.joined -= std.num.min(up, r.joined) }
+    .Some(r)
+}
 
 pub fn App.start_new(mut a: App, folder: bool) needs { std.sys.Fs, std.sys.Process } {
     if a.remote.connected() { a.say("Creating files isn't available in a remote folder yet."); return }
@@ -52,7 +61,12 @@ pub fn App.start_rename(mut a: App) {
     a.stale = true
 }
 
-pub fn App.stop_naming(mut a: App) { if a.naming is .None { return }; a.naming = .None; if a.focus == (Focus.In { field: .Name }) { a.focus = .Tree }; a.stale = true }
+pub fn App.stop_naming(mut a: App) {
+    let past = match a.naming { .Some(n) => n.what is .Past { .. }, .None => return }
+    a.naming = .None
+    if a.focus == (Focus.In { field: .Name }) { a.focus = if past { .Timeline } else { .Tree } }
+    a.stale = true
+}
 
 /// Says what's wrong with a name, or nothing. A new one may hold "/" for folders on the way.
 priv fn bad_name(name: str, deep: bool) -> str {
@@ -65,6 +79,12 @@ priv fn bad_name(name: str, deep: bool) -> str {
 }
 
 pub fn App.finish_name(mut a: App) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    if a.naming is .Some(n) && n.what is .Past { path, id } {
+        let (path, id, name) = (path.clone(), id.clone(), n.field.buf.all())
+        a.stop_naming()
+        a.history_rename(path, id, name)
+        return
+    }
     if a.remote.connected() { a.stop_naming(); return }
     let held = std.mem.take(mut a.naming)
     let .Some(n) = move held else { return }
@@ -72,7 +92,7 @@ pub fn App.finish_name(mut a: App) needs { std.sys.Fs, std.os.Libc, std.sys.Proc
     a.focus = .Tree
     a.stale = true
     if name.is_empty() { return }
-    let (dir, was) = match n.what { .File { dir } | .Folder { dir } => (dir.clone(), ""), .Rename { path } => (parent_of(path), path.clone()) }
+    let (dir, was) = match n.what { .File { dir } | .Folder { dir } => (dir.clone(), ""), .Rename { path } => (parent_of(path), path.clone()), .Past { .. } => return }
     let path = join(dir, name)
     if path == was { return }
     let wrong = bad_name(name, was.is_empty())
@@ -84,7 +104,7 @@ pub fn App.finish_name(mut a: App) needs { std.sys.Fs, std.os.Libc, std.sys.Proc
         a.focus = .In { field: .Name }
         return
     }
-    let folder = match n.what { .Folder { .. } => true, .File { .. } => false, .Rename { .. } => plain_folder(was) }
+    let folder = match n.what { .Folder { .. } => true, .File { .. } => false, .Rename { .. } => plain_folder(was), .Past { .. } => false }
     let item = if was.is_empty() { (path.clone(), "", folder) } else { (was.clone(), path.clone(), folder) }
     let kind: FileOp = if was.is_empty() { .Create } else { .Rename }
     let .Some(HeldOp.Name { naming: n }) = a.hold_files(kind, [item], .Name { naming: move n }) else { return }
@@ -93,6 +113,7 @@ pub fn App.finish_name(mut a: App) needs { std.sys.Fs, std.os.Libc, std.sys.Proc
             .File { .. } => { std.sys.Fs.make_dir_all(parent_of(path))?; new_file_at(path)? }
             .Folder { .. } => std.sys.Fs.make_dir_all(path)?
             .Rename { path: old } => std.sys.Fs.rename(old, path)?
+            .Past { .. } => ()
         }
     }
     if move done is .Err(e) { a.say_error("Couldn't do that. ${explain(e)}"); a.load_tree(); return }
@@ -389,7 +410,7 @@ pub fn App.toggle_tree_row(mut a: App, i: u64) needs { std.sys.Fs, std.sys.Proce
     let row = a.rows[i].clone()
     if row.dir {
         a.row = .Some(i)
-        a.fold_row(i)
+        if !a.deep_fold(i) { a.fold_row(i) }
         a.load_tree()
         a.focus = .Tree
         a.stale = true
@@ -415,9 +436,18 @@ pub fn App.toggle_tree_row(mut a: App, i: u64) needs { std.sys.Fs, std.sys.Proce
 /// Opens the menu that fits what was clicked.
 pub fn App.open_menu(mut a: App, x: f32, y: f32, act: Act) needs { std.sys.Fs } {
     if act is .CrumbType { group } { a.open_editor_menu(group); return }
-    if act is .Pref { hit } { if hit is .Row { at } { a.open_pref_menu(x, y, at) }; return }
+    if act is .Pref { hit } { match hit { .Row { at } | .Gear { at } => a.open_pref_menu(x, y, at), _ => () }; return }
     let items: Vec<(str, Cmd)> = match act {
+        .Time { at } => {
+            let items = a.timeline_items()
+            if at >= items.len() || items[at].past.is_empty() { return }
+            if !a.timeline.picked.contains(a.time_key(items[at])) { a.timeline.picked = [] }
+            a.timeline.at = .Some(at)
+            a.focus = .Timeline
+            [("Rename", .History { act: .Rename }), ("Delete", .History { act: .Delete })]
+        }
         .Row { at } => {
+            a.compact_press(at, x)
             if !a.is_picked(at) { a.pick_one() }
             a.row = .Some(at)
             a.focus = .Tree

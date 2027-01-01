@@ -1,0 +1,191 @@
+/// Choosing several rows of the search results, Problems, references and the breakpoints, as the
+/// other lists do: `workbench.list.multiSelectModifier` adds or takes a row, and Shift takes all up
+/// to it. What's chosen together is copied, removed or switched together.
+namespace codered
+
+@derive(std.Default)
+pub struct ListMarks {
+    pub over: Option<ListId> = .None
+    /// What each chosen row is about, which stays put while rows move.
+    pub keys: Vec<str> = []
+}
+
+fn App.mark_key(a: App, l: ListId, i: u64) -> Option<str> {
+    match l {
+        .Search => {
+            let .Some(x) = a.look.line(i) else { return .None }
+            let path = a.look.found[x.0].path.clone()
+            match x.1 { .Some(j) => { let h = a.look.found[x.0].hits[j]; .Some("$path\t${h.line}\t${h.col}") }, .None => .Some(path) }
+        }
+        .Dock => {
+            let problems = a.dock.tab is .Problems
+            if !problems && !(a.dock.tab is .Places) { return .None }
+            let .Some(x) = a.dock_line(i) else { return .None }
+            let path = if problems { a.troubles[x.0].path.clone() } else { a.dock.places[x.0].path.clone() }
+            let .Some(j) = x.1 else { return .Some(path) }
+            if problems { let p = a.troubles[x.0].items[j]; .Some("$path\t${p.range.start.line}\t${p.range.start.ch}\t${p.message}") }
+            else { let h = a.dock.places[x.0].hits[j]; .Some("$path\t${h.line}\t${h.col}") }
+        }
+        .Debug => {
+            let rows = a.bug_rows()
+            if i >= rows.len() { return .None }
+            match rows[i] { .Halt { at: k } => { let h = a.debug.halts[k]; .Some("${h.path}\t${h.line}\t${h.col}") }, _ => .None }
+        }
+        _ => .None
+    }
+}
+
+pub fn App.row_marked(a: App, l: ListId, i: u64) -> bool { a.list_marks.over == Option<ListId>.Some(l) && a.mark_key(l, i) is .Some(k) && a.list_marks.keys.contains(k) }
+
+priv fn App.mark_count(a: App, l: ListId) -> u64 {
+    match l { .Search => a.look.lines(), .Dock => a.dock_lines(), .Debug => a.bug_rows().len(), _ => 0 }
+}
+
+priv fn App.mark_focus(mut a: App, l: ListId, i: u64) {
+    match l { .Search => { a.look.at = .Some(i); a.focus = .Results }, .Dock => { a.dock.at = .Some(i); a.focus = .Dock }, .Debug => { a.debug.at = .Some(i); a.focus = .Debug }, _ => () }
+}
+
+/// Chooses the rows from the one the keys are on to `to`, or adds or takes `to`.
+priv fn App.mark_row(mut a: App, l: ListId, to: u64, range: bool) {
+    let from = std.num.min(a.chosen_in(l) ?? to, std.num.max(a.mark_count(l), 1) - 1)
+    let fresh = a.list_marks.over != Option<ListId>.Some(l)
+    if fresh { a.list_marks = ListMarks { over: .Some(l) } }
+    if range {
+        // The row a range starts on stays the same while the range grows and shrinks.
+        let keys: Vec<str> = []
+        let first = match a.list_anchor { .Some(k) => if k.0 == l && !a.list_marks.keys.is_empty() { k.1 } else { from }, .None => from }
+        for i in std.num.min(first, to)..std.num.max(first, to) + 1 { if a.mark_key(l, i) is .Some(k) { keys.push(k.clone()) } }
+        a.list_marks.keys = move keys
+        a.list_anchor = .Some((l, first))
+    } else {
+        // The row the keys were on is the first of them.
+        if a.list_marks.keys.is_empty() && a.chosen_in(l) is .Some(_) && a.mark_key(l, from) is .Some(k) { a.list_marks.keys.push(k.clone()) }
+        if a.mark_key(l, to) is .Some(k) {
+            if a.list_marks.keys.contains(k) { a.list_marks.keys = [x.clone() for x in a.list_marks.keys if x != k] } else { a.list_marks.keys.push(k.clone()) }
+        }
+        a.list_anchor = .Some((l, to))
+    }
+    a.mark_focus(l, to)
+    a.stale = true
+}
+
+/// A press on a row. Says whether it only chose, so that nothing is opened.
+pub fn App.press_mark(mut a: App, act: Act) -> bool {
+    let (l, at) = match act { .LookLine { at } => (ListId.Search, at), .DockLine { at } => (ListId.Dock, at), .Bug { at } => (ListId.Debug, at), _ => return false }
+    let m = a.lists.mods
+    let adds = if a.settings.lists.alt_picks { m.opt } else if std.os.target() is .MacOs { m.cmd } else { m.ctrl }
+    if !(adds || m.shift) || a.mark_key(l, at) is .None { a.list_marks = ListMarks {}; a.list_anchor = .None; return false }
+    a.mark_row(l, at, m.shift)
+    true
+}
+
+/// The list with several rows to choose that has the keys.
+priv fn App.marking_list(a: App) -> Option<ListId> {
+    match a.focus { .Results => .Some(ListId.Search), .Dock => if a.dock.tab is .Problems | .Places { .Some(ListId.Dock) } else { .None }, .Debug => .Some(ListId.Debug), _ => .None }
+}
+
+/// `list.expandSelectionDown` and `Up`. Any other key that moves lets the chosen rows go.
+pub fn App.mark_keys(mut a: App, c: str) -> bool {
+    let .Some(l) = a.marking_list() else { return false }
+    if c == "down" || c == "up" || c == "home" || c == "end" || c == "pagedown" || c == "pageup" { a.list_marks = ListMarks {}; a.list_anchor = .None; return false }
+    if c == "escape" && !a.list_marks.keys.is_empty() { a.list_marks = ListMarks {}; a.list_anchor = .None; a.stale = true; return true }
+    if c != "shift+down" && c != "shift+up" { return false }
+    let n = a.mark_count(l)
+    if n == 0 { return true }
+    let at = a.chosen_in(l) ?? 0
+    let to = if c == "shift+down" { std.num.min(at + 1, n - 1) } else if at > 0 { at - 1 } else { 0 }
+    a.mark_row(l, to, true)
+    true
+}
+
+/// `remove` on one of several chosen results takes them all away.
+pub fn App.drop_line(mut a: App, n: u64) {
+    if a.look.swapping is .Some(_) { return }
+    if a.list_marks.keys.len() < 2 || !a.row_marked(.Search, n) { a.drop_one_line(n); return }
+    // From the end, so the rows above keep their places.
+    let i = a.look.lines()
+    while i > 0 {
+        i -= 1
+        if i < a.look.lines() && a.row_marked(.Search, i) { a.drop_one_line(i) }
+    }
+    a.list_marks = ListMarks {}
+    a.look.at = .None
+}
+
+/// Removing one of several chosen breakpoints removes them all. Says whether it did.
+pub fn App.drop_marked_halts(mut a: App, at: u64) -> bool {
+    if a.list_marks.keys.len() < 2 || !a.row_marked(.Debug, at) { return false }
+    let paths: Vec<str> = [h.path.clone() for h in a.debug.halts if a.list_marks.keys.contains("${h.path}\t${h.line}\t${h.col}")]
+    a.debug.halts = [h.clone() for h in a.debug.halts if !a.list_marks.keys.contains("${h.path}\t${h.line}\t${h.col}")]
+    a.list_marks = ListMarks {}
+    for p in paths { a.send_halts(p) }
+    a.stale = true
+    true
+}
+
+/// Switching one of several chosen breakpoints on or off does the same to all. Says whether it did.
+pub fn App.flip_marked_halts(mut a: App, at: u64) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if a.list_marks.keys.len() < 2 || !a.row_marked(.Debug, at) { return false }
+    let rows = a.bug_rows()
+    let .Halt { at: first } = rows[at] else { return false }
+    let on = !a.debug.halts[first].on
+    for k in 0..a.debug.halts.len() {
+        let h = a.debug.halts[k].clone()
+        if !a.list_marks.keys.contains("${h.path}\t${h.line}\t${h.col}") { continue }
+        a.debug.halts[k].on = on
+        a.match_triggers(k)
+        a.send_halts(h.path)
+    }
+    a.stale = true
+    true
+}
+
+/// Copy with the keys on Problems or the search results: the chosen rows, or the one the keys are
+/// on. Says whether it was one of those lists.
+pub fn App.copy_marked(mut a: App) -> bool {
+    let l: ListId = match a.focus { .Results => .Search, .Dock => if a.dock.tab is .Problems { .Dock } else { return false }, _ => return false }
+    let rows: Vec<u64> = [i for i in 0..a.mark_count(l) if a.row_marked(l, i)]
+    if rows.is_empty() && a.chosen_in(l) is .Some(i) { rows.push(i) }
+    let out: Vec<str> = []
+    for i in rows {
+        if l == .Search {
+            let .Some(x) = a.look.line(i) else { continue }
+            out.push(match x.1 { .Some(j) => { let h = a.look.found[x.0].hits[j]; "${h.line + 1},${h.col + 1}: ${h.shown.trim()}" }, .None => a.look.found[x.0].path.clone() })
+        } else {
+            let .Some(x) = a.dock_line(i) else { continue }
+            let t = a.troubles[x.0]
+            // A file's own row copies all that is under it.
+            let which: Vec<u64> = match x.1 { .Some(j) => [j], .None => [j for j in 0..t.items.len()] }
+            for j in which { out.push(problem_json(t.path, t.items[j])) }
+        }
+    }
+    if out.is_empty() { return true }
+    let text = if l == .Dock { "[${std.text.join(out, ",")}]" } else { std.text.join(out, "\n") }
+    a.clip = .None
+    a.wants.push(.ClipSet { text })
+    true
+}
+
+/// A problem as upstream copies it.
+priv fn problem_json(path: str, p: codered.lsp.Problem) -> str {
+    let severity: u64 = match p.severity { .Error => 8, .Warning => 4, .Info => 2, .Hint => 1 }
+    let code = problem_code(p)
+    let code_line = if code.is_empty() { "" } else { "\n\t\"code\": ${json_str(code)}," }
+    let source_line = if p.source.is_empty() { "" } else { "\n\t\"source\": ${json_str(p.source)}," }
+    "{\n\t\"resource\": ${json_str(path)},$code_line\n\t\"severity\": $severity,\n\t\"message\": ${json_str(p.message)},$source_line\n\t\"startLineNumber\": ${p.range.start.line + 1},\n\t\"startColumn\": ${p.range.start.ch + 1},\n\t\"endLineNumber\": ${p.range.end.line + 1},\n\t\"endColumn\": ${p.range.end.ch + 1}\n}"
+}
+
+priv fn json_str(s: str) -> str { "\"${s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")}\"" }
+
+/// A tint on the chosen rows of list `l`, where they were painted.
+pub fn App.paint_list_marks(mut a: App, l: ListId) {
+    if a.list_marks.over != Option<ListId>.Some(l) || a.list_marks.keys.is_empty() { return }
+    let t = a.skin(.Side)
+    let there: Vec<ui.Rect> = []
+    for s in a.canvas.spots {
+        let at: Option<u64> = match s.act { .LookLine { at } => if l == .Search { .Some(at) } else { .None }, .DockLine { at } => if l == .Dock { .Some(at) } else { .None }, .Bug { at } => if l == .Debug { .Some(at) } else { .None }, _ => .None }
+        if at is .Some(i) && a.row_marked(l, i) { there.push(s.at) }
+    }
+    let tint = ui.Color { r: t.accent.r, g: t.accent.g, b: t.accent.b, a: 0.22 }
+    for r in there { a.canvas.fill(r, tint) }
+}

@@ -1,0 +1,186 @@
+/// Find in the explorer looks inside closed folders, as upstream's `ExplorerFindProvider` does:
+/// every file and folder below the roots whose name fits. The disk is read a few folders at a time
+/// between frames, once for each time the find box is opened.
+namespace codered
+
+/// Upstream's `maxResults`.
+priv const DEEP_HITS: u64 = 512
+/// More names than this aren't looked through.
+priv const DEEP_MOST: u64 = 200_000
+priv const DEEP_SLICE: u64 = 5 * MS
+/// How much is done at once where there's no clock to look at.
+priv const DEEP_AT_ONCE: u64 = 200
+
+@derive(std.Default)
+pub struct DeepFind {
+    priv todo: Vec<(str, Option<u64>)> = []
+    priv rules: Ignores = Ignores {}
+    priv followed: Set<str> = Set.new()
+    /// All that has been read: where it is, its name, and whether it's a folder.
+    priv seen: Vec<(str, str, bool)> = []
+    /// How many of those have been held against what's typed, which is `sought`.
+    priv matched: u64 = 0
+    priv sought: str = ""
+    priv apart: bool = false
+    /// Those that fit, by their place in `seen`.
+    priv hits: Vec<u64> = []
+    /// How many of them are somewhere below each folder.
+    priv under: Map<str, u64> = Map.new()
+    pub running: bool = false
+    /// Folders shut by hand while filtering; new text opens them all again.
+    shut: Set<str> = Set.new()
+}
+
+/// More to read or to hold against what's typed.
+pub fn DeepFind.busy(d: DeepFind) -> bool { d.running || (!d.sought.is_empty() && d.matched < d.seen.len() && d.hits.len() < DEEP_HITS) }
+
+/// Starts reading again, for a find box that has just been opened. The folders of a remote host
+/// aren't walked.
+pub fn App.deep_start(mut a: App) {
+    let d = DeepFind {}
+    if !a.remote.connected() {
+        d.todo = [(r.clone(), .None) for r in a.roots()]
+        d.running = !d.todo.is_empty()
+    }
+    a.tree_find.deep = move d
+}
+
+priv fn App.deep_read(mut a: App, mut d: DeepFind) needs { std.sys.Fs } {
+    let next = try d.todo.pop()
+    let .Ok(n) = move next else { d.running = false; return }
+    let items = (try std.sys.Fs.list(n.0)).ok() ?? Vec.new<std.sys.DirEntry>()
+    let names = [e.name.clone() for e in items]
+    let layer = a.enter(mut d.rules, n.0, names, n.1)
+    for e in items {
+        let path = join(n.0, e.name)
+        let folder: Option<bool> = match e.kind { .Dir => .Some(true), .File => .Some(false), .Symlink => if a.settings.searching.follow { followed(path, n.0, mut d.followed) } else { .None }, _ => .None }
+        let .Some(is_dir) = folder else { continue }
+        if a.passed_by(path.clone(), a.inside(path), names) { continue }
+        // `explorer.excludeGitIgnore`.
+        if a.settings.hide_ignored && d.rules.has(layer, path.clone(), is_dir) { continue }
+        if is_dir && a.is_root(path) { continue }
+        if is_dir { d.todo.push((path.clone(), layer)) }
+        d.seen.push((path, e.name.clone(), is_dir))
+    }
+    if d.seen.len() >= DEEP_MOST || d.todo.is_empty() { d.running = false; d.todo.clear() }
+}
+
+/// Holds what hasn't been against what's typed.
+priv fn App.deep_match(a: App, mut d: DeepFind, most: u64) {
+    let to = std.num.min(d.seen.len(), d.matched + std.num.min(most, d.seen.len()))
+    while d.matched < to && d.hits.len() < DEEP_HITS && !d.sought.is_empty() {
+        let i = d.matched
+        d.matched += 1
+        if found_in(d.seen[i].1, d.sought, !d.apart) is .None { continue }
+        d.hits.push(i)
+        let up = parent_of(d.seen[i].0)
+        while true {
+            let was = d.under.lookup(up) ?? 0
+            d.under.insert(up.clone(), was + 1)
+            if a.is_root(up) || a.inside(up).is_empty() { break }
+            up = parent_of(up)
+        }
+    }
+}
+
+/// Reads up to `folders` more and holds them against what's typed.
+pub fn App.deep_step(mut a: App, folders: u64) needs { std.sys.Fs } {
+    let d = std.mem.take(mut a.tree_find.deep)
+    let typed = a.tree_find.text.clone()
+    if typed != d.sought || d.apart == a.tree_find.contiguous {
+        d.sought = typed
+        d.apart = !a.tree_find.contiguous
+        d.matched = 0
+        d.hits = []
+        d.under = Map.new()
+        d.shut = Set.new()
+    }
+    let left = folders
+    while d.running && left > 0 { left -= 1; a.deep_read(mut d) }
+    a.deep_match(mut d, DEEP_MOST)
+    a.tree_find.deep = move d
+}
+
+/// Goes on looking for a few milliseconds, between frames.
+pub fn App.deep_find_on(mut a: App) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !a.tree_find.open || a.tree_find.text.is_empty() || !a.tree_find.deep.busy() { return }
+    let had = a.tree_find.deep.hits.len()
+    let end = std.sys.Clock.now() + DEEP_SLICE
+    while a.tree_find.deep.busy() {
+        a.deep_step(1)
+        if std.sys.Clock.now() >= end { break }
+    }
+    if a.tree_find.deep.hits.len() != had { a.load_tree() }
+}
+
+/// As much as can be done right away, so a small folder shows at once.
+pub fn App.deep_now(mut a: App) needs { std.sys.Fs } { a.deep_step(DEEP_AT_ONCE) }
+
+/// How many names that fit are inside the folder on row `i`, which is shut.
+pub fn App.deep_within(a: App, i: u64) -> u64 {
+    if !a.tree_find.open || a.tree_find.text.is_empty() || !a.rows[i].dir || a.rows[i].open { return 0 }
+    a.tree_find.deep.under.lookup(a.rows[i].path) ?? 0
+}
+
+priv struct DeepUnder { path: str, name: str, dir: bool }
+
+/// The rows while filtering: what fits, and the folders on the way to it, all of them open.
+pub fn App.deep_rows(a: App) -> Vec<Row> {
+    let d = a.tree_find.deep
+    let below: Map<str, Vec<DeepUnder>> = Map.new()
+    let there: Set<str> = Set.new()
+    for i in d.hits {
+        let (path, name, dir) = d.seen[i].clone()
+        while !there.contains(path) {
+            let _ = there.insert(path.clone())
+            let up = parent_of(path)
+            let list = below.lookup(up) ?? Vec.new<DeepUnder>()
+            list.push(DeepUnder { path: path.clone(), name: name.clone(), dir })
+            below.insert(up.clone(), move list)
+            if a.is_root(up) || a.inside(up).is_empty() { break }
+            path = up
+            name = base_name(path.clone())
+            dir = true
+        }
+    }
+    let rows: Vec<Row> = []
+    if a.space.is_empty() {
+        a.deep_list(below, a.root, 0, mut rows)
+    } else {
+        for p in a.folders {
+            let some = below.lookup(p.path) is .Some(_)
+            if !some { continue }
+            rows.push(Row { path: p.path.clone(), name: p.name.clone(), depth: 0, dir: true, open: true })
+            a.deep_list(below, p.path, 1, mut rows)
+        }
+    }
+    rows
+}
+
+priv fn App.deep_list(a: App, below: Map<str, Vec<DeepUnder>>, dir: str, depth: u64, mut out: Vec<Row>) {
+    let .Some(found) = below.lookup(dir) else { return }
+    let list = [DeepUnder { path: x.path.clone(), name: x.name.clone(), dir: x.dir } for x in found]
+    let how = a.settings.lexical()
+    list.sort_by({ (x: DeepUnder, y: DeepUnder) -> Ordering => if x.dir != y.dir { if x.dir { Ordering.Less } else { Ordering.Greater } } else { codered.core.name_order(x.name, y.name, how) } })
+    for x in list {
+        let (path, name, joined) = (x.path.clone(), x.name.clone(), 0u64)
+        // `explorer.compactFolders`: a folder with only one folder to show shares its row.
+        while x.dir && a.settings.views.compact && joined < 40 && below.lookup(path) is .Some(inner) && inner.len() == 1 && inner[0].dir {
+            let next = inner[0].path.clone()
+            name = "$name${path_slash()}${inner[0].name}"
+            path = next
+            joined += 1
+        }
+        let open = x.dir && below.lookup(path) is .Some(_) && !a.tree_find.deep.shut.contains(path)
+        out.push(Row { path: path.clone(), name, depth, dir: x.dir, open, joined })
+        if open && depth < 40 { a.deep_list(below, path, depth + 1, mut out) }
+    }
+}
+
+/// A click or an arrow on a folder while filtering opens or shuts it. Says whether it was filtering.
+pub fn App.deep_fold(mut a: App, i: u64) -> bool {
+    if !a.tree_find.open || !a.tree_find.filter || a.tree_find.text.is_empty() { return false }
+    let path = a.rows[i].path.clone()
+    if !a.tree_find.deep.shut.remove(path) { let _ = a.tree_find.deep.shut.insert(path.clone()) }
+    true
+}

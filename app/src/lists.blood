@@ -56,6 +56,10 @@ pub struct ListState {
     pub pick_area: ui.Rect = rect(0.0, 0.0, 0.0, 0.0),
     /// How far the explorer is scrolled sideways.
     pub tree_left: f32 = 0.0,
+    /// How wide the widest row in view was at the last painting.
+    pub tree_wide: f32 = 0.0,
+    /// The other lists moved sideways. See lists_across.blood.
+    pub across: Vec<Across> = [],
     /// Whether Alt was held at the last press.
     pub alt: bool = false,
     /// Whether a bar of the title area was fading at the last painting.
@@ -115,6 +119,10 @@ pub fn App.list_wheel(mut a: App, l: ListId, dx: f32, dy: f32, m: ui.Mods) {
         a.stale = true
         if m.shift && dx == 0.0 { return }
     }
+    if a.settings.lists.across && l != .Tree && (dx != 0.0 || m.shift) {
+        a.across_wheel(l, (if m.shift && dx == 0.0 { dy } else { dx }) * by)
+        if m.shift && dx == 0.0 { return }
+    }
     let going = match a.lists.glide { .Some(g) if g.0 == l => g.2, _ => a.list_top(l) }
     let to = std.f32.max(going + dy * by, 0.0)
     if !a.settings.lists.smooth { a.lists.glide = .None; a.set_list_top(l, to); return }
@@ -149,6 +157,8 @@ priv fn thumb_of(list: ui.Rect, high: f32, top: f32) -> (f32, f32) {
 /// The bar of list `l`, which shows `high` points of rows in `list`: there while the pointer is
 /// over the list or the bar is held.
 pub fn App.list_bar(mut a: App, l: ListId, list: ui.Rect, high: f32) {
+    a.paint_list_marks(l)
+    a.paint_list_find(l, list)
     if high <= list.h + 0.5 || list.h < 30.0 { return }
     let held = match a.grab { .List { which, .. } => which == l, _ => false }
     if !held && !inside(list, a.canvas.mouse_x, a.canvas.mouse_y) { return }
@@ -196,11 +206,11 @@ pub fn App.list_high(a: App, l: ListId) -> f32 {
         .Debug => a.bug_rows().len() + 1
         .Tests => a.visible_test_nodes().len() + 1
         .Dock => a.dock_lines()
-        .Graph => a.graph.rows.len() + if a.graph.more { 1u64 } else { 0 }
+        .Graph => a.graph_lines()
         .Timeline => a.timeline_items().len()
         .Console => return a.lists.console_high
         .Peek => match a.peeked { .Some(p) => p.lines(), .None => 0 }
-        .Crumbs => match a.crumbing { .Some(c) => match c.list { .Some(l) => l.rows.len(), .None => 0 }, .None => 0 }
+        .Crumbs => match a.crumbing { .Some(c) => match c.list { .Some(l) => a.crumb_shown(l).len(), .None => 0 }, .None => 0 }
         .Pick => return match a.picker { .Some(p) => p.picks.len().to_f32() * PICK_H, .None => 0.0 }
     }
     rows.to_f32() * ROW_H
@@ -273,16 +283,19 @@ pub fn App.folds_all(a: App, open: bool) -> bool { if a.settings.lists.collapse_
 pub fn App.click_look(mut a: App, at: u64, x: f32, clicks: u64) needs { std.sys.Fs, std.sys.Process } {
     let rows = if a.look.tree { a.look.rows() } else { [] }
     let depth = if at < rows.len() { rows[at].depth } else { 0 }
-    let x = x - depth.to_f32() * a.settings.tree_indent
+    let x = x + a.across_left(.Search) - depth.to_f32() * a.settings.tree_indent
     if at < rows.len() && !rows[at].folder.is_empty() {
+        a.focus = .Results
         if a.click_folds(clicks, x < 24.0) { a.fold_found(at) } else { a.look.at = .Some(at); a.stale = true }
         return
     }
     let .Some(line) = a.look.line(at) else { return }
     let heading = line.1 is .None
     let goes = if heading { a.click_folds(clicks, x < 24.0) } else { a.click_opens(clicks) }
-    if !goes { a.look.at = .Some(at); a.stale = true; return }
+    if !goes { a.look.at = .Some(at); a.focus = .Results; a.stale = true; return }
     a.take_look(at)
+    // One click opens and leaves the keys in the list.
+    a.focus = .Results
     if !heading && a.settings.lists.double_opens { a.focus = .Editor; a.pin() }
 }
 
@@ -297,7 +310,9 @@ pub fn App.click_scm(mut a: App, at: u64, x: f32, clicks: u64) needs { std.sys.F
 }
 
 /// A click on a line of Problems or References.
-pub fn App.click_dock(mut a: App, at: u64, x: f32, clicks: u64) needs { std.sys.Fs, std.sys.Process } {
+pub fn App.click_dock(mut a: App, at: u64, x: f32, clicks: u64) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    // The box at the left of a line ticks it; the rest of a change shows it.
+    if a.dock.tab is .Refactor { a.preview_take(at, x < 56.0); return }
     let .Some(line) = a.dock_line(at) else { return }
     let heading = line.1 is .None
     let goes = if heading { a.click_folds(clicks, x < 24.0) } else { a.click_opens(clicks) }
@@ -400,7 +415,7 @@ pub fn App.sticky_over(a: App, depth: u64, h: f32) -> f32 {
 pub fn App.click_bug(mut a: App, at: u64, x: f32, clicks: u64) needs { std.sys.Fs, std.sys.Process } {
     let rows = a.bug_rows()
     if at >= rows.len() { return }
-    let left = a.frame().side.x
+    let left = a.frame().side.x - a.across_left(.Debug)
     let goes = match rows[at] {
         .Node { at: k } => match a.bug_active() {
             .Some(i) => {
@@ -424,8 +439,10 @@ pub fn App.click_test(mut a: App, at: u64, x: f32, clicks: u64) needs { std.sys.
     let vis = a.visible_test_nodes()
     if at >= vis.len() { return }
     let k = vis[at]
+    // `workbench.list.multiSelectModifier` and Shift choose, and nothing opens.
+    if a.press_test_pick(at) { return }
     let parent = !a.tests.nodes[k].kids.is_empty()
-    let arrow = a.frame().side.x + 8.0 + a.test_node_depth(k).to_f32() * a.settings.tree_indent
+    let arrow = a.frame().side.x - a.across_left(.Tests) + 8.0 + a.test_node_depth(k).to_f32() * a.settings.tree_indent
     let goes = if parent { a.click_folds(clicks, x >= arrow - 2.0 && x <= arrow + 14.0) } else { a.click_opens(clicks) }
     if !goes { a.tests.at = .Some(at); a.focus = .Tests; a.stale = true; return }
     a.test_press(.Row { at }, clicks)

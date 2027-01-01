@@ -1,0 +1,385 @@
+/// The settings editor's targets (User, Workspace, a folder of a workspace), the filters of its
+/// search box, and changing lists, objects and single values in the row itself. As upstream's
+/// settingsTreeModels.ts and settingsTree.ts.
+namespace codered
+
+/// Which settings.json the editor shows and writes.
+@derive(Copy, Eq)
+pub enum PrefTarget { User, Workspace, Folder { at: u64 } }
+
+/// What's being typed in a row: a value, an item of a list, or the key or value of an object's.
+pub struct PrefTyping {
+    pub name: str
+    /// The item of a list, or none for the value itself and for a new item.
+    pub item: Option<u64> = .None
+    /// The key of an object's item; empty while a new key is typed.
+    pub key: str = ""
+    pub asks_key: bool = false
+    pub new_item: bool = false
+}
+
+/// An entry of a list or object as the row shows it.
+pub struct PrefItem { pub key: str, pub value: str, pub here: bool }
+
+/// The words of the search box, with the filters taken out.
+pub struct PrefQuery {
+    pub words: Vec<str> = []
+    pub ids: Vec<str> = []
+    pub features: Vec<str> = []
+    pub modified: bool = false
+    pub advanced: bool = false
+    /// A filter nothing of ours can answer: an extension, a tag or a policy.
+    pub nothing: bool = false
+    pub lang: str = ""
+}
+
+/// `parseQuery` of upstream: `@modified`, `@tag:`, `@id:`, `@feature:`, `@lang:`, `@stable`,
+/// `@ext:` and `@hasPolicy`.
+pub fn pref_query(text: str) -> PrefQuery {
+    let q = PrefQuery {}
+    for w in std.text.ascii_lower_str(text).split(" ") {
+        if w.is_empty() { continue }
+        if w == "@modified" { q.modified = true }
+        else if w == "@stable" { }
+        else if w == "@tag:advanced" { q.advanced = true }
+        else if w.starts_with("@id:") { for id in w[4..].clone().split(",") { if !id.is_empty() { q.ids.push(id.clone()) } } }
+        else if w.starts_with("@feature:") { for f in w[9..].clone().split(",") { if !f.is_empty() { q.features.push(f.clone()) } } }
+        else if w.starts_with("@lang:") { if q.lang.is_empty() && w.len() > 6 { q.lang = w[6..].clone() } }
+        else if w.starts_with("@tag:") || w.starts_with("@ext:") || w == "@haspolicy" { q.nothing = true }
+        else { q.words.push(w.clone()) }
+    }
+    q
+}
+
+/// `@id:` takes whole names, and a `*` at the end.
+pub fn pref_id_fits(ids: Vec<str>, name: str) -> bool {
+    for id in ids {
+        if id == name { return true }
+        if id.ends_with("*") && name.starts_with(id[..id.len() - 1]) { return true }
+    }
+    false
+}
+
+/// `@feature:explorer` takes what the table of contents lists under Features, and `chat` all of Chat.
+pub fn pref_feature_fits(features: Vec<str>, name: str) -> bool {
+    let group = std.text.ascii_lower_str(std.text.join([w.clone() for w in pref_group(name).split(" ")], ""))
+    for f in features {
+        if group == "features/$f" || (f == "chat" && (group == "chat" || group.starts_with("chat/"))) { return true }
+    }
+    false
+}
+
+/// Whether a setting may be set inside a "[language]" block.
+pub fn pref_per_language(name: str) -> bool { is_one(PER_LANGUAGE, name) }
+
+pub fn App.pref_language_known(a: App, lang: str) -> bool {
+    a.tongue_list().any({ (t: (str, str)) -> bool => std.text.ascii_lower_str(t.1) == lang })
+}
+
+// --- reading and writing ---------------------------------------------------------------------------
+
+/// A value inside a settings file's text, through the keys given, as it stands there.
+pub fn pref_raw(text: str, path: Vec<str>) -> Option<str> {
+    let now = text.clone()
+    for key in path {
+        let .Some((from, to)) = value_place(now, key) else { return .None }
+        let next = now[from..to].clone()
+        now = next
+    }
+    .Some(now)
+}
+
+/// The text with the value at the end of `path` changed, or with nothing taken out. Everything
+/// else stays as it was, comments too. Nothing when the file has errors.
+pub fn pref_put(text: str, path: Vec<str>, value: Option<str>, depth: u64 = 0) -> Option<str> {
+    let key = path[depth].clone()
+    if depth + 1 == path.len() {
+        return match value {
+            .Some(v) => with_setting(text, key, v)
+            .None => if value_place(text, key) is .None { .Some(text.clone()) } else { without_setting(text, key) }
+        }
+    }
+    if value_place(text, key) is .Some((from, to)) {
+        let .Some(inner) = pref_put(text[from..to].clone(), path, value, depth + 1) else { return .None }
+        return .Some("${text[..from]}$inner${text[to..]}")
+    }
+    if value is .None { return .Some(text.clone()) }
+    let .Some(inner) = pref_put("{}", path, value, depth + 1) else { return .None }
+    with_setting(text, key, inner.trim().clone())
+}
+
+/// Where each element of a list's text begins and ends.
+pub fn list_places(text: str) -> Vec<(u64, u64)> {
+    let d = std.bytes.of_str(text)
+    let out: Vec<(u64, u64)> = []
+    let i = past_blank(d, 0)
+    if i >= d.len() || d[i] != '[' { return out }
+    i += 1
+    while true {
+        i = past_blank(d, i)
+        if i >= d.len() || d[i] == ']' { break }
+        let to = past_value(d, i)
+        if to <= i { break }
+        out.push((i, to))
+        i = past_blank(d, to)
+        if i >= d.len() || d[i] != ',' { break }
+        i += 1
+    }
+    out
+}
+
+/// A list's text with an element changed, added (`at` none) or taken out (`value` none).
+pub fn list_put(text: str, at: Option<u64>, value: Option<str>) -> str {
+    let places = list_places(text)
+    match (at, value) {
+        (.Some(k), .Some(v)) => if k < places.len() { "${text[..places[k].0]}$v${text[places[k].1..]}" } else { text.clone() }
+        (.Some(k), .None) => {
+            if k >= places.len() { return text.clone() }
+            let (from, to) = places[k]
+            if k + 1 < places.len() { "${text[..from]}${text[places[k + 1].0..]}" } else if k > 0 { "${text[..places[k - 1].1]}${text[to..]}" } else { "${text[..from]}${text[to..]}" }
+        }
+        (.None, .Some(v)) => {
+            if places.is_empty() {
+                let d = std.bytes.of_str(text)
+                let i = past_blank(d, 0)
+                return if i < d.len() { "${text[..i + 1]}$v${text[i + 1..]}" } else { "[$v]" }
+            }
+            let end = places[places.len() - 1].1
+            "${text[..end]}, $v${text[end..]}"
+        }
+        (.None, .None) => text.clone()
+    }
+}
+
+priv fn App.folder_file(a: App, at: u64) -> str { if at < a.folders.len() { join(a.folders[at].path, ".vscode/settings.json") } else { "" } }
+
+/// The file of a target, and the key in it under which its settings stand (a workspace file).
+pub fn App.pref_target_file(a: App, target: PrefTarget) -> (str, str) {
+    match target {
+        .User => (a.config("settings.json"), "")
+        .Workspace => if a.space.is_empty() { (join(a.root, ".vscode/settings.json"), "") } else { (a.space.clone(), "settings") }
+        .Folder { at } => (a.folder_file(at), "")
+    }
+}
+
+/// The settings of the target, and of the workspace above it for a folder of one.
+pub fn App.pref_texts(a: App, target: PrefTarget) -> (str, str) needs { std.sys.Fs } {
+    match target {
+        .User => ("", "")
+        .Workspace => (if a.space.is_empty() { a.folder_settings() } else { a.space_part("settings") }, "")
+        .Folder { at } => (modest_text(a.folder_file(at)), a.space_part("settings"))
+    }
+}
+
+/// Writes `value` for `path` (language block, name and perhaps a key) where the editor points, or
+/// takes it out. Never over text of the file that isn't saved.
+pub fn App.pref_store(mut a: App, path: Vec<str>, value: Option<str>) -> bool needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let target = match a.prefs { .Some(p) => p.target, .None => return false }
+    let (file, under) = a.pref_target_file(target)
+    if file.is_empty() { return false }
+    let name = if under.is_empty() && target is .User { a.settings_file_for(path[0].clone()) } else { file.clone() }
+    for f in a.files { if real_path(f.path) == real_path(name) && f.doc.dirty() { a.say("Save ${base_name(name)} first, so that nothing in it is lost."); return false } }
+    let had = match try std.sys.Fs.read(name) {
+        .Ok(t) => std.text.from_utf8_lossy(t)
+        .Err(e) => if (try std.sys.Fs.stat(name)).is_ok() { a.say_error("Couldn't read ${base_name(name)}. ${explain(e)}"); return false } else { "" }
+    }
+    let keys: Vec<str> = []
+    if !under.is_empty() { keys.push(under.clone()) }
+    for k in path { keys.push(k.clone()) }
+    let .Some(text) = pref_put(had, keys, value) else { a.say_error("${base_name(name)} has errors. Put them right, and then try again."); return false }
+    if text == had { return true }
+    let _ = try std.sys.Fs.make_dir_all(parent_of(name))
+    if (try std.sys.Fs.write_atomic(name, std.bytes.of_str(text))) is .Err(e) { a.say_error("Couldn't write ${base_name(name)}. ${explain(e)}"); return false }
+    a.check_disk()
+    a.load_config()
+    a.prefs_read()
+    a.prefs_filter()
+    true
+}
+
+/// The keys that lead to a setting, through its "[language]" block when one is filtered for.
+pub fn PrefsView.path_of(p: PrefsView, name: str) -> Vec<str> { if p.lang.is_empty() { [name.clone()] } else { ["[${p.lang}]", name.clone()] } }
+
+// --- the parts of a row ---------------------------------------------------------------------------
+
+/// Whether a row's value is a list or an object, which open in place.
+pub fn pref_has_parts(kind: str) -> bool { kind == "array" || kind == "object" }
+
+priv fn parsed_value(text: str) -> Option<std.json.Value> {
+    if text.trim().is_empty() { return .None }
+    match try std.json.Value.parse(plain_json(text)) { .Ok(v) => .Some(v), .Err(_) => .None }
+}
+
+priv fn item_word(v: std.json.Value) -> str { match v.as_str() { .Some(s) => s.clone(), .None => v.encode() } }
+
+priv fn object_keys(v: std.json.Value) -> Vec<str> {
+    match v { .Object { keys, .. } => [keys[i].clone() for i in 0..keys.len()], _ => [] }
+}
+
+/// Upstream makes these defaults in code, so the catalog has none for them.
+fn made_by_code(name: str, value: str) -> str {
+    if !value.is_empty() { return value.clone() }
+    match name {
+        "files.exclude" => "{\"**/.git\": true, \"**/.svn\": true, \"**/.hg\": true, \"**/.jj\": true, \"**/.DS_Store\": true, \"**/Thumbs.db\": true}"
+        "search.exclude" => "{\"**/node_modules\": true, \"**/bower_components\": true, \"**/*.code-search\": true}"
+        _ => ""
+    }
+}
+
+/// The items of a list or object setting: an object's are the default's, the user's and the
+/// target's, one over the other, as settings are merged.
+pub fn PrefsView.items_of(p: PrefsView, r: u64) -> Vec<PrefItem> {
+    let row = p.rows[r].name.clone()
+    let mine = if p.target is .User { p.user.clone() } else { p.here.clone() }
+    let path = p.path_of(row)
+    let out: Vec<PrefItem> = []
+    if p.rows[r].kind == "array" {
+        let (value, set) = p.value_of(r)
+        if parsed_value(value) is .Some(v) && v.is_array() {
+            for k in 0..v.len() { if v.at_view(k) is .Some(x) { out.push(PrefItem { key: "", value: item_word(x.to_owned()), here: set }) } }
+        }
+        return out
+    }
+    let layers = [made_by_code(row, p.rows[r].value), pref_raw(p.user, path) ?? "", pref_raw(p.mid, path) ?? "", if p.target is .User { "" } else { pref_raw(p.here, path) ?? "" }]
+    for layer in layers {
+        let .Some(v) = parsed_value(layer) else { continue }
+        for key in object_keys(v) {
+            let .Some(x) = v.get_view(key) else { continue }
+            let word = item_word(x.to_owned())
+            let here = pref_raw(mine, [k.clone() for k in path]) is .Some(block) && value_place(block, key) is .Some(_)
+            let at: Option<u64> = .None
+            for k in 0..out.len() { if out[k].key == key { at = .Some(k) } }
+            if at is .Some(k) { out[k] = PrefItem { key: key.clone(), value: word, here } } else { out.push(PrefItem { key: key.clone(), value: word, here }) }
+        }
+    }
+    out
+}
+
+/// The text of a list as it counts now, to edit.
+priv fn PrefsView.list_text(p: PrefsView, r: u64) -> str {
+    let mine = if p.target is .User { p.user.clone() } else { p.here.clone() }
+    if pref_raw(mine, p.path_of(p.rows[r].name)) is .Some(t) { return t }
+    let (value, _) = p.value_of(r)
+    if value.trim().starts_with("[") { value } else { "[]" }
+}
+
+priv fn pref_json(s: str) -> str { let w = std.json.Writer.new(); w.str(s); std.json.Writer.finish(move w) }
+
+/// What was typed as JSON: a number, true, false, null, a list or an object stays one.
+priv fn typed_json(s: str) -> str {
+    let t = s.trim()
+    if t == "true" || t == "false" || t == "null" || (try std.num.parse_f64(t)).is_ok() || ((t.starts_with("{") || t.starts_with("[")) && parsed_value(t) is .Some(_)) { t.clone() } else { pref_json(s) }
+}
+
+// --- typing in a row ------------------------------------------------------------------------------
+
+/// Starts typing in the row, with `now` already there.
+pub fn App.pref_type(mut a: App, typing: PrefTyping, now: str) {
+    let held = std.mem.take(mut a.prefs)
+    let .Some(old) = move held else { return }
+    let p = move old
+    p.typing = .Some(typing.clone())
+    let doc = codered.core.Doc.from_str(now)
+    doc.select_all()
+    p.input = doc
+    p.toc_keys = false
+    a.prefs = .Some(move p)
+    a.focus = .In { field: .PrefItem }
+    a.stale = true
+}
+
+pub fn App.pref_stop_typing(mut a: App) {
+    let held = std.mem.take(mut a.prefs)
+    let .Some(old) = move held else { return }
+    let p = move old
+    p.typing = .None
+    a.prefs = .Some(move p)
+    if a.focus == (Focus.In { field: .PrefItem }) { a.focus = .In { field: .Prefs } }
+    a.stale = true
+}
+
+pub fn App.prefs_item_edit(mut a: App, f: (mut codered.core.Doc) -> ()) {
+    let held = std.mem.take(mut a.prefs)
+    let .Some(old) = move held else { return }
+    let p = move old
+    f(mut p.input)
+    a.prefs = .Some(move p)
+    a.stale = true
+}
+
+/// Enter in a row's box.
+pub fn App.pref_commit(mut a: App) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let .Some(p) = a.prefs else { return }
+    let .Some(t) = p.typing else { return }
+    let text = p.input.buf.all()
+    let name = t.name.clone()
+    let r: Option<u64> = .None
+    for k in 0..p.rows.len() { if p.rows[k].name == name { r = .Some(k) } }
+    let .Some(r) = r else { return }
+    let kind = p.rows[r].kind.clone()
+    let path = p.path_of(name)
+    if t.asks_key {
+        if text.trim().is_empty() { a.pref_stop_typing(); return }
+        let key = text.trim().clone()
+        let bools = p.items_of(r).any({ (i: PrefItem) -> bool => i.value == "true" || i.value == "false" })
+        a.pref_type(PrefTyping { name, key }, if bools { "true" } else { "" })
+        return
+    }
+    if kind == "array" {
+        let now = p.list_text(r)
+        let item = t.item
+        let next = if text.is_empty() { if item is .Some(_) { list_put(now, item, .None) } else { now.clone() } } else { list_put(now, item, .Some(pref_json(text))) }
+        a.pref_stop_typing()
+        let _ = a.pref_store(path, .Some(next))
+        return
+    }
+    if kind == "object" {
+        let keys = [k.clone() for k in path]
+        keys.push(t.key.clone())
+        a.pref_stop_typing()
+        let _ = a.pref_store(keys, .Some(typed_json(text)))
+        return
+    }
+    let number = kind == "number" || kind == "integer"
+    a.pref_stop_typing()
+    if number && (try std.num.parse_f64(text)).is_err() { a.say("$name takes a number."); return }
+    let _ = a.pref_store(path, .Some(if number || (kind == "boolean" && (text == "true" || text == "false")) { text.clone() } else { pref_json(text) }))
+}
+
+/// A press on an item of the open row, or on its remove button or "Add Item".
+pub fn App.pref_item_click(mut a: App, hit: PrefHit) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let .Some(p) = a.prefs else { return }
+    let name = p.open.clone()
+    let r: Option<u64> = .None
+    for k in 0..p.rows.len() { if p.rows[k].name == name { r = .Some(k) } }
+    let .Some(r) = r else { return }
+    if !(p.target is .User) && p.rows[r].user_only { a.say("$name can only be set in your own settings."); return }
+    let items = p.items_of(r)
+    let array = p.rows[r].kind == "array"
+    let path = p.path_of(name)
+    let list = if array { p.list_text(r) } else { "" }
+    match hit {
+        .AddItem => a.pref_type(PrefTyping { name, asks_key: !array, new_item: true }, "")
+        .Item { at } => {
+            if at >= items.len() { return }
+            if !array && (items[at].value == "true" || items[at].value == "false") {
+                let keys = [k.clone() for k in path]
+                keys.push(items[at].key.clone())
+                let _ = a.pref_store(keys, .Some(if items[at].value == "true" { "false" } else { "true" }))
+                return
+            }
+            let now = items[at].value.clone()
+            a.pref_type(PrefTyping { name, item: .Some(at), key: items[at].key.clone() }, now)
+        }
+        .Drop { at } => {
+            if at >= items.len() { return }
+            a.pref_stop_typing()
+            if array { let next = list_put(list, .Some(at), .None); let _ = a.pref_store(path, .Some(next)); return }
+            if !items[at].here { a.say("${items[at].key} isn't set here. Change its value to override it."); return }
+            let keys = [k.clone() for k in path]
+            keys.push(items[at].key.clone())
+            let _ = a.pref_store(keys, .None)
+        }
+        _ => ()
+    }
+}

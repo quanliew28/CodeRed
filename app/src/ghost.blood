@@ -16,6 +16,8 @@ pub struct Ghost {
     pub ink: ui.Color
     pub back: Option<ui.Color> = .None
     pub swatch: bool = false
+    /// Which of the server's hints it is, by file and number.
+    pub hint: Option<(u64, u64)> = .None
     /// A place for a breakpoint within the line: the file, the line and the column from 1.
     pub dot: Option<(u64, u64, u64)> = .None
     /// All of what was cut short, for pointing at.
@@ -39,6 +41,24 @@ pub fn App.next_ghost(a: App, at: u64) -> u64 {
     std.u64.MAX
 }
 
+/// The columns the server's hints and the colours' squares take among the text, by byte, for
+/// wrapping. A character of a hint counts by its size, as upstream's monospaced line breaks do.
+pub fn App.injected_cols(a: App, i: u64, shape: codered.core.Shape) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    if shape.wrap == 0 { return out }
+    let all: Vec<Ghost> = []
+    let end = a.files[i].doc.buf.len()
+    a.hint_ghosts(i, 0, end, mut all)
+    a.color_ghosts(i, 0, end, mut all)
+    if all.is_empty() { return out }
+    for g in all {
+        let cols = std.f32.ceil((g.lead + g.wide + g.trail) / std.f32.max(a.cell, 1.0) - 0.05).to_u64()
+        out.push((std.num.min(g.at, end), cols))
+    }
+    out.sort_by({ (x: (u64, u64), y: (u64, u64)) -> Ordering => x.0.cmp(y.0) })
+    out
+}
+
 /// Fills `a.ghosts` with what stands in file `i` from byte `lo` to `hi`, in the order of the text.
 pub fn App.gather_ghosts(mut a: App, g: u64, i: u64, lo: u64, hi: u64) {
     let out: Vec<Ghost> = []
@@ -53,7 +73,7 @@ pub fn App.gather_ghosts(mut a: App, g: u64, i: u64, lo: u64, hi: u64) {
     a.ghosts = [copy_ghost(out[n]) for (_, n) in keys]
 }
 
-priv fn copy_ghost(g: Ghost) -> Ghost { Ghost { at: g.at, lead: g.lead, trail: g.trail, wide: g.wide, text: g.text.clone(), ty: g.ty, ink: g.ink, back: g.back, swatch: g.swatch, dot: g.dot, full: g.full.clone() } }
+priv fn copy_ghost(g: Ghost) -> Ghost { Ghost { at: g.at, lead: g.lead, trail: g.trail, wide: g.wide, text: g.text.clone(), ty: g.ty, ink: g.ink, back: g.back, swatch: g.swatch, hint: g.hint, dot: g.dot, full: g.full.clone() } }
 
 /// Draws those of one row. `x0` is where column 0 of the line would be.
 pub fn App.paint_ghosts(mut a: App, text: str, r: Strip, x0: f32, y: f32, drop: f32, size: u64) {
@@ -74,33 +94,80 @@ pub fn App.paint_ghosts(mut a: App, text: str, r: Strip, x0: f32, y: f32, drop: 
             a.canvas.fill(rect(x, y + (lh - d) / 2.0, d, d), g.ink, d / 2.0)
         } else if g.swatch {
             let side = g.wide
-            a.canvas.outline(rect(x, y + (lh - side) / 2.0, side, side), g.back ?? g.ink, g.ink, 1.0)
+            let square = rect(x, y + (lh - side) / 2.0, side, side)
+            let _ = a.canvas.spot(square, .Swatch { at: g.at }, .Hand)
+            a.canvas.outline(square, g.back ?? g.ink, g.ink, 1.0)
         } else {
             if g.back is .Some(ground) { a.canvas.fill(rect(x, y + 1.0, g.wide, lh - 2.0), ground, std.f32.floor(g.ty.pt / 4.0)) }
             let pad = std.f32.max((g.wide - a.canvas.width(g.text, g.ty)) / 2.0, 0.0)
             a.canvas.text(x + pad, y + (lh - line_box(g.ty)) / 2.0, g.text, g.ty, g.ink)
+            if g.hint is .Some((file, n)) { a.hint_spots(file, n, g.text, g.ty, rect(x, y, g.wide, lh), x + pad) }
         }
     }
 }
 
-/// `editor.suggest.preview`: what taking the focused suggestion would add, ahead of the cursor.
-pub fn App.preview_ghost(a: App, g: u64, i: u64, lo: u64, hi: u64, mut out: Vec<Ghost>) {
-    if g != a.group || !(a.focus is .Editor) || !a.format_of(i).lang.preview { return }
-    let .Some(l) = a.list else { return }
-    if l.file != a.files[i].id || l.at >= l.shown.len() { return }
+/// Lines of a suggestion shown ahead, at most.
+priv const PREVIEW_LINES: u64 = 40
+
+/// `editor.suggest.preview`: what taking the focused suggestion would add at the cursor, by line, and
+/// where that is. As upstream's `subwordSmart`, which shows nothing before the cursor and nothing
+/// where a typed letter would change: only what carries straight on from what's typed.
+priv fn App.preview_text(a: App, g: u64, i: u64) -> Option<(u64, Vec<str>)> {
+    if g != a.group || !(a.focus is .Editor) || !a.format_of(i).lang.preview { return .None }
+    let .Some(l) = a.list else { return .None }
+    if l.file != a.files[i].id || l.at >= l.shown.len() { return .None }
     let head = a.files[i].doc.cursor().head
-    if head < lo || head > hi || l.from > head { return }
+    if l.from > head { return .None }
     let c = l.all[l.shown[l.at]]
     let whole = if c.snippet { bare_snippet(c.insert) } else { c.insert.clone() }
     let typed = a.files[i].doc.buf.text(l.from, head)
-    // Only what carries straight on from what's typed can be shown ahead.
-    if !std.text.ascii_lower_str(whole.clone()).starts_with(std.text.ascii_lower_str(typed.clone())) || whole.len() <= typed.len() { return }
-    let after = whole[typed.len()..].clone()
-    let rest = after.split("\n")[0].replace("\t", "    ")
-    if rest.is_empty() { return }
+    if !whole.starts_with(typed) || whole.len() <= typed.len() { return .None }
+    let lines: Vec<str> = []
+    let rest = whole[typed.len()..].clone()
+    for x in rest.split("\n") { if lines.len() < PREVIEW_LINES { lines.push(x.replace("\t", "    ").replace("\r", "")) } }
+    .Some((head, move lines))
+}
+
+/// The first line of it goes among the text.
+pub fn App.preview_ghost(a: App, g: u64, i: u64, lo: u64, hi: u64, mut out: Vec<Ghost>) {
+    let .Some((head, lines)) = a.preview_text(g, i) else { return }
+    if head < lo || head > hi || lines[0].is_empty() { return }
     let ty = Type { face: a.code_face(), pt: a.settings.font_size }
     // upstream's editorGhostText.foreground.
-    out.push(Ghost { at: head, wide: a.canvas.width(rest, ty), text: rest.clone(), ty, ink: a.theme.text.with_alpha(0.34) })
+    out.push(Ghost { at: head, wide: a.canvas.width(lines[0], ty), text: lines[0].clone(), ty, ink: a.theme.text.with_alpha(0.34) })
+}
+
+/// The others stand in rows of their own below the cursor's line, where nothing follows the cursor on
+/// it: upstream would take what follows down with them, which isn't done.
+priv fn App.preview_more(a: App, g: u64, i: u64) -> Option<(u64, Vec<str>)> {
+    let .Some((head, lines)) = a.preview_text(g, i) else { return .None }
+    if lines.len() < 2 { return .None }
+    let line = a.files[i].doc.buf.line_of(head)
+    let end = a.files[i].doc.buf.line_end(line)
+    if end - head > 200 || !a.files[i].doc.buf.text(head, end).trim().is_empty() { return .None }
+    .Some((line, [lines[k].clone() for k in 1..lines.len()]))
+}
+
+/// The rows those take, for the layout.
+pub fn App.preview_gaps(a: App, g: u64, i: u64) -> Vec<(u64, u64)> {
+    match a.preview_more(g, i) { .Some((line, more)) => [(line + 1, more.len())], .None => [] }
+}
+
+pub fn App.paint_preview_lines(mut a: App, g: u64, i: u64) {
+    let .Some((line, more)) = a.preview_more(g, i) else { return }
+    let .Some((_, k)) = a.lay(g) else { return }
+    let tab = a.groups[g].tabs[a.groups[g].at]
+    let f = a.frame().groups[g]
+    let lh = a.line_h()
+    let below = if a.groups[g].laid[k].rows.shape.wrap == 0 { 1 } else { a.groups[g].laid[k].rows.cuts_of(a.files[i].doc, line).rows.len() }
+    let row = a.groups[g].laid[k].rows.of_line(line) + below
+    let ty = Type { face: a.code_face(), pt: a.settings.font_size }
+    let ink = a.theme.text.with_alpha(0.34)
+    for n in 0..more.len() {
+        let y = f.text.y + ((row + n).to_f64() * lh.to_f64() + a.pads(g).0 - tab.top).to_f32()
+        if y < f.text.y || y + lh > f.text.y + f.text.h { continue }
+        a.canvas.text(f.text.x - tab.left, y + (lh - line_box(ty)) / 2.0, more[n], ty, ink)
+    }
 }
 
 /// A snippet as it would first read: its stops' own words, and nothing for bare stops.

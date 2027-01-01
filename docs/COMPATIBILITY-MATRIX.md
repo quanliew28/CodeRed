@@ -35,11 +35,11 @@ PY
 |---|---|---|---|
 | core | 61 | 58 | 95% |
 | ui | 27 | 23 | 85% |
-| workbench | 105 | 96 | 91% |
+| workbench | 112 | 103 | 91% |
 | extensions | 6 | 0 | 0% |
 | platform | 12 | 3 | 25% |
 | performance | 11 | 11 | 100% |
-| editor | 14 | 13 | 92% |
+| editor | 17 | 16 | 94% |
 | scm | 4 | 4 | 100% |
 | lsp | 1 | 1 | 100% |
 | debug | 2 | 2 | 100% |
@@ -204,7 +204,7 @@ PY
 | `workbench.output.notifications` | P2 | TESTED | Notifications and output channels | Messages have no buttons and no progress; a server's question is shown and answered with nothing; Do Not Disturb lasts until the window closes; Lines in the Output panel aren't wrapped or selectable; Open Output in Editor has the whole text; No filter, log levels or log files |
 | `workbench.window.multi` | P2 | TESTED | Multiple windows | Each window is a process of its own; Editors can't be moved into a window of their own; Quitting one window leaves the others, and only the last one's files come back |
 | `workbench.agents.panel` | P1 | PARTIAL | Agents panel: talk to coding agents, approve what they run, review their edits | Agents are named under codered.agents in the user's own settings and run in their own process group/job over Agent Client Protocol 1. No built-in model, account or network access. No real agent (Claude Code, Codex or other) has been tried; only fake ones, and the process and process-group tests are shell scripts that do not run on Windows. Not tried on Linux or Windows.; Conversations are saved per folder outside the workspace (up to 100 sessions, ~1 MB each) and can be listed, reopened, deleted, and resumed or loaded when the agent supports session/resume or session/load; sessions from agents without resume/load can only be read when reopened.; No terminal capability, MCP servers, images, or elicitation. Links in agent replies are shown in full text rather than clickable.; Review is per file: a comparison with the text before the first write, Keep and Undo. No keeping or undoing single changes. A file the agent made is undone by moving it to the Trash.; Reading and writing through the protocol stay inside the open folders, but an agent is an ordinary program: it can read, write and run things directly, without asking the editor.; Writing asks first when a file has unsaved changes or a part of its path starts with a dot or is a workspace file; other files that decide what runs, such as Makefiles, are written without asking. Hard links leading outside cannot be told apart.; The panel sits on the side opposite the primary side bar and cannot be moved elsewhere. Its width is not remembered between runs. |
-| `workbench.settings.explorer` | P1 | TESTED | Explorer sort order, file nesting, auto reveal and exclusions, copied path separators, decorations, indent, the language of a new file, and what auto save leaves alone | Names are ordered by our own approximation of Intl.Collator, not the system's; workbench.tree.indent is the explorer's only; explorer.autoRevealExclude uses CodeRed's glob matcher, which approximates upstream's full glob syntax; explorer.sortOrder foldersNestsFiles still sorts as default even with file nesting enabled; File nesting applies to the local explorer tree; the remote explorer stays flat |
+| `workbench.settings.explorer` | P1 | TESTED | Explorer sort order, file nesting, auto reveal and exclusions, copied path separators, decorations, indent, the language of a new file, and what auto save leaves alone | Names are ordered by our own approximation of Intl.Collator, not the system's; workbench.tree.indent is the explorer's only; explorer.sortOrder foldersNestsFiles still sorts as default even with file nesting enabled; File nesting applies to the local explorer tree; the remote explorer stays flat |
 | `workbench.settings.search` | P1 | TESTED | Smart case, searching while typing, how many results, folding, order, line numbers, the word at the cursor, and the search ignore and quick-access settings | search.sortOrder is applied when the search has finished; search.quickAccess.preserveInput is read in user and workspace layers but Quick Search (the `%` quick access provider) is not implemented, so it has nothing to restore; search.useIgnoreFilesInFindFiles is read and scoped as window configuration and App.find_files_heeds_ignores mirrors upstream policy, but there is no extension host or workspace.findFiles API yet; search.useGlobalIgnoreFiles and search.useParentIgnoreFiles work for search and Quick Open; `.rgignore` and git config includes are not read |
 | `workbench.settings.window-and-tabs` | P1 | TESTED | window.title, titleSeparator and the tabs' place, icons and close button; closing what's deleted | window.title: folderLocation is empty |
 | `workbench.settings.scm-and-problems` | P1 | TESTED | scm.diffDecorations, problems.sortOrder, git.enableSmartCommit, smartCommitChanges, confirmSync, enableStatusBarSync, showCommitInput, openDiffOnClick, showInlineOpenFileAction and showPushSuccessNotification | Status bar items have no tooltips and the busy sync icon does not spin; busy sync and publish commands are disabled; Publishing uses CodeRed's existing origin-only push flow, with no remote picker or extension remote publishers |
@@ -224,12 +224,12 @@ PY
 | `workbench.scm.graph` | P1 | TESTED | The graph of commits with incoming and outgoing changes, badges and paging | No ref picker or base branch; commits don't open to their files |
 | `workbench.explorer.timeline` | P1 | TESTED | Timeline of the file's commits, staged and uncommitted changes | No local history; the newest 200 commits |
 | `workbench.scm.commit-clone-worktree` | P1 | TESTED | Commit editor, action button, stash, diagnostics hook, checkout lists, clone, worktrees and working sets | No merge editor or askpass; A working set is the open files, not the arrangement of editor groups |
-| `workbench.localHistory` | P1 | TESTED | Local history: copies on save in the settings folder, compare, restore after asking, workbench.localHistory.* | No Timeline view; entries are reached from the Local History commands; Remote files are not kept |
+| `workbench.localHistory` | P1 | TESTED | Local history: copies on save in the settings folder, compare, restore after asking, workbench.localHistory.* |  |
 | `workbench.quickOpen.memory` | P1 | TESTED | Command palette history, preserveInput and closeOnFocusLost |  |
 | `explorer.compactFolders` | P1 | TESTED | Compact folder rows, single-folder workspace unfolding and single-click editor focus | Folders sharing a row cannot be chosen one by one. |
 | `workbench.openEditors` | P1 | TESTED | Open Editors view with ordering and sizing settings | The view cannot be resized by dragging and has no context menu or group buttons. |
 | `workbench.lists` | P1 | TESTED | List and tree settings: clicking, scrolling, scroll bars, indent guides and sticky scroll | Some settings reach only the explorer; see docs/SETTINGS.md. |
-| `workbench.listFind` | P1 | TESTED | Type navigation and find with highlight or filter in the explorer | Only the explorer; find looks at rows that show. |
+| `workbench.listFind` | P1 | TESTED | Type navigation and find with highlight or filter in the explorer (closed folders included), search results, Source Control, Run and Debug, Testing, Problems, references, Open Editors, Timeline, the Source Control graph, peeked references and breadcrumb lists |  |
 | `workbench.searchView` | P1 | TESTED | Search view settings: replace preview, seeding, decorations, actions position and following links | A folder that several links lead to is searched through one of them only. |
 | `workbench.searchTree` | P1 | TESTED | Search results as a tree of folders | Folder rows cannot be replaced. |
 | `workbench.quickSearch` | P1 | TESTED | Quick Search for text in files, and its preserveInput setting | No preview while moving through the results and no button to open them in the Search view. |
@@ -240,7 +240,11 @@ PY
 | `workbench.layout-settings` | P1 | TESTED | Compact activity bar, icon click behaviour, panel and chat titles as pictures, header actions on hover, title bar layout buttons, notification position |  |
 | `workbench.startup-and-secondary-side-bar` | P1 | TESTED | startupEditor, watermark tips, secondary side bar default visibility and maximizing |  |
 | `workbench.ask-in-chat` | P1 | TESTED | Ask in Chat at the end of the command palette |  |
-| `workbench.settings-editor` | P1 | TESTED | Settings editor with search, table of contents and user and folder targets; default settings and shortcuts as files; settings applied to all profiles |  |
+| `workbench.editor.modal` | P2 | TESTED | useModal all: editors open in a group over the window that can be moved into the editor area and asks about unsaved text | The overlay cannot be maximized, moved to a window or split, and has no previous and next arrows |
+| `workbench.editor.split-in-group` | P2 | TESTED | Split Editor in Group: two views of one file in one tab with their own cursors and scroll positions, horizontal or vertical, kept in the session | Text files only; the divider between the sides cannot be dragged |
+| `workbench.layout-control` | P2 | TESTED | Layout control: Customize Layout with toggles, the menu dropdown, the editor actions' menu, and a title bar under a compact or hidden menu bar with the command center and its hover | Customize Layout has no panel alignment or quick input position, which CodeRed does not have |
+| `workbench.editor.handoff` | P2 | TESTED | Moving an editor with unsaved or untitled text into a new window: written down first, and the tab goes only once the new window has it | Undo history does not go along, and text that is not saved cannot be copied, only moved |
+| `workbench.settings-editor` | P1 | TESTED | Settings editor with search and its filters (@modified, @id, @tag, @feature, @lang), table of contents, User, Workspace and folder targets, a gear per row and lists and objects changed in place; default settings and shortcuts as files; settings applied to all profiles |  |
 | `workbench.editors.which-editor` | P2 | TESTED | Editor associations, Reopen Editor With, default editor, and the question before a very large or binary file | Only the text and notebook editors can be named; The large and binary file questions are dialogs, not pages in the editor; workbench.diffEditorAssociations is not read: every comparison is a text comparison |
 | `workbench.editors.view-state` | P2 | TESTED | Each editor's scroll position, cursors and closed folds per group, shared across groups, and over restarts | Two windows on one folder write the same file; the last one wins |
 | `workbench.editors.navigation-history` | P2 | TESTED | Go Back and Go Forward, their scope, recently used editors, mouse buttons 4 and 5 and swipes | Mouse buttons and swipes on macOS only, not tested with hardware; No Go Back in Edit or Navigation Locations |
@@ -251,6 +255,9 @@ PY
 | `workbench.editors.empty-hint` | P2 | TESTED | The hint in an empty untitled file |  |
 | `workbench.editors.centred-sashes` | P2 | TESTED | Dragging the edges of the centred layout |  |
 | `workbench.itemHover` | P2 | TESTED | A box naming buttons, tabs, the activity bar and list rows after workbench.hover.delay | workbench.hover.reducedDelay is only used upstream by chat session rows and the chat status dashboard, which CodeRed has not. |
+| `workbench.pageTabs` | P2 | TESTED | Settings (with useModal off), Welcome and the binary or very large file placeholder as editor tabs that split, close and come back without asking to save | Only Settings can lie over the window as a modal editor |
+| `workbench.settings.toc` | P2 | TESTED | The settings editor table of contents, nested as upstream |  |
+| `workbench.activityBar.row` | P2 | TESTED | workbench.activityBar.location top and bottom | activityBar.autoHide does not apply: the five views cannot be hidden |
 
 ## extensions
 
@@ -314,6 +321,9 @@ PY
 | `editor.settings.find` | P2 | TESTED | editor.find.findOnType, cursorMoveOnType and closeOnResult |  |
 | `editor.settings.language-features` | P1 | PARTIAL | The editor.* settings of language features: going to definitions and peeks, code actions, the suggestion list, links, linked editing, code lenses, inlay hints, colour decorators, rename preview, occurrences and the long line warning | Where it differs from upstream is said per setting in docs/SETTINGS.md (PARTLY in scripts/settings.py); colorDecoratorsActivatedOn, suggest.showCustomcolors, showIssues, showUsers and the inline suggestion accessibility settings are not read |
 | `editor.settings.gaps-language-aware` | P2 | TESTED | Editor settings that go by token types (auto closing comments, paste, double click, locality, MARK headers), server document links, folding range refresh, unusual line terminators, huge files, find pasteboard | The find pasteboard is macOS only, as upstream |
+| `editor.suggest.details` | P2 | TESTED | Suggestion details pane, completionItem/resolve, status bar labels | The pane cannot be resized, and whether it is open is forgotten when the window closes. |
+| `editor.cursor.overlap` | P2 | TESTED | multiCursorMergeOverlapping: the losing cursor is dropped at edit time |  |
+| `editor.color-picker` | P2 | TESTED | Colour picker on colour decorators | Writes hex, rgb and hsl only; textDocument/colorPresentation is not asked. |
 
 ## scm
 

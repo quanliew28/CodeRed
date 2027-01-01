@@ -1,0 +1,143 @@
+/// The settings editor's filters, targets and editing in place.
+namespace codered
+
+priv fn pe_text(path: str) -> str needs { std.sys.Fs } { (try std.sys.Fs.read_text(path)).ok() ?? "" }
+priv fn pe_count(a: App) -> u64 { match a.prefs { .Some(p) => p.shown.len(), .None => 0 } }
+priv fn App.pe_search(mut a: App, text: str) { a.prefs_edit { mut d => { d.select_all(); let _ = d.insert(text) } } }
+priv fn App.pe_paint(mut a: App) { a.w = 1200.0; a.h = 800.0; a.paint() }
+
+test "pref_put and list_put change only what they are told to" {
+    let t = "{\n    // keep\n    \"a\": [1, 2, 3], // three\n    \"[rust]\": { /* in */ \"x\": 1 }\n}\n"
+    assert pref_put(t, ["[rust]", "x"], .Some("2")).unwrap_or("") == "{\n    // keep\n    \"a\": [1, 2, 3], // three\n    \"[rust]\": { /* in */ \"x\": 2 }\n}\n"
+    assert pref_put(t, ["[go]", "x"], .Some("2")).unwrap_or("").contains("// keep")
+    assert pref_put(t, ["[go]", "x"], .None).unwrap_or("") == t
+    assert pref_put("{ broken", ["[rust]", "x"], .Some("2")) is .None
+    assert list_put("[1, 2, 3]", .Some(1), .None) == "[1, 3]"
+    assert list_put("[1, 2, 3]", .Some(2), .None) == "[1, 2]"
+    assert list_put("[1]", .Some(0), .None) == "[]"
+    assert list_put("[1]", .None, .Some("2")) == "[1, 2]"
+    assert list_put("[]", .None, .Some("2")) == "[2]"
+    assert list_put("[1, 2]", .Some(9), .Some("3")) == "[1, 2]"
+}
+
+test "the settings search filters by id, feature, language and tag" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        shell_work("{\"editor.tabSize\": 2, \"[python]\": {\"editor.tabSize\": 8}}") { mut a, dir =>
+            a.run(.SettingsUi)
+            let all = pe_count(a)
+            a.pe_search("@id:editor.tabSize,editor.wordWrap")
+            assert pe_count(a) == 2
+            a.pe_search("@id:editor.minimap.*")
+            assert pe_count(a) > 3 && pe_count(a) < 30
+            a.pe_search("@feature:explorer")
+            let explorer = pe_count(a)
+            assert explorer > 3 && a.prefs is .Some(p) && p.shown.all({ (r: u64) -> bool => p.rows[r].name.starts_with("explorer.") || p.rows[r].name.starts_with("outline.") })
+            a.pe_search("@feature:nonsense")
+            assert pe_count(a) == 0
+            for filter in ["@tag:preview", "@ext:ms-python.python", "@hasPolicy", "@lang:klingon"] { a.pe_search(filter); assert pe_count(a) == 0 }
+            a.pe_search("@stable")
+            assert pe_count(a) == all
+            // A language's own value shows, and a change goes into its block.
+            a.pe_search("@lang:python @id:editor.tabSize")
+            assert pe_count(a) == 1 && a.prefs is .Some(p) && p.value_of(p.shown[0]).0 == "8"
+            a.keys("enter")
+            a.keys("cmd+a")
+            a.keys("=3")
+            a.keys("enter")
+            let user = pe_text(a.config("settings.json"))
+            assert pref_raw(user, ["[python]", "editor.tabSize"]).unwrap_or("") == "3" && pref_raw(user, ["editor.tabSize"]).unwrap_or("") == "2"
+            a.pe_search("@lang:python")
+            assert pe_count(a) > 20 && pe_count(a) < all
+        }?
+    }
+}
+
+test "lists and objects are changed in their row, and what else the file says stays" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        shell_work("{\n    // mine\n    \"editor.rulers\": [80], // wide\n    \"files.exclude\": {\"**/tmp\": true}\n}\n") { mut a, dir =>
+            a.run(.SettingsUi)
+            a.pe_search("@id:editor.rulers")
+            a.keys("enter")
+            a.pe_paint()
+            assert a.press_on(.Pref { hit: .AddItem })
+            a.keys("=120")
+            a.keys("enter")
+            let file = a.config("settings.json")
+            assert pe_text(file).contains("// mine") && pe_text(file).contains("// wide") && pref_raw(pe_text(file), ["editor.rulers"]).unwrap_or("") == "[80, \"120\"]"
+            a.pe_paint()
+            assert a.press_on(.Pref { hit: .Item { at: 0 } })
+            a.keys("cmd+a")
+            a.keys("=90")
+            a.keys("enter")
+            a.pe_paint()
+            assert a.press_on(.Pref { hit: .Drop { at: 1 } })
+            assert pref_raw(pe_text(file), ["editor.rulers"]).unwrap_or("") == "[\"90\"]"
+            // Escape leaves the file as it was.
+            a.pe_paint()
+            assert a.press_on(.Pref { hit: .AddItem })
+            a.keys("=7")
+            a.keys("escape")
+            assert a.prefs is .Some(p) && p.typing is .None
+            assert pref_raw(pe_text(file), ["editor.rulers"]).unwrap_or("") == "[\"90\"]"
+            // An object's switches flip, and a new key is asked for and then its value.
+            a.pe_search("@id:files.exclude")
+            a.keys("enter")
+            a.pe_paint()
+            let .Some(p) = a.prefs else { assert false; return }
+            let items = p.items_of(p.shown[0])
+            let at = 0u64
+            for k in 0..items.len() { if items[k].key == "**/.git" { at = k } }
+            assert a.press_on(.Pref { hit: .Item { at } })
+            assert pref_raw(pe_text(file), ["files.exclude", "**/.git"]).unwrap_or("") == "false" && pref_raw(pe_text(file), ["files.exclude", "**/tmp"]).unwrap_or("") == "true"
+            a.pe_paint()
+            assert a.press_on(.Pref { hit: .AddItem })
+            a.keys("=**/out")
+            a.keys("enter")
+            a.keys("enter")
+            assert pref_raw(pe_text(file), ["files.exclude", "**/out"]).unwrap_or("") == "true"
+        }?
+    }
+}
+
+test "the gear of a row opens its menu, and unsaved settings.json is never written over" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        shell_work("{\"workbench.tips.enabled\": false}") { mut a, dir =>
+            a.run(.SettingsUi)
+            a.pe_search("@id:workbench.tips.enabled")
+            a.pe_paint()
+            assert a.press_on(.Pref { hit: .Gear { at: 0 } })
+            assert a.menu is .Some(_)
+            a.menu = .None
+            let file = a.config("settings.json")
+            let _ = a.open(file)
+            let .Some(i) = a.here() else { assert false; return }
+            a.files[i].doc.insert("x")
+            a.open_prefs_view(false)
+            a.keys("enter")
+            assert pe_text(file) == "{\"workbench.tips.enabled\": false}"
+            assert a.notes.any({ (n: Note) -> bool => n.text.contains("Save settings.json first") })
+        }?
+    }
+}
+
+test "the Workspace tab writes the folder's file, and a workspace file's settings" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        shell_work("") { mut a, dir =>
+            let space = join(dir, "pe.code-workspace")
+            assert (try shell_write(space, "{\n    // space\n    \"folders\": [{\"path\": \".\"}]\n}\n")).is_ok()
+            a.run(.SettingsUi)
+            a.pe_paint()
+            assert !a.canvas.spots.any({ (s: Spot) -> bool => s.act is .Pref { hit: h } && h is .Folder })
+            a.set_root(space)
+            a.run(.SettingsUi)
+            a.pe_paint()
+            assert a.press_on(.Pref { hit: .Workspace })
+            a.pe_search("@id:workbench.tips.enabled")
+            a.keys("enter")
+            assert pe_text(space).contains("// space") && pref_raw(pe_text(space), ["settings", "workbench.tips.enabled"]).unwrap_or("") == "false"
+            assert !a.settings.shell.tips
+            a.pe_paint()
+            assert a.canvas.spots.any({ (s: Spot) -> bool => s.act is .Pref { hit: h } && h is .Folder })
+        }?
+    }
+}
