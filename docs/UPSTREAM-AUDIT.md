@@ -306,7 +306,12 @@ Blood replacements are namespace directories as planned (the buffer currently li
 - `editor/contrib/suggest/browser/suggestModel.ts` (`createSuggestFilter`) and `completionModel.ts`: which kinds are left out, and snippets first or last.
 - `base/common/comparers.ts` and `workbench/contrib/files/browser/views/explorerViewer.ts` (`FileSorter`): the explorer's order.
 - `workbench/services/search/common/queryBuilder.ts` (smart case), `workbench/contrib/search/browser/searchCompare.ts` and `searchView.ts`: order and folding of results.
-- `base/common/labels.ts` (`template`) and `workbench/browser/parts/titlebar/windowTitle.ts`: `window.title`.
+- `base/common/labels.ts` (`template`) and `workbench/browser/parts/titlebar/windowTitle.ts`: `window.title` (including `focusedView`, `activeEditorState`, `activeRepositoryName` and `activeRepositoryBranchName`).
+- `workbench/browser/parts/editor/breadcrumbs.ts`, `breadcrumbsControl.ts` and `breadcrumbsPicker.ts`: breadcrumbs bar, sibling pickers, and `breadcrumbs.*` settings.
+- `editor/contrib/format/browser/formatActions.ts`: `editor.formatOnPaste` and `editor.formatOnType`.
+- `editor/contrib/snippet/browser/tabCompletion.ts` and `editor/contrib/dnd/browser/dnd.ts`: `editor.tabCompletion` and `editor.dragAndDrop`.
+- `workbench/browser/parts/editor/editorGroupView.ts`: `workbench.editor.limit.*`.
+- `extensions/git/src/commands.ts`: `git.confirmSync` ("OK, Don't Show Again").
 
 ## Upstream tests to port
 

@@ -162,9 +162,7 @@ PARTLY = {
     'editor.cursorBlinking': '`smooth`, `phase` and `expand` blink as `blink` does',
     'editor.wordSeparators': 'whole-word Find and growing the selection still use the usual separators',
     'workbench.tree.indent': 'the explorer only; its folder marks take the room they always did',
-    'window.title': '`${remoteName}`, `${focusedView}`, `${folderLocation}`, `${activeEditorState}` and `${activeRepository...}` are empty',
-    'problems.sortOrder': 'what is already listed is sorted again when the server next sends it',
-    'git.confirmSync': 'no "don\'t ask again" in the question',
+    'window.title': '`${remoteName}` and `${folderLocation}` are empty',
     'window.menuBarVisibility': '`compact` shows the bar as `classic` does',
 }
 # Where CodeRed has nothing for the setting to act on: a name or a prefix ending in a dot, and why.
