@@ -9,6 +9,7 @@
 A native, cross-platform code editor that works the way VS Code does, written in [Blood](https://github.com/anomalyco/blood).<br>
 No Electron, no browser engine, no JavaScript. For macOS and Linux, with Windows on the way. The Mac program is 5.3 MB.
 
+[![Listed on blood.so](https://blood.so/badges/quanliew28--codered.svg)](https://blood.so/project/quanliew28--codered/?utm_source=github&utm_medium=badge)
 [![Stars](https://img.shields.io/github/stars/quanliew28/CodeRed?style=flat-square&color=FF3347&labelColor=16181D)](https://github.com/quanliew28/CodeRed/stargazers)
 [![License: MIT](https://img.shields.io/github/license/quanliew28/CodeRed?style=flat-square&color=FF3347&labelColor=16181D)](LICENSE)
 [![Last commit](https://img.shields.io/github/last-commit/quanliew28/CodeRed?style=flat-square&color=FF3347&labelColor=16181D)](https://github.com/quanliew28/CodeRed/commits/main)
