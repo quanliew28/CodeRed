@@ -209,3 +209,146 @@ test "terminal: a link is followed only with the modifier, and only to what's th
         }?
     }
 }
+
+/// The profiles a terminal picker offers, as labels.
+priv fn offered_profiles(a: App) -> str {
+    match a.picker {
+        .Some(p) => std.text.join([x.label.clone() for x in p.picks], "|"),
+        .None => "closed"
+    }
+}
+
+test "terminal: panes resize by dragging their divider and with commands" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, _dir =>
+            a.run(.Terminal)
+            a.run(.TermSplit)
+            assert a.terms.len() == 2 && a.panes() == [0u64, 1]
+            assert a.terms[0].weight > 0.0 && a.terms[0].weight == a.terms[1].weight
+            a.paint()
+            let handle: Option<ui.Rect> = .None
+            for s in a.canvas.spots { if s.act == (Act.TermEdge { part: 0 }) { handle = .Some(s.at) } }
+            let .Some(h) = handle else { assert false; return }
+            let (cx, cy) = (h.x + h.w / 2.0, h.y + h.h / 2.0)
+            // Pointing at the divider shows the sideways resize pointer.
+            a.input(ui.InputEvent { kind: .Move, x: cx, y: cy, rect: h, mods: ui.Mods {}, time_ns: 0 })
+            assert a.pointer() is .Across
+            // Dragging it right gives room to the left pane.
+            a.input(ui.InputEvent { kind: .Down { button: .Left, clicks: 1 }, x: cx, y: cy, rect: h, mods: ui.Mods {}, time_ns: 0 })
+            assert a.grab is .TermEdge { .. } && a.pointer() is .Across
+            a.input(ui.InputEvent { kind: .Move, x: cx + 80.0, y: cy, rect: h, mods: ui.Mods {}, time_ns: 0 })
+            a.input(ui.InputEvent { kind: .Up { button: .Left }, x: cx + 80.0, y: cy, rect: h, mods: ui.Mods {}, time_ns: 0 })
+            assert a.grab is .None && a.terms[0].weight > a.terms[1].weight
+            a.paint()
+            assert a.terms[0].screen.size().cols > a.terms[1].screen.size().cols
+            // It stops at the least width, and the other side takes the rest.
+            let moved: Option<ui.Rect> = .None
+            for s in a.canvas.spots { if s.act == (Act.TermEdge { part: 0 }) { moved = .Some(s.at) } }
+            let .Some(h2) = moved else { assert false; return }
+            let (cx2, cy2) = (h2.x + h2.w / 2.0, h2.y + h2.h / 2.0)
+            a.input(ui.InputEvent { kind: .Down { button: .Left, clicks: 1 }, x: cx2, y: cy2, rect: h2, mods: ui.Mods {}, time_ns: 0 })
+            a.input(ui.InputEvent { kind: .Move, x: -1000.0, y: cy2, rect: h2, mods: ui.Mods {}, time_ns: 0 })
+            a.input(ui.InputEvent { kind: .Up { button: .Left }, x: -1000.0, y: cy2, rect: h2, mods: ui.Mods {}, time_ns: 0 })
+            a.paint()
+            a.term_at = a.terms[0].id
+            a.paint()
+            assert a.term_area().w >= 119.0 && a.term_area().w <= 121.0
+            // Commands move the divider beside the active pane a step at a time.
+            let has = false
+            for c in a.commands {
+                if c.id == "workbench.action.terminal.resizePaneLeft" { has = true; assert c.title == "Terminal: Resize Pane Left" }
+                if c.id == "workbench.action.terminal.resizePaneRight" { has = true; assert c.title == "Terminal: Resize Pane Right" }
+            }
+            assert has
+            a.terms[0].weight = 1.0
+            a.terms[1].weight = 1.0
+            a.term_at = a.terms[1].id
+            a.paint()
+            let before = a.term_area().w
+            a.run(.TermResizeLeft)
+            assert a.term_area().w > before
+            let wider = a.term_area().w
+            a.run(.TermResizeRight)
+            assert a.term_area().w < wider
+        }?
+    }
+}
+
+test "terminal: profiles are chosen from built-ins, the user's and a trusted folder's" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            let os = os_name()
+            let win = std.os.target() is .Windows
+            let custom = if win { "C:/tools/shell.exe" } else { "/opt/test-shell" }
+            let own = "{\"terminal.integrated.profiles.$os\": {\"mine\": {\"path\": \"$custom\", \"args\": [\"--one\"]}}}"
+            let folder = "{\"terminal.integrated.profiles.$os\": {\"fromFolder\": {\"path\": \"/no/such/shell\"}}}"
+            assert (try std.sys.Fs.make_dir_all("$dir/.vscode")).is_ok()
+            assert (try std.sys.Fs.make_dir_all(a.home)).is_ok()
+            assert (try write("${a.home}/settings.json", own)).is_ok()
+            assert (try write("$dir/.vscode/settings.json", folder)).is_ok()
+            a.load_config()
+            a.run(.TermNewProfile)
+            let some = false
+            match a.picker { .Some(p) => some = p.fixed && p.hint == "Select Profile", .None => () }
+            assert some
+            let labels = offered_profiles(a)
+            let builtin = if win { "PowerShell" } else { "zsh" }
+            assert labels.contains("mine") && labels.contains("fromFolder") && labels.contains(builtin)
+            // A folder's profile is only offered once the folder is trusted.
+            a.trust.all = false
+            a.run(.TermNewProfile)
+            let labels = offered_profiles(a)
+            assert labels.contains("mine") && labels.contains(builtin) && !labels.contains("fromFolder")
+            // Choosing one runs it, with its arguments.
+            a.trust.all = true
+            a.run(.TermNewProfile)
+            let at: u64 = 9999
+            match a.picker { .Some(p) => for k in 0..p.picks.len() { if p.picks[k].label == "mine" { at = k } }, .None => () }
+            a.take_pick(at)
+            assert a.terms.len() == 1 && a.term() == .Some(0)
+            assert a.terms[0].argv[0] == custom && a.terms[0].argv[1] == "--one"
+            let custom_name = if win { "shell.exe" } else { "test-shell" }
+            assert a.terms[0].name == custom_name
+            // The default profile is saved in the user's settings.json and used next time.
+            a.run(.TermDefaultProfile)
+            let hint = ""
+            match a.picker { .Some(p) => hint = p.hint.clone(), .None => () }
+            assert hint == "Select Default Profile"
+            let at: u64 = 9999
+            match a.picker { .Some(p) => for k in 0..p.picks.len() { if p.picks[k].label == builtin { at = k } }, .None => () }
+            a.take_pick(at)
+            let saved = (try got("${a.home}/settings.json")).ok() ?? ""
+            assert saved.contains("\"terminal.integrated.defaultProfile.$os\": \"$builtin\"")
+            let chosen = a.settings.term.own.chosen.clone() ?? ""
+            assert chosen == builtin
+            a.run(.TermNew)
+            assert a.terms.len() == 2
+            let expect = if win { "pwsh.exe" } else { builtin.clone() }
+            assert a.terms[1].name == expect && a.terms[1].argv[0] == expect
+        }?
+    }
+}
+
+test "terminal: a split follows OSC 7 and the folder it started in" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.run(.Terminal)
+            let start = join(dir, "sub")
+            a.terms[0].dir = start.clone()
+            a.run(.TermSplit)
+            assert a.terms.len() == 2 && a.terms[1].dir == start
+            // OSC 7 in what a shell prints says where it is now.
+            let now = join(dir, "a b")
+            let uri = codered.lsp.to_uri(now)
+            a.terms[1].screen.feed_str("\x1b]7;$uri\x07")
+            a.terms[1].heard()
+            assert a.terms[1].dir == now
+            a.run(.TermSplit)
+            assert a.terms.len() == 3 && a.terms[2].dir == now
+            // Without a folder of its own, the split takes the workspace's.
+            a.terms[2].dir = ""
+            a.run(.TermSplit)
+            assert a.terms.len() == 4 && a.terms[3].dir == a.base_root()
+        }?
+    }
+}
