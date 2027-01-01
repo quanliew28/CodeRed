@@ -30,6 +30,7 @@ Blood 0.0.30, pinned in `workspace.blood`. `scripts/dev` lists every command; it
 - `app/` the workbench. `app.blood` state and commands, `input.blood` keys and mouse, `paint.blood` layout and drawing, `canvas.blood` the display list, `main.blood` the window's loop, `file.blood` loading and saving, `servers.blood` language servers, `symbols.blood` Go to Symbol, `hints.blood` parameter hints, `actions.blood` code actions, `bulb.blood` the light bulb for them, `saves.blood` what runs before a file is written, `refactor.blood` their renames and formatting, `dock.blood` the panel below the text.
 - `app/src/explorer.blood` naming, deleting and the right-click menus; `carry.blood` several files at once: choosing, copying, moving, dragging; `deeds.blood` undoing all that, and names that are taken.
 - `core/src/encoding/` text that isn't UTF-8; `tables.blood` is made by `scripts/encodings.py`, not by hand. `app/src/encodings.blood` choosing one.
+- `app/src/pages.blood` pages that are tabs without a file (`File.page`): never dirty, nothing to save. `pref_toc.blood` the settings editor's table of contents.
 - `app/src/pref_menu.blood` the menu of a row in the settings editor, and Commonly Used. A message that says something failed goes through `App.say_error`, which do-not-disturb lets through.
 - `app/src/around.blood` what's drawn around the text: guides, rulers, marks for blanks, matching text.
 - `app/src/ruler.blood` marks for the whole file beside the scroll bar, and the waves under problems.
