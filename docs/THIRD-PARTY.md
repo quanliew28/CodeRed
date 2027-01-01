@@ -48,3 +48,7 @@ Put them inside the app bundle or archive (for macOS, `CodeRed.app/Contents/Reso
 - The Microsoft Marketplace terms restrict it to Microsoft products; use Open VSX. Individual extensions have their own licences, some proprietary.
 - Zed is mostly GPL: contributors who read its source should not translate it.
 - Blood's notices are included whole, which over-states what is linked; this is safe but should be revisited if a module with stricter terms enters.
+
+## Website
+
+`docs/fonts/` has Anton and IBM Plex Mono, both under the SIL Open Font License 1.1, with their licences beside them. Only the website uses them. Its look follows blood-lang.org; no code, art or fonts of that site were copied.
