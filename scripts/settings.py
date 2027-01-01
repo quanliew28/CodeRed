@@ -206,7 +206,6 @@ PARTLY = {
     'workbench.editor.titleScrollbarVisibility': 'Applies to the tab scroll bar, which in auto shows while the pointer is over the tabs and does not fade; breadcrumbs have none.',
     'workbench.editor.centeredLayoutFixedWidth': 'The centred column cannot be resized by dragging, so a fixed width is always the initial 900 points.',
     'debug.toolBarLocation': '`commandCenter` shows the floating toolbar; there is no command center.',
-    'debug.gutterMiddleClickAction': '`triggeredBreakpoint` does nothing, and neither does a middle click on a breakpoint.',
     'debug.console.fontFamily': 'Rows of a proportional font are wrapped by an approximate width.',
     'files.readonlyInclude': 'Remote files are not covered.',
     'files.readonlyExclude': 'Remote files are not covered.',

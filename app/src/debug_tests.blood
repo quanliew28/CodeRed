@@ -1251,3 +1251,118 @@ priv fn App.halt_notes(a: App) -> Vec<str> {
     for r in a.bug_rows() { if r is .Halt { .. } | .HaltFile { .. } { let (_, more) = a.bug_text(r); out.push(more) } }
     out
 }
+
+priv fn App.debug_out(a: App) -> str { std.text.from_utf8_lossy(a.debug.sessions[0].talk.out.view_of()) }
+
+test "debug settings: a triggered breakpoint by the middle button waits for its trigger" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.fake_ready(dir)
+            let _ = try write("$dir/a.c", "one\ntwo\nthree\n")
+            assert a.open("$dir/a.c")
+            let i = a.here() ?? 9
+            a.keys("f9")
+            a.with("{\"debug.gutterMiddleClickAction\": \"triggeredBreakpoint\"}")
+            a.middle_dot(i, 2)
+            assert a.picker is .Some(p) && p.hint == "Wait for Breakpoint" && p.picks.len() == 1 && p.picks[0].label == "a.c:1"
+            a.take_trigger(a.debug.halts[0].id)
+            a.picker = .None
+            assert a.debug.halts.len() == 2 && a.debug.halts[1].after == a.debug.halts[0].id
+            // A session is told of the second only once the first has been hit.
+            a.start_debug("A", false)
+            a.debug_reply("initialize", "{}")
+            assert a.halt_points(0, "$dir/a.c").len() == 1
+            a.feed_stop(0, "breakpoint")
+            a.debug_reply("stackTrace", "{\"stackFrames\":[{\"id\":1,\"name\":\"f\",\"line\":1,\"column\":1,\"source\":{\"path\":\"$dir/a.c\"}}]}")
+            assert a.halt_points(0, "$dir/a.c").len() == 2 && a.debug_out().contains("\"line\":3")
+            a.feed_end()
+            // Off and on go together, and a trigger that's gone holds nothing back.
+            a.debug.halts[0].on = false
+            a.match_triggers(0)
+            assert !a.debug.halts[1].on
+            a.debug.halts[1].on = true
+            a.match_triggers(1)
+            assert a.debug.halts[0].on
+            a.drop_line_halts("$dir/a.c", 0)
+            assert a.debug.halts.len() == 1 && a.debug.halts[0].after == 0
+        }?
+    }
+}
+
+test "debug settings: gutterMiddleClickAction on a breakpoint removes it, asking when words would be lost" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            let _ = try write("$dir/a.c", "one\ntwo\n")
+            assert a.open("$dir/a.c")
+            let i = a.here() ?? 9
+            for json in ["{}", "{\"debug.gutterMiddleClickAction\": \"none\"}"] {
+                a.with(json)
+                a.flip_halt(i, 0)
+                a.middle_dot(i, 0)
+                assert a.debug.halts.is_empty() && a.question is .None
+            }
+            // One that's off comes on.
+            a.flip_halt(i, 0)
+            a.debug.halts[0].on = false
+            a.click_dot(i, 0)
+            assert a.debug.halts.len() == 1 && a.debug.halts[0].on
+            a.debug.halts[0].when = "x > 1"
+            a.click_dot(i, 0)
+            if std.os.target() is .Linux {
+                assert a.debug.halts.is_empty()
+            } else {
+                assert a.debug.halts.len() == 1 && a.question is .Some(q) && q.title == "This breakpoint has a condition that will get lost on remove."
+                a.answer(2)
+                assert a.debug.halts.len() == 1 && a.debug.halts[0].on
+                a.click_dot(i, 0)
+                a.answer(1)
+                assert a.debug.halts.len() == 1 && !a.debug.halts[0].on
+                a.click_dot(i, 0)
+                a.answer(0)
+                assert a.debug.halts.is_empty()
+            }
+        }?
+    }
+}
+
+test "debug settings: showInlineBreakpointCandidates draws where a line can be stopped" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.fake_ready(dir)
+            let _ = try write("$dir/a.c", "  a(); b();\ntwo\n")
+            assert a.open("$dir/a.c")
+            let i = a.here() ?? 9
+            a.w = 1000.0
+            a.h = 700.0
+            for (json, shown) in [("{}", true), ("{\"debug.showInlineBreakpointCandidates\": false}", false), ("{\"debug.showInlineBreakpointCandidates\": 0}", true)] {
+                a.with(json)
+                a.debug.halts = []
+                a.flip_halt(i, 0)
+                a.start_debug("A", false)
+                a.debug_reply("initialize", "{\"supportsBreakpointLocationsRequest\":true}")
+                a.step_debug()
+                if shown {
+                    a.debug_reply("breakpointLocations", "{\"breakpoints\":[{\"line\":1,\"column\":3},{\"line\":1,\"column\":8},{\"line\":1,\"column\":40}]}")
+                } else { assert a.debug_asked(0, "breakpointLocations") == 0 }
+                a.paint()
+                let dots = [s for s in a.canvas.spots if s.act is .InlineDot { .. }]
+                // Not at the start of the line, and not past its end.
+                assert dots.len() == (if shown { 1 } else { 0 })
+                if shown {
+                    assert dots[0].act == (Act.InlineDot { file: a.files[i].id, line: 0, col: 8 })
+                    a.click_inline_dot(i, 0, 8)
+                    assert a.debug.halts.len() == 2 && a.debug.halts[1].col == 8
+                    assert a.debug_out().contains("\"line\":1,\"column\":8")
+                    a.paint()
+                    // With a second one on the line, the start is offered too, and the new one is shown.
+                    assert [s for s in a.canvas.spots if s.act is .InlineDot { .. }].len() == 2
+                    a.click_inline_dot(i, 0, 8)
+                    assert a.debug.halts.len() == 1
+                }
+                a.feed_end()
+                a.step_debug()
+                assert a.debug.candidates.is_empty()
+            }
+        }?
+    }
+}

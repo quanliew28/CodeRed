@@ -4,7 +4,9 @@ namespace codered
 
 /// A breakpoint, on a line from 0. `good` is what the debugger made of it, and `real` the line it
 /// chose, both only while there's one.
-pub struct Halt { pub path: str, pub line: u64, pub on: bool = true, pub when: str = "", pub hits: str = "", pub log: str = "", pub good: Option<bool> = .None, pub real: Option<u64> = .None }
+pub struct Halt { pub path: str, pub line: u64, pub on: bool = true, pub when: str = "", pub hits: str = "", pub log: str = "", pub good: Option<bool> = .None, pub real: Option<u64> = .None,
+    /// Its number, the number of the breakpoint it waits for, and the column from 1, or 0 for the line.
+    pub id: u64 = 0, pub after: u64 = 0, pub col: u64 = 0 }
 
 /// A line among the variables: a scope, a variable or a part of one.
 pub struct Node { pub depth: u64, pub name: str, pub value: str = "", pub inside: u64 = 0, pub open: bool = false, pub filled: bool = false, pub scope: bool = false, pub path: str = "", pub kind: str = "", pub lazy: bool = false }
@@ -49,6 +51,8 @@ pub struct BugSession {
     /// When it was started, and whether its slow task has been spoken of.
     pub since: u64 = 0
     pub warned: bool = false
+    /// The breakpoints hit in this session that others wait for.
+    pub triggered: Vec<u64> = []
 }
 
 /// A compound configuration: several configurations started together.
@@ -88,6 +92,7 @@ pub struct Debug {
     /// A breakpoint for one use, set by Run to Cursor.
     pub once: Option<(str, u64)> = .None
     /// Files closed in the tree of breakpoints, and lines read for it.
+    pub candidates: Vec<Candidates> = []
     pub shut_files: Vec<str> = []
     pub line_cache: Vec<(str, Vec<str>)> = []
     pub held: Option<HeldStart> = .None
@@ -129,39 +134,39 @@ pub fn App.halt_at(a: App, path: str, line: u64) -> Option<u64> {
     .None
 }
 
-priv fn App.points_at(a: App, path: str) -> Vec<codered.dap.Point> {
-    let points: Vec<codered.dap.Point> = []
-    for h in a.debug.halts { if h.path == path && h.on { points.push(codered.dap.Point { line: h.line + 1, condition: h.when.clone(), hits: h.hits.clone(), log: h.log.clone() }) } }
-    if a.debug.once is .Some(x) && x.0 == path { points.push(codered.dap.Point { line: x.1 + 1 }) }
-    points
-}
-
 /// Tells every debugger about a file's breakpoints again.
 pub fn App.send_halts(mut a: App, path: str) {
     a.stale = true
+    a.number_halts()
     for k in 0..a.debug.sessions.len() {
         if a.debug.sessions[k].plain || !a.debug.sessions[k].first.is_empty() { continue }
         if a.debug.sessions[k].talk.phase is .Down { continue }
-        let points = a.points_at(path)
+        let points = a.halt_points(k, path)
         a.debug.sessions[k].talk.points(path, points)
     }
 }
 
-priv fn App.sort_halts(mut a: App) {
+pub fn App.sort_halts(mut a: App) {
     a.debug.line_cache = []
-    a.debug.halts.sort_by({ (x: Halt, y: Halt) -> Ordering => if x.path != y.path { x.path.cmp(y.path) } else { x.line.cmp(y.line) } })
+    a.debug.halts.sort_by({ (x: Halt, y: Halt) -> Ordering => if x.path != y.path { x.path.cmp(y.path) } else if x.line != y.line { x.line.cmp(y.line) } else { x.col.cmp(y.col) } })
+    a.number_halts()
 }
 
 pub fn App.flip_halt(mut a: App, i: u64, line: u64) {
     let path = a.files[i].path.clone()
     if path.is_empty() { a.say("Save the file before setting a breakpoint."); return }
-    if a.halt_at(path, line) is .Some(k) { let _ = try a.debug.halts.remove(k) } else if a.takes_halts(i) { a.debug.halts.push(Halt { path: path.clone(), line }) } else { return }
+    if a.halt_at(path, line) is .Some(_) { a.drop_line_halts(path, line); return }
+    if !a.takes_halts(i) { return }
+    a.debug.halts.push(Halt { path: path.clone(), line })
     a.sort_halts()
     a.send_halts(path)
 }
 
 /// Keeps breakpoints on their lines while the text changes. `was` is how many lines there were.
 pub fn App.move_halts(mut a: App, i: u64) {
+    // Where a line can be stopped is asked again once its text changes.
+    let edited = a.files[i].path.clone()
+    if a.debug.candidates.any({ (c: Candidates) -> bool => c.path == edited }) { a.debug.candidates = [c.clone() for c in a.debug.candidates if c.path != edited] }
     let now = a.files[i].doc.buf.line_count()
     let was = a.files[i].counted
     a.files[i].counted = now
@@ -194,8 +199,10 @@ pub fn App.ask_halt(mut a: App, what: str) {
 /// A middle click beside a line without a breakpoint, as `debug.gutterMiddleClickAction` says.
 pub fn App.middle_dot(mut a: App, i: u64, line: u64) {
     let path = a.files[i].path.clone()
-    if path.is_empty() || a.halt_at(path, line) is .Some(_) || !a.takes_halts(i) { return }
-    let what = match a.settings.debugging.middle_click { "logpoint" => "log", "conditionalBreakpoint" => "when", _ => return }
+    // On a breakpoint a middle click does what any click does, as upstream's gutter has it.
+    if !path.is_empty() && a.halt_at(path, line) is .Some(_) { a.click_dot(i, line); return }
+    if path.is_empty() || !a.takes_halts(i) { return }
+    let what = match a.settings.debugging.middle_click { "logpoint" => "log", "conditionalBreakpoint" => "when", "triggeredBreakpoint" => { a.ask_trigger(path, line); return }, _ => return }
     a.debug.asked_at = .Some((path.clone(), line))
     a.ask_halt_on(path, line, what)
 }
@@ -546,6 +553,7 @@ pub fn App.step_debug(mut a: App) needs { std.sys.Fs, std.os.Libc, std.sys.Proce
     a.start_held()
     a.warn_slow_tasks()
     a.load_halt_lines()
+    a.ask_candidates()
     let waiting: Vec<u64> = []
     for s in a.debug.sessions { if !s.first.is_empty() { waiting.push(s.id) } }
     for id in waiting {
@@ -624,13 +632,13 @@ priv fn App.bug_event(mut a: App, k: u64, e: codered.dap.Event) -> bool needs { 
         .Ready => {
             let paths: Vec<str> = []
             for h in a.debug.halts { if !paths.contains(h.path) { paths.push(h.path.clone()) } }
-            for p in paths { let points = a.points_at(p); a.debug.sessions[k].talk.points(p, points) }
+            for p in paths { let points = a.halt_points(k, p); a.debug.sessions[k].talk.points(p, points) }
             a.debug.sessions[k].talk.go()
         }
         .Points { path, points } => {
             let n: u64 = 0
             for i in 0..a.debug.halts.len() {
-                if a.debug.halts[i].path != path || !a.debug.halts[i].on || n >= points.len() { continue }
+                if a.debug.halts[i].path != path || !a.sends_halt(k, a.debug.halts[i]) || n >= points.len() { continue }
                 let (good, line) = points[n]
                 a.debug.halts[i].good = .Some(good)
                 a.debug.halts[i].real = if good && line > 0 && line - 1 != a.debug.halts[i].line { .Some(line - 1) } else { .None }
@@ -651,6 +659,7 @@ priv fn App.bug_event(mut a: App, k: u64, e: codered.dap.Event) -> bool needs { 
         .Threads { threads } => a.debug.sessions[k].threads = threads.clone()
         .Frames { thread, frames } => if thread == a.debug.sessions[k].thread && a.debug.sessions[k].stopped {
             a.debug.sessions[k].frames = frames.clone()
+            a.trigger_halts(k)
             // The first with a text to show, as upstream picks it.
             let at: u64 = 0
             for i in 0..a.debug.sessions[k].frames.len() { let p = a.debug.sessions[k].frames[i].path.clone(); if !p.is_empty() && (try std.sys.Fs.stat(p)).is_ok() { at = i; break } }
@@ -668,6 +677,7 @@ priv fn App.bug_event(mut a: App, k: u64, e: codered.dap.Event) -> bool needs { 
             }
         }
         .Variables { of, variables } => a.take_variables(k, of, variables),
+        .Locations { id, cols } => a.take_candidates(k, id, cols)
         .Value { id, text, inside } => {
             let _ = inside
             let kind = a.debug.sessions[k].talk.kind_of(id)
@@ -1084,8 +1094,9 @@ pub fn App.bug_text(a: App, r: BugRow) -> (str, str) {
         .Halt { at } => {
             let h = a.debug.halts[at]
             let line = (h.real ?? h.line) + 1
+            let place = if h.col > 0 { "$line:${h.col}" } else { "$line" }
             let what = if !h.log.is_empty() { h.log.clone() } else { h.when.clone() }
-            if a.settings.debugging.halts_view == "tree" { (a.halt_words(at), if what.is_empty() { "$line" } else { "$line  $what" }) } else { ("${base_name(h.path)}:$line", what) }
+            if a.settings.debugging.halts_view == "tree" { (a.halt_words(at), if what.is_empty() { place } else { "$place  $what" }) } else { ("${base_name(h.path)}:$place", what) }
         }
     }
 }
@@ -1104,7 +1115,7 @@ pub fn App.say_bug(a: App, at: u64) -> str {
     if at >= rows.len() { return "" }
     if rows[at] is .Session { at: k } { return a.say_session(k) }
     let (name, more) = a.bug_text(rows[at])
-    let what = match rows[at] { .Halt { at: k } => "${a.debug.halts[k].say()}, ", .HaltFile { at: k } => if a.debug.shut_files.contains(a.debug.halts[k].path) { "closed, " } else { "" }, .Head { part } => if a.debug.shut.contains(part) { "closed, " } else { "" }, _ => "" }
+    let what = match rows[at] { .Halt { at: k } => if a.debug.halts[k].after != 0 { "${a.debug.halts[k].say()}, hit after breakpoint ${a.halt_named(a.debug.halts[k].after)}, " } else { "${a.debug.halts[k].say()}, " }, .HaltFile { at: k } => if a.debug.shut_files.contains(a.debug.halts[k].path) { "closed, " } else { "" }, .Head { part } => if a.debug.shut.contains(part) { "closed, " } else { "" }, _ => "" }
     "$what$name${if more.is_empty() { "" } else { ", $more" }}"
 }
 
@@ -1158,7 +1169,7 @@ pub fn App.debug_key(mut a: App, c: str) -> bool needs { std.sys.Fs, std.sys.Pro
         "enter" => { a.take_bug(at); if rows[at] is .Frame { .. } | .Halt { .. } { a.focus = .Editor }; return true }
         "space" => {
             if rows[at] is .HaltFile { at: f } { a.flip_halt_file(f); return true }
-            if rows[at] is .Halt { at: k } { a.debug.halts[k].on = !a.debug.halts[k].on; let path = a.debug.halts[k].path.clone(); a.send_halts(path) } else { a.take_bug(at) }
+            if rows[at] is .Halt { at: k } { a.debug.halts[k].on = !a.debug.halts[k].on; let path = a.debug.halts[k].path.clone(); a.match_triggers(k); a.send_halts(path) } else { a.take_bug(at) }
             return true
         }
         "right" | "left" => {
