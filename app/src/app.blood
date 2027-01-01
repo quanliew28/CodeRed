@@ -31,6 +31,8 @@ pub struct File {
     /// What the language server's symbols span, and the question it was last asked: its language, number and version of the text.
     pub outline: codered.core.Folds = codered.core.Folds.new()
     pub outline_due: OutlineAsk = OutlineAsk {}
+    /// The symbols themselves, for the breadcrumbs. `outline.version` says of which text.
+    pub symbols: Vec<codered.lsp.Symbol> = []
     /// What its names mean, for their colours.
     pub meant: Meant = Meant {}
     /// Wrapping switched here, over what the settings say.
@@ -47,7 +49,7 @@ pub struct File {
 
 @derive(Copy)
 /// With `diff` the text Git has stands beside the file. A `preview` makes way for the next one.
-pub struct Tab { pub file: u64, pub top: f64 = 0.0, pub left: f32 = 0.0, pub diff: bool = false, pub preview: bool = false, pub view: u64 = 0 }
+pub struct Tab { pub file: u64, pub top: f64 = 0.0, pub left: f32 = 0.0, pub diff: bool = false, pub preview: bool = false, pub view: u64 = 0, pub used: u64 = 0 }
 pub struct Group { pub tabs: Vec<Tab> = [], pub at: u64 = 0, pub laid: Vec<Laid> = [] }
 
 @derive(Copy, Eq, Show)
@@ -79,14 +81,14 @@ pub enum Then { Close, Quit, Folder { path: str } }
 pub struct Leaving { pub files: Vec<u64>, pub dropped: Vec<u64> = [], pub then: Then, pub space_settled: bool = false }
 
 @derive(Copy, Eq)
-pub enum Answer { Save, Discard, Cancel, Overwrite, Reload, Import, Trash, Replace, Trust, Distrust, GitDiscard, GitSaveAll, GitCommit, GitCommitAll, GitPublish, GitSync, TermPaste, TermLine, TaskRestart, TaskEnd, TaskSave, TaskSkip, LookSwap, PasteFiles, MoveFiles, ReplaceFiles, MergeFiles, UndoFiles, SpaceSave, SpaceDrop, SpaceStay, LinkOpen, LinkCopy, ProfileDrop, ChatWrite, ChatRefuse, ChatHalt, ChatClear, ChatUndo, AutoAllow, AutoDeny, AutoOpen, NbDeleteRunning }
+pub enum Answer { Save, Discard, Cancel, Overwrite, Reload, Import, Trash, Replace, Trust, Distrust, GitDiscard, GitSaveAll, GitCommit, GitCommitAll, GitPublish, GitSync, GitSyncAlways, TermPaste, TermLine, TaskRestart, TaskEnd, TaskSave, TaskSkip, LookSwap, PasteFiles, MoveFiles, ReplaceFiles, MergeFiles, UndoFiles, SpaceSave, SpaceDrop, SpaceStay, LinkOpen, LinkCopy, ProfileDrop, ChatWrite, ChatRefuse, ChatHalt, ChatClear, ChatUndo, AutoAllow, AutoDeny, AutoOpen, NbDeleteRunning }
 pub struct Question { pub file: u64, pub title: str, pub detail: str, pub answers: Vec<(str, Answer)> }
 
 /// What only the window can do.
 pub enum Want { ClipSet { text: str }, ClipGet, ClipSee, FilesSet { paths: Vec<str> }, FilesGet, OpenFile, OpenFolder, OpenSpace, AddFolder, SaveSpace, Window { path: str, profile: Option<str> = .None }, SaveAs { file: u64 }, FullScreen, Raise, Font, Trash { path: str }, Reveal { path: str }, Link { url: str } }
 
 @derive(Copy)
-pub enum Grab { None, Cell, Text { group: u64, unit: u64, from: u64, to: u64 }, Side, Dock, Thumb { group: u64, by: f32 }, Map { group: u64, y: f32, top: f64 }, Across { group: u64, by: f32 }, Box { group: u64, from: (u64, u64) }, Edge { row: u64, part: u64, down: bool }, Term { unit: u64, line: u64, from: u64, to: u64 }, TermMouse, Chat }
+pub enum Grab { None, Cell, Text { group: u64, unit: u64, from: u64, to: u64 }, Side, Dock, Thumb { group: u64, by: f32 }, Map { group: u64, y: f32, top: f64 }, Across { group: u64, by: f32 }, Box { group: u64, from: (u64, u64) }, Edge { row: u64, part: u64, down: bool }, Term { unit: u64, line: u64, from: u64, to: u64 }, TermMouse, Chat, Lifted { group: u64, file: u64, version: u64, from: u64, to: u64, x: f32, y: f32, over: u64, at: u64, moved: bool } }
 
 pub struct App {
     pub root: str = ""
@@ -171,6 +173,9 @@ pub struct App {
     pub kernel_command: Vec<str> = []
     /// The running cell the person is asked about deleting.
     pub nb_doomed: u64 = 0
+    /// Counts editors coming to the front, and whether one more may be open than allowed.
+    pub uses: u64 = 0
+    pub crowded: bool = false
     /// The Chat view and its agent. See agents.blood.
     pub chat: Chat = Chat.new()
     pub wants: Vec<Want> = []
@@ -242,6 +247,13 @@ pub struct App {
     pub zone: i64 = 0
     pub naming: Option<NameField> = .None
     pub menu: Option<Menu> = .None
+    /// What Tab asked for, and what it put in that it can take back for the next.
+    pub tab_ask: Option<TabAsk> = .None
+    pub tab_round: Option<TabRound> = .None
+    /// What was asked about text just pasted or typed.
+    pub format_ask: Option<FormatAsk> = .None
+    /// The breadcrumbs, while they have the keyboard.
+    pub crumbing: Option<Crumbing> = .None
     /// What the question about deleting is about.
     pub going: str = ""
     /// More rows of the explorer that are chosen, and where choosing them began.
@@ -372,6 +384,7 @@ pub fn App.show(mut a: App, id: u64) {
     let at = if n == 0 { 0 } else { match a.settings.open_at { "left" => a.groups[g].at, "first" => 0, "last" => n, _ => a.groups[g].at + 1 } }
     let _ = try a.groups[g].tabs.insert(at, Tab { file: id })
     a.groups[g].at = at
+    a.crowded = true
     a.take_view()
 }
 
@@ -681,7 +694,7 @@ pub fn App.check_disk(mut a: App) needs { std.sys.Fs } {
     for id in closing { a.forget(id) }
 }
 
-priv fn App.drop_tab(mut a: App, g: u64, at: u64) {
+pub fn App.drop_tab(mut a: App, g: u64, at: u64) {
     let id = a.groups[g].tabs[at].file
     let _ = try a.groups[g].tabs.remove(at)
     if a.groups[g].at > at || a.groups[g].at >= a.groups[g].tabs.len() { a.groups[g].at = if a.groups[g].at > 0 { a.groups[g].at - 1 } else { 0 } }
@@ -782,6 +795,7 @@ pub fn App.answer(mut a: App, n: u64) needs { std.sys.Fs, std.os.Libc } {
         .GitSaveAll => { a.save_and_commit(); return }
         .GitPublish => { a.git_publish(); return }
         .GitSync => { a.git_sync(); return }
+        .GitSyncAlways => { let _ = a.set_setting("git.confirmSync", "false"); a.settings.confirm_sync = false; a.git_sync(); return }
         .AutoAllow | .AutoDeny | .AutoOpen => { a.auto_answer(q.answers[n].1); return }
         .TaskRestart | .TaskEnd => { a.end_task(q.answers[n].1 is .TaskRestart); return }
         .TaskSave | .TaskSkip => {
@@ -797,7 +811,7 @@ pub fn App.answer(mut a: App, n: u64) needs { std.sys.Fs, std.os.Libc } {
     let .Some(i) = a.index(q.file) else { return }
     match q.answers[n].1 {
         .Replace => { let path = a.going.clone(); a.save_to(q.file, .Some(path)) }
-        .Cancel | .Import | .Trash | .Trust | .Distrust | .GitDiscard | .GitCommit | .GitCommitAll | .GitSaveAll | .GitPublish | .GitSync | .TermPaste | .TermLine | .TaskRestart | .TaskEnd | .TaskSave | .TaskSkip | .LookSwap | .PasteFiles | .MoveFiles | .ReplaceFiles | .MergeFiles | .UndoFiles | .LinkOpen | .LinkCopy | .ProfileDrop | .SpaceSave | .SpaceDrop | .SpaceStay | .ChatWrite | .ChatRefuse | .ChatHalt | .ChatClear | .ChatUndo | .AutoAllow | .AutoDeny | .AutoOpen | .NbDeleteRunning => a.leaving = .None
+        .Cancel | .Import | .Trash | .Trust | .Distrust | .GitDiscard | .GitCommit | .GitCommitAll | .GitSaveAll | .GitPublish | .GitSync | .GitSyncAlways | .TermPaste | .TermLine | .TaskRestart | .TaskEnd | .TaskSave | .TaskSkip | .LookSwap | .PasteFiles | .MoveFiles | .ReplaceFiles | .MergeFiles | .UndoFiles | .LinkOpen | .LinkCopy | .ProfileDrop | .SpaceSave | .SpaceDrop | .SpaceStay | .ChatWrite | .ChatRefuse | .ChatHalt | .ChatClear | .ChatUndo | .AutoAllow | .AutoDeny | .AutoOpen | .NbDeleteRunning => a.leaving = .None
         // Only an untitled file, or one with a new question, still has a way on from here. Anything
         // else that couldn't be saved calls the leaving off, or it would happen much later.
         .Save => if a.save(i, false) { a.go_on() } else if !a.files[i].path.is_empty() && a.question is .None { a.leaving = .None }
@@ -1138,7 +1152,10 @@ priv fn on(mut facts: Vec<(str, str)>, name: str, yes: bool) { if yes { facts.pu
 /// What `when` conditions can ask about.
 pub fn App.context(a: App) -> Context {
     let facts: Vec<(str, str)> = [(match std.os.target() { .MacOs => "isMac", .Windows => "isWindows", _ => "isLinux" }, "true")]
-    let editor = a.focus is .Editor && a.here() is .Some(_)
+    let editor = a.focus is .Editor && a.crumbing is .None && a.here() is .Some(_)
+    on(mut facts, "breadcrumbsPossible", a.settings.crumbs && a.here() is .Some(_))
+    on(mut facts, "breadcrumbsVisible", a.crumbs_h(a.group) > 0.0)
+    on(mut facts, "breadcrumbsActive", a.crumbing is .Some(_))
     let find = a.focus == (Focus.In { field: .Find })
     let with = a.focus == (Focus.In { field: .Replace })
     on(mut facts, "editorTextFocus", editor)
@@ -1344,7 +1361,10 @@ pub fn App.pasted(mut a: App, text: str) {
     let single = a.in_field() && a.focus != (Focus.In { field: .Message }) && a.focus != (Focus.In { field: .Chat })
     let clip = mine ?? codered.core.Clip { text: text.clone(), whole_line: false, parts: [] }
     if single { clip = codered.core.Clip { text: text.replace("\r", "").replace("\n", " "), whole_line: false, parts: [] } }
+    // With one cursor, what was pasted runs from where the selection began to the cursor.
+    let from: Option<(u64, u64, u64)> = match a.here() { .Some(i) => if a.focus is .Editor && a.files[i].doc.sels.len() == 1 { .Some((i, a.files[i].doc.cursor().from(), a.files[i].doc.version)) } else { .None }, .None => .None }
     a.with_doc { mut d => { let _ = d.paste(clip) } }
+    if from is .Some((i, at, was)) && a.files[i].doc.version != was { a.format_pasted(i, at) }
 }
 
 pub fn App.config(a: App, name: str) -> str { join(a.home, name) }
@@ -1354,6 +1374,8 @@ pub fn App.load_config(mut a: App) needs { std.sys.Fs } {
     a.told.config = a.config_stamps()
     let font = (a.settings.font_size, a.settings.font_family.clone(), a.settings.term.size, a.settings.term.family.clone())
     let had_git = a.settings.git
+    let problem_order = a.settings.problem_order.clone()
+    let limit = (a.settings.limit_editors, a.settings.limit_most, a.settings.limit_saved_only, a.settings.limit_per_group)
     let associated = !a.settings.associations.is_empty()
     let own = (try std.sys.Fs.read_text(a.config("settings.json"))).ok() ?? ""
     let shared = a.space_part("settings")
@@ -1361,6 +1383,8 @@ pub fn App.load_config(mut a: App) needs { std.sys.Fs } {
     a.settings.font_size *= text_factor(a.text_steps)
     a.settings.line_height *= text_factor(a.text_steps)
     a.rezoom()
+    if a.settings.problem_order != problem_order { a.sort_problems() }
+    if limit != (a.settings.limit_editors, a.settings.limit_most, a.settings.limit_saved_only, a.settings.limit_per_group) { a.crowded = true }
     for k in 0..a.folders.len() {
         a.folders[k].own = Settings.parse(own, modest_text(join(a.folders[k].path, ".vscode/settings.json")), shared)
         if a.settings.problem.is_empty() { a.settings.problem = a.folders[k].own.problem.clone() }
@@ -1440,6 +1464,7 @@ pub fn App.run(mut a: App, cmd: Cmd) needs { std.sys.Fs, std.os.Libc } {
     a.stale = true
     // Editing keys belong to the picker's own field; any other command leaves it.
     if a.picker is .Some(_) && !(cmd is .Undo | .Redo | .Cut | .Copy | .Paste | .SelectAll) { a.close_picker() }
+    a.leave_crumbs(true)
     if a.nb_run(cmd) { return }
     match cmd {
         .NewFile => a.new_file()
@@ -1480,6 +1505,7 @@ pub fn App.run(mut a: App, cmd: Cmd) needs { std.sys.Fs, std.os.Libc } {
         .CursorAbove | .CursorBelow => if a.focus is .Editor { a.cursor_row(cmd is .CursorBelow) }
         .Wrap => a.toggle_wrap()
         .StickyScroll => { a.sticky_flipped = !a.sticky_flipped; a.stale = true }
+        .Crumbs | .CrumbsFocus | .CrumbsSelect => a.crumbs_do(cmd)
         .SideMove => { a.side_flipped = !a.side_flipped; a.stale = true }
         .MenuBar => if a.bar_here { a.open_bar(0, true) }
         .StatusBar => { a.status_flipped = !a.status_flipped; a.stale = true }
@@ -1664,6 +1690,7 @@ priv fn App.copy_out(mut a: App, cut: bool) {
 pub fn App.tick(mut a: App, now: u64) needs { std.sys.Fs, std.os.Libc } {
     let was = a.caret_on()
     a.now = now
+    a.hold_limit()
     a.read_grammars()
     if a.caret_on() != was { a.stale = true }
     a.catch_up()

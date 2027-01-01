@@ -35,11 +35,11 @@ PY
 |---|---|---|---|
 | core | 61 | 58 | 95% |
 | ui | 22 | 18 | 81% |
-| workbench | 62 | 54 | 87% |
+| workbench | 63 | 56 | 88% |
 | extensions | 6 | 0 | 0% |
 | platform | 12 | 3 | 25% |
 | performance | 11 | 11 | 100% |
-| editor | 3 | 3 | 100% |
+| editor | 5 | 5 | 100% |
 
 ## core
 
@@ -142,7 +142,7 @@ PY
 | `workbench.tabs.basic` | P0 | VERIFIED | Editor tabs with dirty marks, close, reorder |  |
 | `workbench.tabs.preview` | P2 | TESTED | Preview tabs | A preview's name is dimmer, not in italics |
 | `workbench.tabs.split` | P2 | TESTED | Editor groups and splits | Sixteen groups at most; Tabs can't be dragged into another group or to an edge; commands and keys move them; No locked or maximized groups, and no second editor inside a group; After a restart each tab keeps its place, but editors of the same file start with one cursor |
-| `workbench.tabs.breadcrumbs` | P3 | NOT STARTED | Breadcrumbs |  |
+| `workbench.tabs.breadcrumbs` | P3 | TESTED | Breadcrumbs above the editor: folders, file and symbols with sibling pickers | Symbol crumbs require a language server providing document symbols |
 | `workbench.explorer.tree` | P0 | TESTED | File explorer tree | Folders with one folder in them aren't drawn as one row; No typing to find a row; Ignored files are worked out from .gitignore files, not asked of Git |
 | `workbench.explorer.ops` | P1 | TESTED | Create, rename, delete, move files | Pasting to and from Finder and other programs is written but hasn't been tried by hand; What was replaced can't be brought back by undo, as upstream; Merging folders is offered when moving, not when copying; Windows Reveal supports drive paths only and needs native UI testing; On Windows only fixed drives have a Recycle Bin; elsewhere deleting is refused |
 | `workbench.explorer.decorations` | P3 | TESTED | Git and problem badges | Not on tabs, only in the explorer |
@@ -189,17 +189,18 @@ PY
 | `workbench.lang.navigation` | P2 | TESTED | Go to definition and references | The code in a peek can be read, scrolled and gone to, but not edited there; A peek's size is fixed, and there's one at a time; In a comparison the places are listed in the panel; Editing a file while its places are listed doesn't move the others in the list |
 | `workbench.lang.rename-actions` | P2 | TESTED | Rename and code actions | No preview of a rename; A fix is only offered at the cursor, not from elsewhere on the line; Undoing a refactoring takes two steps: each file's text, and the files themselves in the explorer; A server can't replace a file that's there, even when it says so; Files of a refactoring are only tried with made-up answers, not a real server |
 | `workbench.lang.format` | P2 | TESTED | Format document and selection | One formatter per language, from its language server |
-| `workbench.lang.snippets` | P2 | TESTED | Snippets | editor.tabCompletion isn't read: a prefix is expanded from the list of suggestions; Folder snippets count for every file in the window; No CURRENT_TIMEZONE_NAME on Windows |
+| `workbench.lang.snippets` | P2 | TESTED | Snippets | Folder snippets count for every file in the window; No CURRENT_TIMEZONE_NAME on Windows |
 | `workbench.output.notifications` | P2 | TESTED | Notifications and output channels | Messages have no buttons, no progress and no severity; a server's question is shown and answered with nothing; Do Not Disturb lasts until the window closes; Lines in the Output panel aren't wrapped or selectable; Open Output in Editor has the whole text; No filter, log levels or log files |
 | `workbench.window.multi` | P2 | TESTED | Multiple windows | Each window is a process of its own; Editors can't be moved into a window of their own; Quitting one window leaves the others, and only the last one's files come back |
 | `workbench.agents.panel` | P1 | PARTIAL | Agents panel: talk to coding agents, approve what they run, review their edits | A first version: agents are named under codered.agents in the user's own settings and run as child processes over the Agent Client Protocol 1. No built-in model, account or network access. No real agent (Claude Code, Codex or other) has been tried; only fake ones, and the one test with a process is a shell script that does not run on Windows. Not tried on Linux or Windows.; One conversation at a time, not saved: it is lost on leaving the folder or quitting. No session list, loading or resuming.; No terminal capability, MCP servers, slash commands, modes, model or config options, attachments or context from the editor, images, or elicitation.; Answers are shown as the editor's Markdown boxes show text, without syntax colours in code blocks, clickable links, or selecting and copying from the conversation.; Review is per file: a comparison with the text before the first write, Keep and Undo. No keeping or undoing single changes. A file the agent made is undone by moving it to the Trash.; Reading and writing through the protocol stay inside the open folders, but an agent is an ordinary program: it can read, write and run things directly, without asking the editor.; Writing asks first when a file has unsaved changes or a part of its path starts with a dot or is a workspace file; other files that decide what runs, such as Makefiles, are written without asking. Hard links leading outside cannot be told apart.; The panel sits on the side opposite the primary side bar and cannot be moved elsewhere. Its width is not remembered between runs. |
 | `workbench.settings.explorer` | P1 | TESTED | Sort order, decorations, indent, the language of a new file, and what auto save leaves alone | Names are ordered by our own approximation of Intl.Collator, not the system's; explorer.sortOrder foldersNestsFiles sorts as default: there's no file nesting; workbench.tree.indent is the explorer's only |
 | `workbench.settings.search` | P1 | TESTED | Smart case, searching while typing, how many results, folding, order, line numbers and the word at the cursor | search.sortOrder is applied when the search has finished |
-| `workbench.settings.window-and-tabs` | P1 | TESTED | window.title, titleSeparator and the tabs' place, icons and close button; closing what's deleted | window.title: remoteName, focusedView, folderLocation, activeEditorState and the repository's variables are empty |
-| `workbench.settings.scm-and-problems` | P1 | TESTED | scm.diffDecorations, problems.sortOrder, git.enableSmartCommit, smartCommitChanges and confirmSync | The sync question has no "don't ask again"; problems.sortOrder applies when a server next sends its list |
+| `workbench.settings.window-and-tabs` | P1 | TESTED | window.title, titleSeparator and the tabs' place, icons and close button; closing what's deleted | window.title: remoteName and folderLocation are empty |
+| `workbench.settings.scm-and-problems` | P1 | TESTED | scm.diffDecorations, problems.sortOrder, git.enableSmartCommit, smartCommitChanges and confirmSync |  |
 | `notebooks.format` | P1 | TESTED | Notebooks (.ipynb, nbformat 4) read and written without losing anything | nbformat 2 and 3 open as read-only text; VS Code upgrades them; Saving an untouched notebook gives back the same bytes. Cells that are changed are written as upstream writes them |
 | `notebooks.editor` | P1 | PARTIAL | Notebook editor: code, Markdown and raw cells, outputs, cell commands and their keys, undo, hot exit | No Find, Replace, Go to Line, folding, selecting several cells, dragging cells, outline or notebook diff; No suggestions, hover or problems from a language server in cells; Undo is one list for the whole notebook; HTML output is shown as its plain text; JavaScript, widgets, LaTeX and JPEG outputs aren't shown; Markdown cells don't show pictures or tables as VS Code does; A picture partly scrolled past the top isn't drawn; Long output shows its first 30 lines with no way to see the rest; Every keystroke copies the file's text once, so very large notebooks type slower; Seen only on macOS, in pictures without a window |
 | `notebooks.execution` | P1 | PARTIAL | Running notebook cells on a Python kernel: run, run all, above, below, interrupt, restart | Run on a real kernel (ipykernel 6.31.0) only on macOS, with one small notebook; the tests use fake helpers; Python only, and no kernel picker: python3 on the PATH or python.defaultInterpreterPath from the user's own settings; input() isn't answered; update_display_data is ignored; What a running cell has put out goes into the file when it ends, and is lost if CodeRed quits first; No running-time or success marks, no variables view |
+| `workbench.editor.limit` | P2 | TESTED | workbench.editor.limit.* closes least-recently-used saved editors |  |
 
 ## extensions
 
@@ -251,4 +252,6 @@ PY
 |---|---|---|---|---|
 | `editor.settings.cursor-and-scrolling` | P1 | TESTED | The cursor's shape and blinking, the current line's mark, bracket matching and scrolling settings | editor.cursorBlinking: smooth, phase and expand blink as blink does; editor.mouseWheelZoom goes by the text zoom's steps |
 | `editor.settings.typing` | P1 | TESTED | Overtyping and deleting closers, copying and pasting with several cursors, comments, word separators and the multi-cursor key | editor.wordSeparators: whole-word Find and growing the selection still use the usual ones |
-| `editor.settings.suggest-kinds` | P1 | TESTED | editor.suggest.show... for each kind, and editor.snippetSuggestions | editor.suggest.showDeprecated, insertMode and tabCompletion aren't read; snippetSuggestions top and bottom order within CodeRed's own ranking, not upstream's fuzzy score |
+| `editor.settings.suggest-kinds` | P1 | TESTED | editor.suggest.show... for each kind, and editor.snippetSuggestions | editor.suggest.showDeprecated and insertMode aren't read; snippetSuggestions top and bottom order within CodeRed's own ranking, not upstream's fuzzy score |
+| `editor.format-as-you-edit` | P1 | TESTED | editor.formatOnPaste and editor.formatOnType via the language server | Only runs when an active language server advertises range or on-type formatting |
+| `editor.tab-completion-and-drag` | P1 | TESTED | editor.tabCompletion and editor.dragAndDrop for selected text |  |

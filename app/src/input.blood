@@ -7,6 +7,7 @@ pub fn App.input(mut a: App, move e: ui.InputEvent) needs { std.sys.Fs, std.os.L
         .Down { button, clicks } => a.press(e.x, e.y, e.mods, clicks.to_u64(), button)
         .Move => { a.drag(e.x, e.y); if a.grab is .None { a.point_term(e.x, e.y) }; if a.grab is .None && a.lift is .None { a.point_over(e.x, e.y, e.mods) } else if !a.tip.is_empty() { a.hush_tip() } }
         .Up { .. } if a.lift is .Some(_) => { a.grab = .None; a.drop_rows(e.x, e.y, e.mods) }
+        .Up { .. } if a.grab is .Lifted { .. } => a.drop_text(e.x, e.y, e.mods)
         .Up { .. } | .Cancel => { a.lift = .None; a.drop_mouse(); a.grab = .None; a.stale = true }
         .Leave => { a.point_away(); a.canvas.mouse_x = -1.0; a.canvas.mouse_y = -1.0; a.stale = true }
         .Wheel { dx, dy, precise } => { let k: f32 = if precise { 1.0 } else { a.line_h() * 3.0 }; a.wheel(e.x, e.y, dx * k, dy * k, e.mods) }
@@ -14,7 +15,7 @@ pub fn App.input(mut a: App, move e: ui.InputEvent) needs { std.sys.Fs, std.os.L
         .Text { text } => { let composed = !a.preedit.is_empty(); a.preedit = ""; if a.focus is .Term && a.question is .None && a.menu is .None { a.term_type(text) } else if composed || !a.letter_key(text) { a.put(text) } }
         .Composing { text, .. } => { a.preedit = text; a.typed_at = a.now; a.stale = true }
         .Focus => { a.show_self(); a.focused = true; a.stale = true; a.check_disk(); a.load_tree(); a.git_soon() }
-        .Blur => { a.focused = false; a.pressed = ""; a.preedit = ""; a.stale = true; a.left() }
+        .Blur => { if a.grab is .Lifted { .. } { a.grab = .None }; a.focused = false; a.pressed = ""; a.preedit = ""; a.stale = true; a.left() }
         _ => ()
     }
     a.follow_list()
@@ -22,7 +23,8 @@ pub fn App.input(mut a: App, move e: ui.InputEvent) needs { std.sys.Fs, std.os.L
 
 /// Text from the keyboard or an input method.
 pub fn App.put(mut a: App, text: str) {
-    if a.question is .Some(_) || text.is_empty() { return }
+    if a.question is .Some(_) || text.is_empty() || a.crumbing is .Some(_) { return }
+    if a.grab is .Lifted { .. } { a.grab = .None }
     a.hush_tip()
     if a.focus is .Term { a.term_type(text); return }
     // On a notebook's list of cells there's nothing to type into.
@@ -36,8 +38,11 @@ pub fn App.put(mut a: App, text: str) {
         if std.text.next_grapheme(text, 0) == text.len() { let _ = d.type_text(text) } else { let _ = d.insert(text) }
     } }
     a.follow_list()
-    // Suggestions and hints are worked out from the file's own text, which a notebook's cells aren't.
-    if text.len() <= 4 && a.book_keys() is .None { a.suggest_typed(text); a.hint_typed(text) }
+    // Suggestions, hints and on-type formatting are worked out from the file's own text, which a notebook's cells aren't.
+    if a.book_keys() is .None {
+        a.format_typed(text)
+        if text.len() <= 4 { a.suggest_typed(text); a.hint_typed(text) }
+    }
 }
 
 /// Whether the first half of a two-step key was just pressed.
@@ -81,8 +86,12 @@ pub fn App.press_key(mut a: App, key: ui.KeyIn, m: ui.Mods) needs { std.sys.Fs, 
         return
     }
     let c = chord(key, m)
+    // A key lets dragged text go where it was.
+    if a.grab is .Lifted { .. } { a.grab = .None; if c == "escape" { return } }
     if a.lift is .Some(_) { if c == "escape" { a.lift = .None }; return }
     if a.menu is .Some(_) { a.menu_key(c); return }
+    // The breadcrumbs keep the keyboard: other keys are commands or nothing.
+    if a.crumbing is .Some(_) { if !a.waiting() && a.crumb_key(c) { return }; let _ = a.bound(c); return }
     // Messages go away with Escape, which still does what else it does.
     if c == "escape" && a.picker is .None { if a.notes_open { a.run(.Notes); return }; a.hush_notes() }
     if a.focus == (Focus.In { field: .Name }) { match c { "enter" => { a.finish_name(); return }, "escape" => { a.stop_naming(); return }, _ => () } }
@@ -151,8 +160,8 @@ priv fn App.edit_key(mut a: App, key: ui.KeyIn, m: ui.Mods, c: str) {
     match key {
         // The space bar comes as a key and never as text.
         .Space => if !m.cmd && !m.ctrl { a.put(" ") }
-        .Enter => if editor && !m.cmd && !m.ctrl { a.with_doc { mut d => { let _ = d.newline() } } }
-        .Tab => if editor { a.with_doc { mut d => { let _ = if s { d.outdent_lines() } else { d.tab() } } } }
+        .Enter => if editor && !m.cmd && !m.ctrl { a.with_doc { mut d => { let _ = d.newline() } }; a.format_typed("\n") }
+        .Tab => if editor && !a.tab_key(s) { a.with_doc { mut d => { let _ = if s { d.outdent_lines() } else { d.tab() } } } }
         .Backspace => a.with_doc { mut d => { let _ = if mac && m.cmd { d.delete_line_left() } else if word { d.delete_word_left() } else { d.backspace() } } }
         .Delete => a.with_doc { mut d => { let _ = if mac && m.cmd { d.delete_line_right() } else if word { d.delete_word_right() } else { d.delete_right() } } }
         .Escape => if editor {
@@ -285,6 +294,8 @@ priv fn App.press(mut a: App, x: f32, y: f32, m: ui.Mods, clicks: u64, button: u
         return
     }
     if a.menu is .Some(_) && !(s.act is .Item { .. } | .BarName { .. }) { a.menu = .None; return }
+    // A press elsewhere shuts the breadcrumbs' list, and does what else it does.
+    if a.crumbing is .Some(_) && !(s.act is .Crumb { .. } | .CrumbRow { .. } | .CrumbSpace) { a.leave_crumbs(true) }
     if a.naming is .Some(_) && !(s.act is .Field { field } && field is .Name) { a.stop_naming() }
     if a.symbol is .Some(_) && !(s.act is .Field { field } && field is .Symbol) { a.stop_symbol() }
     if button is .Right || (button is .Left && m.ctrl && std.os.target() is .MacOs) { a.open_menu(x, y, s.act); return }
@@ -315,6 +326,7 @@ priv fn App.press(mut a: App, x: f32, y: f32, m: ui.Mods, clicks: u64, button: u
             for g in 0..f.groups.len() { if inside(f.groups[g].all, x, y) { a.to_group(g) } }
             a.do_act(s.act, clicks)
         }
+        .Crumb { .. } | .CrumbRow { .. } => a.press_crumb(s.act, x)
         act => a.do_act(act, clicks)
     }
 }
@@ -372,6 +384,8 @@ pub fn App.do_act(mut a: App, act: Act, clicks: u64) needs { std.sys.Fs, std.os.
         .BugDrop { at } => a.drop_bug(at)
         .BugAdd => { a.focus = .Debug; a.run(.AddWatch) }
         .Dots { .. } => ()
+        .Crumb { .. } | .CrumbRow { .. } => a.press_crumb(act, 1.0e6)
+        .CrumbSpace => ()
         .DockTab { tab } => a.open_dock(tab)
         .DockLine { at } => { a.take_dock(at, clicks < 2); if clicks > 1 { a.pin() } }
         .CloseFind => a.close_find()
@@ -412,6 +426,7 @@ priv fn App.press_text(mut a: App, g: u64, x: f32, y: f32, m: ui.Mods, clicks: u
         a.files[i].doc.seal()
         return
     }
+    if clicks == 1 && !gutter && !m.shift && !m.opt && a.lift_text(g, x, y) { return }
     a.files[i].doc.set_sel(from, to)
     a.grab = .Text { group: g, unit, from, to }
 }
@@ -443,6 +458,7 @@ priv fn App.drag(mut a: App, x: f32, y: f32) {
         .Dock => a.size_dock(x, y)
         .Chat => a.size_chat(x)
         .Cell => a.nb_drag(x, y)
+        .Lifted { .. } => a.carry_text(x, y)
         .Edge { row, part, .. } => a.drag_edge(row, part, x, y)
         .Term { .. } => a.pick_term(x, y)
         .TermMouse => a.drag_mouse(x, y)
@@ -470,6 +486,7 @@ priv fn App.wheel(mut a: App, x: f32, y: f32, dx: f32, dy: f32, m: ui.Mods) {
     if a.peeked is .Some(_) && a.canvas.hit(x, y) is .Some(s) && s.act is .PeekLine { .. } | .PeekList | .PeekCode { a.wheel_peek(s.act, dx, dy); return }
     let held = std.mem.take(mut a.menu)
     if move held is .Some(m) && m.room > 0.0 && m.high() > m.room + 1.0 { let q = move m; q.top += dy; a.menu = .Some(move q); a.stale = true; return }
+    if a.crumbing is .Some(c) && c.list is .Some(_) && a.canvas.hit(x, y) is .Some(s) && s.act is .CrumbRow { .. } | .CrumbSpace { a.wheel_crumbs(dy); return }
     if a.chat.open && inside(f.chat, x, y) { a.wheel_chat(x, y, dy); return }
     if a.side_open && inside(f.side, x, y) { match a.panel { .Search => a.look.top += dy, .Scm => a.git.top += dy, .Debug => a.debug.top += dy, .Files => a.tree_top += dy }; a.stale = true; return }
     if a.dock.open && inside(f.dock, x, y) { if a.dock.tab is .Terminal { a.wheel_term(x, y, dy); return }; if a.dock.tab is .Console { a.debug.back -= dy }; if a.dock.tab is .Output { a.scroll_log(0.0 - dy) }; a.dock.top += dy; a.stale = true; return }
@@ -491,7 +508,7 @@ priv fn App.wheel(mut a: App, x: f32, y: f32, dx: f32, dy: f32, m: ui.Mods) {
 
 pub fn App.pointer(a: App) -> Pointer {
     match a.grab {
-        .Side => .Across, .Chat => .Across, .Edge { down, .. } => if down { .Down } else { .Across }, .Dock => if a.dock_at() is .Left | .Right { .Across } else { .Down }, .Text { .. } | .Box { .. } | .Term { .. } | .Cell => .Beam, .Thumb { .. } | .Map { .. } | .Across { .. } | .TermMouse => .Arrow
+        .Side => .Across, .Chat => .Across, .Edge { down, .. } => if down { .Down } else { .Across }, .Dock => if a.dock_at() is .Left | .Right { .Across } else { .Down }, .Text { .. } | .Box { .. } | .Term { .. } | .Cell => .Beam, .Thumb { .. } | .Map { .. } | .Across { .. } | .TermMouse | .Lifted { .. } => .Arrow
         .None => match a.canvas.hit(a.canvas.mouse_x, a.canvas.mouse_y) { .Some(s) => if s.act is .TermText && a.term_link is .Some(_) { .Hand } else { s.pointer }, .None => .Arrow }
     }
 }

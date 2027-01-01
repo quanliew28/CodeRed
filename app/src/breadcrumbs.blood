@@ -1,0 +1,557 @@
+/// Breadcrumbs: above each editor, the folders, the file and the symbols the cursor is in, and a
+/// list of what's beside each. Follows upstream's breadcrumbsModel.ts, breadcrumbsControl.ts,
+/// breadcrumbsPicker.ts and outlineModel.ts.
+namespace codered
+
+pub const CRUMBS_H: f32 = 22.0
+priv const CRUMB_ROWS: u64 = 12
+priv const LIST_W: f32 = 280.0
+priv const STEP_IN: f32 = 12.0
+
+/// What follows `breadcrumbs.`, in the order of the protocol's SymbolKind from 1.
+pub const CRUMB_KINDS: [str; 26] = ["showFiles", "showModules", "showNamespaces", "showPackages", "showClasses", "showMethods", "showProperties", "showFields", "showConstructors", "showEnums", "showInterfaces", "showFunctions", "showVariables", "showConstants", "showStrings", "showNumbers", "showBooleans", "showArrays", "showObjects", "showKeys", "showNull", "showEnumMembers", "showStructs", "showEvents", "showOperators", "showTypeParameters"]
+
+/// One part of the bar. A `symbol` without `at` stands for the symbols when the cursor is in none.
+pub struct Crumb { pub label: str, pub path: str = "", pub dir: bool = false, pub symbol: bool = false, pub at: Option<u64> = .None }
+
+/// A row of a list: a folder or file, or the symbol at `symbol`. `more` when it holds something.
+pub struct CrumbRow { pub label: str, pub path: str = "", pub depth: u64 = 0, pub dir: bool = false, pub open: bool = false, pub more: bool = false, pub symbol: Option<u64> = .None }
+
+/// An open list. `base` is the folder it starts in, `version` that of the symbols, `was` how far
+/// down the text was before the list moved it about.
+pub struct CrumbList { pub rows: Vec<CrumbRow> = [], pub at: u64 = 0, pub top: u64 = 0, pub symbols: bool = false, pub base: str = "", pub opened: Vec<str> = [], pub version: u64 = 0, pub was: f64 = 0.0 }
+
+/// The bar of group `group` has the keyboard, on part `at` of it.
+pub struct Crumbing { pub group: u64, pub file: u64, pub at: u64, pub list: Option<CrumbList> = .None }
+
+/// The file in front of group `g`, if a bar goes with it.
+priv fn App.crumbed(a: App, g: u64) -> Option<u64> {
+    if g >= a.groups.len() || a.groups[g].tabs.is_empty() { return .None }
+    let .Some(i) = a.index(a.groups[g].tabs[a.groups[g].at].file) else { return .None }
+    // A text that belongs to no file has none, as upstream has it for untitled ones.
+    if a.files[i].path.is_empty() { .None } else { .Some(i) }
+}
+
+pub fn App.crumbs_h(a: App, g: u64) -> f32 { if a.settings.crumbs && a.crumbed(g) is .Some(_) { CRUMBS_H } else { 0.0 } }
+
+/// Whether the bar needs the server's symbols for file `i`.
+pub fn App.crumbs_symbols(a: App, i: u64) -> bool { a.settings.crumbs && a.settings.crumbs_symbols != "off" && !a.files[i].big() }
+
+// --- symbols ------------------------------------------------------------------------------------------------
+
+priv fn not_after(x: codered.lsp.Pos, y: codered.lsp.Pos) -> bool { !before(y, x) }
+
+/// The symbols by where they start, outer before inner, and the one that holds each.
+pub fn symbol_tree(items: Vec<codered.lsp.Symbol>) -> (Vec<u64>, Vec<Option<u64>>) {
+    let order = [k for k in 0..items.len()]
+    order.sort_by({ (x: u64, y: u64) -> Ordering => {
+        let (p, q) = (items[x].whole, items[y].whole)
+        if before(p.start, q.start) { .Less } else if before(q.start, p.start) { .Greater } else if before(q.end, p.end) { .Less } else if before(p.end, q.end) { .Greater } else { x.cmp(y) }
+    } })
+    let up: Vec<Option<u64>> = [.None for _ in 0..items.len()]
+    let around: Vec<u64> = []
+    for k in order {
+        let mine = items[k].whole
+        while around.len() > 0 {
+            let w = items[around[around.len() - 1]].whole
+            if not_after(w.start, mine.start) && not_after(mine.end, w.end) { break }
+            around.truncate(around.len() - 1)
+        }
+        if around.len() > 0 { up[k] = .Some(around[around.len() - 1]) }
+        around.push(k)
+    }
+    (order, up)
+}
+
+/// The symbols that hold `at`, outermost first: at each level the first that does.
+pub fn symbol_chain(items: Vec<codered.lsp.Symbol>, at: codered.lsp.Pos) -> Vec<u64> {
+    let (order, up) = symbol_tree(items)
+    let out: Vec<u64> = []
+    let holder: Option<u64> = .None
+    for k in order {
+        if up[k] != holder || !not_after(items[k].whole.start, at) || !not_after(at, items[k].whole.end) { continue }
+        out.push(k)
+        holder = .Some(k)
+    }
+    out
+}
+
+priv fn shows(hidden: u64, kind: u64) -> bool { kind == 0 || kind > 26 || hidden & (1u64 << kind) == 0 }
+
+/// The icon for a kind of symbol.
+pub fn symbol_icon(kind: u64) -> str {
+    match kind {
+        5 | 23 => "cube", 6 | 9 | 12 => "function", 7 | 8 | 20 => "wrench", 10 | 11 | 22 => "list.bullet", 13 => "textformat.abc", 14 | 16 | 17 => "number"
+        1 => "doc.on.doc", 2 | 3 | 4 | 19 => "curlybraces", 21 => "key", _ => "circle"
+    }
+}
+
+/// The symbol rows that show, with those named in `opened` unfolded.
+pub fn symbol_rows(items: Vec<codered.lsp.Symbol>, opened: Vec<str>, sort: str, hidden: u64) -> Vec<CrumbRow> {
+    let (order, up) = symbol_tree(items)
+    let out: Vec<CrumbRow> = []
+    rows_below(items, order, up, .None, 0, opened, sort, hidden, mut out)
+    out
+}
+
+priv fn rows_below(items: Vec<codered.lsp.Symbol>, order: Vec<u64>, up: Vec<Option<u64>>, holder: Option<u64>, depth: u64, opened: Vec<str>, sort: str, hidden: u64, mut out: Vec<CrumbRow>) {
+    if depth > 32 { return }
+    let mine = [k for k in order if up[k] == holder && shows(hidden, items[k].kind)]
+    // `order` is by position already.
+    if sort == "name" || sort == "type" {
+        mine.sort_by({ (x: u64, y: u64) -> Ordering => {
+            if sort == "type" && items[x].kind != items[y].kind { items[x].kind.cmp(items[y].kind) } else { match codered.core.name_order(items[x].name, items[y].name, .Mixed) { .Equal => x.cmp(y), o => o } }
+        } })
+    }
+    for k in mine {
+        let open = opened.contains("#$k")
+        let more = order.any({ (c: u64) -> bool => up[c] == Option<u64>.Some(k) && shows(hidden, items[c].kind) })
+        out.push(CrumbRow { label: items[k].name.trim().clone(), depth, open, more, symbol: .Some(k) })
+        if open { rows_below(items, order, up, .Some(k), depth + 1, opened, sort, hidden, mut out) }
+    }
+}
+
+// --- the bar ------------------------------------------------------------------------------------------------
+
+/// The parts of the bar of group `g`.
+pub fn App.crumbs_of(a: App, g: u64) -> Vec<Crumb> {
+    let out: Vec<Crumb> = []
+    let .Some(i) = a.crumbed(g) else { return out }
+    let path = a.files[i].path.clone()
+    if a.settings.crumbs_file != "off" {
+        let root = a.root_of(path)
+        let at = if root.is_empty() { "/" } else { root.clone() }
+        // With several folders, which one comes first.
+        if !root.is_empty() && (a.folders.len() > 1 || root == path) {
+            let name = match a.root_at(path) { .Some(k) => a.folders[k].name.clone(), .None => base_name(root) }
+            out.push(Crumb { label: name, path: root.clone(), dir: true })
+        }
+        let rest = if root.is_empty() { (if path.starts_with("/") { path[1..].clone() } else { path.clone() }) } else { below_dir(path, root) }
+        for part in rest.split("/") {
+            if part.is_empty() { continue }
+            at = join(at, part)
+            out.push(Crumb { label: part.clone(), path: at.clone(), dir: true })
+        }
+        if out.len() > 0 && out[out.len() - 1].path == path { let n = out.len() - 1; out[n].dir = false }
+        if a.settings.crumbs_file == "last" && out.len() > 1 { let last = out[out.len() - 1].clone(); out = [last] }
+    }
+    if a.settings.crumbs_symbols == "off" || a.files[i].symbols.is_empty() { return out }
+    let (sels, main) = a.sels_of(g, i)
+    let head = std.num.min(sels[std.num.min(main, sels.len() - 1)].head, a.files[i].doc.buf.len())
+    let chain = symbol_chain(a.files[i].symbols, a.files[i].place_of(head))
+    let hidden = a.format_of(i).crumbs_hidden
+    let shown: Vec<u64> = []
+    // Nothing inside one that's left out shows either.
+    for k in chain { if !shows(hidden, a.files[i].symbols[k].kind) { break }; shown.push(k) }
+    let from = if a.settings.crumbs_symbols == "last" && shown.len() > 0 { shown.len() - 1 } else { 0 }
+    for n in from..shown.len() { let k = shown[n]; out.push(Crumb { label: a.files[i].symbols[k].name.trim().clone(), symbol: true, at: .Some(k) }) }
+    if shown.is_empty() { out.push(Crumb { label: "\u{2026}", symbol: true }) }
+    out
+}
+
+pub fn App.paint_crumbs(mut a: App, g: u64, at: ui.Rect) {
+    if at.h <= 0.0 { return }
+    let t = a.theme
+    a.canvas.sheet(at, .Some(t.bg))
+    let .Some(i) = a.crumbed(g) else { return }
+    let parts = a.crumbs_of(g)
+    let focused: Option<u64> = match a.crumbing { .Some(c) => if c.group == g && c.file == a.files[i].id && !parts.is_empty() { .Some(std.num.min(c.at, parts.len() - 1)) } else { .None }, .None => .None }
+    let icons = a.settings.crumbs_icons
+    let widths: Vec<f32> = []
+    for k in 0..parts.len() {
+        let pic: f32 = if icons && (parts[k].at is .Some(_) || (!parts[k].symbol && !parts[k].dir && !a.file_icons.glyphs.is_empty())) { 19.0 } else { 0.0 }
+        widths.push(a.canvas.width(parts[k].label, T_UI) + pic + 8.0)
+    }
+    // The part with the keyboard stays in view, or else the last one.
+    let end: f32 = 8.0
+    let last = focused ?? if parts.is_empty() { 0 } else { parts.len() - 1 }
+    for k in 0..parts.len() { if k <= last { end += widths[k] + if k > 0 { 14.0 } else { 0.0 } } }
+    let x = at.x + 8.0 - std.f32.max(end - (at.w - 8.0), 0.0)
+    for k in 0..parts.len() {
+        if k > 0 { a.canvas.icon(rect(x, at.y, 14.0, at.h), "chevron.right", 8.0, t.faint); x += 14.0 }
+        let r = rect(x, at.y, widths[k], at.h)
+        x += widths[k]
+        if r.x + r.w <= at.x { continue }
+        if r.x >= at.x + at.w { break }
+        let hot = a.canvas.spot(r, .Crumb { group: g, at: k }, .Hand)
+        let on = focused == Option<u64>.Some(k)
+        if on { a.canvas.fill(r, t.select, 3.0) }
+        let ink = if on || hot { t.text } else { t.dim }
+        let from = r.x + 4.0
+        if icons && parts[k].at is .Some(s) && s < a.files[i].symbols.len() {
+            let kind = a.files[i].symbols[s].kind
+            a.canvas.icon(rect(from, r.y, 16.0, r.h), symbol_icon(kind), 9.5, ink)
+            from += 19.0
+        } else if icons && !parts[k].symbol && !parts[k].dir {
+            // Folders have no picture here, as upstream has it.
+            from += a.file_glyph(parts[k].path.clone(), parts[k].label.clone(), false, false, from, r.y, r.h)
+        }
+        let _ = a.canvas.label(rect(from, r.y, r.x + r.w - from, r.h), parts[k].label, T_UI, ink)
+    }
+}
+
+// --- the lists ----------------------------------------------------------------------------------------------
+
+/// What's in `dir`, folders first, with the folders named in `opened` unfolded.
+priv fn App.crumb_files(a: App, dir: str, depth: u64, opened: Vec<str>, mut out: Vec<CrumbRow>) needs { std.sys.Fs } {
+    if depth > 32 || out.len() > 5000 { return }
+    let items = (try std.sys.Fs.list(dir)).ok() ?? Vec.new<std.sys.DirEntry>()
+    let names = [e.name.clone() for e in items]
+    let root = a.root_of(dir)
+    let found: Vec<(bool, str)> = []
+    for e in items {
+        let path = join(dir, e.name)
+        // `files.exclude`.
+        if !root.is_empty() && a.left_out(root, below_dir(path, root), names) { continue }
+        let is_dir = match e.kind { .Dir => true, .Symlink => match try std.sys.Fs.stat(path) { .Ok(s) => s.kind is .Dir, .Err(_) => false }, _ => false }
+        found.push((is_dir, e.name.clone()))
+    }
+    found.sort_by({ (x: (bool, str), y: (bool, str)) -> Ordering => if x.0 != y.0 { if x.0 { .Less } else { .Greater } } else { codered.core.name_order(x.1, y.1, .Mixed) } })
+    for (is_dir, name) in found {
+        let path = join(dir, name)
+        let open = is_dir && opened.contains(path)
+        out.push(CrumbRow { label: name.clone(), path: path.clone(), depth, dir: is_dir, open, more: is_dir })
+        if open { a.crumb_files(path, depth + 1, opened, mut out) }
+    }
+}
+
+/// Makes the rows of a list from what's unfolded in it.
+priv fn App.fill_list(a: App, i: u64, mut l: CrumbList) needs { std.sys.Fs } {
+    let rows: Vec<CrumbRow> = []
+    if l.symbols {
+        let fmt = a.format_of(i)
+        rows = symbol_rows(a.files[i].symbols, l.opened, fmt.crumbs_sort, fmt.crumbs_hidden)
+    } else if l.base.is_empty() {
+        // The folders of a workspace.
+        for p in a.folders {
+            let open = l.opened.contains(p.path)
+            rows.push(CrumbRow { label: p.name.clone(), path: p.path.clone(), dir: true, open, more: true })
+            if open { a.crumb_files(p.path, 1, l.opened, mut rows) }
+        }
+    } else { a.crumb_files(l.base, 0, l.opened, mut rows) }
+    l.rows = move rows
+    if l.at >= l.rows.len() { l.at = if l.rows.is_empty() { 0 } else { l.rows.len() - 1 } }
+}
+
+priv fn CrumbList.look_at(mut l: CrumbList, at: u64) {
+    l.at = at
+    if at < l.top { l.top = at }
+    if at >= l.top + CRUMB_ROWS { l.top = at - (CRUMB_ROWS - 1) }
+}
+
+/// Gives the keyboard to part `at` of the bar in front, and with `list` opens what's beside it.
+pub fn App.open_crumb(mut a: App, g: u64, at: u64, list: bool) needs { std.sys.Fs } {
+    a.leave_crumbs(true)
+    a.to_group(g)
+    let .Some(i) = a.crumbed(g) else { return }
+    let parts = a.crumbs_of(g)
+    if at >= parts.len() { return }
+    a.stop_hints()
+    a.hush_tip()
+    a.list = .None
+    a.focus = .Editor
+    a.stale = true
+    let now = Crumbing { group: g, file: a.files[i].id, at }
+    if list {
+        let c = parts[at].clone()
+        let l = CrumbList { symbols: c.symbol, version: a.files[i].outline.version, was: a.groups[g].tabs[a.groups[g].at].top }
+        let want: Option<u64> = c.at
+        if c.symbol {
+            // What holds the one pressed on is unfolded, and it isn't.
+            let (_, up) = symbol_tree(a.files[i].symbols)
+            let k = c.at
+            while k is .Some(n) { if up[n] is .Some(p) { l.opened.push("#$p") }; k = up[n] }
+        } else {
+            // A folder of a workspace stands beside the other folders.
+            let root = a.folders.len() > 1 && a.root_of(c.path) == c.path
+            l.base = if root { "" } else { parent_of(c.path) }
+        }
+        a.fill_list(i, mut l)
+        let found: u64 = 0
+        for k in 0..l.rows.len() { if if c.symbol { l.rows[k].symbol == want } else { l.rows[k].path == c.path } { found = k } }
+        l.look_at(found)
+        now.list = .Some(move l)
+    }
+    a.crumbing = .Some(move now)
+}
+
+/// Gives the keyboard back to the text. With `restore` the text goes back to where it was.
+pub fn App.leave_crumbs(mut a: App, restore: bool) {
+    let held = std.mem.take(mut a.crumbing)
+    let .Some(c) = move held else { return }
+    a.stale = true
+    if !restore { return }
+    if c.list is .Some(l) && l.symbols && c.group < a.groups.len() && !a.groups[c.group].tabs.is_empty() && a.groups[c.group].tabs[a.groups[c.group].at].file == c.file {
+        let at = a.groups[c.group].at
+        a.groups[c.group].tabs[at].top = l.was
+    }
+}
+
+/// Shows the symbol that the list is on, as upstream previews it.
+priv fn App.peep_symbol(mut a: App, g: u64, i: u64, k: u64) {
+    if k >= a.files[i].symbols.len() { return }
+    let line = std.num.min(a.files[i].symbols[k].at.start.line, a.files[i].doc.buf.line_count() - 1)
+    let area = a.frame().groups[g].text
+    let .Some((_, laid)) = a.lay(g) else { return }
+    let y = a.groups[g].laid[laid].rows.of_line(line).to_f64() * a.line_h().to_f64()
+    let at = a.groups[g].at
+    a.groups[g].tabs[at].top = std.f64.max(y - area.h.to_f64() / 2.0, 0.0)
+}
+
+/// Opens a file, unfolds a folder, or goes to a symbol. `aside` puts a file beside.
+priv fn App.take_crumb_row(mut a: App, k: u64, aside: bool) needs { std.sys.Fs } {
+    let held = std.mem.take(mut a.crumbing)
+    let .Some(c) = move held else { return }
+    let now = move c
+    let .Some(i) = a.index(now.file) else { return }
+    let list = std.mem.take(mut now.list)
+    let .Some(l) = move list else { return }
+    let l = move l
+    a.stale = true
+    if k >= l.rows.len() { now.list = .Some(move l); a.crumbing = .Some(move now); return }
+    let row = l.rows[k].clone()
+    if row.dir {
+        if row.open { l.opened = [p.clone() for p in l.opened if p != row.path] } else { l.opened.push(row.path.clone()) }
+        a.fill_list(i, mut l)
+        l.look_at(std.num.min(k, if l.rows.is_empty() { 0 } else { l.rows.len() - 1 }))
+        now.list = .Some(move l)
+        a.crumbing = .Some(move now)
+        return
+    }
+    if row.symbol is .Some(s) {
+        if s >= a.files[i].symbols.len() { return }
+        a.to_group(now.group)
+        a.focus = .Editor
+        let to = a.files[i].offset(a.files[i].symbols[s].at.start)
+        a.files[i].doc.set_cursor(to)
+        a.center()
+        return
+    }
+    a.to_group(now.group)
+    if aside { a.split_to(.Right) }
+    let _ = a.peek(row.path)
+    a.focus = .Editor
+}
+
+/// Unfolds or folds row `k`.
+priv fn App.turn_row(mut a: App, k: u64) needs { std.sys.Fs } {
+    let held = std.mem.take(mut a.crumbing)
+    let .Some(c) = move held else { return }
+    let now = move c
+    let list = std.mem.take(mut now.list)
+    let i = a.index(now.file)
+    if move list is .Some(l) && i is .Some(i) {
+        let l = move l
+        if k < l.rows.len() && l.rows[k].more {
+            let name = if l.rows[k].symbol is .Some(s) { "#$s" } else { l.rows[k].path.clone() }
+            if l.rows[k].open { l.opened = [p.clone() for p in l.opened if p != name] } else { l.opened.push(name) }
+            a.fill_list(i, mut l)
+            l.look_at(std.num.min(k, if l.rows.is_empty() { 0 } else { l.rows.len() - 1 }))
+        }
+        now.list = .Some(move l)
+    }
+    a.crumbing = .Some(move now)
+    a.stale = true
+}
+
+priv fn App.point_row(mut a: App, k: u64) {
+    let held = std.mem.take(mut a.crumbing)
+    let .Some(c) = move held else { return }
+    let now = move c
+    let list = std.mem.take(mut now.list)
+    if move list is .Some(l) {
+        let l = move l
+        if k < l.rows.len() {
+            l.look_at(k)
+            if l.rows[k].symbol is .Some(s) && a.index(now.file) is .Some(i) { a.peep_symbol(now.group, i, s) }
+        }
+        now.list = .Some(move l)
+    }
+    a.crumbing = .Some(move now)
+    a.stale = true
+}
+
+/// On to the next part of the bar, or back.
+priv fn App.step_crumb(mut a: App, right: bool) needs { std.sys.Fs } {
+    let (g, at, list) = match a.crumbing { .Some(c) => (c.group, c.at, c.list is .Some(_)), .None => return }
+    let n = a.crumbs_of(g).len()
+    if n == 0 { a.leave_crumbs(true); return }
+    let to = if right { std.num.min(at + 1, n - 1) } else if at > 0 { std.num.min(at - 1, n - 1) } else { 0 }
+    a.open_crumb(g, to, list)
+}
+
+/// A key while the bar or its list has the keyboard. False for one that's neither's.
+pub fn App.crumb_key(mut a: App, c: str) -> bool needs { std.sys.Fs } {
+    let mac = std.os.target() is .MacOs
+    // The other keys for the next part, with a list open.
+    let far_left = if mac { "alt+left" } else { "ctrl+left" }
+    let far_right = if mac { "alt+right" } else { "ctrl+right" }
+    let beside = if mac { "cmd+enter" } else { "ctrl+enter" }
+    a.stale = true
+    let (g, at) = match a.crumbing { .Some(x) => (x.group, x.at), .None => return false }
+    let listed: Option<(u64, u64, Option<CrumbRow>)> = match a.crumbing { .Some(x) => match x.list { .Some(l) => .Some((l.at, l.rows.len(), if l.at < l.rows.len() { .Some(l.rows[l.at].clone()) } else { .None })), .None => .None }, .None => .None }
+    if c == "escape" { a.leave_crumbs(true); return true }
+    if listed is .Some((k, n, row)) {
+        if c == far_left { a.step_crumb(false); return true }
+        if c == far_right { a.step_crumb(true); return true }
+        let to: Option<u64> = match c {
+            "down" => .Some(if k + 1 < n { k + 1 } else { k })
+            "up" => .Some(if k > 0 { k - 1 } else { 0 })
+            "home" => .Some(0)
+            "end" => .Some(if n > 0 { n - 1 } else { 0 })
+            "pagedown" => .Some(std.num.min(k + CRUMB_ROWS - 1, if n > 0 { n - 1 } else { 0 }))
+            "pageup" => .Some(if k >= CRUMB_ROWS - 1 { k - (CRUMB_ROWS - 1) } else { 0 })
+            _ => .None
+        }
+        if to is .Some(to) { a.point_row(to); return true }
+        match c {
+            "enter" => { a.take_crumb_row(k, false); return true }
+            "space" => { a.take_crumb_row(k, false); return true }
+            "right" => { if row is .Some(r) && r.more { if !r.open { a.turn_row(k) } else if k + 1 < n { a.point_row(k + 1) } }; return true }
+            "left" => {
+                if row is .Some(r) {
+                    if r.open { a.turn_row(k) } else if r.depth > 0 {
+                        let up = k
+                        if a.crumbing is .Some(x) && x.list is .Some(l) { while up > 0 && l.rows[up].depth >= r.depth { up -= 1 } }
+                        a.point_row(up)
+                    }
+                }
+                return true
+            }
+            _ => { if c == beside { a.take_crumb_row(k, true); return true }; return false }
+        }
+    }
+    if c == "left" || c == far_left || (mac && c == "cmd+left") { a.step_crumb(false); return true }
+    if c == "right" || c == far_right || (mac && c == "cmd+right") { a.step_crumb(true); return true }
+    if c == "enter" || c == "down" { a.open_crumb(g, at, true); return true }
+    if c == "space" || c == beside {
+        // Shows what the part is: a file or symbol in the editor, a folder by what's in what follows.
+        let parts = a.crumbs_of(g)
+        if at >= parts.len() { return true }
+        let part = parts[at].clone()
+        if part.dir { if at + 1 < parts.len() { a.open_crumb(g, at + 1, true) }; return true }
+        a.leave_crumbs(true)
+        if part.at is .Some(s) && a.crumbed(g) is .Some(i) && s < a.files[i].symbols.len() {
+            let to = a.files[i].offset(a.files[i].symbols[s].at.start)
+            a.files[i].doc.set_cursor(to)
+            a.center()
+        }
+        a.focus = .Editor
+        return true
+    }
+    false
+}
+
+pub fn App.crumbs_do(mut a: App, cmd: Cmd) needs { std.sys.Fs, std.os.Libc } {
+    if cmd is .Crumbs {
+        a.leave_crumbs(true)
+        let _ = a.set_setting("breadcrumbs.enabled", if a.settings.crumbs { "false" } else { "true" })
+        return
+    }
+    // With the bar off, the key for choosing turns it on first.
+    if !a.settings.crumbs {
+        if !(cmd is .CrumbsSelect) || !a.set_setting("breadcrumbs.enabled", "true") { return }
+    }
+    let g = a.group
+    let n = a.crumbs_of(g).len()
+    if n > 0 { a.open_crumb(g, n - 1, cmd is .CrumbsSelect) }
+}
+
+/// A press on the bar or its list.
+pub fn App.press_crumb(mut a: App, act: Act, x: f32) needs { std.sys.Fs } {
+    match act {
+        .Crumb { group, at } => {
+            // A second press on the same part shuts its list.
+            if a.crumbing is .Some(c) && c.group == group && c.at == at && c.list is .Some(_) { a.leave_crumbs(true) } else { a.open_crumb(group, at, true) }
+        }
+        .CrumbRow { at } => {
+            // A symbol is unfolded by its arrow alone, a folder by all its row.
+            let twisty = match a.crumbing {
+                .Some(c) => match c.list { .Some(l) => at < l.rows.len() && l.rows[at].more && l.rows[at].symbol is .Some(_) && a.canvas.spots.any({ (s: Spot) -> bool => s.act == (Act.CrumbRow { at }) && x < s.at.x + 18.0 + l.rows[at].depth.to_f32() * STEP_IN }), .None => false }
+                .None => false
+            }
+            if twisty { a.turn_row(at) } else { a.take_crumb_row(at, false) }
+        }
+        _ => ()
+    }
+}
+
+pub fn App.wheel_crumbs(mut a: App, dy: f32) {
+    let held = std.mem.take(mut a.crumbing)
+    let .Some(c) = move held else { return }
+    let now = move c
+    let list = std.mem.take(mut now.list)
+    if move list is .Some(l) {
+        let l = move l
+        let step = std.num.max((std.f32.abs(dy) / ROW_H).to_u64(), 1)
+        let most = if l.rows.len() > CRUMB_ROWS { l.rows.len() - CRUMB_ROWS } else { 0 }
+        // Wheel movement is already in the direction the rows go.
+        l.top = if dy > 0.0 { std.num.min(l.top + step, most) } else if l.top > step { l.top - step } else { 0 }
+        now.list = .Some(move l)
+    }
+    a.crumbing = .Some(move now)
+    a.stale = true
+}
+
+pub fn App.paint_crumb_list(mut a: App) {
+    let (g, file, part, version, symbols) = match a.crumbing {
+        .Some(c) => match c.list { .Some(l) => (c.group, c.file, c.at, l.version, l.symbols), .None => return }
+        .None => return
+    }
+    // Gone with the file, or with the symbols it was made from.
+    let i = match a.crumbed(g) { .Some(i) => i, .None => { a.leave_crumbs(false); return } }
+    if a.files[i].id != file || (symbols && a.files[i].outline.version != version) { a.leave_crumbs(false); return }
+    let t = a.skin(.List)
+    let anchor = rect(a.frame().groups[g].crumbs.x, a.frame().groups[g].crumbs.y, 0.0, CRUMBS_H)
+    for s in a.canvas.spots { if s.act == (Act.Crumb { group: g, at: part }) { anchor = s.at } }
+    let held = std.mem.take(mut a.crumbing)
+    let .Some(c) = move held else { return }
+    let now = move c
+    if now.list is .Some(l) {
+        let n = std.num.min(l.rows.len(), CRUMB_ROWS)
+        let w = std.f32.min(LIST_W, std.f32.max(a.w - 8.0, 0.0))
+        let h = std.num.max(n, 1).to_f32() * ROW_H + 6.0
+        let at = rect(std.f32.max(std.f32.min(anchor.x, a.w - w - 4.0), 4.0), anchor.y + anchor.h + 2.0, w, h)
+        a.canvas.float(at, t.panel)
+        let _ = a.canvas.spot(at, .CrumbSpace, .Arrow)
+        if l.rows.is_empty() { let _ = a.canvas.label(rect(at.x + 10.0, at.y + 3.0, w - 14.0, ROW_H), "No elements", T_UI, t.dim) }
+        let end = std.num.min(l.rows.len(), l.top + CRUMB_ROWS)
+        for k in l.top..end {
+            let row = l.rows[k].clone()
+            let r = rect(at.x + 3.0, at.y + 3.0 + (k - l.top).to_f32() * ROW_H, w - 6.0, ROW_H)
+            let hot = a.canvas.spot(r, .CrumbRow { at: k }, .Hand)
+            if k == l.at { a.canvas.fill(r, t.select, 3.0) } else if hot { a.canvas.fill(r, t.hover, 3.0) }
+            let ink = if k == l.at { t.on_select ?? t.text } else { t.text }
+            let x = r.x + 4.0 + row.depth.to_f32() * STEP_IN
+            if row.more { a.canvas.icon(rect(x, r.y, 12.0, r.h), if row.open { "chevron.down" } else { "chevron.right" }, 8.0, t.dim) }
+            x += 14.0
+            if row.symbol is .Some(s) && s < a.files[i].symbols.len() {
+                if a.settings.crumbs_icons { a.canvas.icon(rect(x, r.y, 16.0, r.h), symbol_icon(a.files[i].symbols[s].kind), 9.5, t.dim); x += 19.0 }
+            } else if row.symbol is .None { x += a.file_glyph(row.path.clone(), row.label.clone(), row.dir, row.open, x, r.y, r.h) }
+            let _ = a.canvas.label(rect(x, r.y, r.x + r.w - x - 4.0, r.h), row.label, T_UI, ink)
+        }
+    }
+    a.crumbing = .Some(move now)
+}
+
+/// What a screen reader calls a part of the bar, and a row of its list.
+pub fn App.say_crumb(a: App, g: u64, at: u64) -> str {
+    let parts = a.crumbs_of(g)
+    if at >= parts.len() { return "" }
+    if parts[at].symbol && parts[at].at is .None { "Symbols" } else { "${parts[at].label}, ${if parts[at].symbol { "symbol" } else if parts[at].dir { "folder" } else { "file" }} in breadcrumbs" }
+}
+
+pub fn App.say_crumb_row(a: App, k: u64) -> str {
+    let .Some(c) = a.crumbing else { return "" }
+    let .Some(l) = c.list else { return "" }
+    if k >= l.rows.len() { return "" }
+    "${l.rows[k].label}${if l.rows[k].more { if l.rows[k].open { ", unfolded" } else { ", folded" } } else { "" }}"
+}
+
+/// The part or row that has the keyboard, for saying when it moves.
+pub fn App.crumb_news(a: App) -> str {
+    match a.crumbing {
+        .Some(c) => match c.list { .Some(l) => a.say_crumb_row(l.at), .None => a.say_crumb(c.group, c.at) }
+        .None => ""
+    }
+}
