@@ -251,7 +251,6 @@ PARTLY = {
     'git.closeDiffOnOperation': 'A comparison with the file itself on the right turns back into the file rather than closing.',
     'git.supportCancellation': 'Cancel is in the Source Control view and the command palette, not in a notification.',
     'problems.defaultViewMode': 'The table has no quick-fix light bulb, code links or column resizing, and does not interleave two servers problems for one file by place.',
-    'search.defaultViewMode': 'Folder rows of the tree cannot be replaced, and the tree does not follow search.sortOrder.',
     'workbench.list.defaultFindMode': 'Only the explorer has find in the list, and it looks at the rows that show, not inside closed folders.',
     'workbench.list.defaultFindMatchType': 'Only the explorer has find in the list, and it looks at the rows that show, not inside closed folders.',
     'workbench.list.keyboardNavigation': 'Only the explorer has find in the list, and it looks at the rows that show, not inside closed folders.',
