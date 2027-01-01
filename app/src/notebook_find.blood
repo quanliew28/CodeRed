@@ -1,0 +1,144 @@
+/// Find across a notebook's cells. The find box is the editor's own, over a Search that walks every
+/// cell's source in order, and each workbook keeps what its last look found.
+namespace codered
+
+/// One match in a cell's own text.
+@derive(Copy, Eq, Show)
+pub struct NbMatch { pub cell: u64, pub from: u64, pub to: u64 }
+
+/// Upstream's SEARCH_STRING_MAX_LENGTH.
+priv const NB_SEED_MAX: u64 = 524_288
+
+pub fn App.nb_find_close(mut a: App, k: u64) {
+    if k >= a.books.len() { return }
+    a.books[k].find_hits = []
+    a.books[k].find_ranges = []
+    a.books[k].find_at = .None
+    a.books[k].find_ok = false
+}
+
+/// Finds again in every cell when the text, the query or the flags have changed.
+pub fn App.nb_refind(mut a: App, k: u64) {
+    if k >= a.books.len() { return }
+    let .Some(i) = a.index(a.books[k].file) else { return }
+    let flags = (if a.finder.case { 1u8 } else { 0u8 }) + (if a.finder.word { 2u8 } else { 0u8 }) + if a.finder.regex { 4u8 } else { 0u8 }
+    let version = a.files[i].doc.version
+    let query = a.finder.what.version
+    if a.books[k].find_ok && a.books[k].find_version == version && a.books[k].find_query == query && a.books[k].find_flags == flags { return }
+    a.books[k].find_version = version
+    a.books[k].find_query = query
+    a.books[k].find_flags = flags
+    a.books[k].find_ok = true
+    let s = codered.core.Query { text: a.finder.what.buf.all(), match_case: a.finder.case, whole_word: a.finder.word, regex: a.finder.regex }.compile()
+    a.finder.problem = match s { .Bad { why } => why.clone(), _ => "" }
+    let hits: Vec<NbMatch> = []
+    let ranges: Vec<(u64, u64)> = []
+    for c in 0..a.books[k].cells.len() {
+        let start = hits.len()
+        if hits.len() < FOUND_MAX && a.finder.what.buf.len() > 0 {
+            let source = a.books[k].cells[c].doc.buf.all()
+            for h in s.find_all(std.bytes.of_str(source), FOUND_MAX - hits.len()) {
+                hits.push(NbMatch { cell: c, from: h.from, to: h.to })
+            }
+        }
+        ranges.push((start, hits.len()))
+    }
+    let n = hits.len()
+    a.books[k].find_hits = move hits
+    a.books[k].find_ranges = move ranges
+    if n == 0 { a.books[k].find_at = .None }
+    else if move a.books[k].find_at is .Some(x) && x >= n { a.books[k].find_at = .Some(n - 1) }
+}
+
+/// Opens the find box for a workbook, seeded by the active cell's selection or word.
+pub fn App.nb_open_find(mut a: App, k: u64, replacing: bool) {
+    if k >= a.books.len() { return }
+    let .Some(i) = a.index(a.books[k].file) else { return }
+    let fmt = a.format_of(i)
+    let c = a.books[k].at
+    let text = if fmt.find_seed == "never" || (a.focus is .In { .. }) || c >= a.books[k].cells.len() { "" } else {
+        let s = a.books[k].cells[c].doc.cursor()
+        if s.is_empty() {
+            if fmt.find_seed == "always" { a.books[k].cells[c].doc.word_there(s.head) ?? "" } else { "" }
+        } else if a.books[k].cells[c].doc.buf.line_of(s.from()) != a.books[k].cells[c].doc.buf.line_of(s.to()) || s.to() - s.from() > NB_SEED_MAX {
+            ""
+        } else {
+            a.books[k].cells[c].doc.buf.text(s.from(), s.to())
+        }
+    }
+    if text.is_empty() { a.finder.what.select_all() }
+    else { a.finder.what = field(if a.finder.regex { codered.core.escape(text) } else { text }) }
+    a.finder.open = true
+    a.finder.replacing = false
+    a.focus = .In { field: .Find }
+    a.finder.scope.clear()
+    a.finder.scoped += 1
+    a.books[k].find_ok = false
+    a.books[k].find_at = .None
+    a.nb_refind(k)
+    a.nb_find_typed(k)
+    a.stale = true
+}
+
+/// Shows the cell a match is in, puts its cursor on it and scrolls it into view.
+priv fn App.nb_show_match(mut a: App, k: u64, idx: u64) {
+    if idx >= a.books[k].find_hits.len() { return }
+    let m = a.books[k].find_hits[idx]
+    if m.cell >= a.books[k].cells.len() { return }
+    a.books[k].at = m.cell
+    a.books[k].editing = true
+    a.books[k].cells[m.cell].doc.set_sel(m.from, m.to)
+    a.books[k].reveal = true
+    a.stale = true
+}
+
+/// While the query is being typed: the first match from the active cell's cursor, else the first.
+pub fn App.nb_find_typed(mut a: App, k: u64) {
+    a.nb_refind(k)
+    if a.books[k].find_hits.is_empty() { a.books[k].find_at = .None; return }
+    let c = a.books[k].at
+    let head = if c < a.books[k].cells.len() { a.books[k].cells[c].doc.cursor().from() } else { 0 }
+    let idx = 0
+    let found = false
+    for i in 0..a.books[k].find_hits.len() {
+        let m = a.books[k].find_hits[i]
+        if m.cell > c || (m.cell == c && m.from >= head) { idx = i; found = true; break }
+    }
+    if !found { idx = 0 }
+    a.books[k].find_at = .Some(idx)
+    a.nb_show_match(k, idx)
+}
+
+/// Selects the next or previous match, across cells and around again.
+pub fn App.nb_find_step(mut a: App, k: u64, back: bool) {
+    a.nb_refind(k)
+    let n = a.books[k].find_hits.len()
+    if n == 0 { a.books[k].find_at = .None; return }
+    let idx = match a.books[k].find_at {
+        .Some(i) => if back { if i == 0 { n - 1 } else { i - 1 } } else { (i + 1) % n }
+        .None => if back { n - 1 } else { 0 }
+    }
+    a.books[k].find_at = .Some(idx)
+    a.nb_show_match(k, idx)
+}
+
+/// How many matches there are and which one is chosen, for the find box.
+pub fn App.find_counts(a: App) -> (u64, u64) {
+    if a.book_here() is .Some(k) {
+        let n = a.books[k].find_hits.len()
+        let nth = match a.books[k].find_at { .Some(i) => if i < n { i + 1 } else { 0 }, .None => 0 }
+        return (n, nth)
+    }
+    let n = a.finder.hits.len()
+    let nth: u64 = 0
+    if a.here() is .Some(i) {
+        let s = a.files[i].doc.cursor()
+        for k in 0..n { if a.finder.hits[k].from == s.from() && a.finder.hits[k].to == s.to() { nth = k + 1 } }
+    }
+    (n, nth)
+}
+
+/// How far down the find box sits below a group's top: under a notebook's toolbar.
+pub fn App.find_top_offset(a: App, g: u64) -> f32 {
+    if a.book_in(g) is .Some(_) { NB_FIND_TOP } else { 4.0 }
+}

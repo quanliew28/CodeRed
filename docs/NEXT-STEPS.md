@@ -4,7 +4,7 @@ For 0.5, close the remaining settings gaps. Built-in languages (other than Blood
 
 The agents panel has process-group cleanup, saved and resumable conversations, modes, config options and slash commands, file and selection attachments, selecting, copying and inserting code blocks, and screen reader descriptions, all tried only with fake agents. Next: run real ones, on all three systems.
 
-Notebooks have a first version (`notebooks.*` in `docs/compat/features.json`). Next: run cells on a real ipykernel on Linux and Windows (done once on macOS); try a large real notebook by hand in the window, with pictures scrolling; then Find in notebooks, selecting several cells, a kernel picker, and suggestions in cells.
+Notebooks now have Find across cells, multi-cell selection with Shift/Cmd and acting on the selection, a kernel picker (settings, PATH, conda and trusted virtualenvs) and per-cell run times with ✓/✗ status marks (`notebooks.*` in `docs/compat/features.json`). Next: run cells on a real ipykernel on Linux and Windows (done once on macOS); try a large real notebook by hand in the window, with pictures scrolling; then suggestions in cells, Replace and Go to Line.
 
 Testing has a first version (`testing.*` in `docs/compat/features.json`) with built-in runners for Python (`unittest`/`pytest`), Rust (`cargo test`), Go (`go test -json`), Vitest, Jest and Blood. Next: verify real `pytest`, `go`, `vitest` and `jest` projects, plus Linux and Windows runs (verified so far with real `python3` unittest, `blood test` and `cargo test` on macOS); then test debugging integration, coverage, and continuous test runs.
 

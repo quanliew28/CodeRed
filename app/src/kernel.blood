@@ -18,6 +18,10 @@ pub struct Kernel {
     /// Cells waiting to run, by serial number; the first is running once `sent`.
     pub queue: Vec<u64> = []
     pub sent: bool = false
+    /// The Python chosen for this kernel, empty for the person's setting.
+    pub python: str = ""
+    /// When the cell being run started, in the window's clock.
+    pub started: u64 = 0
     /// What's to be written to the helper, and what has come of a line from it.
     pub out: Vec<u8> = []
     pub buf: Vec<u8> = []
@@ -61,7 +65,7 @@ pub fn App.nb_execute(mut a: App, k: u64, cells: Vec<u64>) {
         a.ids_for_cells += 1
         let path = a.files[i].path.clone()
         let dir = if !path.is_empty() { parent_of(path) } else if !a.root.is_empty() { a.root.clone() } else { a.shared() }
-        a.kernels.push(Kernel { file, gen: a.ids_for_cells, dir })
+        a.kernels.push(Kernel { file, gen: a.ids_for_cells, dir, python: a.books[k].kernel.clone() })
     }
     let .Some(n) = a.kernel_of(file) else { return }
     for c in wanted {
@@ -83,9 +87,11 @@ priv fn App.next_cell(mut a: App, n: u64) {
         let .Some((k, c)) = found else { let _ = try a.kernels[n].queue.remove(0); continue }
         let code = a.books[k].nb.cells[c].source.clone()
         a.books[k].cells[c].run = .Running
+        a.books[k].cells[c].done = .None
         a.books[k].cells[c].live = .Some([])
         a.books[k].cells[c].pics = []
         a.kernels[n].sent = true
+        a.kernels[n].started = a.now
         a.kernels[n].raw = []
         a.kernels[n].stream = ""
         a.kernels[n].clear_next = false
@@ -259,6 +265,11 @@ pub fn App.kernel_heard(mut a: App, gen: u64, line: str) {
         "done" if running => {
             if count is .Some(_) { a.kernels[n].count = count }
             let failed = kernel_word(v, "status") != "ok"
+            let took = a.now - std.num.min(a.kernels[n].started, a.now)
+            let serial = a.kernels[n].queue[0]
+            if a.book_of(a.kernels[n].file) is .Some(k) && a.cell_by(k, serial) is .Some(c) {
+                a.books[k].cells[c].done = .Some(NbDone { ms: took / MS, ok: !failed })
+            }
             a.finish_cell(n)
             // As upstream: after an error the cells behind it don't run.
             if failed { a.drop_queue(n) }
@@ -272,13 +283,158 @@ pub fn App.kernel_heard(mut a: App, gen: u64, line: str) {
     a.stale = true
 }
 
+/// What the person's own settings name, before any usual name stands in.
+priv fn App.named_python(a: App) -> str needs { std.sys.Fs } {
+    let text = (try std.sys.Fs.read_text(a.config("settings.json"))).ok() ?? ""
+    let .Ok(v) = try std.json.Value.parse(plain_json(text)) else { return "" }
+    match v.get_view("python.defaultInterpreterPath") { .Some(x) => x.as_str() ?? "", .None => "" }
+}
+
 /// The Python to use: the one the person's own settings name, never a folder's.
 pub fn App.python(a: App) -> str needs { std.sys.Fs } {
     let usual = if std.os.target() is .Windows { "python" } else { "python3" }
-    let text = (try std.sys.Fs.read_text(a.config("settings.json"))).ok() ?? ""
-    let .Ok(v) = try std.json.Value.parse(plain_json(text)) else { return usual }
-    let named = match v.get_view("python.defaultInterpreterPath") { .Some(x) => x.as_str() ?? "", .None => "" }
+    let named = a.named_python()
     if named.is_empty() || named == "python" { usual } else { named }
+}
+
+/// What a notebook's kernel is called in its toolbar and status bar.
+pub fn App.kernel_name(a: App, k: u64) -> str {
+    if k < a.books.len() && !a.books[k].kernel.is_empty() {
+        let name = base_name(a.books[k].kernel)
+        if !name.is_empty() { return "Python 3 \u{b7} $name" }
+    }
+    "Python 3"
+}
+
+/// One Python interpreter the picker can offer.
+pub struct KernelFind { pub path: str, pub from: str }
+
+priv fn env_from(a: App, name: str) -> str {
+    for (k, v) in a.environ { if k == name { return v.clone() } }
+    ""
+}
+
+/// Whether a path outside a workspace may be listed: a folder's own Python only when it's trusted.
+priv fn App.may_offer_python(a: App, path: str) -> bool {
+    if a.trusted() { return true }
+    for root in a.roots() { if path == root || within(path, root) { return false } }
+    true
+}
+
+priv fn python_file(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.stat(path) { .Ok(s) => s.kind is .File, .Err(_) => false }
+}
+
+priv fn python_dirs(a: App) -> Vec<str> {
+    let raw = env_from(a, "PATH")
+    let out: Vec<str> = []
+    if raw.is_empty() {
+        if std.os.target() is .Windows { return ["C:/Windows/System32", "C:/Windows"] }
+        return ["/usr/local/bin", "/opt/homebrew/bin", "/usr/bin", "/bin"]
+    }
+    let sep = if std.os.target() is .Windows { ";" } else { ":" }
+    for part in raw.split(sep) {
+        let d = part.trim()
+        if d.is_empty() { continue }
+        if std.os.target() is .Windows { if d.len() < 3 || d.byte(1) != ':' { continue } } else if !d.starts_with("/") { continue }
+        out.push(d.clone())
+    }
+    out
+}
+
+priv fn python_in(dir: str) -> Vec<str> {
+    if std.os.target() is .Windows { [join(dir, "Scripts/python.exe"), join(dir, "Scripts/python3.exe")] } else { [join(dir, "bin/python"), join(dir, "bin/python3")] }
+}
+
+priv fn offer_python(mut out: Vec<KernelFind>, mut seen: Vec<str>, path: str, from: str) {
+    if path.is_empty() || seen.contains(path) || out.len() >= 48 { return }
+    seen.push(path.clone())
+    out.push(KernelFind { path: path.clone(), from: from.clone() })
+}
+
+/// Every Python interpreter that can be offered without running anything.
+pub fn App.kernels_found(a: App) -> Vec<KernelFind> needs { std.sys.Fs } {
+    let out: Vec<KernelFind> = []
+    let seen: Vec<str> = []
+    let named = a.named_python()
+    let usual = if std.os.target() is .Windows { "python" } else { "python3" }
+    let current = if named.is_empty() || named == "python" { usual } else { named.clone() }
+    offer_python(mut out, mut seen, current, if named.is_empty() { "default" } else { "settings" })
+    if !named.is_empty() && named != current { offer_python(mut out, mut seen, named, "settings") }
+    // The person's active virtual environment or conda environment.
+    for var in ["VIRTUAL_ENV", "CONDA_PREFIX"] {
+        let base = env_from(a, var)
+        if base.is_empty() { continue }
+        for path in python_in(base) { if a.may_offer_python(path) && python_file(path) { offer_python(mut out, mut seen, path, if var == "CONDA_PREFIX" { "conda" } else { "venv" }) } }
+    }
+    // Virtual environments in trusted folders.
+    if a.trusted() {
+        for root in a.roots() {
+            for name in [".venv", "venv", "env", ".conda"] {
+                for path in python_in(join(root, name)) { if python_file(path) { offer_python(mut out, mut seen, path, "venv") } }
+            }
+        }
+    }
+    // Conda installations and their environments.
+    let home = if !a.user_home.is_empty() { a.user_home.clone() } else { env_from(a, if std.os.target() is .Windows { "USERPROFILE" } else { "HOME" }) }
+    let bases: Vec<str> = []
+    if !home.is_empty() { for name in ["miniconda3", "anaconda3", "miniforge3", "mambaforge"] { bases.push(join(home, name)) } }
+    for b in ["/opt/conda", "/opt/miniconda3", "/opt/anaconda3"] { bases.push(b.clone()) }
+    for base in bases {
+        for path in python_in(base) { if a.may_offer_python(path) && python_file(path) { offer_python(mut out, mut seen, path, "conda") } }
+        let envs = join(base, "envs")
+        for e in (try std.sys.Fs.list(envs)).ok() ?? Vec.new<std.sys.DirEntry>() {
+            if !(e.kind is .Dir) && !(e.kind is .Symlink) { continue }
+            for path in python_in(join(envs, e.name)) { if a.may_offer_python(path) && python_file(path) { offer_python(mut out, mut seen, path, "conda") } }
+        }
+    }
+    // The system PATH.
+    let names: [str; 2] = if std.os.target() is .Windows { ["python.exe", "python3.exe"] } else { ["python3", "python"] }
+    for dir in python_dirs(a) {
+        for name in names {
+            let path = join(dir, name)
+            if a.may_offer_python(path) && python_file(path) { offer_python(mut out, mut seen, path, "PATH") }
+        }
+    }
+    out
+}
+
+/// Opens the kernel list for notebook `k`.
+pub fn App.open_kernel_picker(mut a: App, k: u64) needs { std.sys.Fs } {
+    if k >= a.books.len() { return }
+    let all = a.kernels_found()
+    if all.is_empty() { return }
+    let current = if !a.books[k].kernel.is_empty() { a.books[k].kernel.clone() } else { a.python() }
+    let picks: Vec<Pick> = []
+    let at = 0
+    for f in all {
+        let on = f.path == current
+        if on { at = picks.len() }
+        picks.push(Pick { label: f.path.clone(), detail: f.from.clone(), key: if on { "current" } else { "" }, choice: .Kernel { path: f.path.clone() } })
+    }
+    a.picker = .Some(Picker { field: field(""), given: move picks, fixed: true, hint: "Select Notebook Kernel" })
+    a.focus = .In { field: .Palette }
+    a.refill()
+    a.point_pick(at)
+    a.stale = true
+}
+
+/// Switches a notebook's kernel, ending a running one cleanly and starting it with the chosen Python.
+pub fn App.take_kernel(mut a: App, path: str) needs { std.sys.Fs } {
+    let .Some(k) = a.book_here() else { return }
+    if k >= a.books.len() { return }
+    a.books[k].kernel = path.clone()
+    let file = a.books[k].file
+    if a.kernel_of(file) is .Some(n) {
+        let dir = a.kernels[n].dir.clone()
+        a.drop_kernel(n)
+        if a.trusted() {
+            a.ids_for_cells += 1
+            a.kernels.push(Kernel { file, gen: a.ids_for_cells, dir, python: path.clone() })
+        }
+    }
+    a.say("Notebook kernel set to ${a.kernel_name(k)}.")
+    a.stale = true
 }
 
 /// How soon the window should look again.
@@ -295,7 +451,8 @@ priv fn App.start_helper(mut a: App, n: u64) -> Option<LiveKernel> needs { std.s
     if command.is_empty() {
         let script = join(home, "notebook_kernel.py")
         if home.is_empty() || (try std.sys.Fs.write_atomic(script, std.bytes.of_str(KERNEL_HELPER))).is_err() { a.kernel_gone(gen, "The kernel couldn't be run: CodeRed can't write to its settings folder."); return .None }
-        command = [a.python(), "-u", script]
+        let chosen = if !a.kernels[n].python.is_empty() { a.kernels[n].python.clone() } else { a.python() }
+        command = [chosen, "-u", script]
     }
     command.push(a.kernels[n].dir.clone())
     let c = std.sys.argv_command(command.clone())

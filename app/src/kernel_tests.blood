@@ -127,6 +127,30 @@ test "an error stops the cells behind it, and so does an interrupt" {
     }
 }
 
+test "a cell's run time and outcome are kept and painted under it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        nb_trial { mut a, dir =>
+            a.with_cells(dir)
+            a.run(.Nb { act: .RunAll })
+            a.kernel_says("ready")
+            a.now += 200 * MS
+            a.kernel_says("done", ",\"status\":\"ok\",\"count\":1")
+            assert a.books[0].cells[0].done == Option<NbDone>.Some(NbDone { ms: 200, ok: true })
+            assert a.books[0].cells[0].done is .Some(d) && nb_seconds(d.ms) == "0.2s"
+            a.now += 100 * MS
+            a.kernel_says("done", ",\"status\":\"error\",\"count\":2")
+            assert a.books[0].cells[1].done == Option<NbDone>.Some(NbDone { ms: 100, ok: false })
+            assert nb_seconds(100) == "0.1s"
+            a.paint()
+            let mark = false
+            for l in a.canvas.layers { for t in l.texts { if t.text.contains("0.2s") { mark = true } } }
+            assert mark
+            // The marks stay in the file's cells after the outputs are written.
+            assert a.nb_status(0).len() > 0
+        }?
+    }
+}
+
 test "the keys run cells and move on" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
         nb_trial { mut a, dir =>
@@ -156,6 +180,29 @@ test "a folder that isn't trusted runs nothing" {
             assert a.kernels.len() == 1
             a.set_trust(false)
             assert a.kernels.is_empty() && a.books[0].cells[0].run is .Idle
+        }?
+    }
+}
+
+test "Run and Delete act on several chosen cells, and a running one asks first" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        nb_trial { mut a, dir =>
+            a.with_cells(dir)
+            a.keys("shift+down")
+            assert a.books[0].sel_cells == [0, 1]
+            a.run(.Nb { act: .Run })
+            assert a.kernels[0].queue.len() == 2 && a.books[0].cells[0].run is .Queued && a.books[0].cells[1].run is .Queued
+            a.kernel_says("ready")
+            let _ = a.to_kernel()
+            assert a.books[0].cells[0].run is .Running && a.books[0].cells[1].run is .Queued
+            a.run(.Nb { act: .Delete })
+            assert a.question is .Some(_) && a.books[0].cells.len() == 3
+            a.answer(1)
+            assert a.question is .None && a.books[0].cells.len() == 3 && a.books[0].cells[0].run is .Running
+            a.run(.Nb { act: .Delete })
+            a.answer(0)
+            assert a.books[0].cells.len() == 1 && a.books[0].nb.cells[0].source == "words"
+            assert a.to_kernel().contains("\"interrupt\"")
         }?
     }
 }
@@ -240,6 +287,100 @@ test "a helper is started, spoken to, heard and ended" {
                 assert live.is_empty()
                 end_kernels(move live)
             }
+        }?
+    }
+}
+
+test "the kernel picker lists interpreters from settings, PATH, conda and trusted virtualenvs" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        nb_trial { mut a, dir =>
+            let parent = parent_of(dir)
+            assert (try std.sys.Fs.make_dir_all("$parent/bin")).is_ok()
+            assert (try std.sys.Fs.write_atomic("$parent/bin/python3", std.bytes.of_str("x"))).is_ok()
+            assert (try std.sys.Fs.make_dir_all("$parent/opt")).is_ok()
+            let special = "$parent/opt/python-special"
+            assert (try std.sys.Fs.write_atomic(special, std.bytes.of_str("x"))).is_ok()
+            assert (try std.sys.Fs.make_dir_all("$parent/home/miniconda3/envs/ml/bin")).is_ok()
+            let conda = "$parent/home/miniconda3/envs/ml/bin/python"
+            assert (try std.sys.Fs.write_atomic(conda, std.bytes.of_str("x"))).is_ok()
+            assert (try std.sys.Fs.make_dir_all("$dir/.venv/bin")).is_ok()
+            let venv = "$dir/.venv/bin/python"
+            assert (try std.sys.Fs.write_atomic(venv, std.bytes.of_str("x"))).is_ok()
+            assert (try std.sys.Fs.make_dir_all(a.home)).is_ok()
+            assert (try std.sys.Fs.write_atomic(a.config("settings.json"), std.bytes.of_str("{\"python.defaultInterpreterPath\": \"$special\"}"))).is_ok()
+            a.user_home = "$parent/home"
+            a.environ = [("PATH", "$parent/bin"), ("HOME", "$parent/home")]
+            a.trust.all = true
+            a.with_cells(dir)
+            let found = a.kernels_found()
+            assert found.len() == 4 && found[0].path == special && found[0].from == "settings"
+            let saw_conda = false
+            let saw_venv = false
+            let saw_path = false
+            for f in found {
+                if f.path == conda && f.from == "conda" { saw_conda = true }
+                if f.path == venv && f.from == "venv" { saw_venv = true }
+                if f.path == "$parent/bin/python3" && f.from == "PATH" { saw_path = true }
+            }
+            assert saw_conda && saw_venv && saw_path
+            // Without trust a folder's own virtualenv isn't offered.
+            a.trust.all = false
+            a.trust.said = []
+            let untrusted = a.kernels_found()
+            let still_path = false
+            let still_venv = false
+            for f in untrusted {
+                if f.path == "$parent/bin/python3" { still_path = true }
+                if f.path == venv { still_venv = true }
+            }
+            assert still_path && !still_venv
+        }?
+    }
+}
+
+test "the kernel picker is a command and toolbar indicator, and switching restarts cleanly" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        nb_trial { mut a, dir =>
+            let parent = parent_of(dir)
+            let one = "$parent/bin1/python3"
+            let two = "$parent/bin2/python3"
+            assert (try std.sys.Fs.make_dir_all("$parent/bin1")).is_ok()
+            assert (try std.sys.Fs.make_dir_all("$parent/bin2")).is_ok()
+            assert (try std.sys.Fs.write_atomic(one, std.bytes.of_str("x"))).is_ok()
+            assert (try std.sys.Fs.write_atomic(two, std.bytes.of_str("x"))).is_ok()
+            a.environ = [("PATH", "$parent/bin1:$parent/bin2"), ("HOME", "$parent/nohome")]
+            a.trust.all = true
+            a.with_cells(dir)
+            a.run(.Nb { act: .SelectKernel })
+            assert a.picker is .Some(_)
+            let i1: u64 = 0
+            match a.picker {
+                .Some(p) => for i in 0..p.picks.len() { if p.picks[i].label == one { i1 = i } }
+                .None => ()
+            }
+            a.take_pick(i1)
+            assert a.picker is .None && a.books[0].kernel == one && a.kernels.is_empty()
+            a.run(.Nb { act: .Run })
+            assert a.kernels.len() == 1 && a.kernels[0].python == one && a.kernel_name(0).contains("python3")
+            a.kernel_says("ready")
+            assert a.books[0].cells[0].run is .Running
+            let old_gen = a.kernels[0].gen
+            // The toolbar indicator opens the picker again, with the current one marked.
+            assert a.press_on(.Nb { hit: .Do { act: .SelectKernel, at: 0 } })
+            assert a.picker is .Some(_)
+            let i2: u64 = 0
+            let current_at = false
+            match a.picker {
+                .Some(p) => {
+                    current_at = p.picks[p.at].label == one && p.picks[p.at].key == "current"
+                    for i in 0..p.picks.len() { if p.picks[i].label == two { i2 = i } }
+                }
+                .None => ()
+            }
+            assert current_at
+            a.take_pick(i2)
+            assert a.books[0].kernel == two && a.kernels.len() == 1 && a.kernels[0].gen != old_gen
+            assert a.kernels[0].python == two && !a.kernels[0].ready && a.books[0].cells[0].run is .Idle
         }?
     }
 }

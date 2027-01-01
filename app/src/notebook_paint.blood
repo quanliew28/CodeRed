@@ -8,9 +8,12 @@ priv const NB_PAD: f32 = 7.0
 priv const NB_MARGIN: f32 = 62.0
 priv const NB_PICTURE_TALL: f32 = 600.0
 priv const NB_NOTE_H: f32 = 20.0
+priv const NB_RUN_H: f32 = 18.0
 priv const NB_PROSE_EMPTY: str = "Empty markdown cell, double click or press enter to edit."
 /// A cell longer than this isn't wrapped, so that only the rows in view are worked out.
 priv const NB_WRAP_LINES: u64 = 2000
+/// How far below the top of a group's text a notebook's find box sits, clear of its toolbar.
+pub const NB_FIND_TOP: f32 = 34.0
 
 /// A key the window keeps a cell's picture under.
 priv const NB_PIC_KEY: str = "nb:"
@@ -93,11 +96,16 @@ priv fn blocks_for(outputs: Vec<codered.core.NbOutput>, pics: Vec<Pic>, mut out:
 }
 
 /// How high the cell is, worked out in full.
+priv fn App.cell_status_h(a: App, k: u64, c: u64) -> f32 {
+    if a.books[k].nb.cells[c].kind is .Code && a.books[k].cells[c].done is .Some(_) { NB_RUN_H } else { 0.0 }
+}
+
 priv fn App.measure_cell(a: App, k: u64, c: u64, width: f32) -> f32 {
     let h = if a.as_text(k, c) {
         let (_, n) = a.cell_rows(k, c, width - NB_PAD * 2.0, 0, 0)
         n.to_f32() * a.line_h() + NB_PAD * 2.0
     } else { a.prose_page(k, c, width - NB_PAD * 2.0).h + NB_PAD * 2.0 }
+    h += a.cell_status_h(k, c)
     for b in a.cell_blocks(k, c) { h += a.block_h(k, c, b, width) }
     h
 }
@@ -206,9 +214,13 @@ priv fn App.paint_book_bar(mut a: App, g: u64, k: u64, at: ui.Rect) {
         a.button(rect(x, at.y + 4.0, w, 22.0), label, .Nb { hit: .Do { act, at: c } }, false)
         x += w + 8.0
     }
-    let said = if busy.is_empty() { a.books[k].nb.language.clone() } else { "${a.books[k].nb.language} \u{b7} $busy" }
+    let said = if busy.is_empty() { a.kernel_name(k) } else { "${a.kernel_name(k)} \u{b7} $busy" }
     let w = a.canvas.width(said, T_UI)
-    if x + w + 20.0 < at.x + at.w { let _ = a.canvas.label(rect(at.x + at.w - w - 14.0, at.y, w + 2.0, at.h), said, T_UI, t.dim) }
+    if x + w + 28.0 < at.x + at.w {
+        let r = rect(at.x + at.w - w - 18.0, at.y + 4.0, w + 12.0, 22.0)
+        if a.canvas.spot(r, .Nb { hit: .Do { act: .SelectKernel, at: c } }, .Hand) { a.canvas.fill(r, t.active, 4.0) }
+        let _ = a.canvas.label(rect(r.x + 6.0, at.y, w + 2.0, at.h), said, T_UI, t.dim)
+    }
 }
 
 priv fn App.paint_cell(mut a: App, g: u64, k: u64, c: u64, box: ui.Rect, view: ui.Rect, active: bool) {
@@ -219,7 +231,13 @@ priv fn App.paint_cell(mut a: App, g: u64, k: u64, c: u64, box: ui.Rect, view: u
     let text = a.as_text(k, c)
     // The whole of it, outputs and margin, can be pressed to have the keyboard.
     let _ = a.canvas.spot(rect(view.x, box.y - 4.0, view.w, box.h + 8.0), .Nb { hit: .Cell { at: c } }, .Arrow)
-    if focused { a.canvas.fill(rect(view.x + 6.0, box.y, 3.0, box.h), if active { t.accent } else { t.faint }, 1.5) }
+    let chosen = a.books[k].sel_cells.contains(c)
+    let many = a.books[k].sel_cells.len() > 1
+    if many && chosen {
+        a.canvas.fill(rect(view.x + 5.0, box.y - 2.0, view.w - 10.0, box.h + 4.0), t.active.with_alpha(0.55), 5.0)
+        a.canvas.outline(rect(view.x + 5.0, box.y - 2.0, view.w - 10.0, box.h + 4.0), t.active.with_alpha(0.0), (if focused { t.accent } else { t.line }), 5.0)
+    }
+    if focused || (many && chosen) { a.canvas.fill(rect(view.x + 6.0, box.y, 3.0, box.h), if focused && active { t.accent } else if chosen && many { t.accent.with_alpha(0.75) } else { t.faint }, 1.5) }
     let lh = a.line_h()
     let ty = Type { face: a.code_face(), pt: a.settings.font_size }
     let drop = (lh - line_box(ty)) / 2.0
@@ -250,6 +268,16 @@ priv fn App.paint_cell(mut a: App, g: u64, k: u64, c: u64, box: ui.Rect, view: u
                 let line = a.books[k].cells[c].doc.row_text(r.line)
                 let x0 = left + (r.indent.to_f32() - r.col.to_f32()) * a.cell
                 let (lo, hi) = (r.start + r.lo, r.start + r.hi)
+                if a.finder.open && c < a.books[k].find_ranges.len() {
+                    let (rs, re) = a.books[k].find_ranges[c]
+                    for mi in rs..re {
+                        let h = a.books[k].find_hits[mi]
+                        if h.to <= lo || h.from > hi || (h.from == hi && !r.last) { continue }
+                        let (x, w) = a.stretch(line, r, h.from, h.to, size)
+                        let ink = if a.books[k].find_at == Option<u64>.Some(mi) { t.match_on } else { t.match_bg }
+                        a.canvas.fill(rect(x0 + x, r.y, w, lh), ink, 2.0)
+                    }
+                }
                 if editing && active {
                     for s in sels {
                         if s.is_empty() || s.from() > hi || s.to() < lo || (s.to() == lo && s.from() < lo) || (s.from() == hi && !r.last) { continue }
@@ -294,7 +322,17 @@ priv fn App.paint_cell(mut a: App, g: u64, k: u64, c: u64, box: ui.Rect, view: u
         let w = a.canvas.width(label, T_SMALL)
         a.canvas.text(box.x - w - 10.0, box.y + body - 16.0, label, T_SMALL, t.dim)
     }
-    let y = box.y + body
+    let next_y = box.y + body
+    if kind is .Code && a.books[k].cells[c].done is .Some(d) {
+        let mark = "${if d.ok { "\u{2713}" } else { "\u{2717}" }} ${nb_seconds(d.ms)}"
+        let w = a.canvas.width(mark, T_SMALL)
+        let x = std.f32.max(box.x + box.w - w - 4.0, box.x + 4.0)
+        if box.y + body + NB_RUN_H >= view.y && box.y + body <= view.y + view.h {
+            a.canvas.text(x, box.y + body + 3.0, mark, T_SMALL, if d.ok { t.git_new } else { t.bad })
+        }
+        next_y += NB_RUN_H
+    }
+    let y = next_y
     for b in a.cell_blocks(k, c) {
         let h = a.block_h(k, c, b, box.w)
         if y + h >= view.y && y <= view.y + view.h { a.paint_block(k, c, b, rect(box.x + NB_PAD, y, box.w - NB_PAD, h), view) }

@@ -12,11 +12,22 @@ pub enum NbDo {
     Delete, MoveUp, MoveDown, CopyUp, CopyDown, Split, JoinAbove, JoinBelow, ToCode, ToMarkdown
     CopyCell, CutCell, PasteCell, PasteAbove, ClearOutputs, ClearAll
     Run, RunSelect, RunInsert, RunAll, RunAbove, RunBelow, Stop, Interrupt, Restart
+    SelectNext, SelectPrev, SelectKernel
 }
 
 /// Where a cell stands with the kernel.
 @derive(Copy, Eq)
 pub enum NbRun { Idle, Queued, Running }
+
+/// How long a cell took and whether it ended well.
+@derive(Copy, Eq)
+pub struct NbDone { pub ms: u64, pub ok: bool }
+
+/// A duration as VS Code writes it under a cell: "0.2s".
+pub fn nb_seconds(ms: u64) -> str {
+    let tenths = (ms + 50) / 100
+    "${tenths / 10}.${tenths % 10}s"
+}
 
 /// A click in a notebook.
 @derive(Copy, Eq)
@@ -65,6 +76,9 @@ pub fn notebook_commands() -> Vec<Command> {
         (.Stop, "notebook.cell.cancelExecution", "Notebook: Stop Cell Execution", "")
         (.Interrupt, "notebook.interruptExecution", "Notebook: Interrupt", "")
         (.Restart, "jupyter.restartkernel", "Jupyter: Restart Kernel", "")
+        (.SelectNext, "notebook.extendSelectionDown", "Notebook: Extend Selection Down", "shift+down")
+        (.SelectPrev, "notebook.extendSelectionUp", "Notebook: Extend Selection Up", "shift+up")
+        (.SelectKernel, "notebook.selectKernel", "Notebook: Select Notebook Kernel", "")
     ] { out.push(Command { cmd: .Nb { act }, id: id.clone(), title: title.clone(), key: key.clone() }) }
     out
 }
@@ -77,7 +91,7 @@ pub fn NbDo.when(d: NbDo) -> str {
         .RunAll | .RunAbove | .RunBelow | .Stop | .Interrupt | .Restart => "notebookEditorFocused"
         .Split => "notebookCellEditorFocused"
         .QuitEdit => "notebookCellEditorFocused && !editorHasSelection && !editorHasMultipleSelections"
-        .MoveUp | .MoveDown | .CopyUp | .CopyDown => "notebookCellListFocused"
+        .MoveUp | .MoveDown | .CopyUp | .CopyDown | .SelectNext | .SelectPrev => "notebookCellListFocused"
         .ClearOutputs | .JoinAbove | .JoinBelow => "notebookEditorFocused"
         _ => "notebookCellListFocused"
     }
@@ -90,6 +104,8 @@ pub struct CellView {
     /// Which cell this is, for as long as the notebook is open.
     pub serial: u64 = 0
     pub run: NbRun = .Idle
+    /// How its last run ended; nothing until it has run once.
+    pub done: Option<NbDone> = .None
     /// What it has put out while it runs, before that's written into the file.
     pub live: Option<Vec<codered.core.NbOutput>> = .None
     /// How high it was when it was last painted; before that, a guess.
@@ -122,6 +138,23 @@ pub struct Book {
     pub laid: Vec<CellLaid> = []
     /// The cell typing went to last, so another starts a new undo.
     pub typed: Option<u64> = .None
+    /// More than one cell chosen; the active one is still `at`. Empty when only it is.
+    pub sel_cells: Vec<u64> = []
+    /// Where a range of chosen cells began.
+    pub anchor: u64 = 0
+    /// Cells waiting on a yes before they're discarded, and whether it was a cut.
+    pub doomed: Vec<u64> = []
+    pub doomed_cut: bool = false
+    /// The Python chosen for its kernel; empty for the person's setting.
+    pub kernel: str = ""
+    /// Where Find found matches in the cells, which one is chosen, and what it searched.
+    pub find_hits: Vec<NbMatch> = []
+    pub find_ranges: Vec<(u64, u64)> = []
+    pub find_at: Option<u64> = .None
+    pub find_ok: bool = false
+    pub find_version: u64 = 0
+    pub find_query: u64 = 0
+    pub find_flags: u8 = 0
     /// The file's cursor when it was last looked at; a search may move it into a cell.
     seen: u64 = 0
 }
@@ -215,12 +248,14 @@ priv fn App.build_cells(mut a: App, k: u64, move old: Vec<CellWas>) {
         let found = which_was(had, c, a.books[k].nb.cells[c].id, source, kind)
         let serial: u64 = 0
         let run: NbRun = .Idle
+        let done: Option<NbDone> = .None
         let live: Option<Vec<codered.core.NbOutput>> = .None
         let cursor: u64 = 0
         if found is .Some(f) {
             had[f].taken = true
             serial = had[f].view.serial
             run = had[f].view.run
+            done = had[f].view.done
             live = had[f].view.live.clone()
             cursor = had[f].view.doc.cursor().head
             // Where it changed: after what's the same at the end.
@@ -234,11 +269,13 @@ priv fn App.build_cells(mut a: App, k: u64, move old: Vec<CellWas>) {
         doc.language = lang.clone()
         let pics = match live { .Some(all) => pictures_of(all), .None => pictures_of(a.books[k].nb.cells[c].outputs) }
         let paint = a.painter_of(lang)
-        cells.push(CellView { doc: move doc, paint: move paint, serial, run, live: move live, pics: move pics })
+        cells.push(CellView { doc: move doc, paint: move paint, serial, run, done, live: move live, pics: move pics })
     }
     a.books[k].cells = move cells
     if a.books[k].at >= n { a.books[k].at = std.num.max(n, 1) - 1 }
     if n == 0 { a.books[k].editing = false }
+    a.books[k].sel_cells = []
+    a.books[k].anchor = a.books[k].at
 }
 
 /// Where the cursor belongs after `old` became `new`: at the end of what differs.
@@ -360,7 +397,7 @@ pub fn App.nb_go(mut a: App, k: u64, m: codered.core.Motion, extend: bool) {
 }
 
 /// What a notebook makes of the commands every editor has, and its own. True when that's done with it.
-pub fn App.nb_run(mut a: App, cmd: Cmd) -> bool {
+pub fn App.nb_run(mut a: App, cmd: Cmd) -> bool needs { std.sys.Fs } {
     a.sync_books()
     if cmd is .Nb { act: .New } { a.new_notebook(); return true }
     let .Some(k) = a.book_keys() else { return cmd is .Nb { .. } }
@@ -372,7 +409,8 @@ pub fn App.nb_run(mut a: App, cmd: Cmd) -> bool {
         .Cut if !editing => { a.nb_do(k, .CutCell); true }
         .Paste if !editing => { a.nb_do(k, .PasteCell); true }
         .SelectAll if !editing => true
-        .Find | .Replace | .GoToLine => { a.say("Find and Go to Line don't work in notebooks yet."); true }
+        .Find => false
+        .Replace | .ReplaceNow | .ReplaceEvery | .FindAll | .GoToLine => { a.say("Only Find works in notebooks so far; Replace and Go to Line don't."); true }
         _ => false
     }
 }
@@ -395,35 +433,43 @@ priv fn App.nb_undo(mut a: App, k: u64, again: bool) {
 
 priv fn App.cell_seed(mut a: App) -> u64 { a.ids_for_cells += 1; a.now + a.ids_for_cells * 7919 }
 
-pub fn App.nb_do(mut a: App, k: u64, act: NbDo) {
+pub fn App.nb_do(mut a: App, k: u64, act: NbDo) needs { std.sys.Fs } {
     let n = a.books[k].cells.len()
     let c = std.num.min(a.books[k].at, std.num.max(n, 1) - 1)
     let .Some(i) = a.index(a.books[k].file) else { return }
     let editing = a.books[k].editing
     match act {
         .New => a.new_notebook()
-        .Edit => if n > 0 { a.books[k].editing = true; a.books[k].reveal = true }
+        .Edit => if n > 0 { a.nb_only(k, c); a.books[k].editing = true; a.books[k].reveal = true }
         .QuitEdit => { a.books[k].editing = false; a.books[k].reveal = true }
-        .FocusNext => if c + 1 < n { a.books[k].at = c + 1; a.books[k].editing = false; a.books[k].reveal = true }
-        .FocusPrev => if c > 0 { a.books[k].at = c - 1; a.books[k].editing = false; a.books[k].reveal = true }
-        .FocusTop => { a.books[k].at = 0; a.books[k].editing = false; a.books[k].reveal = true }
-        .FocusBottom => { a.books[k].at = std.num.max(n, 1) - 1; a.books[k].editing = false; a.books[k].reveal = true }
-        .CopyCell => a.copy_cell(k, c)
-        .Run => a.run_cell(k, c)
+        .FocusNext => if c + 1 < n { a.nb_only(k, c + 1); a.books[k].editing = false; a.books[k].reveal = true }
+        .FocusPrev => if c > 0 { a.nb_only(k, c - 1); a.books[k].editing = false; a.books[k].reveal = true }
+        .FocusTop => { a.nb_only(k, 0); a.books[k].editing = false; a.books[k].reveal = true }
+        .FocusBottom => { a.nb_only(k, std.num.max(n, 1) - 1); a.books[k].editing = false; a.books[k].reveal = true }
+        .SelectNext => a.nb_select_step(k, true)
+        .SelectPrev => a.nb_select_step(k, false)
+        .SelectKernel => a.open_kernel_picker(k)
+        .CopyCell => if n > 0 { a.copy_cells(k, a.nb_picked(k)); }
+        .Run => a.run_cells(k, a.nb_picked(k))
         .RunSelect => {
-            a.run_cell(k, c)
-            if c + 1 < n { a.books[k].at = c + 1; a.books[k].editing = false; a.books[k].reveal = true } else { a.nb_do(k, .InsertBelow { markdown: false }) }
+            let which = a.nb_picked(k)
+            let last = if which.is_empty() { c } else { which[which.len() - 1] }
+            a.run_cells(k, which)
+            if last + 1 < n { a.nb_only(k, last + 1); a.books[k].editing = false; a.books[k].reveal = true } else { a.nb_do(k, .InsertBelow { markdown: false }) }
         }
-        .RunInsert => { a.run_cell(k, c); a.nb_do(k, .InsertBelow { markdown: false }) }
+        .RunInsert => { let which = a.nb_picked(k); let last = if which.is_empty() { c } else { which[which.len() - 1] }; a.run_cells(k, which); a.books[k].at = last; a.nb_do(k, .InsertBelow { markdown: false }) }
         .RunAll => a.nb_execute(k, [x for x in 0..n])
         .RunAbove => a.nb_execute(k, [x for x in 0..c])
         .RunBelow => a.nb_execute(k, [x for x in c..n])
         .Stop => a.nb_stop_cell(k, c)
         .Interrupt => a.nb_interrupt(k)
         .Restart => a.nb_restart(k)
-        .Delete if n > 0 && a.books[k].cells[c].run is .Running => {
-            a.nb_doomed = a.books[k].cells[c].serial
-            a.question = .Some(Question { file: a.books[k].file, title: "This cell is running, are you sure you want to delete it?", detail: "", answers: [("Delete", .NbDeleteRunning), ("Cancel", .Cancel)] })
+        .Delete if n > 0 && a.nb_any_running(k, a.nb_picked(k)) => {
+            let which = a.nb_picked(k)
+            a.books[k].doomed = [a.books[k].cells[x].serial for x in which]
+            a.books[k].doomed_cut = false
+            let one = which.len() == 1
+            a.question = .Some(Question { file: a.books[k].file, title: if one { "This cell is running, are you sure you want to delete it?" } else { "A selected cell is running, are you sure you want to delete the selected cells?" }, detail: "", answers: [("Delete", .NbDeleteRunning), ("Cancel", .Cancel)] })
         }
         _ => if a.may_change(k) {
             let text = a.files[i].doc.buf.read(0, a.files[i].doc.buf.len())
@@ -435,7 +481,7 @@ pub fn App.nb_do(mut a: App, k: u64, act: NbDo) {
                     let changes = a.books[k].nb.splice(text, at, 0, [new])
                     a.restructure(k, move changes, at, true)
                 }
-                .Delete => if n > 0 { let changes = a.books[k].nb.splice(text, c, 1, []); a.restructure(k, move changes, c, false) }
+                .Delete => if n > 0 { a.delete_cells(k, a.nb_picked(k)) }
                 .MoveUp | .MoveDown => {
                     let up = act is .MoveUp
                     if if up { c > 0 } else { c + 1 < n } {
@@ -462,14 +508,21 @@ pub fn App.nb_do(mut a: App, k: u64, act: NbDo) {
                         a.restructure(k, move changes, c, editing)
                     }
                 }
-                .CutCell => if n > 0 { a.copy_cell(k, c); let changes = a.books[k].nb.splice(text, c, 1, []); a.restructure(k, move changes, c, false) }
+                .CutCell => if n > 0 && a.nb_any_running(k, a.nb_picked(k)) {
+                    let which = a.nb_picked(k)
+                    a.books[k].doomed = [a.books[k].cells[x].serial for x in which]
+                    a.books[k].doomed_cut = true
+                    let one = which.len() == 1
+                    a.question = .Some(Question { file: a.books[k].file, title: if one { "This cell is running, are you sure you want to cut it?" } else { "A selected cell is running, are you sure you want to cut the selected cells?" }, detail: "", answers: [("Cut", .NbDeleteRunning), ("Cancel", .Cancel)] })
+                } else if n > 0 { let which = a.nb_picked(k); a.copy_cells(k, which); a.delete_cells(k, which) }
                 .PasteCell | .PasteAbove => if !a.cell_clip.is_empty() {
                     let at = if n == 0 { 0 } else if act is .PasteAbove { c } else { c + 1 }
-                    let new = a.books[k].nb.adopted(a.cell_clip, seed)
-                    let changes = a.books[k].nb.splice(text, at, 0, [new])
+                    let new: Vec<str> = []
+                    for x in 0..a.cell_clip.len() { new.push(a.books[k].nb.adopted(a.cell_clip[x].clone(), seed + x * 131)) }
+                    let changes = a.books[k].nb.splice(text, at, 0, new)
                     a.restructure(k, move changes, at, false)
                 }
-                .ClearOutputs => if n > 0 { a.clear_outputs(k, [c]) }
+                .ClearOutputs => if n > 0 { a.clear_outputs(k, a.nb_picked(k)) }
                 .ClearAll => a.clear_outputs(k, [x for x in 0..n])
                 _ => ()
             }
@@ -478,12 +531,114 @@ pub fn App.nb_do(mut a: App, k: u64, act: NbDo) {
     a.stale = true
 }
 
-priv fn App.copy_cell(mut a: App, k: u64, c: u64) {
-    if c >= a.books[k].nb.cells.len() { return }
+/// The cells chosen, in order; just the active one when none are chosen apart.
+pub fn App.nb_picked(a: App, k: u64) -> Vec<u64> {
+    let n = a.books[k].cells.len()
+    let out: Vec<u64> = []
+    for c in a.books[k].sel_cells { if c < n && !out.contains(c) { out.push(c) } }
+    out.sort()
+    if out.is_empty() && n > 0 { out.push(std.num.min(a.books[k].at, n - 1)) }
+    out
+}
+
+/// Just this cell, with the others let go.
+priv fn App.nb_only(mut a: App, k: u64, c: u64) {
+    a.books[k].at = c
+    a.books[k].sel_cells = []
+    a.books[k].anchor = c
+}
+
+/// Starts a range at the cell that had the keyboard, when none was chosen by hand.
+priv fn App.nb_range_from(a: App, k: u64, c: u64) -> Vec<u64> {
+    let from = if a.books[k].sel_cells.is_empty() { a.books[k].at } else { a.books[k].anchor }
+    let lo = std.num.min(from, c)
+    let hi = std.num.max(from, c)
+    [x for x in lo..hi + 1]
+}
+
+/// Shift+Up or Shift+Down on the list of cells.
+priv fn App.nb_select_step(mut a: App, k: u64, down: bool) {
+    let n = a.books[k].cells.len()
+    if n == 0 { return }
+    if a.books[k].sel_cells.is_empty() { a.books[k].anchor = a.books[k].at; a.books[k].sel_cells = [a.books[k].at] }
+    let c = a.books[k].at
+    let to = if down { std.num.min(c + 1, n - 1) } else { if c > 0 { c - 1 } else { 0 } }
+    let range = a.nb_range_from(k, to)
+    a.books[k].sel_cells = if range.len() > 1 { range } else { [] }
+    a.books[k].at = to
+    a.books[k].editing = false
+    a.books[k].reveal = true
+    a.stale = true
+}
+
+/// Shift+Click chooses every cell between the range's start and `c`.
+pub fn App.nb_pick_range(mut a: App, k: u64, c: u64) {
+    if c >= a.books[k].cells.len() { return }
+    if a.books[k].sel_cells.is_empty() { a.books[k].anchor = a.books[k].at }
+    let range = a.nb_range_from(k, c)
+    a.books[k].sel_cells = if range.len() > 1 { range } else { [] }
+    a.books[k].at = c
+    a.books[k].editing = false
+    a.books[k].reveal = true
+    a.stale = true
+}
+
+/// Cmd+Click adds or takes away one cell.
+pub fn App.nb_pick_toggle(mut a: App, k: u64, c: u64) {
+    if c >= a.books[k].cells.len() { return }
+    let cells: Vec<u64> = if a.books[k].sel_cells.is_empty() { [a.books[k].at].to_vec() } else { a.books[k].sel_cells.clone() }
+    let from = if a.books[k].sel_cells.is_empty() { a.books[k].at } else { a.books[k].anchor }
+    if cells.contains(c) { cells.retain({ (x: u64) -> bool => x != c }) } else { cells.push(c) }
+    cells.sort()
+    if cells.is_empty() { a.nb_only(k, c) }
+    else if cells.len() == 1 { a.nb_only(k, cells[0]) }
+    else { a.books[k].sel_cells = cells; a.books[k].anchor = from; a.books[k].at = c }
+    a.books[k].editing = false
+    a.books[k].reveal = true
+    a.stale = true
+}
+
+fn App.nb_any_running(a: App, k: u64, which: Vec<u64>) -> bool {
+    for c in which { if c < a.books[k].cells.len() && a.books[k].cells[c].run is .Running { return true } }
+    false
+}
+
+/// Copies the cells `which`, with their outputs, and puts their sources on the clipboard.
+priv fn App.copy_cells(mut a: App, k: u64, which: Vec<u64>) {
     let .Some(i) = a.index(a.books[k].file) else { return }
     let text = a.files[i].doc.buf.read(0, a.files[i].doc.buf.len())
-    a.cell_clip = a.books[k].nb.raw_cell(text, c)
-    a.wants.push(.ClipSet { text: a.books[k].nb.cells[c].source.clone() })
+    let clips: Vec<str> = []
+    let sources: Vec<str> = []
+    for c in which {
+        if c >= a.books[k].nb.cells.len() { continue }
+        clips.push(a.books[k].nb.raw_cell(text, c))
+        sources.push(a.books[k].nb.cells[c].source.clone())
+    }
+    if clips.is_empty() { return }
+    a.cell_clip = move clips
+    a.wants.push(.ClipSet { text: std.text.join(sources, "\n") })
+}
+
+/// Deletes the cells `which` in one undone step. Contiguous ones go together.
+priv fn App.delete_cells(mut a: App, k: u64, which: Vec<u64>) {
+    if which.is_empty() || !a.may_change(k) { return }
+    let .Some(i) = a.index(a.books[k].file) else { return }
+    let n = a.books[k].nb.cells.len()
+    let text = a.files[i].doc.buf.read(0, a.files[i].doc.buf.len())
+    let changes: Vec<codered.core.Change> = []
+    let at = which[0]
+    let run = 0
+    while run < which.len() {
+        let start = which[run]
+        let last = start
+        while run + 1 < which.len() && which[run + 1] == last + 1 { run += 1; last = which[run] }
+        if start < n { let count = std.num.min(last, n - 1) - start + 1; changes.append_move(a.books[k].nb.splice(text, start, count, [])) }
+        run += 1
+    }
+    if changes.is_empty() { return }
+    a.books[k].doomed = []
+    a.books[k].doomed_cut = false
+    a.restructure(k, move changes, at, false)
 }
 
 /// Clears what the cells `which` put out, in one step.
@@ -544,6 +699,8 @@ pub fn App.nb_status(a: App, k: u64) -> Vec<(str, Option<Cmd>)> {
     let c = a.books[k].at
     let out: Vec<(str, Option<Cmd>)> = []
     if c >= n { return out }
+    let busy = a.kernel_words(a.books[k].file)
+    out.push((if busy.is_empty() { a.kernel_name(k) } else { "${a.kernel_name(k)} \u{b7} $busy" }, .Some(.Nb { act: .SelectKernel })))
     out.push((a.books[k].cells[c].paint.language.clone(), .None))
     if a.books[k].editing {
         let head = a.books[k].cells[c].doc.cursor().head
@@ -570,18 +727,30 @@ priv fn App.run_cell(mut a: App, k: u64, c: u64) {
     a.nb_execute(k, [c])
 }
 
-/// The answer was to delete a running cell: it's stopped first.
+/// Runs the cells `which`; one Markdown cell alone is just shown.
+priv fn App.run_cells(mut a: App, k: u64, which: Vec<u64>) {
+    if which.len() == 1 { a.run_cell(k, which[0]); return }
+    a.nb_execute(k, which)
+}
+
+/// The answer was to delete or cut running cells: they're stopped first.
 pub fn App.nb_delete_running(mut a: App, file: u64) {
     let .Some(k) = a.book_of(file) else { return }
+    let doomed = a.books[k].doomed.clone()
+    let cut = a.books[k].doomed_cut
+    let which: Vec<u64> = []
     for c in 0..a.books[k].cells.len() {
-        if a.books[k].cells[c].serial != a.nb_doomed { continue }
+        if !doomed.contains(a.books[k].cells[c].serial) { continue }
         a.nb_stop_cell(k, c)
         a.books[k].cells[c].run = .Idle
         a.books[k].cells[c].live = .None
-        a.books[k].at = c
-        a.nb_do(k, .Delete)
-        return
+        which.push(c)
     }
+    a.books[k].doomed = []
+    a.books[k].doomed_cut = false
+    if which.is_empty() { return }
+    if cut { a.copy_cells(k, which.clone()) }
+    a.delete_cells(k, which)
 }
 
 /// An empty notebook that hasn't got a file yet.
@@ -651,19 +820,29 @@ priv fn App.nb_place(a: App, k: u64, c: u64, x: f32, y: f32) -> Option<u64> {
     .None
 }
 
-pub fn App.nb_press(mut a: App, hit: NbHit, clicks: u64) {
+pub fn App.nb_press(mut a: App, hit: NbHit, clicks: u64, m: ui.Mods) needs { std.sys.Fs } {
     let .Some(k) = a.book_here() else { return }
     a.focus = .Editor
     a.stale = true
+    let multi = m.cmd || m.ctrl
     match hit {
         .Bar => ()
-        .Do { act, at } => { if at < a.books[k].cells.len() { a.books[k].at = at; if !(act is .QuitEdit) { a.books[k].editing = false } }; a.nb_do(k, act) }
-        .Cell { at } => {
-            a.books[k].at = at
-            a.books[k].editing = clicks > 1 && a.books[k].nb.cells[at].kind is .Markdown
+        .Do { act, at } => {
+            if at < a.books[k].cells.len() {
+                if !a.books[k].sel_cells.contains(at) { a.nb_only(k, at) } else { a.books[k].at = at }
+                if !(act is .QuitEdit) { a.books[k].editing = false }
+            }
+            a.nb_do(k, act)
         }
-        .Text { at } => {
-            a.books[k].at = at
+        .Cell { at } => if at < a.books[k].cells.len() {
+            if m.shift { a.nb_pick_range(k, at) }
+            else if multi { a.nb_pick_toggle(k, at) }
+            else { a.nb_only(k, at); a.books[k].editing = clicks > 1 && a.books[k].nb.cells[at].kind is .Markdown }
+        }
+        .Text { at } => if at < a.books[k].cells.len() {
+            if m.shift { a.nb_pick_range(k, at); return }
+            if multi { a.nb_pick_toggle(k, at); return }
+            a.nb_only(k, at)
             a.books[k].editing = true
             let (x, y) = (a.canvas.mouse_x, a.canvas.mouse_y)
             if a.nb_place(k, at, x, y) is .Some(p) {
