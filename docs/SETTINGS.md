@@ -10,7 +10,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 |---|---|---|---|---|
 | `breadcrumbs` | 33 | 1 | 0 | 0 |
 | `debug` | 31 | 4 | 0 | 0 |
-| `editor` | 224 | 19 | 18 | 35 |
+| `editor` | 226 | 17 | 18 | 35 |
 | `explorer` | 24 | 2 | 1 | 0 |
 | `files` | 25 | 4 | 0 | 0 |
 | `git` | 87 | 13 | 5 | 0 |
@@ -20,7 +20,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `window` | 17 | 7 | 5 | 4 |
 | `workbench` | 94 | 36 | 56 | 0 |
 | `zenMode` | 9 | 0 | 0 | 0 |
-| All | 604 | 93 | 91 | 39 |
+| All | 606 | 91 | 91 | 39 |
 
 ## Partly
 
@@ -34,16 +34,14 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.accessibilityPageSize` | 500 | A page of more than 20,000 bytes is cut round the cursor. |
 | `editor.codeLens` | true | A lens takes a whole line of its own; only server commands and showing references can be run from one. |
 | `editor.codeLensFontSize` | 0 | The row stays a line high, so large letters overlap the text. |
-| `editor.colorDecorators` | true | Wrapping does not count the squares' room, they keep their own border whatever the theme says, and the picker writes only hex, rgb and hsl, without asking the server for other ways of writing a colour. |
-| `editor.colorDecoratorsActivatedOn` | clickAndHover | Pointing at a square opens the picker at once rather than after the hover delay. |
 | `editor.dropIntoEditor.enabled` | true | Only files dragged from the explorer can be dropped into text, not ones from other programs. |
 | `editor.fontLigatures` | EditorFontLigatures.OFF | Only macOS turns ligatures and other font features on or off, and one setting holds for every language. |
 | `editor.fontWeight` | normal | Only four weights (regular, medium, semibold and bold), so lighter ones are drawn regular, and one weight for every language. |
 | `editor.fullwidthCharacterWidth` | font | `font` still gives a full-width character two columns, and `twoCells` centres it as if its glyph were one em wide. |
 | `editor.guides.bracketPairs` | false | Pairs that open more than 500 lines above the view aren't drawn, and a theme's `editorBracketPairGuide` colours aren't read. |
-| `editor.inlayHints.enabled` | on | Wrapping does not count the room hints take, and they cannot be clicked or hovered. |
+| `editor.inlayHints.enabled` | on | Hints cannot be clicked or hovered. |
 | `editor.letterSpacing` | 0 on macOS, else 0 | One value for every language. |
-| `editor.minimap.markSectionHeaderRegex` | see source | The expression is run by PCRE, whose syntax differs from JavaScript's in places. |
+| `editor.minimap.markSectionHeaderRegex` | see source | The expression is run by PCRE, which refuses a lookbehind of no fixed length. |
 | `editor.peekWidgetDefaultFocus` | tree | The code in a peek has no cursor of its own: with "editor" the arrows scroll it. |
 | `editor.rename.enablePreview` | true | The preview is a list to tick off, not the Refactor Preview view, and file operations cannot be left out of it. |
 | `editor.scrollOnMiddleClick` | false | The pointer doesn't change shape to show the direction. |
@@ -262,6 +260,8 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.codeActions.triggerOnFocusChange` | false |
 | `editor.codeActionsOnSave` | {} |
 | `editor.codeLensFontFamily` | "" |
+| `editor.colorDecorators` | true |
+| `editor.colorDecoratorsActivatedOn` | clickAndHover |
 | `editor.colorDecoratorsLimit` | 500 |
 | `editor.columnSelection` | false |
 | `editor.comments.ignoreEmptyLines` | true |
