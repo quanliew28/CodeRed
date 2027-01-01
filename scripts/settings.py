@@ -159,6 +159,7 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # Read, but not all of it does what upstream does.
 PARTLY = {
+    'search.defaultViewMode': 'Folder rows of the tree cannot be replaced, and the tree does not follow search.sortOrder.',
     'search.followSymlinks': 'A folder that several links lead to is searched through one of them only.',
     'workbench.list.defaultFindMode': 'Only the explorer has find in the list, and it looks at the rows that show, not inside closed folders.',
     'workbench.list.defaultFindMatchType': 'Only the explorer has find in the list, and it looks at the rows that show, not inside closed folders.',
