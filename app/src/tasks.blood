@@ -35,6 +35,10 @@ pub struct Task {
     pub readers: Vec<Spotter> = []
     /// Why it can't run, when something in it isn't understood.
     pub trouble: str = ""
+    /// What `$${input:...}` can ask, and whether it runs when its folder opens, from which file.
+    pub inputs: Vec<TaskInput> = []
+    pub on_open: bool = false
+    pub file: str = ""
 }
 
 // --- finding problems in what a task prints ------------------------------------------------------------
@@ -313,10 +317,12 @@ pub fn read_tasks(text: str) -> (Vec<Task>, str) {
     let parsed = try std.json.Value.parse(plain_json(text))
     let .Ok(all) = move parsed else { return (out, "tasks.json has syntax errors. Correct them before running a task.") }
     let .Some(list) = all.get_view("tasks") else { return (out, "") }
+    let inputs = task_inputs(all.clone())
     for i in 0..list.len() {
         let .Some(v) = list.at_view(i) else { continue }
         let from: Vec<std.json.Value> = [v.to_owned(), all.clone()]
-        let t = Task { label: json_s(v, "label") }
+        let t = Task { label: json_s(v, "label"), inputs: inputs.clone() }
+        if v.get_view("runOptions") is .Some(r) && json_s(r, "runOn") == "folderOpen" { t.on_open = true }
         if t.label.is_empty() { t.label = json_s(v, "taskName") }
         let kind = match task_part(from, "type") { .Some(x) => x.as_str() ?? "", .None => "process" }
         t.bare = kind == "process"
@@ -380,14 +386,16 @@ priv fn small_text(path: str) -> str needs { std.sys.Fs } {
 pub fn App.all_tasks(mut a: App) -> Vec<Task> needs { std.sys.Fs } {
     let out: Vec<Task> = []
     for root in a.roots() {
-        let (some, wrong) = read_tasks(small_text(join(root, ".vscode/tasks.json")))
+        let file = join(root, ".vscode/tasks.json")
+        let (some, wrong) = read_tasks(small_text(file))
         if !wrong.is_empty() { a.say(wrong) }
-        for t in some { a.join_task(mut out, t, root) }
+        for t in some { let one = t.clone(); one.file = file.clone(); a.join_task(mut out, one, root) }
     }
-    for text in [a.space_part("tasks"), small_text(a.config_at("tasks.json"))] {
+    for (text, file) in [(a.space_part("tasks"), a.space.clone()), (small_text(a.config_at("tasks.json")), "")] {
         let (some, wrong) = read_tasks(text)
         if !wrong.is_empty() { a.say(wrong) }
-        for t in some { a.join_task(mut out, t, "") }
+        // The user's own tasks don't run by themselves when a folder opens.
+        for t in some { let one = t.clone(); one.file = file.clone(); if file.is_empty() { one.on_open = false }; a.join_task(mut out, one, "") }
     }
     for root in a.roots() {
         let v = try std.json.Value.parse(small_text(join(root, "package.json")))
@@ -451,6 +459,24 @@ priv fn App.variable(a: App, name: str, mut why: str) -> str {
         "userHome" => return a.user_home.clone()
         "pathSeparator" | "/" => return if std.os.target() is .Windows { "\\" } else { "/" }
         _ => ()
+    }
+    if name.starts_with("input:") { for (k, v) in a.answers { if k == name[6..] { return v.clone() } }; why = "$${$name} can only be asked for by a task"; return "" }
+    if name.starts_with("config:") {
+        let want = name[7..].clone()
+        if want.is_empty() { why = "Variable $${$name} can not be resolved because no settings name is given"; return "" }
+        let found: Option<str> = .None
+        for (k, v) in a.settings.values { if k == want { found = .Some(v.clone()) } }
+        let .Some(v) = found else { why = "Variable $${$name} can not be resolved because setting '$want' not found"; return "" }
+        if v == "[list]" || v == "[object Object]" { why = "Variable $${$name} can not be resolved because '$want' is a structured value"; return "" }
+        return v
+    }
+    // None of CodeRed's own commands gives back text, which is what's put in.
+    if name.starts_with("command:") {
+        let want = name[8..].clone()
+        let there = false
+        for c in a.commands { if c.id == want { there = true } }
+        why = if there { "Cannot substitute command variable '$want' because command did not return a result of type string" } else { "there's no command \"$want\" in CodeRed" }
+        return ""
     }
     if name.starts_with("env:") { for (k, v) in a.environ { if k == name[4..] { return v.clone() } }; return "" }
     let known: Vec<str> = ["file", "relativeFile", "relativeFileDirname", "fileDirname", "fileExtname", "fileBasename", "fileBasenameNoExtension", "fileDirnameBasename", "lineNumber", "columnNumber", "selectedText"]
@@ -529,7 +555,7 @@ pub fn App.task_line(a: App, t: Task, mut why: str, shell: str = "") -> str {
 pub enum StepState { Waiting, Running, Good, Bad }
 
 /// A task on its way. It starts once those in `after` have gone well, and `hold` has really ended.
-pub struct Step { pub id: u64, pub task: Task, pub after: Vec<u64>, pub state: StepState = StepState.Waiting, pub term: u64 = 0, hold: u64 = 0, calm: bool = false, tail: Vec<u8> = [], found: Vec<(u64, str, codered.lsp.Problem)> = [], news: bool = false }
+pub struct Step { pub id: u64, pub task: Task, pub after: Vec<u64>, pub state: StepState = StepState.Waiting, pub term: u64 = 0, hold: u64 = 0, calm: bool = false, tail: Vec<u8> = [], found: Vec<(u64, str, codered.lsp.Problem)> = [], news: bool = false, answers: Vec<(str, str)> = [] }
 
 pub fn App.run_task(mut a: App, label: str) needs { std.sys.Fs, std.os.Libc } { a.begin_task(label, 0) }
 
@@ -593,7 +619,8 @@ priv fn App.plan(mut a: App, all: Vec<Task>, label: str, path: Vec<str>, behind:
 }
 
 /// Starts whatever is due, and hands on what running tasks have found.
-pub fn App.run_steps(mut a: App) {
+pub fn App.run_steps(mut a: App) needs { std.sys.Fs } {
+    a.drop_unasked()
     for k in 0..a.steps.len() {
         if a.steps[k].news { a.steps[k].news = false; a.show_found(k) }
         if !(a.steps[k].state is .Waiting) || a.dying.contains(a.steps[k].hold) { continue }
@@ -609,9 +636,12 @@ pub fn App.run_steps(mut a: App) {
     }
 }
 
-priv fn App.start_step(mut a: App, k: u64) {
+priv fn App.start_step(mut a: App, k: u64) needs { std.sys.Fs } {
+    if !a.task_ready(k) { return }
     a.meant = a.steps[k].task.root.clone()
+    a.answers = a.steps[k].answers.clone()
     a.launch_step(k)
+    a.answers.clear()
     a.meant = ""
 }
 
@@ -622,9 +652,17 @@ priv fn App.launch_step(mut a: App, k: u64) {
     let why = ""
     let cwd = if t.cwd.is_empty() { a.base_root() } else { a.fill_in(t.cwd, mut why) }
     if !task_absolute(cwd) && !a.root.is_empty() { cwd = join(a.base_root(), cwd) }
-    let shell = std.text.ascii_lower_str(base_name(clean(if t.shell.is_empty() { a.shell.clone() } else { t.shell[0].clone() })))
+    // Without a shell of its own, a task gets the one a terminal would, or the automation profile's.
+    let own: Option<Launch> = if t.shell.is_empty() && !t.bare { .Some(a.term_launch(true)) } else { .None }
+    let usual = match own { .Some(l) => l.program.clone(), .None => a.shell.clone() }
+    let shell = std.text.ascii_lower_str(base_name(clean(if t.shell.is_empty() { usual } else { t.shell[0].clone() })))
     let line = a.task_line(t, mut why, shell)
     let env = [(n.clone(), a.fill_in(v, mut why)) for (n, v) in t.env]
+    let unset: Vec<str> = []
+    if own is .Some(l) {
+        for (n, v) in l.set { let said = false; for (m, _) in env { if m == n { said = true } }; if !said { env.push((n.clone(), v.clone())) } }
+        unset = [n.clone() for n in l.unset]
+    }
     for r in 0..a.steps[k].task.readers.len() {
         let dir = a.steps[k].task.readers[r].dir.clone()
         a.steps[k].task.readers[r].dir = if dir == "$${cwd}" { cwd.clone() } else { a.fill_in(dir, mut why) }
@@ -634,8 +672,10 @@ priv fn App.launch_step(mut a: App, k: u64) {
     if !why.is_empty() { a.steps[k].state = .Bad; a.say("The task \"${t.label}\" can't run: $why."); return }
     let argv: Vec<str> = []
     if t.bare { argv.push(a.fill_in(t.command.text, mut why)); for x in t.args { argv.push(a.fill_in(x.text, mut why)) } } else {
-        argv = if t.shell.is_empty() { [a.shell.clone()] } else { t.shell.clone() }
-        if t.shell.is_empty() && std.os.target() is .MacOs { argv.push("-l") }
+        if own is .Some(l) {
+            argv = [l.program.clone()]
+            for x in l.args { argv.push(x.clone()) }
+        } else { argv = t.shell.clone() }
         if t.shell.len() < 2 {
             if shell is "cmd" | "cmd.exe" { argv.push("/d"); argv.push("/c") }
             else if power_shell(shell) { argv.push("-Command") }
@@ -647,7 +687,7 @@ priv fn App.launch_step(mut a: App, k: u64) {
     if t.panel != "new" { let old: Vec<u64> = [x.id for x in a.terms if x.over is .Some(_) && (x.name == t.label || (t.panel == "shared" && x.shared))]; for id in old { a.shut_term(id) } }
     a.next_term += 1
     let id = a.next_term
-    let x = Term { id, name: t.label.clone(), screen: vt.Terminal.with_config(vt.Config { size: a.term_grid(), scrollback: .Lines(a.settings.term_lines) }), dir: cwd, argv: move argv, env: move env, step: a.steps[k].id, shared: t.panel == "shared" }
+    let x = Term { id, name: t.label.clone(), screen: vt.Terminal.with_config(vt.Config { size: a.term_grid(), scrollback: .Lines(a.settings.term_lines) }), dir: cwd, argv: move argv, env: move env, unset: move unset, step: a.steps[k].id, shared: t.panel == "shared" }
     x.dress(a.theme.dark, a.shades)
     if t.echo { x.screen.feed_str("\x1b[7m * \x1b[0m Executing task: ${line.replace("\n", "\r\n")} \r\n\r\n") }
     a.terms.push(move x)
@@ -725,6 +765,7 @@ priv fn App.show_found(mut a: App, k: u64) {
             if x.0 != r || done.contains(x.1) { continue }
             done.push(x.1.clone())
             a.note_problems(owner, x.1, [y.2.clone() for y in found if y.0 == r && y.1 == x.1])
+            for i in 0..a.files.len() { if a.files[i].path == x.1 { a.pin_troubles(i) } }
         }
     }
     if !found.is_empty() && a.steps[k].task.reveal_problems == "onProblem" && !(a.dock.open && a.dock.tab is .Problems) { let was = a.focus; a.open_dock(.Problems); a.focus = was }
@@ -769,6 +810,7 @@ priv fn App.pick_tasks(mut a: App, some: Vec<Task>, hint: str) {
 pub fn App.task_do(mut a: App, cmd: Cmd) needs { std.sys.Fs, std.os.Libc } {
     match cmd {
         .TaskSetup => { a.edit_tasks(); return }
+        .TaskAuto => { a.manage_auto(); return }
         .TaskEnd | .TaskRestart => {
             let on = [s.task.label.clone() for s in a.steps if s.state is .Running]
             if on.is_empty() { a.say("No task is currently running."); return }

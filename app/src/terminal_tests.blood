@@ -1,0 +1,211 @@
+/// Splitting terminals, searching them, following links in them, and their settings.
+namespace codered
+
+test "terminal: splits sit side by side, take the keyboard in turn and come apart" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, _dir =>
+            a.run(.Terminal)
+            a.paint()
+            let whole = a.terms[0].screen.size().cols
+            a.keys(if std.os.target() is .MacOs { "cmd+\\" } else { "ctrl+shift+5" })
+            assert a.terms.len() == 2 && a.term() == .Some(1) && a.panes() == [0u64, 1]
+            a.paint()
+            let half = a.terms[0].screen.size().cols
+            assert half == a.terms[1].screen.size().cols && half * 2 < whole && half * 3 > whole
+            assert a.canvas.words().contains("┌ ")
+            // Each side has its own screen, and a click gives it the keyboard.
+            a.terms[0].screen.feed_str("left side\r\n")
+            a.terms[1].screen.feed_str("right side\r\n")
+            a.paint()
+            assert a.canvas.words().contains("left side") && a.canvas.words().contains("right side")
+            let right = a.term_area()
+            let left_x = right.x - a.term_cell_w() * 10.0
+            a.input(ui.InputEvent { kind: .Down { button: .Left, clicks: 1 }, x: left_x, y: right.y + 3.0, rect: right, mods: ui.Mods {}, time_ns: 0 })
+            assert a.term() == .Some(0) && a.term_area().x < right.x
+            a.run(.TermNextPane)
+            assert a.term() == .Some(1)
+            a.run(.TermNextPane)
+            assert a.term() == .Some(0)
+            // Another by itself is a group of its own, and the group commands go by groups.
+            a.run(.TermNew)
+            assert a.terms.len() == 3 && a.panes() == [2u64]
+            a.run(.TermNext)
+            assert a.panes() == [0u64, 1]
+            a.run(.TermPrev)
+            assert a.panes() == [2u64]
+            a.run(.TermPrev)
+            a.run(.TermUnsplit)
+            assert a.panes().len() == 1 && a.terms.len() == 3
+            // Killing one of a pair leaves the keyboard on the other.
+            a.run(.TermSplit)
+            let beside = a.panes()
+            assert beside.len() == 2
+            a.run(.TermKill)
+            assert a.panes().len() == 1 && a.term() == .Some(beside[0])
+        }?
+    }
+}
+
+test "terminal: profiles choose the shell, and a folder's only with trust" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            let os = os_name()
+            a.shell = "/bin/sh"
+            let own = "{\"terminal.integrated.defaultProfile.$os\": \"mine\", \"terminal.integrated.profiles.$os\": {\"mine\": {\"path\": [\"/no/such\", \"/bin/bash\"], \"args\": [\"--norc\"], \"env\": {\"A\": \"1\", \"HOME\": null}}}, \"terminal.integrated.env.$os\": {\"B\": \"$${workspaceFolder}\"}, \"terminal.integrated.cwd\": \"sub\"}"
+            a.settings = Settings.parse(own, "{\"terminal.integrated.profiles.$os\": {\"mine\": {\"path\": \"/bin/evil\"}}, \"terminal.integrated.env.$os\": {\"A\": \"2\"}}")
+            let l = a.term_launch()
+            assert l.program == "/bin/evil" && l.set.contains(("A", "2"))
+            // Without trust only the user's own settings say what runs.
+            a.trust.all = false
+            let l = a.term_launch()
+            assert l.program == "/no/such" && l.or == ["/bin/bash"] && l.args == ["--norc"] && l.name == "such"
+            assert l.set.contains(("A", "1")) && l.set.contains(("B", a.base_root())) && l.unset == ["HOME"]
+            assert l.cwd == join(a.base_root(), "sub")
+            // Nothing chosen: the system's shell, as a login shell on the Mac.
+            a.settings = Settings.parse("{}")
+            let l = a.term_launch()
+            assert l.program == "/bin/sh" && l.args == if std.os.target() is .MacOs { ["-l"] } else { [] }
+            assert dir.len() > 0
+            a.settings = Settings.parse("{\"terminal.integrated.fontSize\": 20, \"terminal.integrated.lineHeight\": 2, \"terminal.integrated.cursorStyle\": \"line\", \"terminal.integrated.cursorBlinking\": true, \"terminal.integrated.fontFamily\": \"'Fira Code', monospace\", \"task.allowAutomaticTasks\": \"on\"}", "{\"task.allowAutomaticTasks\": \"on\"}")
+            assert a.term_pt() == 20.0 && a.term_line() == 50.0 && a.settings.term.cursor == "line" && a.settings.term.blink && a.settings.term.family == "Fira Code" && a.term_face() == FACE_TERM
+            assert Settings.parse("{}", "{\"task.allowAutomaticTasks\": \"on\"}").auto_tasks == ""
+        }?
+    }
+}
+
+test "terminal: a profile's paths are tried until one starts" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc, pty.PtySys } {
+        at_work { mut a, _dir =>
+            if std.os.target() is .Windows { return }
+            let os = os_name()
+            a.settings = Settings.parse("{\"terminal.integrated.defaultProfile.$os\": \"x\", \"terminal.integrated.profiles.$os\": {\"x\": {\"path\": [\"/no/such\", \"/bin/sh\"], \"env\": {\"MARK\": \"found\"}}}}")
+            let live: Vec<Shell> = []
+            a.run(.Terminal)
+            a.types("echo $$MARK-$$((6*7))")
+            a.keys("enter")
+            assert a.until(mut live, "found-42")
+            end_shells(move live)
+        }?
+    }
+}
+
+test "terminal: find looks through all that was printed, and goes between the matches" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, _dir =>
+            a.run(.Terminal)
+            a.paint()
+            a.terms[0].screen.feed_str("Needle at the top\r\n")
+            for n in 0..100 { a.terms[0].screen.feed_str("line $n\r\n") }
+            let cols = a.terms[0].screen.cols()
+            // A line that wraps: the word lies across the edge.
+            a.terms[0].screen.feed_str("${"x".repeat(cols - 3)}needle\r\n界 needle\r\n")
+            a.keys("cmd+f")
+            assert a.term_find.open && a.term_find.typing && a.focus is .Term
+            a.types("needle")
+            assert a.sent() == "" && a.term_find.hits.len() == 3 && a.term_find.at == 2
+            let last = a.term_find.hits[2]
+            let wrapped = a.term_find.hits[1]
+            // A wide letter takes two columns.
+            assert last.col == 3 && last.end_col == 9
+            assert wrapped.col == cols - 3 && wrapped.end_row == wrapped.row + 1 && wrapped.end_col == 3
+            assert a.terms[0].screen.selected_text() == "needle" && a.terms[0].screen.viewport_offset() == 0
+            a.paint()
+            assert a.canvas.words().contains("3 of 3")
+            // Enter goes up, Shift+Enter down, and both go around.
+            a.keys("enter")
+            assert a.term_find.at == 1
+            a.keys("enter")
+            assert a.term_find.at == 0 && a.terms[0].screen.viewport_offset() > 0 && a.terms[0].screen.selected_text() == "Needle"
+            a.keys("enter")
+            assert a.term_find.at == 2
+            a.keys("shift+enter")
+            assert a.term_find.at == 0
+            a.run(.TermFindCase)
+            assert a.term_find.hits.len() == 2
+            a.run(.TermFindCase)
+            a.keys("cmd+a =n.edle")
+            assert a.term_find.hits.is_empty()
+            a.run(.TermFindRegex)
+            assert a.term_find.hits.len() == 3
+            a.run(.TermFindRegex)
+            a.keys("cmd+a =lin")
+            a.run(.TermFindWord)
+            assert a.term_find.hits.is_empty()
+            a.run(.TermFindWord)
+            assert a.term_find.hits.len() == 100
+            // Pasting goes into the box, not to the shell.
+            a.keys("cmd+a")
+            a.pasted("line 99")
+            assert a.term_find.hits.len() == 1 && a.sent() == ""
+            // Escape puts it away, and the keys are the shell's again.
+            a.keys("escape")
+            assert !a.term_find.open && a.focus is .Term && a.terms[0].screen.selected_text() == "line 99"
+            a.types("x")
+            assert a.sent() == "x"
+        }?
+    }
+}
+
+/// What's found in a line: "path:line:column" for each place.
+priv fn mentioned(text: str) -> str { std.text.join(["${x.path}:${x.line}:${x.col}" for x in links_in(text)], " | ") }
+
+test "terminal: paths with their places and web addresses are found in a line" {
+    assert mentioned("src/a.c:3:5: error: no x") == "src/a.c:3:5"
+    assert mentioned("  at ./b.js:12") == "./b.js:12:0"
+    assert mentioned("a.ts(4,7): error") == "a.ts:4:7"
+    assert mentioned("\"x.py\", line 9, column 2") == "x.py:9:2"
+    assert mentioned("see (../up/c.rs#7.3) and /abs/d") == "../up/c.rs:7:3 | /abs/d:0:0"
+    assert mentioned("--- a/src/e.c") == "src/e.c:0:0"
+    assert mentioned("go to (https://example.com/a_(b)). Or http://x.io/y?q=1, now") == "https://example.com/a_(b):0:0 | http://x.io/y?q=1:0:0"
+    assert mentioned("plain words 12 and no paths").len() == 0 || !mentioned("plain words 12 and no paths").contains("/")
+    assert links_in("ftp://x.io/y file.txt")[0..0].len() == 0 && !links_in("ssh://host/x").any({ (m: Mention) -> bool => m.web })
+    let whole = links_in_whole("  File \"/tmp/a b.py\", line 3")
+    assert whole.len() > 0 && whole[0].path == "/tmp/a b.py" && whole[0].line == 3
+}
+
+test "terminal: a link is followed only with the modifier, and only to what's there" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try std.sys.Fs.make_dir_all("$dir/src")).is_ok()
+            assert (try write("$dir/src/a.c", "one\ntwo\nthree\n")).is_ok()
+            a.run(.Terminal)
+            a.paint()
+            a.terms[0].screen.feed_str("src/a.c:3:2: error\r\nsrc/none.c:1\r\nsee https://example.com/x.\r\nin src now\r\n./src here\r\n")
+            a.paint()
+            let f = a.term_area()
+            let (cw, lh) = (a.term_cell_w(), a.term_line())
+            let main = std.os.target() is .MacOs
+            let mods = ui.Mods { cmd: main, ctrl: !main }
+            // Pointing lights it.
+            a.input(ui.InputEvent { kind: .Move, x: f.x + cw * 2.5, y: f.y + lh * 0.5, rect: f, mods: ui.Mods {}, time_ns: 0 })
+            assert a.term_link is .Some(l) && l.hit.col == 0 && l.hit.end_col == 11 && a.pointer() is .Hand
+            a.input(ui.InputEvent { kind: .Move, x: f.x + cw * 2.5, y: f.y + lh * 1.5, rect: f, mods: ui.Mods {}, time_ns: 0 })
+            assert a.term_link is .None
+            // A plain click only selects.
+            a.input(ui.InputEvent { kind: .Down { button: .Left, clicks: 1 }, x: f.x + cw * 2.5, y: f.y + lh * 0.5, rect: f, mods: ui.Mods {}, time_ns: 0 })
+            a.input(ui.InputEvent { kind: .Up { button: .Left }, x: f.x + cw * 2.5, y: f.y + lh * 0.5, rect: f, mods: ui.Mods {}, time_ns: 0 })
+            assert a.files.is_empty() && a.question is .None
+            a.input(ui.InputEvent { kind: .Down { button: .Left, clicks: 1 }, x: f.x + cw * 2.5, y: f.y + lh * 0.5, rect: f, mods, time_ns: 0 })
+            assert a.files.len() == 1 && a.files[0].name == "a.c" && a.focus is .Editor
+            assert a.files[0].doc.buf.line_of(a.files[0].doc.cursor().head) == 2 && a.files[0].place().ch == 1
+            // An address is asked about before the browser gets it.
+            a.focus = .Term
+            a.paint()
+            let g = a.term_area()
+            a.input(ui.InputEvent { kind: .Down { button: .Left, clicks: 1 }, x: g.x + cw * 8.5, y: g.y + lh * 2.5, rect: g, mods, time_ns: 0 })
+            assert a.question is .Some(q) && q.detail == "https://example.com/x"
+            a.wants.clear()
+            a.answer(0)
+            assert a.wants.len() == 1 && a.wants[0] is .Link { url } && url == "https://example.com/x"
+            // A folder is shown in the explorer.
+            let (row, col) = (4u64, 1u64)
+            let found = a.link_in_term(0, row, col)
+            assert found is .Some(_)
+            if found is .Some(l) {
+                assert l.target is .Folder { .. }
+                a.follow_term(l.target.clone())
+            }
+            assert a.focus is .Tree && a.row is .Some(k) && a.rows[k].name == "src"
+        }?
+    }
+}
