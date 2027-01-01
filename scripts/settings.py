@@ -286,6 +286,12 @@ PARTLY = {
     'workbench.secondarySideBar.defaultVisibility': 'The secondary side bar holds the Chat view only; while the setting is not set and no agent is configured it stays closed, and a new installation does not show it in an empty window.',
     'workbench.secondarySideBar.forceMaximized': 'The secondary side bar holds the Chat view only, and the setting takes effect at startup and when the last editor closes, not the moment it is changed.',
     'workbench.commandPalette.showAskInChat': 'Offered whenever an agent is configured, not only with natural language search; what is half written in the Chat view is kept.',
+    'workbench.settings.editor': 'The settings editor lists only the settings CodeRed reads, in groups by name with no Commonly Used, language filter, reset or gear menu; objects and lists are changed in the file; a workspace file has no tab of its own.',
+    'workbench.settings.settingsSearchTocBehavior': "The table of contents is CodeRed's own, one level of groups by name.",
+    'workbench.settings.alwaysShowAdvancedSettings': "Off by default, as in upstream's stable build; only the settings CodeRed reads are listed.",
+    'workbench.settings.openDefaultSettings': "The defaults and the user's file are two editor groups, not one split editor, and list only the settings CodeRed reads; defaults that differ between systems or are made by code are left out.",
+    'workbench.settings.useSplitJSON': "The defaults and the user's file are two editor groups, not one split editor, and list only the settings CodeRed reads.",
+    'workbench.settings.applyToAllProfiles': 'Set in settings.json only: the settings editor has no "Apply Setting to all Profiles" item, and language blocks are not shared.',
 }
 # Where CodeRed has nothing for the setting to act on: a name or a prefix ending in a dot, and why.
 NA = [

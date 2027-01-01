@@ -67,7 +67,7 @@ pub struct Group { pub tabs: Vec<Tab> = [], pub at: u64 = 0, pub laid: Vec<Laid>
     pub scroll: f32 = 0.0, pub scroll_up: f32 = 0.0, pub seen_file: u64 = 0, pub seen_at: u64 = 0, pub seen_w: u64 = 0, pub frozen: f32 = 0.0 }
 
 @derive(Copy, Eq, Show)
-pub enum Field { Palette, Find, Replace, Name, Look, LookWith, LookOnly, LookBut, Symbol, Message, Console, Chat, TestFilter, SearchQuery, SearchOnly, SearchBut }
+pub enum Field { Palette, Find, Replace, Name, Look, LookWith, LookOnly, LookBut, Symbol, Message, Console, Chat, TestFilter, SearchQuery, SearchOnly, SearchBut, Prefs }
 @derive(Copy, Eq)
 pub enum Focus { Editor, Peek, Tree, Dock, Scm, Debug, Term, Tests, In { field: Field } }
 
@@ -127,6 +127,8 @@ pub struct App {
     pub focus: Focus = .Editor
     pub side_open: bool = true
     pub side_w: f32 = 250.0
+    /// The settings editor, while it's open.
+    pub prefs: Option<PrefsView> = .None
     /// The Welcome page stands where no editor is open; see shell_start.blood.
     pub welcome: bool = true
     pub aux: Aux = Aux {}
@@ -1333,7 +1335,7 @@ pub fn App.take_pick(mut a: App, n: u64) needs { std.sys.Fs, std.os.Libc, std.sy
         .TermProfile { what, name } => a.take_term_profile(what, name)
         .ProfileImportInto { name } => a.take_profile_import(name)
         .SyncAct { what } => a.take_sync_act(what)
-        .Typed { what, text } => if what == "profile-export-path" { a.export_profile_to(text) } else if what == "profile-import-path" { a.read_profile_file(text) } else if what == "profile-import-name" { a.finish_new_profile_import(text) } else if what == "sync-path" || what == "sync-path-on" { a.take_sync_path(what, text) } else if what == "sync-ignored" { a.take_sync_ignored(text) } else if what.starts_with("profile") { a.name_profile(what, text) } else if what.starts_with("task") { a.task_answered(what, text) } else if what == "history:create" { a.history_create(text) } else if what.starts_with("git:") { a.git_typed(what, text) } else if what == "trust-domain" { a.focus = .Editor; a.trust_domain(text) } else if what == "ask-chat" { a.ask_chat(text) } else { a.answer_typed(what, text) }
+        .Typed { what, text } => if what == "profile-export-path" { a.export_profile_to(text) } else if what == "profile-import-path" { a.read_profile_file(text) } else if what == "profile-import-name" { a.finish_new_profile_import(text) } else if what == "sync-path" || what == "sync-path-on" { a.take_sync_path(what, text) } else if what == "sync-ignored" { a.take_sync_ignored(text) } else if what.starts_with("profile") { a.name_profile(what, text) } else if what.starts_with("task") { a.task_answered(what, text) } else if what == "history:create" { a.history_create(text) } else if what.starts_with("git:") { a.git_typed(what, text) } else if what == "trust-domain" { a.focus = .Editor; a.trust_domain(text) } else if what == "ask-chat" { a.ask_chat(text) } else if what.starts_with("pref:") { a.prefs_typed(what, text) } else { a.answer_typed(what, text) }
         .Leave { path } => { a.focus = .Editor; a.remove_folders([path.clone()]) }
         .RunTask { name } => { a.focus = .Editor; a.run_task(name) }
         .Kernel { path } => a.take_kernel(path)
@@ -1628,6 +1630,7 @@ pub fn App.with_doc(mut a: App, f: (mut codered.core.Doc) -> ()) {
                     a.symbol = .Some(move q)
                 }
                 .SearchQuery | .SearchOnly | .SearchBut => a.search_ed_edit(field, f)
+                .Prefs => a.prefs_edit(f)
                 .Palette => {
                     let held = std.mem.take(mut a.picker)
                     let .Some(p) = move held else { return }
@@ -1761,6 +1764,7 @@ pub fn App.load_config(mut a: App) needs { std.sys.Fs, std.sys.Process } {
     let servers = a.settings.servers.clone()
     let associated = !a.settings.associations.is_empty()
     let own = (try std.sys.Fs.read_text(a.config("settings.json"))).ok() ?? ""
+    if a.plain_settings() is .Some(plain) { own = apply_to_all(own, plain) }
     let shared = a.space_part("settings")
     a.settings = Settings.parse(own, a.folder_settings(), shared)
     a.git_refused = []
@@ -1846,13 +1850,16 @@ pub fn App.show_text(mut a: App, name: str, text: str) {
     a.show(id)
 }
 
-priv fn App.open_config(mut a: App, name: str, start: str) needs { std.sys.Fs, std.sys.Process } {
+priv fn App.open_config(mut a: App, name: str, start: str) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
     let path = a.config(name)
     if (try std.sys.Fs.stat(path)).is_err() {
         let _ = try std.sys.Fs.make_dir_all(a.home)
         let made = try std.sys.Fs.write_atomic(path, std.bytes.of_str(start))
         if made is .Err(e) { a.say("Couldn't create $name. ${explain(e)}"); return }
     }
+    let keys = name == "keybindings.json"
+    let beside = if keys { a.settings.shell.default_keys } else { a.settings.shell.default_settings || a.settings.shell.split_json }
+    if beside { a.open_beside_defaults(keys, path); return }
     let _ = a.open(path)
 }
 
@@ -1992,8 +1999,11 @@ pub fn App.run(mut a: App, cmd: Cmd) needs { std.sys.Fs, std.os.Libc, std.sys.Pr
         .CopyRelative => a.copy_path(true)
         .Reveal => { let path = a.subject(); if !path.is_empty() { a.wants.push(.Reveal { path }) } }
         .Unused => a.show_unused()
+        .SettingsUi => a.open_prefs()
         .Settings => a.open_config("settings.json", SETTINGS_START)
         .Keys => a.open_config("keybindings.json", KEYS_START)
+        .DefaultSettings => a.open_defaults(false)
+        .DefaultKeys => a.open_defaults(true)
         .TrustedDomains => a.manage_domains()
         .LayoutMenu => a.pick_layout()
         .AuxBar => a.toggle_aux()
