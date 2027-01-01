@@ -1,0 +1,133 @@
+/// Guides, kept rows and recursive folding in the trees other than the explorer.
+namespace codered
+
+priv fn App.tp_run(mut a: App, what: str) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process } {
+    a.run(.FindInFiles)
+    a.look.what = field(what)
+    a.look_again(false)
+    a.now += 1_000_000_000
+    for _ in 0..200 { a.seek(); if !a.look.running && a.look.due == 0 { break } }
+}
+
+/// A search with two files of many lines, two folders deep.
+priv fn App.tp_search(mut a: App, dir: str, set: str) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process } {
+    assert (try std.sys.Fs.make_dir_all("$dir/src/deep")).is_ok()
+    let many = std.text.join(["needle" for _ in 0..40], "\n")
+    assert (try write("$dir/src/deep/b.txt", many)).is_ok()
+    assert (try write("$dir/src/deep/c.txt", many)).is_ok()
+    assert (try write("$dir/src/a.txt", "needle\n")).is_ok()
+    a.settings = Settings.parse(set)
+    a.tp_run("needle")
+}
+
+/// How many guide lines the side bar has, with the pointer over the results or away.
+priv fn App.tp_guides(mut a: App, over: bool) -> u64 {
+    let side = a.frame().side
+    a.canvas.mouse_x = if over { side.x + 40.0 } else { -1.0 }
+    a.canvas.mouse_y = if over { side.y + side.h / 2.0 } else { -1.0 }
+    a.look.at = .None
+    a.paint()
+    let n: u64 = 0
+    for l in a.canvas.layers { for r in l.rects { if r.at.w == 1.0 && r.at.h == ROW_H && r.at.x < side.x + side.w - 2.0 { n += 1 } } }
+    n
+}
+
+test "search results draw indent guides by workbench.tree.renderIndentGuides" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.tp_search(dir, "{}")
+            assert a.tp_guides(false) == 0 && a.tp_guides(true) > 0
+            a.settings = Settings.parse("{ \"workbench.tree.renderIndentGuides\": \"always\" }")
+            assert a.tp_guides(false) > 0
+            a.settings = Settings.parse("{ \"workbench.tree.renderIndentGuides\": \"none\" }")
+            assert a.tp_guides(true) == 0
+        }?
+    }
+}
+
+/// The rows kept over the results when scrolled eight rows down.
+priv fn App.tp_kept(mut a: App, set: str) -> u64 {
+    a.settings = Settings.parse(set)
+    a.look.tree = true
+    a.look.top = 8.0 * ROW_H
+    a.paint()
+    let n: u64 = 0
+    for s in a.canvas.spots { if s.act is .ListSticky { .. } { n += 1 } }
+    n
+}
+
+test "search results keep the folders and the file over what's in view, as the settings say" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.tp_search(dir, "{ \"search.defaultViewMode\": \"tree\" }")
+            let all = a.tp_kept("{}")
+            assert all >= 2
+            assert a.tp_kept("{ \"workbench.tree.stickyScrollMaxItemCount\": 1 }") == 1
+            assert a.tp_kept("{ \"workbench.tree.enableStickyScroll\": false }") == 0
+            assert a.tp_kept("{ \"workbench.tree.enableStickyScroll\": \"yes\" }") == all
+            // A match is one further in than its file, which is one further in than its folder.
+            let lines = a.tree_lines(.Search)
+            assert lines.len() > 2 && lines[0].depth == 0 && lines[1].depth == 1 && lines[2].depth == 2
+            // A press on one goes to it.
+            let _ = a.tp_kept("{}")
+            a.press_kept(.Search, 0)
+            assert a.look.top == 0.0 && a.look.at == Option<u64>.Some(0)
+        }?
+    }
+}
+
+test "folding a folder of the results takes what's in it with collapseRecursive, or with Alt" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.tp_search(dir, "{ \"search.defaultViewMode\": \"tree\" }")
+            for (set, alt, all) in [("{}", false, false), ("{}", true, true), ("{ \"workbench.tree.collapseRecursive\": true }", false, true), ("{ \"workbench.tree.collapseRecursive\": true }", true, false)] {
+                a.settings = Settings.parse(set)
+                for f in 0..a.look.found.len() { a.look.found[f].open = true }
+                a.look.shut.clear()
+                a.lists.alt = alt
+                // The first row is the folder that holds the rest.
+                a.fold_found(0)
+                let shut: u64 = 0
+                for f in 0..a.look.found.len() { if !a.look.found[f].open { shut += 1 } }
+                assert (shut == a.look.found.len()) == all && (shut == 0) == !all
+            }
+        }?
+    }
+}
+
+/// The folders and files of the tree, in the order shown.
+priv fn App.tp_order(mut a: App, how: str) -> str needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process } {
+    a.settings = Settings.parse("{ \"search.defaultViewMode\": \"tree\", \"search.sortOrder\": \"$how\" }")
+    a.tp_run("needle")
+    std.text.join([base_name(f.path) for f in a.look.found], " ")
+}
+
+test "the tree of results follows search.sortOrder, and a folder's row replaces all under it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try std.sys.Fs.make_dir_all("$dir/few")).is_ok() && (try std.sys.Fs.make_dir_all("$dir/more")).is_ok()
+            assert (try write("$dir/few/a.txt", "needle\n")).is_ok()
+            assert (try write("$dir/more/b.txt", "needle\n")).is_ok()
+            assert (try write("$dir/more/c.txt", "needle\nneedle\n")).is_ok()
+            assert a.tp_order("default") == "a.txt b.txt c.txt"
+            assert a.tp_order("countDescending") == "c.txt b.txt a.txt"
+            assert a.tp_order("countAscending") == "a.txt b.txt c.txt"
+            let _ = a.tp_order("default")
+            a.look.replacing = true
+            a.look.with = field("thread")
+            // The second folder's row.
+            let at: u64 = 0
+            for n in 0..a.look.lines() { if a.look.folder(n) is .Some(d) && base_name(d) == "more" { at = n } }
+            a.swap_line(at)
+            assert ((try std.sys.Fs.read_text("$dir/more/c.txt")).ok() ?? "") == "thread\nthread\n"
+            assert ((try std.sys.Fs.read_text("$dir/more/b.txt")).ok() ?? "") == "thread\n"
+            assert ((try std.sys.Fs.read_text("$dir/few/a.txt")).ok() ?? "") == "needle\n"
+            assert a.tp_files() == "a.txt"
+            // It doesn't ask, so one undo has to bring every file back.
+            a.run(.UnswapFiles)
+            assert ((try std.sys.Fs.read_text("$dir/more/c.txt")).ok() ?? "") == "needle\nneedle\n"
+            assert ((try std.sys.Fs.read_text("$dir/more/b.txt")).ok() ?? "") == "needle\n"
+        }?
+    }
+}
+priv fn App.tp_files(a: App) -> str { std.text.join([base_name(f.path) for f in a.look.found], " ") }

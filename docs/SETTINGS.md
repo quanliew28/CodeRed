@@ -16,11 +16,11 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `git` | 87 | 12 | 6 | 0 |
 | `problems` | 5 | 1 | 0 | 0 |
 | `scm` | 23 | 7 | 2 | 0 |
-| `search` | 28 | 3 | 4 | 0 |
+| `search` | 30 | 1 | 4 | 0 |
 | `window` | 17 | 7 | 5 | 4 |
-| `workbench` | 80 | 48 | 58 | 0 |
+| `workbench` | 90 | 39 | 57 | 0 |
 | `zenMode` | 9 | 0 | 0 | 0 |
-| All | 572 | 115 | 101 | 39 |
+| All | 584 | 104 | 100 | 39 |
 
 ## Partly
 
@@ -83,8 +83,6 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `scm.repositories.selectionMode` | multiple | There is one message box and commit button, for the chosen repository; a line of another one switches to it. |
 | `scm.repositories.visible` | 10 | 0 shows every repository rather than letting the list be resized. |
 | `scm.workingSets.enabled` | false | A branch's set is its open files and the one in front, not the arrangement of editor groups. |
-| `search.defaultViewMode` | ViewMode.List | Folder rows of the tree cannot be replaced, and the tree does not follow search.sortOrder. |
-| `search.searchEditor.reusePriorSearchConfiguration` | false | What the prior search editor had is remembered until the window closes, not across restarts. |
 | `search.useIgnoreFilesInFindFiles` | false | CodeRed has no extension host or `workspace.findFiles` API; the name is read and scoped and `App.find_files_heeds_ignores` mirrors the policy, but no API call uses it |
 | `window.autoDetectColorScheme` | false | A change of the system's colours is noticed when the window gets the keyboard or within 30 seconds, not at once. |
 | `window.autoDetectHighContrast` | true | A change is noticed when the window gets the keyboard or within 30 seconds; on Windows, light or dark goes by the apps' theme. |
@@ -108,7 +106,6 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `workbench.editor.newTabButton` | false | Its menu has the text file and Markdown entries; CodeRed has no chat editor or integrated browser. |
 | `workbench.editor.newWindowDimensions` | default | Maximized windows on macOS only, and only a saved file can be moved or copied into a new window. |
 | `workbench.editor.preferHistoryBasedLanguageDetection` | false | The guesser is not upstream's model, and history is one list for all folders. |
-| `workbench.editor.titleScrollbarVisibility` | auto | In auto the tab and breadcrumb scroll bars show while the pointer is over them and do not fade. |
 | `workbench.editorAssociations` |  | Only the text editor (`default`) and the notebook editor can be named. |
 | `workbench.editorLargeFileConfirmation` | see source | The question is a dialog, not a page in the editor, and comparisons and remote files do not ask. |
 | `workbench.externalBrowser` |  | Taken from the user's settings only, never a workspace's, trusted or not; a browser that starts and then fails is not noticed, so the system's does not take over. |
@@ -117,13 +114,10 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `workbench.list.defaultFindMode` | highlight | Only the explorer has find in the list, and it looks at the rows that show, not inside closed folders. |
 | `workbench.list.horizontalScrolling` | false | Only the explorer scrolls sideways, and it shows no horizontal scroll bar. |
 | `workbench.list.keyboardNavigation` | highlight | Only the explorer has find in the list, and it looks at the rows that show, not inside closed folders. |
-| `workbench.list.multiSelectModifier` | ctrlCmd | Only the explorer selects several rows; the Open Editors and Source Control views do not. |
-| `workbench.list.scrollByPage` | false | The debug console, the breadcrumbs lists, the references beside a peek and the Source Control graph and timeline do not follow it. |
-| `workbench.list.smoothScrolling` | false | The debug console, the breadcrumbs lists, the references beside a peek and the Source Control graph and timeline do not follow it. |
-| `workbench.list.typeNavigationMode` | automatic | Only the explorer goes to names by typing. |
-| `workbench.localHistory.enabled` | true | Remote files are not kept, and there is no Timeline view: entries are reached from the Local History commands. |
+| `workbench.list.multiSelectModifier` | ctrlCmd | The search results, Problems and breakpoints choose one row at a time. |
+| `workbench.list.typeNavigationMode` | automatic | The search results never have the keys, so typing does not go to names there. |
+| `workbench.localHistory.enabled` | true | Remote files are not kept, and the Timeline view does not list local history: entries are reached from the Local History commands. |
 | `workbench.navigationControl.enabled` | true | Where Linux and Windows have no painted menu strip (a compact or hidden menu bar) there are no arrows. |
-| `workbench.panel.showLabels` | true | With it off, the pictures have no hover that names them. |
 | `workbench.reduceMotion` | auto | On Windows the system's choice is not read, and a change elsewhere takes up to 30 seconds to be noticed. |
 | `workbench.secondarySideBar.defaultVisibility` | visibleInWorkspace | The secondary side bar holds the Chat view only; while the setting is not set and no agent is configured it stays closed, and a new installation does not show it in an empty window. |
 | `workbench.secondarySideBar.forceMaximized` | false | The secondary side bar holds the Chat view only, and the setting takes effect at startup and when the last editor closes, not the moment it is changed. |
@@ -135,12 +129,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `workbench.settings.settingsSearchTocBehavior` | filter | The table of contents is CodeRed's own, one level of groups by name. |
 | `workbench.settings.useSplitJSON` | false | The defaults and the user's file are two editor groups, not one split editor, and list only the settings CodeRed reads. |
 | `workbench.startupEditor` | welcomePage | The Welcome page is the start screen, not an editor tab, so the first file opened takes its place; `readme` opens the file as text, not a preview; `terminal` opens in the panel, not in the editor area, and only in a trusted folder. |
-| `workbench.tree.collapseRecursive` | false | Only the explorer folds recursively, by this setting or by Alt. |
-| `workbench.tree.enableStickyScroll` | true | Only the explorer keeps folders at the top. |
 | `workbench.tree.indent` | 8 | the explorer only; its folder marks take the room they always did |
-| `workbench.tree.renderIndentGuides` | onHover | Only the explorer draws indent guides. |
-| `workbench.tree.stickyScrollMaxItemCount` | 7 | Only the explorer keeps folders at the top. |
-| `workbench.view.alwaysShowHeaderActions` | false | Only the explorer's folder header hides its buttons; other views' header buttons always show. |
 
 ## Doesn't apply
 
@@ -674,6 +663,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `search.collapseResults` | alwaysExpand |
 | `search.decorations.badges` | true |
 | `search.decorations.colors` | true |
+| `search.defaultViewMode` | ViewMode.List |
 | `search.exclude` | an object |
 | `search.followSymlinks` | true |
 | `search.globalFindClipboard` | false |
@@ -686,6 +676,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `search.searchEditor.defaultNumberOfContextLines` | 1 |
 | `search.searchEditor.doubleClickBehaviour` | goToLocation |
 | `search.searchEditor.focusResultsOnSearch` | false |
+| `search.searchEditor.reusePriorSearchConfiguration` | false |
 | `search.searchEditor.singleClickBehaviour` | default |
 | `search.searchOnType` | true |
 | `search.searchOnTypeDebouncePeriod` | 300 |
@@ -775,13 +766,17 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `workbench.editor.tabSizingFixedMaxWidth` | 160 |
 | `workbench.editor.tabSizingFixedMinWidth` | 50 |
 | `workbench.editor.titleScrollbarSizing` | default |
+| `workbench.editor.titleScrollbarVisibility` | auto |
 | `workbench.editor.untitled.labelFormat` | content |
 | `workbench.editor.wrapTabs` | false |
+| `workbench.hover.delay` | isMacintosh ? 1500: 500 |
 | `workbench.iconTheme` | Seti |
 | `workbench.layoutControl.enabled` | true |
 | `workbench.list.fastScrollSensitivity` | 5 |
 | `workbench.list.mouseWheelScrollSensitivity` | 1 |
 | `workbench.list.openMode` | singleClick |
+| `workbench.list.scrollByPage` | false |
+| `workbench.list.smoothScrolling` | false |
 | `workbench.localHistory.exclude` |  |
 | `workbench.localHistory.maxFileEntries` | 50 |
 | `workbench.localHistory.maxFileSize` | 256 |
@@ -790,6 +785,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `workbench.notifications.showInTitleBar` | true |
 | `workbench.panel.defaultLocation` | bottom |
 | `workbench.panel.opensMaximized` | preserve |
+| `workbench.panel.showLabels` | true |
 | `workbench.preferredDarkColorTheme` | see source |
 | `workbench.preferredHighContrastColorTheme` | see source |
 | `workbench.preferredHighContrastLightColorTheme` | see source |
@@ -803,8 +799,13 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `workbench.sideBar.location` | left |
 | `workbench.statusBar.visible` | true |
 | `workbench.tips.enabled` | true |
+| `workbench.tree.collapseRecursive` | false |
+| `workbench.tree.enableStickyScroll` | true |
 | `workbench.tree.expandMode` | singleClick |
+| `workbench.tree.renderIndentGuides` | onHover |
+| `workbench.tree.stickyScrollMaxItemCount` | 7 |
 | `workbench.trustedDomains.promptInTrustedWorkspace` | false |
+| `workbench.view.alwaysShowHeaderActions` | false |
 
 ### zenMode
 
@@ -949,7 +950,6 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `workbench.experimental.share.enabled` | false |
 | `workbench.externalUriOpeners` |  |
 | `workbench.fontAliasing` | default |
-| `workbench.hover.delay` | isMacintosh ? 1500: 500 |
 | `workbench.hover.reducedDelay` | 500 |
 | `workbench.modernUIFrostedGlass` | true |
 | `workbench.modernUIFrostedGlassOpacity` | see source |

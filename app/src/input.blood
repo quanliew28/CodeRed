@@ -16,9 +16,9 @@ pub fn App.input(mut a: App, move e: ui.InputEvent) needs { std.sys.Fs, std.os.L
         .Up { .. } if a.tab_drag is .Some(_) => { a.grab = .None; a.drop_tab_drag(e.x, e.y, e.mods) }
         .Up { .. } | .Cancel => { if a.grab is .CentreEdge { .. } { a.save_centre() }; a.tab_drag = .None; a.lift = .None; a.drop_mouse(); if a.grab is .OpenEdge { a.keep_open_view() }; a.grab = .None; a.stale = true; a.autoscroll_up(); a.middle_up(e.x, e.y); a.keep_primary() }
         .Leave => { a.point_away(); a.canvas.mouse_x = -1.0; a.canvas.mouse_y = -1.0; a.stale = true }
-        .Wheel { dx, dy, precise } => { a.alt_broken(false); a.wheel_precise = precise; let k: f32 = if precise { 1.0 } else { a.line_h() * 3.0 }; a.wheel(e.x, e.y, dx * k, dy * k, e.mods) }
-        .Key { key, .. } => { a.by_key = e.mods.cmd || e.mods.ctrl || e.mods.opt; a.press_key(key, e.mods) }
-        .Text { text } => { a.alt_broken(false); if a.alt_text(text) { a.follow_list(); return }; let composed = !a.preedit.is_empty(); a.preedit = ""; if a.focus is .Term && a.question is .None && a.menu is .None { a.term_type(text) } else if composed || !a.letter_key(text) { if a.typing_in_tree() { a.tree_typed(text) } else { a.put(text) } } }
+        .Wheel { dx, dy, precise } => { a.alt_broken(false); a.item_hover_hush(); a.wheel_precise = precise; let k: f32 = if precise { 1.0 } else { a.line_h() * 3.0 }; a.wheel(e.x, e.y, dx * k, dy * k, e.mods) }
+        .Key { key, .. } => { a.item_hover_hush(); a.by_key = e.mods.cmd || e.mods.ctrl || e.mods.opt; a.press_key(key, e.mods) }
+        .Text { text } => { a.alt_broken(false); if a.alt_text(text) { a.follow_list(); return }; let composed = !a.preedit.is_empty(); a.preedit = ""; if a.focus is .Term && a.question is .None && a.menu is .None { a.term_type(text) } else if composed || !a.letter_key(text) { if a.typing_in_tree() { a.tree_typed(text) } else if a.typing_list() is .Some(l) { a.list_typed(l, text) } else { a.put(text) } } }
         .Composing { text, .. } => { a.preedit = text; a.typed_at = a.now; a.stale = true }
         .Focus => { if !a.focused { a.woken_at = a.now }; a.show_self(); a.focused = true; a.stale = true; a.focus_actions(); a.check_disk(); a.load_tree(); a.git_soon() }
         .Blur => { a.alt_broken(true); a.stop_quick(); if a.settings.picking.close_on_blur && a.picker is .Some(p) && p.browse is .None { a.cancel_picker() }; if a.grab is .Lifted { .. } { a.grab = .None }; a.tab_drag = .None; a.focused = false; a.pressed = ""; a.preedit = ""; a.stale = true; a.left() }
@@ -375,6 +375,7 @@ pub fn App.offset_at(mut a: App, g: u64, x: f32, y: f32) -> u64 {
 
 priv fn App.press(mut a: App, x: f32, y: f32, m: ui.Mods, clicks: u64, button: ui.Button) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
     a.stop_quick()
+    a.item_hover_hush()
     a.canvas.mouse_x = x
     a.canvas.mouse_y = y
     if !(a.canvas.hit(x, y) is .Some(over) && over.act is .Tip | .TipLink { .. } | .TipFix) { a.hush_tip() }
@@ -397,13 +398,16 @@ priv fn App.press(mut a: App, x: f32, y: f32, m: ui.Mods, clicks: u64, button: u
     }
     if a.menu is .Some(_) && !(s.act is .Item { .. } | .BarName { .. } | .CompactMenu) { a.menu = .None; return }
     // A press elsewhere shuts the breadcrumbs' list, and does what else it does.
-    if a.crumbing is .Some(_) && !(s.act is .Crumb { .. } | .CrumbRow { .. } | .CrumbSpace) { a.leave_crumbs(true) }
+    if a.crumbing is .Some(_) && !(s.act is .Crumb { .. } | .CrumbRow { .. } | .CrumbSpace | .ListTrack { which: .Crumbs } | .ListThumb { which: .Crumbs }) { a.leave_crumbs(true) }
     if a.naming is .Some(_) && !(s.act is .Field { field } && field is .Name) { a.stop_naming() }
     if a.symbol is .Some(_) && !(s.act is .Field { field } && field is .Symbol) { a.stop_symbol() }
     if button is .Right || (button is .Left && m.ctrl && std.os.target() is .MacOs) { a.open_menu(x, y, s.act); return }
     if !(button is .Left) { return }
+    a.lists.alt = m.opt
+    a.lists.mods = m
     match s.act {
         .Pref { hit } => a.prefs_click(hit)
+        .ListSticky { which, at } => a.click_kept(which, at, x - s.at.x, clicks)
         .ListTrack { which } => a.press_bar(which, s.at, y, false)
         .ListThumb { which } => for s2 in a.canvas.spots { if s2.act == (Act.ListTrack { which }) { a.press_bar(which, s2.at, y, true) } }
         .StickyRow { at } => a.press_tree_sticky(at, x)
@@ -504,11 +508,12 @@ pub fn App.do_act(mut a: App, act: Act, clicks: u64) needs { std.sys.Fs, std.os.
         .TreeSpace => { a.focus = .Tree; a.row = .None; a.pick_one() }
         // Reached by pressing, which knows where.
         .StickyRow { at } => a.press_tree_sticky(at, 0.0)
+        .ListSticky { which, at } => a.press_kept(which, at)
         .ListTrack { .. } | .ListThumb { .. } => ()
         .TreeFindSwitch { filter } => a.tree_find_switch(filter)
         .OpenHead => { a.open_view.collapsed = !a.open_view.collapsed }
-        .OpenLine { at } => if a.click_opens(clicks) { a.take_open(at, clicks > 1, clicks < 2) } else { a.open_view.at = at; a.open_view.keys = true; a.focus = .Tree }
-        .OpenClose { at } => { let rows = a.open_rows(); if at < rows.len() && rows[at].tab is .Some(t) { a.close_tab(rows[at].group, t) } }
+        .OpenLine { at } => if a.press_open_pick(at) { () } else if a.click_opens(clicks) { a.take_open(at, clicks > 1, clicks < 2) } else { a.open_view.at = at; a.open_view.keys = true; a.focus = .Tree }
+        .OpenClose { at } => { if !a.close_open_picked(at) { let rows = a.open_rows(); if at < rows.len() && rows[at].tab is .Some(t) { a.close_tab(rows[at].group, t) } } }
         .EndMenu => ()
         .Run { cmd } => a.run(cmd)
         .Field { field } => { a.focus = .In { field }; if field is .Chat { a.point_in_chat() } }
@@ -682,15 +687,15 @@ priv fn App.wheel(mut a: App, x: f32, y: f32, dx: f32, dy: f32, m: ui.Mods) need
     if a.prefs is .Some(_) { a.prefs_wheel(dy); return }
     if !a.tip.is_empty() && a.wheel_tip(x, y, dy) { return }
     a.over = Over {}
-    if a.peeked is .Some(_) && a.canvas.hit(x, y) is .Some(s) && s.act is .PeekLine { .. } | .PeekList | .PeekCode { a.wheel_peek(s.act, dx, a.list_step(dy, m)); return }
+    if a.peeked is .Some(_) && a.canvas.hit(x, y) is .Some(s) && s.act is .PeekLine { .. } | .PeekList | .PeekCode { if s.act is .PeekCode { a.wheel_peek(s.act, dx, a.list_step(dy, m)) } else { a.list_wheel(.Peek, dx, dy, m) }; return }
     let held = std.mem.take(mut a.menu)
     if move held is .Some(m) && m.room > 0.0 && m.high() > m.room + 1.0 { let q = move m; q.top += dy; a.menu = .Some(move q); a.stale = true; return }
-    if a.crumbing is .Some(c) && c.list is .Some(_) && a.canvas.hit(x, y) is .Some(s) && s.act is .CrumbRow { .. } | .CrumbSpace { a.wheel_crumbs(a.list_step(dy, m)); return }
+    if a.crumbing is .Some(c) && c.list is .Some(_) && a.canvas.hit(x, y) is .Some(s) && s.act is .CrumbRow { .. } | .CrumbSpace { a.list_wheel(.Crumbs, dx, dy, m); return }
     if a.chat.open && inside(f.chat, x, y) { a.wheel_chat(x, y, dy); return }
-    if a.side_open && inside(f.side, x, y) && a.panel is .Scm && inside(a.graph.area, x, y) { a.scroll_graph(a.list_step(dy, m)); a.stale = true; return }
-    if a.side_open && inside(f.side, x, y) && a.panel is .Files && inside(a.timeline.area, x, y) { a.timeline.top += a.list_step(dy, m); a.stale = true; return }
+    if a.side_open && inside(f.side, x, y) && a.panel is .Scm && inside(a.graph.area, x, y) { a.list_wheel(.Graph, dx, dy, m); return }
+    if a.side_open && inside(f.side, x, y) && a.panel is .Files && inside(a.timeline.area, x, y) { a.list_wheel(.Timeline, dx, dy, m); return }
     if a.side_open && inside(f.side, x, y) { a.list_wheel(match a.panel { .Search => .Search, .Scm => .Scm, .Debug => .Debug, .Tests => .Tests, .Files => if a.open_view.shown && y < f.side.y + TABS_H + a.open_h() { .Open } else { .Tree } }, dx, dy, m); return }
-    if a.dock.open && inside(f.dock, x, y) { if a.dock.tab is .Terminal { a.wheel_term(x, y, dy); return }; if a.dock.tab is .Console { a.debug.back -= a.list_step(dy, m) }; if a.dock.tab is .Output { a.scroll_log(0.0 - dy) }; if a.dock.tab is .TestResults { let split = f.dock.x + std.f32.clamp(f.dock.w * 0.38, 180.0, std.f32.max(f.dock.w - 160.0, 180.0)); if x <= split { a.tests.results_top += a.list_step(dy, m) } else { a.tests.results_out_top += dy }; a.stale = true; return }; a.list_wheel(.Dock, dx, dy, m); return }
+    if a.dock.open && inside(f.dock, x, y) { if a.dock.tab is .Terminal { a.wheel_term(x, y, dy); return }; if a.dock.tab is .Console { a.list_wheel(.Console, dx, dy, m); return }; if a.dock.tab is .Output { a.scroll_log(0.0 - dy) }; if a.dock.tab is .TestResults { let split = f.dock.x + std.f32.clamp(f.dock.w * 0.38, 180.0, std.f32.max(f.dock.w - 160.0, 180.0)); if x <= split { a.tests.results_top += a.list_step(dy, m) } else { a.tests.results_out_top += dy }; a.stale = true; return }; a.list_wheel(.Dock, dx, dy, m); return }
     if a.wheel_crumb_bar(x, y, dx, dy) { return }
     if a.tabs_mode() == "multiple" { for g in 0..f.groups.len() { if inside(f.groups[g].tabs, x, y) && !a.groups[g].tabs.is_empty() && !a.group_hidden(g) { a.wheel_tabs(g, y, dx, dy, m.shift); return } } }
     for g in 0..f.groups.len() {

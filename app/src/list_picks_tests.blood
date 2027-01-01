@@ -1,0 +1,96 @@
+/// Several rows of Open Editors and Source Control at once.
+namespace codered
+
+priv fn App.lp_press(mut a: App, want: Act, m: ui.Mods) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    a.paint()
+    for s in a.canvas.spots {
+        if s.act != want { continue }
+        let x = if s.at.w > 60.0 { s.at.x + s.at.w - 30.0 } else { s.at.x + s.at.w / 2.0 }
+        let y = s.at.y + s.at.h / 2.0
+        a.input(ui.InputEvent { kind: .Down { button: .Left, clicks: 1 }, x, y, rect: rect(0.0, 0.0, 0.0, 0.0), mods: m, time_ns: 0 })
+        a.input(ui.InputEvent { kind: .Up { button: .Left }, x, y, rect: rect(0.0, 0.0, 0.0, 0.0), mods: m, time_ns: 0 })
+        return
+    }
+    assert false
+}
+
+priv fn lp_mod(alt: bool) -> ui.Mods { if alt { ui.Mods { opt: true } } else if std.os.target() is .MacOs { ui.Mods { cmd: true } } else { ui.Mods { ctrl: true } } }
+
+/// Three files open, the Open Editors view showing, and `clean.txt` last.
+priv fn App.lp_three(mut a: App, dir: str, set: str) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    a.settings = Settings.parse(set)
+    a.side_open = true
+    a.panel = .Files
+    a.open_view.shown = true
+    a.open_view.dragged = 10
+    for n in ["one.txt", "two.txt", "clean.txt"] {
+        assert (try write("$dir/$n", "x\n")).is_ok()
+        a.open("$dir/$n")
+        a.pin()
+    }
+}
+
+priv fn App.lp_open(a: App) -> u64 { a.groups[0].tabs.len() }
+
+test "multiSelectModifier chooses several open editors, which close together and ask first" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        for (set, alt) in [("{}", false), ("{\"workbench.list.multiSelectModifier\": \"alt\"}", true), ("{\"workbench.list.multiSelectModifier\": \"meta\"}", false)] {
+            at_work { mut a, dir =>
+                a.lp_three(dir, set)
+                a.lp_press(.OpenLine { at: 0 }, ui.Mods {})
+                a.lp_press(.OpenLine { at: 1 }, lp_mod(alt))
+                assert a.open_view.picked.len() == 2
+                // One with changes is asked about before anything is lost.
+                a.to_group(0)
+                a.groups[0].at = 0
+                a.take_view()
+                a.focus = .Editor
+                a.types("changed")
+                a.focus = .Tree
+                a.open_view.keys = true
+                a.keys("delete")
+                assert a.question is .Some(q) && q.title.contains("one.txt")
+                assert a.lp_open() >= 2
+            }?
+        }
+        at_work { mut a, dir =>
+            a.lp_three(dir, "{}")
+            a.lp_press(.OpenLine { at: 0 }, ui.Mods {})
+            a.lp_press(.OpenLine { at: 1 }, ui.Mods { shift: true })
+            a.lp_press(.OpenClose { at: 0 }, ui.Mods {})
+            assert a.lp_open() == 1 && a.tab_name(0, 0) == "clean.txt"
+        }?
+    }
+}
+
+test "several changes are chosen in Source Control and discarding them asks once for all" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.gt_repo(dir)
+            for n in ["b.txt", "c.txt"] { assert (try write("$dir/$n", "new\n")).is_ok() }
+            assert (try write("$dir/a.txt", "edited\n")).is_ok()
+            a.gt_refresh()
+            a.side_open = true
+            a.panel = .Scm
+            let rows = a.git_rows()
+            let at: Vec<u64> = []
+            for i in 0..rows.len() { if rows[i].change is .Some(_) { at.push(i) } }
+            assert at.len() == 3
+            assert !a.press_scm_pick(at[0])
+            a.git.at = .Some(at[0])
+            a.focus = .Scm
+            a.lists.mods = lp_mod(false)
+            assert a.press_scm_pick(at[1])
+            assert a.git.picked.len() == 2
+            a.run(.GitDiscard)
+            assert a.question is .Some(q) && q.title.contains("2 files")
+            // Nothing has been touched yet.
+            assert ((try std.sys.Fs.read_text("$dir/a.txt")).ok() ?? "") == "edited\n"
+            a.question = .None
+            a.run(.GitStage)
+            a.gt_calm()
+            let staged = [c.path.clone() for c in a.git.now.changes if c.part is .Staged]
+            assert staged.len() == 2
+        }?
+    }
+}

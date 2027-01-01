@@ -1,0 +1,174 @@
+/// What the explorer does for its folders, done for the other trees: indent guides and the rows
+/// kept at the top. `workbench.tree.renderIndentGuides`, `enableStickyScroll` and
+/// `stickyScrollMaxItemCount`.
+namespace codered
+
+/// A row of a tree: how far in it is, and whether it's open over rows of its own.
+@derive(Copy, Eq, Show)
+pub struct TreeLine { pub depth: u64, pub open: bool = false }
+
+/// A row to paint: which one, where its top goes, and whether it is one kept at the top.
+@derive(Copy)
+pub struct Placed { pub at: u64, pub y: f32, pub kept: bool = false }
+
+/// The rows of list `l` as a tree; empty for a list that isn't one.
+pub fn App.tree_lines(a: App, l: ListId) -> Vec<TreeLine> {
+    let out: Vec<TreeLine> = []
+    match l {
+        .Search => {
+            let tree = if a.look.tree { a.look.rows() } else { [] }
+            for i in 0..a.look.lines() {
+                if i < tree.len() && !tree[i].folder.is_empty() { out.push(TreeLine { depth: tree[i].depth, open: !a.look.shut.contains(tree[i].folder) }); continue }
+                let .Some(line) = a.look.line(i) else { break }
+                let heading = line.1 is .None
+                // A match is one further in than its file.
+                let depth = (if i < tree.len() { tree[i].depth } else { 0 }) + if heading { 0 } else { 1 }
+                out.push(TreeLine { depth, open: heading && a.look.found[line.0].open })
+            }
+        }
+        .Scm => for r in a.git_rows() {
+            if !r.dir.is_empty() { out.push(TreeLine { depth: r.depth + 1, open: !a.git.shut_dirs.contains(folder_key(r.part, r.dir)) }) }
+            else if r.change is .None { out.push(TreeLine { depth: 0, open: r.repo is .Some(_) || !a.git.shut.contains(r.part) }) }
+            else { out.push(TreeLine { depth: r.depth + 1 }) }
+        }
+        // The headings of the sections are headings of views upstream, not rows of a tree.
+        .Debug => for r in a.bug_rows() {
+            match r {
+                .Node { at: k } => match a.bug_active() {
+                    .Some(i) => { let n = a.debug.sessions[i].nodes[k]; out.push(TreeLine { depth: n.depth, open: n.open }) }
+                    .None => out.push(TreeLine { depth: 0 })
+                }
+                .HaltFile { at: k } => out.push(TreeLine { depth: 0, open: !a.debug.shut_files.contains(a.debug.halts[k].path) })
+                .Halt { .. } => out.push(TreeLine { depth: if a.settings.debugging.halts_view == "tree" { 1 } else { 0 } })
+                _ => out.push(TreeLine { depth: 0 })
+            }
+        }
+        .Tests => {
+            let filtered = !read_filter(a.tests.filter.buf.all()).empty()
+            for k in a.visible_test_nodes() {
+                let node = a.tests.nodes[k]
+                out.push(TreeLine { depth: a.test_node_depth(k), open: !node.kids.is_empty() && (filtered || !a.tests.shut.contains(node.id)) })
+            }
+        }
+        .Dock => for i in 0..a.dock_lines() {
+            let .Some(line) = a.dock_line(i) else { break }
+            let open = line.1 is .None && if a.dock.tab is .Problems { a.troubles[line.0].open } else { a.dock.places[line.0].open }
+            out.push(TreeLine { depth: if line.1 is .None { 0 } else { 1 }, open })
+        }
+        _ => {}
+    }
+    out
+}
+
+/// The row at depth `depth` that row `i` is inside.
+priv fn holder_of(lines: Vec<TreeLine>, i: u64, depth: u64) -> Option<u64> {
+    let k = i
+    while k > 0 {
+        k -= 1
+        if lines[k].depth == depth { return .Some(k) }
+        if lines[k].depth < depth { break }
+    }
+    .None
+}
+
+/// The open rows kept at the top of a list scrolled by `top` and `h` points high: each row, and
+/// how far down it is drawn. As `App.tree_sticky` does for the explorer.
+pub fn sticky_of(lines: Vec<TreeLine>, top: f32, h: f32, most: u64) -> Vec<(u64, f32)> {
+    let out: Vec<(u64, f32)> = []
+    if top <= 0.0 { return out }
+    let most = std.num.min(most, (h * 0.4 / ROW_H).to_u64())
+    let depth: u64 = 0
+    while depth < most {
+        let slot = depth.to_f32() * ROW_H
+        let i = ((top + slot) / ROW_H).to_u64()
+        if i >= lines.len() || lines[i].depth < depth { break }
+        let holder: u64 = if lines[i].depth == depth { i } else { match holder_of(lines, i, depth) { .Some(k) => k, .None => break } }
+        if !lines[holder].open || holder.to_f32() * ROW_H - top >= slot { break }
+        let last = holder
+        while last + 1 < lines.len() && lines[last + 1].depth > depth { last += 1 }
+        if last == holder { break }
+        let y = std.f32.min(slot, (last + 1).to_f32() * ROW_H - top - ROW_H)
+        if y + ROW_H <= 0.0 { break }
+        out.push((holder, y))
+        depth += 1
+    }
+    out
+}
+
+/// The rows of `count` to paint in `list`, scrolled by `top`: those in view, then those kept at
+/// the top, the outermost last so that it lies over one being pushed out.
+pub fn App.placed_rows(a: App, lines: Vec<TreeLine>, count: u64, top: f32, list: ui.Rect) -> Vec<Placed> {
+    let first = (top / ROW_H).to_u64()
+    let out: Vec<Placed> = [Placed { at: i, y: list.y + i.to_f32() * ROW_H - top } for i in first..std.num.min(count, first + (list.h / ROW_H).to_u64() + 2)]
+    if !a.settings.lists.sticky { return out }
+    let kept = sticky_of(lines, top, list.h, a.settings.lists.sticky_most)
+    let k = kept.len()
+    while k > 0 { k -= 1; out.push(Placed { at: kept[k].0, y: list.y + kept[k].1, kept: true }) }
+    out
+}
+
+/// A sheet of its own for a row kept at the top, which covers what scrolled beneath it.
+pub fn App.under_kept(mut a: App, list: ui.Rect, r: ui.Rect, t: Theme) {
+    a.canvas.sheet(list, .None)
+    a.canvas.fill(r, t.side)
+    a.canvas.fill(rect(r.x, r.y + r.h - 1.0, r.w, 1.0), t.line)
+}
+
+/// Over a row kept at the top: a press there goes to the row.
+pub fn App.over_kept(mut a: App, l: ListId, r: ui.Rect, at: u64) { let _ = a.canvas.spot(r, .ListSticky { which: l, at }, .Hand) }
+
+/// A press on a row kept at the top: the list goes to it, and it is chosen.
+pub fn App.press_kept(mut a: App, l: ListId, at: u64) {
+    let lines = a.tree_lines(l)
+    if at >= lines.len() { return }
+    a.lists.glide = .None
+    a.set_list_top(l, (at.to_f32() - lines[at].depth.to_f32()) * ROW_H)
+    match l {
+        .Search => { a.look.at = .Some(at) }
+        .Scm => { a.git.at = .Some(at); a.focus = .Scm }
+        .Debug => { a.debug.at = .Some(at); a.focus = .Debug }
+        .Tests => { a.tests.at = .Some(at); a.focus = .Tests }
+        .Dock => { a.dock.at = .Some(at); a.focus = .Dock }
+        _ => {}
+    }
+    a.stale = true
+}
+
+/// A click on a row kept at the top, `x` across it: on its arrow it folds, and elsewhere the list
+/// goes to it.
+pub fn App.click_kept(mut a: App, l: ListId, at: u64, x: f32, clicks: u64) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let lines = a.tree_lines(l)
+    if at >= lines.len() { return }
+    let depth = lines[at].depth.to_f32()
+    let twist = x < 24.0 + depth * a.settings.tree_indent
+    a.press_kept(l, at)
+    if !twist { return }
+    let left = a.frame().side.x
+    match l {
+        .Search => a.click_look(at, depth * a.settings.tree_indent + 1.0, clicks)
+        .Scm => a.click_scm(at, 1.0, clicks)
+        .Debug => a.click_bug(at, left + 10.0 + depth * 12.0, clicks)
+        .Tests => a.click_test(at, left + 8.0 + depth * a.settings.tree_indent, clicks)
+        .Dock => a.click_dock(at, 1.0, clicks)
+        _ => {}
+    }
+}
+
+/// The lines down a tree under the open rows that hold row `i`, painted at `y`; `x` is where the
+/// outermost goes and `step` how far each level is in. The one holding the chosen row stands out
+/// (`workbench.tree.renderIndentGuides`).
+pub fn App.paint_tree_lines(mut a: App, lines: Vec<TreeLine>, i: u64, chosen: Option<u64>, x: f32, step: f32, y: f32, over: bool, t: Theme) {
+    let how = a.settings.lists.guides.clone()
+    if how == "none" || i >= lines.len() { return }
+    let active: Option<u64> = match chosen {
+        .Some(c) if c < lines.len() => if lines[c].open { .Some(c) } else if lines[c].depth > 0 { holder_of(lines, c, lines[c].depth - 1) } else { .None }
+        _ => .None
+    }
+    let level = lines[i].depth
+    while level > 0 {
+        level -= 1
+        let lit = active is .Some(h) && holder_of(lines, i, level) == Option<u64>.Some(h)
+        if !lit && !(how == "always" || over) { continue }
+        a.canvas.fill(rect(x + level.to_f32() * step, y, 1.0, ROW_H), if lit { t.dim } else { t.line })
+    }
+}

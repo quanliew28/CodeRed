@@ -35,7 +35,7 @@ PY
 |---|---|---|---|
 | core | 61 | 58 | 95% |
 | ui | 27 | 23 | 85% |
-| workbench | 104 | 95 | 91% |
+| workbench | 105 | 96 | 91% |
 | extensions | 6 | 0 | 0% |
 | platform | 12 | 3 | 25% |
 | performance | 11 | 11 | 100% |
@@ -248,6 +248,7 @@ PY
 | `workbench.editors.language-mode` | P2 | TESTED | Change Language Mode, and detecting the language of untitled files from their text | A hand-written guesser of sixteen languages, not upstream's model; The chosen language is not kept over restarts |
 | `workbench.editors.empty-hint` | P2 | TESTED | The hint in an empty untitled file |  |
 | `workbench.editors.centred-sashes` | P2 | TESTED | Dragging the edges of the centred layout |  |
+| `workbench.itemHover` | P2 | TESTED | A box naming buttons, tabs, the activity bar and list rows after workbench.hover.delay | workbench.hover.reducedDelay is only used upstream by chat session rows and the chat status dashboard, which CodeRed has not. |
 
 ## extensions
 

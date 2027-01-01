@@ -1,0 +1,126 @@
+/// The small box that names a workbench item the pointer rests on: toolbar buttons, tabs, the
+/// activity bar, the status bar and list rows. `workbench.hover.delay`.
+namespace codered
+
+/// `workbench.hover.delay` in milliseconds; upstream waits longer on the Mac.
+pub fn hover_wait_default() -> u64 { if std.os.target() is .MacOs { 1500 } else { 500 } }
+
+/// What `workbench.hover.delay` in `v` makes of `was`.
+pub fn hover_wait_read(v: std.json.Value, was: u64) -> u64 {
+    if v.get_view("workbench.hover.delay") is .Some(x) && x.as_f64() is .Some(n) && n == n && n >= 0.0 { return std.f64.min(n, 600000.0).to_u64() }
+    was
+}
+
+@derive(std.Default)
+pub struct ItemHover {
+    /// What the pointer rests on, when it got there, and whether its box is up.
+    pub over: Option<Act> = .None,
+    pub since: u64 = 0,
+    pub up: bool = false,
+    pub group: u64 = 0,
+    pub text: str = "",
+    pub at: ui.Rect = rect(0.0, 0.0, 0.0, 0.0),
+    /// Put away by a press, a key or the wheel until the pointer goes to something else.
+    pub spent: Option<Act> = .None
+}
+
+/// Whether a spot is one of the activity bar's.
+priv fn App.on_activity(a: App, s: Spot) -> bool { s.act is .Run { .. } && a.activity_w() > 0.0 && s.at.x < a.activity_w() && s.at.h >= 28.0 }
+
+/// Items that upstream gives one group: once one's box is up, the next shows at once.
+priv fn App.hover_group(a: App, s: Spot) -> u64 {
+    if a.on_activity(s) { return 1 }
+    match s.act {
+        .LookFlag { .. } | .LookMore => 2
+        .Flag { .. } | .CloseFind | .ReplaceOne | .ReplaceAll => 3
+        _ => 0
+    }
+}
+
+/// Whether resting on a spot of this kind brings a box up. Menus, pickers and the text don't.
+priv fn hovers_on(act: Act) -> bool {
+    match act {
+        .Item { .. } | .Pick { .. } | .Suggestion { .. } | .SuggestBar { .. } | .Answer { .. } | .Tick | .Field { .. } | .Fold { .. } | .Sticky { .. } | .TipFix | .TipLink { .. } | .Bulb | .NoteButton { .. } | .ConsolePick { .. } => false
+        _ => true
+    }
+}
+
+/// A path with the home folder written as `~`, as upstream's tooltips have it.
+priv fn App.tilde(a: App, path: str) -> str {
+    if !a.user_home.is_empty() && within(path, a.user_home) && path != a.user_home { "~${path[a.user_home.len()..]}" } else { path.clone() }
+}
+
+/// What the box for a spot says.
+priv fn App.hover_says(a: App, s: Spot) -> Option<str> {
+    if !hovers_on(s.act) { return .None }
+    // A file says where it is.
+    match s.act {
+        .Row { at } | .StickyRow { at } => return if at < a.rows.len() { .Some(a.tilde(a.rows[at].path)) } else { .None }
+        .Tab { group, at } => { if group < a.groups.len() && at < a.groups[group].tabs.len() && a.index(a.groups[group].tabs[at].file) is .Some(i) && !a.files[i].path.is_empty() { return .Some(a.tilde(a.files[i].path)) } }
+        // The view that shows is put away by its item, which is still called after the view.
+        .Run { cmd } => { if cmd is .Sidebar && a.on_activity(s) { return .Some(match a.panel { .Files => "Explorer", .Search => "Search", .Scm => "Source Control", .Debug => "Run and Debug", .Tests => "Testing" }) } }
+        _ => {}
+    }
+    let .Some(n) = a.name_of(s) else { return .None }
+    .Some(n.label.clone())
+}
+
+/// Follows the pointer over the items and puts the box up when it has rested long enough.
+pub fn App.item_hover_tick(mut a: App) {
+    let busy = !(a.grab is .None) || a.lift is .Some(_) || a.menu is .Some(_) || a.question is .Some(_) || !a.tip.is_empty()
+    let spot = if busy { Option<Spot>.None } else { a.canvas.hit(a.canvas.mouse_x, a.canvas.mouse_y) }
+    let on: Option<Act> = match spot { .Some(s) => .Some(s.act), .None => .None }
+    if on != a.item_hover.over {
+        let was_up = a.item_hover.up
+        let grouped = was_up && spot is .Some(s) && a.item_hover.group != 0 && a.hover_group(s) == a.item_hover.group
+        if was_up { a.stale = true }
+        a.item_hover.over = on
+        a.item_hover.since = a.now
+        a.item_hover.up = false
+        a.item_hover.spent = .None
+        if grouped { a.item_hover_show(spot) }
+        return
+    }
+    if on is .None || a.item_hover.up || a.item_hover.spent == on { return }
+    if a.now >= a.item_hover.since + a.settings.hover_wait * MS { a.item_hover_show(spot) }
+}
+
+priv fn App.item_hover_show(mut a: App, spot: Option<Spot>) {
+    let .Some(s) = spot else { return }
+    let .Some(text) = a.hover_says(s) else { return }
+    a.item_hover.text = text
+    a.item_hover.at = s.at
+    a.item_hover.up = true
+    a.item_hover.group = a.hover_group(s)
+    a.stale = true
+}
+
+/// A press, a key or the wheel puts the box away.
+pub fn App.item_hover_hush(mut a: App) {
+    if a.item_hover.up { a.stale = true }
+    a.item_hover.up = false
+    a.item_hover.spent = a.item_hover.over
+}
+
+/// How long until the box is due, in milliseconds.
+pub fn App.item_hover_nap(a: App) -> Option<u64> {
+    if a.item_hover.over is .None || a.item_hover.up || a.item_hover.spent == a.item_hover.over { return .None }
+    let due = a.item_hover.since + a.settings.hover_wait * MS
+    .Some((due - std.num.min(due, a.now)) / MS + 1)
+}
+
+pub fn App.paint_item_hover(mut a: App) {
+    if !a.item_hover.up { return }
+    let t = a.skin(.Tip)
+    let on = a.item_hover.at
+    let w = std.f32.min(a.canvas.width(a.item_hover.text, T_SMALL) + 16.0, std.f32.max(a.w - 8.0, 0.0))
+    let h: f32 = 22.0
+    // The activity bar's go beside it; others below, or above at the bottom of the window.
+    let beside = on.w <= 60.0 && on.h >= 28.0 && (on.x <= 1.0 || on.x + on.w >= a.w - 1.0)
+    let x = if beside { if on.x <= 1.0 { on.x + on.w + 4.0 } else { on.x - w - 4.0 } } else { std.f32.clamp(on.x, 4.0, std.f32.max(a.w - w - 4.0, 4.0)) }
+    let y = if beside { on.y + (on.h - h) / 2.0 } else if on.y + on.h + h + 4.0 <= a.h { on.y + on.h + 2.0 } else { std.f32.max(on.y - h - 2.0, 0.0) }
+    let r = rect(x, y, w, h)
+    a.canvas.float(r, t.panel)
+    a.canvas.outline(r, t.panel, t.line, 4.0)
+    let _ = a.canvas.label(rect(r.x + 8.0, r.y, std.f32.max(r.w - 16.0, 0.0), r.h), a.item_hover.text.clone(), T_SMALL, t.text)
+}

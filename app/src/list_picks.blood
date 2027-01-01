@@ -1,0 +1,119 @@
+/// Choosing several rows of Open Editors and of Source Control, as the explorer does:
+/// `workbench.list.multiSelectModifier` adds or takes a row, and Shift takes all up to it.
+namespace codered
+
+/// Whether the held keys add a row to those chosen.
+priv fn App.adds_row(a: App) -> bool {
+    let m = a.lists.mods
+    if a.settings.lists.alt_picks { m.opt } else if std.os.target() is .MacOs { m.cmd } else { m.ctrl }
+}
+
+// --- Open Editors ------------------------------------------------------------------------------------
+
+/// A row of Open Editors by its group and file, which stay put while rows move.
+priv fn App.open_key_of(a: App, rows: Vec<OpenRow>, k: u64) -> Option<str> {
+    if k >= rows.len() { return .None }
+    let .Some(t) = rows[k].tab else { return .None }
+    .Some("${rows[k].group}:${a.groups[rows[k].group].tabs[t].file}")
+}
+
+pub fn App.open_picked(a: App, rows: Vec<OpenRow>, k: u64) -> bool { a.open_key_of(rows, k) is .Some(key) && a.open_view.picked.contains(key) }
+
+/// A press on row `k`. Says whether it only chose, so that nothing is opened.
+pub fn App.press_open_pick(mut a: App, k: u64) -> bool {
+    let rows = a.open_rows()
+    let .Some(key) = a.open_key_of(rows, k) else { a.open_view.picked = []; return false }
+    let from = std.num.min(a.open_view.at, rows.len() - 1)
+    if a.lists.mods.shift {
+        let picked: Vec<str> = []
+        for i in std.num.min(from, k)..std.num.max(from, k) + 1 { if a.open_key_of(rows, i) is .Some(x) { picked.push(x.clone()) } }
+        a.open_view.picked = move picked
+    } else if a.adds_row() {
+        // The row the keyboard was on is the first of them.
+        if a.open_view.picked.is_empty() && a.open_view.keys && a.open_key_of(rows, from) is .Some(x) { a.open_view.picked.push(x.clone()) }
+        if a.open_view.picked.contains(key) { a.open_view.picked = [x.clone() for x in a.open_view.picked if x != key] } else { a.open_view.picked.push(key.clone()) }
+        a.open_view.at = k
+    } else { a.open_view.picked = []; return false }
+    a.open_view.keys = true
+    a.focus = .Tree
+    a.stale = true
+    true
+}
+
+/// Closes every chosen editor when row `k` is one of several, asking about each with changes.
+/// Says whether it did.
+pub fn App.close_open_picked(mut a: App, k: u64) -> bool needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let rows = a.open_rows()
+    if a.open_view.picked.len() < 2 || !a.open_picked(rows, k) { return false }
+    let picked = a.open_view.picked.clone()
+    a.open_view.picked = []
+    let last: Vec<u64> = []
+    for key in picked {
+        let parts = [p.clone() for p in key.split(":")]
+        let g = (try std.num.parse_u64(parts[0])).ok() ?? 0
+        let id = (try std.num.parse_u64(parts[1])).ok() ?? 0
+        if g >= a.groups.len() { continue }
+        let at: Option<u64> = .None
+        for t in 0..a.groups[g].tabs.len() { if a.groups[g].tabs[t].file == id { at = .Some(t) } }
+        let .Some(t) = at else { continue }
+        let shown: u64 = 0
+        for x in a.groups { for tab in x.tabs { if tab.file == id { shown += 1 } } }
+        if shown > 1 { a.drop_tab(g, t) } else { last.push(id) }
+    }
+    if !last.is_empty() { a.leaving = .Some(Leaving { files: move last, then: .Close }); a.go_on() }
+    a.stale = true
+    true
+}
+
+// --- Source Control ----------------------------------------------------------------------------------
+
+/// A changed file's row by its group and path.
+priv fn App.scm_key_of(a: App, r: ScmRow) -> Option<str> {
+    if r.repo is .Some(_) { return .None }
+    let .Some(k) = r.change else { return .None }
+    let c = a.git.now.changes[k]
+    .Some("${part_title(c.part)}\t${c.path}")
+}
+
+pub fn App.scm_picked(a: App, r: ScmRow) -> bool { !a.git.picked.is_empty() && a.scm_key_of(r) is .Some(key) && a.git.picked.contains(key) }
+
+/// A press on line `at`. Says whether it only chose, so that nothing is opened.
+pub fn App.press_scm_pick(mut a: App, at: u64) -> bool {
+    let rows = a.git_rows()
+    if at >= rows.len() || a.scm_key_of(rows[at]) is .None || !(a.lists.mods.shift || a.adds_row()) { a.git.picked = []; return false }
+    let from = std.num.min(a.git.at ?? at, rows.len() - 1)
+    if a.lists.mods.shift {
+        let picked: Vec<str> = []
+        for i in std.num.min(from, at)..std.num.max(from, at) + 1 { if a.scm_key_of(rows[i]) is .Some(x) { picked.push(x.clone()) } }
+        a.git.picked = move picked
+    } else {
+        let key = a.scm_key_of(rows[at]) ?? ""
+        if a.git.picked.is_empty() && a.git.at is .Some(_) && a.scm_key_of(rows[from]) is .Some(x) { a.git.picked.push(x.clone()) }
+        if a.git.picked.contains(key) { a.git.picked = [x.clone() for x in a.git.picked if x != key] } else { a.git.picked.push(key.clone()) }
+        a.git.at = .Some(at)
+    }
+    a.focus = .Scm
+    a.stale = true
+    true
+}
+
+/// Stage, unstage or discard for all the chosen changes when `r` is one of several. Says whether
+/// it was one of those.
+pub fn App.scm_do_picked(mut a: App, r: ScmRow, cmd: Cmd) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if a.git.picked.len() < 2 || !a.scm_picked(r) || !(cmd is .GitStage | .GitUnstage | .GitDiscard) { return false }
+    let among: Vec<u64> = []
+    for k in 0..a.git.now.changes.len() {
+        let c = a.git.now.changes[k]
+        if !a.git.picked.contains("${part_title(c.part)}\t${c.path}") { continue }
+        let fits = match cmd { .GitStage => !(c.part is .Staged), .GitUnstage => c.part is .Staged, _ => c.part is .Changes | .Untracked }
+        if fits { among.push(k) }
+    }
+    if among.is_empty() { return true }
+    match cmd {
+        .GitStage => { let paths: Vec<str> = []; for k in among { paths.append_move(a.git_paths(a.git.now.changes[k].part, .Some(k))) }; a.stage_paths(paths); a.git.picked = [] }
+        .GitUnstage => { let paths: Vec<str> = []; for k in among { paths.append_move(a.git_paths(.Staged, .Some(k))) }; a.unstage_paths(paths); a.git.picked = [] }
+        // Asked once for all of them.
+        _ => a.ask_discard(.None, .Changes, "", among)
+    }
+    true
+}
