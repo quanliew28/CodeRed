@@ -1,0 +1,176 @@
+/// Which editor opens a file: associations, Reopen Editor With, and the question before a very
+/// large or binary file. Each setting with its default, another value and a bad one.
+namespace codered
+
+priv const ETY_BOOK: str = "{\"cells\": [{\"cell_type\": \"code\", \"execution_count\": null, \"metadata\": {}, \"outputs\": [], \"source\": [\"x = 1\"]}], \"metadata\": {\"language_info\": {\"name\": \"python\"}}, \"nbformat\": 4, \"nbformat_minor\": 5}"
+
+priv fn App.ety_settings(mut a: App, body: str) { a.settings = Settings.parse("{ $body }") }
+priv fn App.ety_picks(a: App) -> str { match a.picker { .Some(p) => std.text.join(["${x.label} [${x.detail}]" for x in p.picks], " / "), .None => "" } }
+priv fn App.ety_kind(a: App) -> str { a.current_editor_kind(a.group).label() }
+priv fn ety_write(path: str, text: str) needs { std.sys.Fs } { assert (try write(path, text)).is_ok() }
+priv fn App.ety_close(mut a: App) needs { std.sys.Fs, std.os.Libc, std.sys.Process } { a.run(.CloseThis) }
+
+test "workbench.editorAssociations picks the editor a file opens in" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            ety_write("$dir/a.ipynb", ETY_BOOK)
+            ety_write("$dir/b.nb", ETY_BOOK)
+            ety_write("$dir/sub/c.ipynb", ETY_BOOK)
+            // As it comes: by the editors' own names.
+            assert a.open("$dir/a.ipynb") && a.ety_kind() == "Notebook Editor"
+            a.ety_close()
+            assert a.open("$dir/b.nb") && a.ety_kind() == "Text Editor" && a.book_here() is .None
+            a.ety_close()
+            a.ety_settings("\"workbench.editorAssociations\": { \"*.ipynb\": \"default\", \"*.NB\": \"jupyter-notebook\" }")
+            assert a.open("$dir/a.ipynb") && a.ety_kind() == "Text Editor"
+            assert a.book_here() is .None && !a.files[a.here() ?? 0].doc.read_only && a.text() == ETY_BOOK
+            a.ety_close()
+            assert a.open("$dir/b.nb") && a.ety_kind() == "Notebook Editor" && a.book_here() is .Some(_)
+            a.ety_close()
+            // The longer glob wins, and one with a "/" is matched against the whole path.
+            a.ety_settings("\"workbench.editorAssociations\": { \"*.ipynb\": \"default\", \"**/sub/*.ipynb\": \"jupyter-notebook\" }")
+            assert a.open("$dir/sub/c.ipynb") && a.ety_kind() == "Notebook Editor"
+            a.ety_close()
+            assert a.open("$dir/a.ipynb") && a.ety_kind() == "Text Editor"
+            a.ety_close()
+            // What there is no editor for, and what isn't a name, change nothing.
+            a.ety_settings("\"workbench.editorAssociations\": { \"*.ipynb\": \"hexEditor.hexedit\", \"*.nb\": 4 }")
+            assert a.open("$dir/a.ipynb") && a.ety_kind() == "Notebook Editor"
+            assert a.open("$dir/b.nb") && a.ety_kind() == "Text Editor"
+            assert Settings.parse("{ \"workbench.editorAssociations\": \"default\" }").parts.associations.is_empty()
+            assert unused_settings("{ \"workbench.editorAssociations\": {} }", false).is_empty()
+        }?
+    }
+}
+
+test "Reopen Editor With offers the editors, sets a default and keeps unsaved text" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            ety_write("$dir/a.ipynb", ETY_BOOK)
+            assert a.open("$dir/a.ipynb")
+            a.run(.ReopenWith)
+            assert a.ety_picks() == "Text Editor [] / Notebook Editor [Active, Default] / Configure default editor for '*.ipynb'... []"
+            a.keys("enter")
+            assert a.ety_kind() == "Text Editor"
+            a.types(" ")
+            assert a.files[a.here() ?? 0].doc.dirty()
+            let typed = a.text()
+            a.run(.ReopenWith)
+            a.keys("down enter")
+            assert a.ety_kind() == "Notebook Editor" && a.text() == typed && a.files[a.here() ?? 0].doc.dirty()
+            // The default goes into the user's settings, beside what's there.
+            assert (try std.sys.Fs.make_dir_all(a.home)).is_ok()
+            ety_write(a.config("settings.json"), "{\n    // mine\n    \"workbench.editorAssociations\": { \"*.foo\": \"default\" }\n}\n")
+            a.load_config()
+            a.run(.ReopenWith)
+            a.keys("down down enter")
+            assert a.ety_picks() == "Text Editor [] / Notebook Editor []"
+            a.keys("enter")
+            assert a.ety_kind() == "Text Editor" && a.text() == typed
+            let now = (try std.sys.Fs.read_text(a.config("settings.json"))).ok() ?? ""
+            assert now.contains("\"*.foo\": \"default\"") && now.contains("\"*.ipynb\": \"default\"") && now.contains("// mine")
+            a.run(.ReopenWith)
+            assert a.ety_picks().starts_with("Text Editor [Active, Default] / Notebook Editor []")
+            a.close_picker()
+        }?
+    }
+}
+
+test "the editor type menu opens to the side with Alt and offers a default" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.w = 1200.0
+            a.h = 800.0
+            ety_write("$dir/a.ipynb", ETY_BOOK)
+            assert a.open("$dir/a.ipynb")
+            assert a.press_on(.CrumbType { group: 0 })
+            assert a.menu is .Some(_)
+            if a.menu is .Some(m) { assert m.items.len() == 3 && m.items[2].0 == "Set Default for '*.ipynb'..." && m.lines == [2u64] }
+            a.held_mods.opt = true
+            a.keys("down enter")
+            assert a.groups.len() == 2 && a.current_editor_kind(0) == .Notebook && a.current_editor_kind(1) == .Text
+        }?
+    }
+}
+
+test "workbench.editor.hiddenEditorTypes leaves editors out of the picker, but not the one in use" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.w = 1200.0
+            a.h = 800.0
+            ety_write("$dir/a.ipynb", ETY_BOOK)
+            assert a.open("$dir/a.ipynb")
+            assert a.offered_kinds(0).len() == 2
+            a.ety_settings("\"workbench.editor.hiddenEditorTypes\": [\"default\", 7]")
+            a.paint()
+            assert a.offered_kinds(0) == [EditorKind.Notebook]
+            assert !a.canvas.spots.any({ (s: Spot) -> bool => s.act == (Act.CrumbType { group: 0 }) })
+            a.run(.ReopenWith)
+            assert a.ety_picks() == "Notebook Editor [Active, Default] / Configure default editor for '*.ipynb'... []"
+            a.close_picker()
+            // The one showing the file stays, hidden or not.
+            a.ety_settings("\"workbench.editor.hiddenEditorTypes\": [\"jupyter-notebook\"]")
+            assert a.offered_kinds(0).len() == 2
+            assert Settings.parse("{ \"workbench.editor.hiddenEditorTypes\": \"default\" }").parts.hidden_types.is_empty()
+        }?
+    }
+}
+
+test "workbench.editorLargeFileConfirmation asks before a file over the limit" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            let line = "a line of sixty-four bytes, over and over, to fill a megabyte..\n"
+            let big = line.repeat(17_000)
+            ety_write("$dir/big.txt", big)
+            // 1024 MB as it comes.
+            assert a.open("$dir/big.txt") && a.question is .None
+            a.ety_close()
+            a.ety_settings("\"workbench.editorLargeFileConfirmation\": 1")
+            assert !a.open("$dir/big.txt") && a.files.is_empty()
+            assert a.question is .Some(_)
+            if a.question is .Some(q) { assert q.title == "big.txt is not displayed in the text editor because it is very large (1.0MB)." && q.answers.len() == 3 }
+            // Cancel opens nothing.
+            a.answer(2)
+            assert a.files.is_empty()
+            assert !a.peek("$dir/big.txt")
+            a.answer(0)
+            assert a.files.len() == 1 && a.text() == big && a.groups[0].tabs[0].preview
+            // One that's open isn't asked about again.
+            assert a.open("$dir/big.txt") && a.question is .None
+            a.ety_close()
+            assert !a.open("$dir/big.txt")
+            a.answer(1)
+            assert a.files.len() == 1 && a.files[0].name == "settings.json"
+            assert Settings.parse("{ \"workbench.editorLargeFileConfirmation\": \"1\" }").parts.large_mb == 1024.0
+            assert Settings.parse("{ \"workbench.editorLargeFileConfirmation\": 0 }").parts.large_mb == 1.0
+        }?
+    }
+}
+
+test "workbench.editor.defaultBinaryEditor says what opens a binary file" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            ety_write("$dir/a.bin", "ab\u{0}\u{0}\u{0}cd\n")
+            assert !a.open("$dir/a.bin") && a.files.is_empty()
+            if a.question is .Some(q) { assert q.title.contains("binary") && q.answers.len() == 2 }
+            a.answer(0)
+            assert a.files.len() == 1
+            a.ety_close()
+            a.ety_settings("\"workbench.editor.defaultBinaryEditor\": \"default\"")
+            assert a.open("$dir/a.bin") && a.question is .None
+            a.ety_close()
+            // A name there is no editor for asks, as with none.
+            a.ety_settings("\"workbench.editor.defaultBinaryEditor\": \"nonsense\"")
+            assert !a.open("$dir/a.bin") && a.question is .Some(_)
+            a.answer(1)
+            assert a.files.is_empty()
+            assert Settings.parse("{ \"workbench.editor.defaultBinaryEditor\": 3 }").parts.binary_editor == ""
+        }?
+    }
+}
+
+test "what looks binary, as upstream tells it from UTF-16" {
+    assert !seems_binary("plain text"[..])
+    assert seems_binary("a\u{0}\u{0}b"[..])
+    assert !seems_binary("a\u{0}b\u{0}c\u{0}"[..]) && !seems_binary("\u{0}a\u{0}b"[..])
+}
