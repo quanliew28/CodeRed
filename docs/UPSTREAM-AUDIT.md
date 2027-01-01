@@ -313,6 +313,14 @@ Sources: `workbench/contrib/files/browser/explorerService.ts`, `views/explorerVi
 - `explorer.autoRevealExclude` defaults to `**/node_modules` and `**/bower_components`, and supports boolean entries, glob patterns and `{ "when": "$(basename).ext" }` sibling checks. Patterns are evaluated against paths below the workspace folder, with absolute patterns also checked against the whole path; matching the file or an ancestor folder keeps it out of auto reveal. CodeRed follows its own glob matcher for these patterns.
 - `explorer.copyPathSeparator` and `explorer.copyRelativePathSeparator` default to `auto` (backslash on Windows, slash elsewhere), or force `/` or `\`. They apply to each copied path; multiple paths are joined by the platform's newline.
 
+## Explorer file nesting
+
+Sources: `workbench/contrib/files/common/explorerFileNestingTrie.ts`, `common/explorerModel.ts`, `browser/views/explorerView.ts`, `browser/explorerService.ts` and `files.contribution.ts`.
+
+- `explorer.fileNesting.enabled` defaults to false. When on, files in each directory are grouped by the parent/child patterns; directories stay top-level, nested chains are flattened under their root parent, and real filesystem paths stay in the model. `explorer.fileNesting.expand` defaults to true and opens nests automatically; a user can still fold or unfold a nest.
+- `explorer.fileNesting.patterns` defaults to TypeScript/JavaScript companions plus `tsconfig.json` and `package.json` groups. Parent patterns hold one `*`; child patterns are comma-separated and substitute `${capture}`, `${basename}`, `${extname}` and `${dirname}` (and old `$(...)` forms) and may hold one `*`. Cycles propagate no root and self-matches are ignored, as in `ExplorerFileNestingTrie`.
+- Keyboard and mouse navigation treat a parent file with nests like a folder for traversal (Right expands, Left folds, Down/Up walk visible rows) while clicking its name or pressing Space/Enter opens the real file; clicking its twisty folds or unfolds without opening. Revealing an active nested file expands its parent even when `expand` is false.
+
 ## Settings
 
 `docs/SETTINGS.md` is made by `scripts/settings.py` from the configuration registrations under `src/vs/` and from `extensions/git/package.json`. Behaviour of the settings added was read from:

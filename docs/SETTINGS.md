@@ -11,7 +11,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `breadcrumbs` | 33 | 1 | 0 | 0 |
 | `debug` | 0 | 0 | 35 | 0 |
 | `editor` | 128 | 3 | 130 | 35 |
-| `explorer` | 16 | 1 | 10 | 0 |
+| `explorer` | 19 | 1 | 7 | 0 |
 | `files` | 15 | 0 | 14 | 0 |
 | `git` | 7 | 2 | 96 | 0 |
 | `problems` | 2 | 0 | 4 | 0 |
@@ -20,7 +20,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `window` | 10 | 1 | 18 | 4 |
 | `workbench` | 21 | 1 | 164 | 0 |
 | `zenMode` | 8 | 1 | 0 | 0 |
-| All | 253 | 10 | 525 | 39 |
+| All | 256 | 10 | 522 | 39 |
 
 ## Partly
 
@@ -270,6 +270,9 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `explorer.enableDragAndDrop` | true |
 | `explorer.enableUndo` | true |
 | `explorer.excludeGitIgnore` | false |
+| `explorer.fileNesting.enabled` | false |
+| `explorer.fileNesting.expand` | true |
+| `explorer.fileNesting.patterns` | an object |
 | `explorer.incrementalNaming` | simple |
 | `explorer.sortOrder` | SortOrder.Default |
 | `explorer.sortOrderLexicographicOptions` | LexicographicOptions.Default |
@@ -575,9 +578,6 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `explorer.autoOpenDroppedFile` | true |
 | `explorer.compactFolders` | true |
 | `explorer.expandSingleFolderWorkspaces` | true |
-| `explorer.fileNesting.enabled` | false |
-| `explorer.fileNesting.expand` | true |
-| `explorer.fileNesting.patterns` | an object |
 | `explorer.focusEditorOnSingleClick` | false |
 | `explorer.openEditors.minVisible` | 0 |
 | `explorer.openEditors.sortOrder` | editorOrder |
