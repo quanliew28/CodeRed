@@ -195,7 +195,6 @@ PARTLY = {
     'editor.cursorBlinking': '`smooth`, `phase` and `expand` blink as `blink` does',
     'workbench.tree.indent': 'the explorer only; its folder marks take the room they always did',
     'window.title': '`${remoteName}` and `${folderLocation}` are empty',
-    'search.quickAccess.preserveInput': 'Quick Search (the `%` quick access provider) is not implemented; the name is read and scoped, but there is no Quick Search input to restore',
     'search.useIgnoreFilesInFindFiles': 'CodeRed has no extension host or `workspace.findFiles` API; the name is read and scoped and `App.find_files_heeds_ignores` mirrors the policy, but no API call uses it',
     'editor.padding.top': 'The minimap does not leave the same room above its first line.',
     'editor.useTabStops': 'Indenting does not realign a line that an `onEnter` rule put off its tab stop, such as one continuing a block comment.',
