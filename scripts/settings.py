@@ -183,8 +183,6 @@ PARTLY = {
     'editor.accessibilityPageSize': 'A page of more than 20,000 bytes is cut round the cursor.',
     'explorer.autoRevealExclude': 'A [set] in a pattern matches ASCII characters only, and braces expand to at most 64 patterns.',
     'breadcrumbs.showEditorType': 'The picker covers built-in editors only, and a comparison has no Set Default (Diff Only).',
-    'editor.suggest.showInlineDetails': 'There is no separate details pane, so turning inline details off hides details altogether.',
-    'editor.suggest.showStatusBar': 'Shows the Insert, Replace or Select action only; there is no details pane, so no Show More or Show Less.',
     'editor.cursorBlinking': '`smooth`, `phase` and `expand` blink as `blink` does',
     'workbench.tree.indent': 'the explorer only; its folder marks take the room they always did',
     'window.title': '`${folderLocation}` is empty: upstream fills it from a label that a remote or an extension provides',

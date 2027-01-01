@@ -1,0 +1,125 @@
+/// The suggestions' details pane, and asking a server for what it left out of a completion.
+namespace codered
+
+pub const SUGGEST_DOCS_W: f32 = 330.0
+/// As upstream, a very long `detail` is cut.
+priv const SUGGEST_DOCS_MOST: u64 = 100_000
+
+/// As upstream's `canExpandCompletionItem`: there's documentation, or a detail that says more than the label.
+pub fn has_details(c: codered.lsp.Choice) -> bool { !c.doc.is_empty() || (!c.detail.is_empty() && c.detail != c.label) }
+
+/// Whether "Show More" or "Show Less" is offered: the server can say more, or has.
+pub fn Suggest.can_expand(l: Suggest) -> bool {
+    if l.at >= l.shown.len() { return false }
+    let k = l.shown[l.at]
+    !l.all[k].raw.is_empty() || has_details(l.all[k]) || l.asking.any({ (x: (u64, u64)) -> bool => x.1 == k })
+}
+
+/// Asks the server about the focused completion, once.
+pub fn App.resolve_focused(mut a: App) {
+    let .Some(l) = a.list else { return }
+    if l.at >= l.shown.len() { return }
+    let k = l.shown[l.at]
+    if l.all[k].raw.is_empty() { return }
+    let .Some(i) = a.index(l.file) else { return }
+    let .Some(t) = a.talk_of(i) else { return }
+    let held = std.mem.take(mut a.list)
+    if move held is .Some(had) {
+        let q = move had
+        let raw = std.mem.take(mut q.all[k].raw)
+        let id = a.talks[t].session.resolve_choice(raw)
+        q.asking.push((id, k))
+        a.list = .Some(move q)
+    }
+}
+
+/// What the server said about a completion that is still listed.
+pub fn App.take_described(mut a: App, id: u64, detail: str, doc: str) {
+    let held = std.mem.take(mut a.list)
+    let .Some(had) = move held else { return }
+    let q = move had
+    for (asked, k) in q.asking.clone() {
+        if asked != id || k >= q.all.len() { continue }
+        if !detail.is_empty() { q.all[k].detail = detail.clone() }
+        if !doc.is_empty() { q.all[k].doc = doc.clone() }
+        q.asking.retain({ (x: (u64, u64)) -> bool => x.0 != id })
+        a.stale = true
+        break
+    }
+    a.list = .Some(move q)
+}
+
+pub fn App.toggle_suggest_details(mut a: App) {
+    a.suggest_docs = !a.suggest_docs
+    a.stale = true
+}
+
+/// The wheel over the pane.
+pub fn App.scroll_suggest_details(mut a: App, by: f32) {
+    let held = std.mem.take(mut a.list)
+    if move held is .Some(had) {
+        let q = move had
+        q.docs_top = std.f32.max(q.docs_top + by, 0.0)
+        a.list = .Some(move q)
+        a.stale = true
+    }
+}
+
+/// The pane beside the list at `list`: to the right, or to the left where there's more room.
+pub fn App.paint_suggest_details(mut a: App, mut l: Suggest, list: ui.Rect) {
+    if !a.suggest_docs || l.at >= l.shown.len() { return }
+    let k = l.shown[l.at]
+    let c = l.all[k].clone()
+    let waiting = l.asking.any({ (x: (u64, u64)) -> bool => x.1 == k })
+    if !has_details(c) && !waiting { return }
+    let t = a.skin(.List)
+    let right = a.w - list.x - list.w - 6.0
+    let left = list.x - 6.0
+    let on_right = right >= SUGGEST_DOCS_W || right >= left
+    let w = std.f32.min(SUGGEST_DOCS_W, std.f32.max(if on_right { right } else { left }, 120.0))
+    let inner = w - 18.0
+    let page = Page {}
+    if has_details(c) {
+        let detail = if c.detail.len() > SUGGEST_DOCS_MOST { "${c.detail[..std.text.prev_grapheme(c.detail, SUGGEST_DOCS_MOST)]}…" } else { c.detail.clone() }
+        if !detail.is_empty() { a.flow_code(mut page, detail, "", inner) }
+        if !c.doc.is_empty() {
+            if !page.rows.is_empty() { page.h += 8.0 }
+            a.flow_all(mut page, prose_of(c.doc), inner)
+        }
+    } else {
+        a.flow(mut page, [Said { text: "Loading..." }], 0.0, inner, false)
+    }
+    let h = std.f32.clamp(page.h + 10.0, 24.0, std.f32.max(std.f32.max(list.h, 250.0), 24.0))
+    let y = std.f32.max(std.f32.min(list.y, a.h - a.status_h() - h - 4.0), 4.0)
+    let at = rect(if on_right { list.x + list.w + 2.0 } else { std.f32.max(list.x - w - 2.0, 4.0) }, y, w, h)
+    a.canvas.float(at, t.panel)
+    let _ = a.canvas.spot(at, .SuggestDocs, .Arrow)
+    l.docs_top = std.f32.clamp(l.docs_top, 0.0, std.f32.max(page.h + 10.0 - h, 0.0))
+    let lh = a.line_h()
+    for (top, high, one) in page.rows {
+        let z = at.y + 5.0 + top - l.docs_top
+        if z < at.y || z + high > at.y + at.h + 1.0 { continue }
+        match one {
+            .Rule => a.canvas.fill(rect(at.x, z, at.w, 1.0), t.line)
+            .Acts => ()
+            .Code { text, spans, looks, part } => { let ty = Type { face: a.code_face(), pt: a.settings.font_size }; a.paint_line(text, spans, [], part, at.x + 9.0, z + (lh - line_box(ty)) / 2.0, 0, 10_000, 4, ty, [], looks) }
+            .Inks { all: inks } => for s in inks {
+                let r = rect(at.x + 9.0 + s.x, z, s.w + 1.0, high)
+                if s.said.code { a.canvas.fill(rect(r.x - 1.0, z + 1.0, s.w + 2.0, high - 2.0), t.hover, 3.0) }
+                a.canvas.text(r.x, z + (high - line_box(s.ty)) / 2.0, s.said.text, s.ty, if s.said.link.is_empty() { t.text } else { t.accent })
+            }
+        }
+    }
+}
+
+/// Whether the focused completion would put in something else the other way: upstream's `HasInsertAndReplaceRange`.
+pub fn App.insert_and_replace(a: App, l: Suggest) -> bool {
+    if l.at >= l.shown.len() { return false }
+    let c = l.all[l.shown[l.at]]
+    if c.replace is .Some(w) && c.range is .Some(r) { return w.end.line != r.end.line || w.end.ch != r.end.ch }
+    let .Some(i) = a.index(l.file) else { return false }
+    let head = a.files[i].doc.cursor().head
+    if head >= a.files[i].doc.buf.len() { return false }
+    let b = a.files[i].doc.buf.byte_at(head)
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b >= 0x80
+}
