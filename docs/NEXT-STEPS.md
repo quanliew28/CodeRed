@@ -8,6 +8,8 @@ Notebooks now have Find across cells, multi-cell selection with Shift/Cmd and ac
 
 Testing has a first version (`testing.*` in `docs/compat/features.json`) with built-in runners for Python (`unittest`/`pytest`), Rust (`cargo test`), Go (`go test -json`), Vitest, Jest and Blood. Next: verify real `pytest`, `go`, `vitest` and `jest` projects, plus Linux and Windows runs (verified so far with real `python3` unittest, `blood test` and `cargo test` on macOS); then test debugging integration, coverage, and continuous test runs.
 
+Remote-SSH has a first version (`platform.remote.ssh` in `docs/compat/features.json`): hosts from `~/.ssh/config` with bounded includes, `Remote-SSH: Connect to Host...` and `Remote-SSH: Close Remote Connection` with unsaved-file prompts, a remote explorer listing, open/edit/atomic save with conflict questions, `ssh -t` terminals, the `SSH: <host>` status badge, `${remoteName}` in `window.title` and screen reader labels. Tests use a local fake `ssh` helper (`app/src/remote_tests.blood`). Next: try a real host on macOS, Linux and Windows, verify the PowerShell fake ssh helper on Windows, make remote listing and saving non-blocking, and add remote Quick Open, create/rename/delete, search, Git, language servers, debugging and notebooks.
+
 1. **By hand, in the window:** Cmd+O, Cmd+K Cmd+O and Cmd+Shift+S panels, a Japanese or Chinese input method, selecting by dragging, trackpad scrolling, full screen, rust-analyzer, copying files between the explorer and Finder.
 2. **Accessibility.** Use it with VoiceOver on. What it's told is in `app/src/speech.blood`; look there first if something is silent or said twice.
 
