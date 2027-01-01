@@ -1,0 +1,143 @@
+namespace codered
+
+/// Turns the window's loop until nothing on screen is still to be coloured.
+priv fn App.settle_colours(mut a: App) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let turns: u64 = 0
+    while turns < 400 && (turns < 4 || a.stale || a.colouring()) {
+        if a.stale { a.paint() }
+        a.tick(std.sys.Clock.now())
+        turns += 1
+    }
+    a.paint()
+}
+
+priv fn File.glance_scopes(mut f: File, line: u64) -> Vec<Vec<Scoped>> { f.paint.glance(f.doc.buf, line, line + 1).2 }
+
+priv fn File.glance_tints(mut f: File, line: u64) -> (u64, Vec<Vec<Tint>>) { (line, f.paint.glance(f.doc.buf, line, line + 1).1) }
+
+priv fn needs_said(pattern: str) -> str { std.text.join([std.text.join(n.any, "/") for n in needs_of(pattern)], " ") }
+
+/// The names of the scopes at byte `at` of a line, as the grammar of the file in front has them.
+priv fn App.scopes_at(mut a: App, line: u64, at: u64) -> str {
+    let i = a.here() ?? 0
+    let parts = a.files[i].glance_scopes(line)
+    if parts.is_empty() { return "" }
+    for p in parts[0] { if at >= p.start && at < p.end { return a.files[i].paint.scope_names(p.scope) } }
+    ""
+}
+
+test "built-in grammars: every one is there, unpacks and reads" {
+    provide { std.sys.SystemFs } {
+        assert GRAMMAR_INDEX.len() > 60
+        for (scope, _, _, size) in GRAMMAR_INDEX {
+            assert packed_grammar(scope).len() == size
+            // Those that only go into others have no rules of their own to begin with.
+            let _ = Machine.load_scope(scope, [])
+        }
+        for scope in ["source.rust", "source.cpp", "source.ts", "text.html.markdown", "text.html.derivative", "text.xml", "source.css"] {
+            assert Machine.load_scope(scope, []) is .Some(_)
+        }
+        assert packed_grammar("source.nothing").is_empty()
+    }
+}
+
+test "built-in grammars: every language but those upstream has none for" {
+    let none: Vec<str> = []
+    for (endings, label, _, _) in LANGUAGES {
+        let name = "x.${endings.split(" ")[0]}"
+        let scope = builtin_scope(label, name)
+        if scope.is_empty() { none.push(label.clone()) } else { assert !packed_grammar(scope).is_empty() }
+    }
+    assert std.text.join(none, " ") == "Blood Kotlin TOML Plain Text Plain Text"
+    assert Highlight.new("tsconfig.build.json").scope == "source.json.comments" && Highlight.new("tsconfig_off.json").scope == "source.json"
+    assert Highlight.new("a.m").language == "Objective-C" && Highlight.new("a.svg").scope == "text.xml" && Highlight.new("a.xsl").scope == "text.xml.xsl"
+    assert language_id("C#") == "csharp" && language_id("Objective-C++") == "objective-cpp"
+}
+
+test "built-in grammars: what a line must hold is found without ever saying too much" {
+    assert needs_said("\\btemplate\\b\\s*(?=\\()") == "template ("
+    assert needs_said("(?<!\\w)(?:a|bc)*\\s*foo") == "foo"
+    assert needs_said("x+y") == "xy x"
+    assert needs_said("ab?c{0,2}d") == "a d"
+    assert needs_said("(?:%=|\\+=|=)") == "=" && needs_said("[;,]") == ";/,"
+    assert needs_said("(?!zz)(?<=q)a|b") == "a/b"
+    assert needs_said("a|\\w+") == "" && needs_said("[^;]") == "" && needs_said("(?i)select \\(") == "("
+    assert needs_said("(?x) a \\  # (\n b") == "a b" || needs_said("(?x) a \\  # (\n b") == "a   b"
+    assert needs_said("\\<\\>") == ""
+}
+
+test "built-in grammars: text comes first, then the grammar's colours" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.rs", "struct Point<T> { x: T }\n// (\n")).is_ok()
+            assert a.open("$dir/a.rs")
+            a.paint()
+            // The frame that shows the text reads no grammar.
+            assert a.files[0].paint.unready() && a.built.is_empty()
+            a.settle_colours()
+            assert !a.files[0].paint.unready() && a.built.len() == 1
+            assert a.scopes_at(0, 0) == "source.rust meta.struct.rust keyword.declaration.struct.rust storage.type.rust" || a.scopes_at(0, 0).ends_with("storage.type.rust")
+            assert a.scopes_at(1, 3).contains("comment.line.double-slash.rust")
+            // The bracket in the comment isn't one.
+            let (_, tints) = a.files[0].glance_tints(1)
+            assert tints[0].is_empty()
+            // Commenting out still knows its mark.
+            assert a.comment_mark_here(0) == "//"
+        }?
+    }
+}
+
+test "built-in grammars: one reached into is read when a line gets there" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.md", "# T\n```python\ndef f(): pass\n```\n<!-- c -->\n")).is_ok()
+            assert a.open("$dir/a.md")
+            a.settle_colours()
+            assert a.scopes_at(2, 0).contains("meta.embedded.block.python") && a.scopes_at(2, 0).contains("storage.type.function.python")
+            a.files[0].doc.set_cursor(a.files[0].doc.buf.line_start(2))
+            assert a.comment_mark_here(0) == "#"
+        }?
+    }
+}
+
+test "built-in grammars: a big file is coloured a few lines at a time" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.settings = Settings.parse("{ \"editor.minimap.enabled\": false }")
+            let text = ""
+            for i in 0u64..3000 { text.push("int f$i(int x) { return x * $i; } // $i\n") }
+            assert (try write("$dir/a.cpp", text)).is_ok()
+            assert a.open("$dir/a.cpp")
+            a.settle_colours()
+            // A jump far down: the call does what it has time for, and the rest follows.
+            let spans = a.files[0].colours(2900, 2940)
+            assert spans.len() == 40 && !spans[0].is_empty()
+            a.keys("cmd+down")
+            a.settle_colours()
+            assert !a.files[0].paint.behind()
+            assert a.scopes_at(2990, 0).ends_with("storage.type.primitive.cpp") || a.scopes_at(2990, 0).contains("storage.type")
+        }?
+    }
+}
+
+test "built-in grammars: an extension's for the same language wins, and what it injects goes into ours" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            let root = "${a.home}/extensions/local.better"
+            assert (try std.sys.Fs.make_dir_all(root)).is_ok()
+            // No `languages` of its own: the language is one we know.
+            assert (try write("$root/package.json", "{\"contributes\":{\"grammars\":[{\"language\":\"go\",\"scopeName\":\"source.go\",\"path\":\"./g.json\"},{\"scopeName\":\"todo.injection\",\"path\":\"./t.json\",\"injectTo\":[\"source.rust\"]}]}}")).is_ok()
+            assert (try write("$root/g.json", "{\"scopeName\":\"source.go\",\"patterns\":[{\"name\":\"keyword.mine\",\"match\":\"func\"}]}")).is_ok()
+            assert (try write("$root/t.json", "{\"scopeName\":\"todo.injection\",\"injectionSelector\":\"L:comment\",\"patterns\":[{\"name\":\"keyword.todo\",\"match\":\"TODO\"}]}")).is_ok()
+            a.load_config()
+            assert (try write("$dir/a.go", "func main() {}\n")).is_ok()
+            assert (try write("$dir/a.rs", "/* TODO */\n")).is_ok()
+            assert a.open("$dir/a.go")
+            a.settle_colours()
+            assert a.files[0].paint.language == "Go" && a.scopes_at(0, 0) == "source.go keyword.mine"
+            assert a.open("$dir/a.rs")
+            a.settle_colours()
+            assert a.scopes_at(0, 3).ends_with("keyword.todo")
+        }?
+    }
+}

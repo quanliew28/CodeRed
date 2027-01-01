@@ -1,6 +1,6 @@
 # Next steps
 
-For 0.5, close the remaining settings gaps. Only files coloured by an extension's grammar get a theme's finer colours; grammars for the built-in languages, which extensions would also inject into, are next.
+For 0.5, close the remaining settings gaps. Built-in languages (other than Blood, Kotlin and TOML, which have no upstream grammar) now use VS Code's TextMate grammars, with extension overrides and injections.
 
 The agents panel has a first version, tried only with fake agents. Next: run real ones, on all three systems; end what an agent started along with it (wrappers such as `npx`); keep conversations; attachments, slash commands and modes; copy from the conversation.
 

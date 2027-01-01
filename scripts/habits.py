@@ -13,7 +13,9 @@ FILES = [
     ("css", "css/language-configuration.json"), ("go", "go/language-configuration.json"),
     ("rust", "rust/language-configuration.json"), ("ruby", "ruby/language-configuration.json"),
     ("java", "java/language-configuration.json"), ("swift", "swift/language-configuration.json"),
-    ("yaml", "yaml/language-configuration.json"),
+    ("yaml", "yaml/language-configuration.json"), ("xml", "xml/xml.language-configuration.json"),
+    ("scss", "scss/language-configuration.json"), ("less", "less/language-configuration.json"),
+    ("objective-c objective-cpp", "objective-c/language-configuration.json"),
 ]
 
 def plain(s):

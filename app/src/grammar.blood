@@ -1,4 +1,4 @@
-/// Which language a file is in, and the grammars that extensions bring for those without a lexer here.
+/// Which language a file is in, and reading its grammar: ours, or one that an extension brings.
 namespace codered
 
 pub struct Grammar {
@@ -15,13 +15,22 @@ pub struct Grammar {
     pub tried: bool = false
 }
 
+/// A grammar of ours that a file has needed, made ready a piece at a time.
+/// Compiled expressions take tens of megabytes, so a warm one is handed on to the file that needs
+/// it rather than copied, and only a second file of the language makes a copy.
+pub struct Built { scope: str, machine: Option<Machine> = .None, warm: bool = false, bad: bool = false }
+
+/// `Machine.work` for warming in one turn of the window: some 5 ms.
+priv const WARMING: u64 = 12_000
+
 /// Reads the grammars that open files wait for. They can be large, so none is read before that.
 pub fn App.read_grammars(mut a: App) needs { std.sys.Fs } {
     for i in 0..a.files.len() {
-        if !a.files[i].paint.waiting { continue }
+        // Ours wait for `ready_grammars`: text comes first.
+        if !a.files[i].paint.waiting || !a.files[i].paint.scope.is_empty() { continue }
         a.files[i].paint.waiting = false
         for k in 0..a.grammars.len() {
-            if a.grammars[k].language != a.files[i].paint.language { continue }
+            if !a.grammars[k].speaks(a.files[i].paint.language) { continue }
             if !a.grammars[k].tried { a.grammars[k].tried = true; a.grammars[k].machine = Machine.load(a.grammars[k].path, a.grammar_files, a.grammars[k].injections) }
             if a.grammars[k].machine is .Some(m) { a.files[i].paint.use_grammar(m); a.files[i].paint.embed(a.grammars[k].embedded); a.stale = true }
             break
@@ -29,10 +38,143 @@ pub fn App.read_grammars(mut a: App) needs { std.sys.Fs } {
     }
 }
 
+/// Whether an extension's grammar is for the language that's shown under a name.
+priv fn Grammar.speaks(g: Grammar, language: str) -> bool { g.language == language || g.language == language_id(language) }
+
 pub fn Highlight.know(mut h: Highlight, g: Grammar) {
     h.language = g.language.clone()
+    h.wear(g)
+}
+
+/// Colours by an extension's grammar, in place of any of ours.
+priv fn Highlight.wear(mut h: Highlight, g: Grammar) {
+    h.scope = ""
     h.embed(g.embedded)
     if g.machine is .Some(m) { h.use_grammar(m) } else { h.waiting = !g.tried }
+}
+
+/// What an extension says takes the place of what we know.
+priv fn App.overlaid(a: App, mut h: Highlight, name: str) {
+    for g in a.grammars {
+        if g.speaks(h.language) {
+            if !g.tried || g.machine is .Some(_) { h.wear(g) }
+            return
+        }
+    }
+    // A language known by our grammar alone gives way to an extension's own name for its files.
+    if row_of(name) is .Some(i) && i >= OWN {
+        let suffix = ".${extension(name)}"
+        for g in a.grammars { if g.suffixes.contains(suffix) { h.know(g); return } }
+    }
+}
+
+priv fn App.plain_or_ours(a: App, name: str) -> Highlight {
+    let h = Highlight.new(name)
+    a.overlaid(mut h, name)
+    h
+}
+
+/// A file on a built-in grammar that has its machine.
+priv fn App.holder(a: App, scope: str) -> Option<u64> {
+    for i in 0..a.files.len() { if a.files[i].paint.scope == scope && a.files[i].paint.machine is .Some(_) { return .Some(i) } }
+    .None
+}
+
+/// A machine for one of our grammars, for a file to keep; each call does one step towards that.
+/// `.None` when it isn't ready, and nothing inside when there's none to be had.
+priv fn App.own_machine(mut a: App, scope: str) -> Option<Option<Machine>> needs { std.sys.Fs } {
+    if a.holder(scope) is .Some(i) && a.files[i].paint.machine is .Some(m) { return .Some(.Some(m.clone())) }
+    let k: u64 = 0
+    while k < a.built.len() && a.built[k].scope != scope { k += 1 }
+    if k == a.built.len() { a.built.push(Built { scope: scope.clone() }) }
+    if a.built[k].bad { return .Some(.None) }
+    if a.built[k].machine is .None {
+        a.built[k].machine = Machine.load_scope(scope, a.grammar_files, a.injections)
+        a.built[k].warm = false
+        a.built[k].bad = a.built[k].machine is .None
+        return .None
+    }
+    let held = std.mem.take(mut a.built[k].machine)
+    let .Some(kept) = move held else { return .None }
+    let m = move kept
+    if !a.built[k].warm { a.built[k].warm = m.warm(WARMING) }
+    if a.built[k].warm { return .Some(.Some(move m)) }
+    a.built[k].machine = .Some(move m)
+    .None
+}
+
+/// A copy of the grammar of ours that colours `h`, if one is ready somewhere.
+pub fn App.at_hand(a: App, mut h: Highlight) {
+    for b in a.built { if b.scope == h.scope && b.warm && b.machine is .Some(m) { h.use_grammar(m); h.embed(a.embedded_in(h.scope)); return } }
+    if a.holder(h.scope) is .Some(i) && a.files[i].paint.machine is .Some(m) { h.use_grammar(m); h.embed(a.embedded_in(h.scope)) }
+}
+
+priv fn App.embedded_in(a: App, scope: str) -> Vec<(str, str)> {
+    let out = packed_embedded(scope)
+    for (target, inner, id) in a.injected { if target == scope { out.push((inner.clone(), id.clone())) } }
+    out
+}
+
+/// One step for one file that's in view. True when there was something to do.
+priv fn App.ready_one(mut a: App, mut f: Highlight) -> bool needs { std.sys.Fs } {
+    if f.waiting && !f.scope.is_empty() {
+        let scope = f.scope.clone()
+        if a.own_machine(scope) is .Some(got) {
+            let got = move got
+            if move got is .Some(m) { f.take_grammar(move m); f.embed(a.embedded_in(scope)) } else { f.waiting = false }
+            a.stale = true
+        }
+        return true
+    }
+    if f.fetch(a.grammar_files) { a.stale = true; return true }
+    false
+}
+
+/// The files on screen, by their places.
+priv fn App.in_view(a: App) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for g in a.groups { if !g.tabs.is_empty() && a.index(g.tabs[g.at].file) is .Some(i) && !out.contains(i) { out.push(i) } }
+    out
+}
+
+/// Reads and warms our grammars for what's on screen, a step at a turn, once a frame has been shown
+/// without them.
+pub fn App.ready_grammars(mut a: App) needs { std.sys.Fs } {
+    for i in a.in_view() {
+        let h = std.mem.replace(mut a.files[i].paint, Highlight.new(""))
+        let did = a.ready_one(mut h)
+        a.files[i].paint = move h
+        if did { return }
+    }
+    for k in 0..a.olds.len() {
+        let h = std.mem.replace(mut a.olds[k].file.paint, Highlight.new(""))
+        let did = a.ready_one(mut h)
+        a.olds[k].file.paint = move h
+        if did { return }
+    }
+    if a.peeked is .Some(_) {
+        let held = std.mem.take(mut a.peeked)
+        if move held is .Some(kept) {
+            let p = move kept
+            if p.code is .Some(_) {
+                let code = std.mem.take(mut p.code)
+                if move code is .Some(c) {
+                    let file = move c
+                    let _ = a.ready_one(mut file.paint)
+                    p.code = .Some(move file)
+                }
+            }
+            a.peeked = .Some(move p)
+        }
+    }
+}
+
+/// Whether a grammar for what's on screen still has something to be read or made.
+pub fn App.readying(a: App) -> bool {
+    if a.shown == 0 { return false }
+    for i in a.in_view() { if a.files[i].paint.unready() { return true } }
+    for o in a.olds { if o.file.paint.unready() { return true } }
+    a.peeked is .Some(p) && p.code is .Some(f) && f.paint.unready()
 }
 
 priv fn File.language_at(mut f: File, line: u64, at: u64) -> Option<str> { f.paint.language_within(f.doc.buf, line, at) }
@@ -74,7 +216,7 @@ pub fn first_line(b: codered.core.Buffer) -> str {
 /// The colouring of a language by its id, when we or an extension have it.
 pub fn App.highlighter_of(a: App, id: str) -> Option<Highlight> {
     for (ext, label, _, _) in LANGUAGES {
-        if language_id(label) == id { return .Some(Highlight.new("x.${ext.split(" ")[0]}")) }
+        if language_id(label) == id { return .Some(a.plain_or_ours("x.${ext.split(" ")[0]}")) }
     }
     for g in a.grammars {
         if g.language == id { let selected = Highlight.new("x.txt"); selected.know(g); return .Some(selected) }
@@ -96,7 +238,7 @@ pub fn App.highlighter(a: App, name: str, path: str = "", first: str = "") -> Hi
         }
         if !id.is_empty() && a.highlighter_of(id) is .Some(h) { return h }
     }
-    let h = Highlight.new(name)
+    let h = a.plain_or_ours(name)
     if h.language == "Plain Text" {
         let suffix = ".${extension(name)}"
         for g in a.grammars {
@@ -107,7 +249,7 @@ pub fn App.highlighter(a: App, name: str, path: str = "", first: str = "") -> Hi
         }
         if first.is_empty() || known(name) { return h }
         for g in a.grammars { if !g.first.is_empty() && begins(first, g.first) { h.know(g); return h } }
-        for (pattern, ext) in FIRST_LINES { if begins(first, pattern) { return Highlight.new("x.$ext") } }
+        for (pattern, ext) in FIRST_LINES { if begins(first, pattern) { return a.plain_or_ours("x.$ext") } }
     }
     h
 }
