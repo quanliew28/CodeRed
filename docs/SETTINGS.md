@@ -13,14 +13,14 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor` | 128 | 3 | 130 | 35 |
 | `explorer` | 16 | 1 | 10 | 0 |
 | `files` | 15 | 0 | 14 | 0 |
-| `git` | 5 | 0 | 100 | 0 |
+| `git` | 7 | 2 | 96 | 0 |
 | `problems` | 2 | 0 | 4 | 0 |
 | `scm` | 1 | 0 | 31 | 0 |
 | `search` | 12 | 0 | 23 | 0 |
 | `window` | 10 | 1 | 18 | 4 |
 | `workbench` | 21 | 1 | 164 | 0 |
 | `zenMode` | 8 | 1 | 0 | 0 |
-| All | 251 | 8 | 529 | 39 |
+| All | 253 | 10 | 525 | 39 |
 
 ## Partly
 
@@ -31,6 +31,8 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.suggest.showInlineDetails` | true | There is no separate details pane, so turning inline details off hides details altogether. |
 | `editor.suggest.showStatusBar` | false | Shows the Insert/Select action only; there are no separate insert/replace ranges or resolvable details for Replace and Show More/Less. |
 | `explorer.autoRevealExclude` | an object | Uses the CodeRed glob matcher, which supports a subset of VS Code patterns. |
+| `git.enableStatusBarSync` | true | Only hides the ahead/behind sync indicator; there is no publish or up-to-date sync status bar item. |
+| `git.showInlineOpenFileAction` | true | The inline action always opens the file because `git.openDiffOnClick` is not implemented. |
 | `window.title` | by platform | `${remoteName}` and `${folderLocation}` are empty |
 | `workbench.tree.indent` | 8 | the explorer only; its folder marks take the room they always did |
 | `zenMode.silentNotifications` | true | Hides non-prompt messages including errors because notifications lack severity. |
@@ -301,6 +303,8 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `git.decorations.enabled` | true |
 | `git.enableSmartCommit` | false |
 | `git.enabled` | true |
+| `git.showCommitInput` | true |
+| `git.showPushSuccessNotification` | false |
 | `git.smartCommitChanges` | all |
 
 ### problems
@@ -645,7 +649,6 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `git.diagnosticsCommitHook.sources` | {"*": "error"} |
 | `git.discardUntrackedChangesToTrash` | true |
 | `git.enableCommitSigning` | false |
-| `git.enableStatusBarSync` | true |
 | `git.fetchOnPull` | false |
 | `git.followTagsWhenSync` | false |
 | `git.githubAuthentication` | null |
@@ -679,10 +682,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `git.requireGitUserConfig` | true |
 | `git.scanRepositories` | [] |
 | `git.showActionButton` | an object |
-| `git.showCommitInput` | true |
-| `git.showInlineOpenFileAction` | true |
 | `git.showProgress` | true |
-| `git.showPushSuccessNotification` | false |
 | `git.showReferenceDetails` | true |
 | `git.similarityThreshold` | 50 |
 | `git.statusLimit` | 10000 |

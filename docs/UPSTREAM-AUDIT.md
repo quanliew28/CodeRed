@@ -329,7 +329,11 @@ Sources: `workbench/contrib/files/browser/explorerService.ts`, `views/explorerVi
 - `editor/contrib/find/browser/{findWidget,findModel,findController}.ts`: `editor.find.findOnType`, `editor.find.cursorMoveOnType` and `editor.find.closeOnResult` (committing on Enter, moving while typing, and closing after an explicit navigation).
 - `editor/contrib/snippet/browser/tabCompletion.ts` and `editor/contrib/dnd/browser/dnd.ts`: `editor.tabCompletion` and `editor.dragAndDrop`.
 - `workbench/browser/parts/editor/editorGroupView.ts`: `workbench.editor.limit.*`.
-- `extensions/git/src/commands.ts`: `git.confirmSync` ("OK, Don't Show Again").
+- `extensions/git/src/commands.ts`: `git.confirmSync` ("OK, Don't Show Again") and the `git.push`/`git.publish` commands that run an Operation of kind Push.
+- `extensions/git/src/statusbar.ts`: `git.enableStatusBarSync` (default true, resource-scoped) omits the Sync status bar command when false and updates on configuration changes. When enabled, the status bar shows the branch's ahead/behind sync command whenever the branch has an upstream, a publish command when it has remotes but no upstream, and busy labels while checking out, committing or syncing. CodeRed gates its ahead/behind sync indicator with the setting but has no publish or up-to-date sync status bar item.
+- `extensions/git/src/sourceControl.ts`: `git.showCommitInput` (default true, resource-scoped) sets the source control input box's visibility and updates on configuration changes; the commit action button is separate and remains. CodeRed hides the commit message box, keeps its Commit button, and moves keyboard focus to the changes list.
+- `extensions/git/src/repository.ts`: `git.showPushSuccessNotification` (default false) shows the information message "Successfully pushed." after a successful operation whose kind is Push and not after a failed one. Sync is OperationKind.Sync even when it pushes, so it does not notify. CodeRed shows this notice after successful explicit pushes and publishes, not after sync's push.
+- `extensions/git/package.json` and `extensions/git/src/commands.ts`: `git.showInlineOpenFileAction` (default true) adds the inline action to merge, index, working tree and untracked resource rows in the Source Control view: `git.openFile2` (Open File) when `git.openDiffOnClick` is true, otherwise `git.openChange` (Open Changes). CodeRed adds an inline Open File action to changed rows in every group; `git.openDiffOnClick` is not implemented, so it always opens the file.
 
 ## Notebooks
 

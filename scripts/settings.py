@@ -159,6 +159,8 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # Read, but not all of it does what upstream does.
 PARTLY = {
+    'git.enableStatusBarSync': 'Only hides the ahead/behind sync indicator; there is no publish or up-to-date sync status bar item.',
+    'git.showInlineOpenFileAction': 'The inline action always opens the file because `git.openDiffOnClick` is not implemented.',
     'explorer.autoRevealExclude': 'Uses the CodeRed glob matcher, which supports a subset of VS Code patterns.',
     'zenMode.silentNotifications': 'Hides non-prompt messages including errors because notifications lack severity.',
     'breadcrumbs.showEditorType': 'The picker covers built-in editors only and lacks default and open-to-side choices.',
