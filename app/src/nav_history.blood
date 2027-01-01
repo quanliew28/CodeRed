@@ -2,8 +2,18 @@
 /// historyService.ts (its stack of all selection changes) and textEditor.ts.
 namespace codered
 
-/// A place in the history: which group, which file, and what was selected there.
-pub struct NavSpot { pub group: u64, pub file: u64, pub path: str, pub anchor: u64, pub head: u64, pub line: u64 }
+/// A place in a notebook's cells: which, by its number while the notebook is open and else by its
+/// place, and whether the keyboard was in its text.
+@derive(Copy, Eq)
+pub struct NavCell { pub serial: u64, pub at: u64, pub editing: bool }
+
+/// A place in the history: which group, which file, and what was selected there. In a notebook
+/// shown as cells the selection and line are those of `cell`.
+pub struct NavSpot { pub group: u64, pub file: u64, pub path: str, pub anchor: u64, pub head: u64, pub line: u64, pub cell: Option<NavCell> = .None }
+
+priv fn same_cell(x: NavSpot, y: NavSpot) -> bool {
+    match (x.cell, y.cell) { (.Some(p), .Some(q)) => p.serial == q.serial, (.None, .None) => true, _ => false }
+}
 
 /// One history. Which group and file it belongs to depends on `navigationScope`. `last` is where
 /// the cursor was last seen.
@@ -36,6 +46,13 @@ priv fn App.spot_here(mut a: App) -> Option<NavSpot> {
     let .Some(i) = a.here() else { return .None }
     let g = a.group
     let group = a.group_id(g)
+    if a.book_here() is .Some(k) && a.books[k].file == a.files[i].id && a.books[k].at < a.books[k].cells.len() {
+        let n = a.books[k].at
+        let c = a.books[k].cells[n].doc.cursor()
+        let line = a.books[k].cells[n].doc.buf.line_of(std.num.min(std.num.min(c.anchor, c.head), a.books[k].cells[n].doc.buf.len()))
+        let cell = NavCell { serial: a.books[k].cells[n].serial, at: n, editing: a.books[k].editing }
+        return .Some(NavSpot { group, file: a.files[i].id, path: a.files[i].path.clone(), anchor: c.anchor, head: c.head, line, cell: .Some(cell) })
+    }
     let c = a.files[i].doc.cursor()
     let line = a.files[i].doc.buf.line_of(std.num.min(std.num.min(c.anchor, c.head), a.files[i].doc.buf.len()))
     .Some(NavSpot { group, file: a.files[i].id, path: a.files[i].path.clone(), anchor: c.anchor, head: c.head, line })
@@ -82,14 +99,15 @@ priv fn Trail.see(mut t: Trail, spot: NavSpot, jumped: bool) {
     let fresh = match t.last {
         .None => true
         .Some(was) => {
-            if was.group == spot.group && same_spot_file(was, spot) && was.anchor == spot.anchor && was.head == spot.head { return }
+            if was.group == spot.group && same_spot_file(was, spot) && same_cell(was, spot) && was.anchor == spot.anchor && was.head == spot.head { return }
             let away = if was.line > spot.line { was.line - spot.line } else { spot.line - was.line }
-            was.group != spot.group || !same_spot_file(was, spot) || away >= SPOT_LINES || (jumped && away > 0)
+            // Another cell is another place, as upstream compares notebook selections.
+            was.group != spot.group || !same_spot_file(was, spot) || !same_cell(was, spot) || away >= SPOT_LINES || (jumped && away > 0)
         }
     }
     t.last = .Some(spot.clone())
     // Nearby moves stay one entry, which follows the cursor.
-    let replace = t.at < t.spots.len() && (!fresh || (t.spots[t.at].group == spot.group && same_spot_file(t.spots[t.at], spot) && t.spots[t.at].line == spot.line))
+    let replace = t.at < t.spots.len() && (!fresh || (t.spots[t.at].group == spot.group && same_spot_file(t.spots[t.at], spot) && same_cell(t.spots[t.at], spot) && t.spots[t.at].line == spot.line))
     if replace { t.spots[t.at] = spot.clone(); return }
     if !t.spots.is_empty() { t.spots.truncate(t.at + 1) }
     t.spots.push(spot.clone())
@@ -126,6 +144,21 @@ priv fn App.go_spot(mut a: App, spot: NavSpot) -> bool needs { std.sys.Fs, std.o
     a.focus = .Editor
     let .Some(i) = a.here() else { return false }
     if a.files[i].path != spot.path { return false }
+    if spot.cell is .Some(cell) {
+        a.sync_books()
+        if a.book_here() is .Some(k) && !a.books[k].cells.is_empty() {
+            let n = std.num.min(cell.at, a.books[k].cells.len() - 1)
+            for j in 0..a.books[k].cells.len() { if a.books[k].cells[j].serial == cell.serial { n = j } }
+            a.books[k].at = n
+            a.books[k].editing = cell.editing
+            a.books[k].sel_cells = []
+            a.books[k].reveal = true
+            let end = a.books[k].cells[n].doc.buf.len()
+            a.books[k].cells[n].doc.select([codered.core.Sel { anchor: std.num.min(spot.anchor, end), head: std.num.min(spot.head, end) }], 0)
+            a.stale = true
+            return true
+        }
+    }
     let end = a.files[i].doc.buf.len()
     a.files[i].doc.select([codered.core.Sel { anchor: std.num.min(spot.anchor, end), head: std.num.min(spot.head, end) }], 0)
     a.reveal()
@@ -148,6 +181,14 @@ pub fn App.go_history(mut a: App, back: bool) needs { std.sys.Fs, std.os.Libc, s
         }
         a.trail.list[k].lose(to, back)
     }
+}
+
+/// Whether the history has a place that way from here.
+pub fn App.can_go(mut a: App, back: bool) -> bool {
+    let .Some(now) = a.spot_here() else { return false }
+    let k = a.trail_for(now)
+    let n = a.trail.list[k].spots.len()
+    if back { n > 0 && a.trail.list[k].at > 0 } else { a.trail.list[k].at + 1 < n }
 }
 
 /// Open Previous (or Next) Recently Used Editor: steps through the editors of all groups in the

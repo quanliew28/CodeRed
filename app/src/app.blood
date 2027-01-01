@@ -209,6 +209,8 @@ pub struct App {
     pub pressed: str = ""
     pub pressed_until: u64 = 0
     pub recent: Vec<str> = []
+    /// What order the watermark's other commands are tried in; 0 keeps upstream's list.
+    pub tip_seed: u64 = 0
     pub canvas: Canvas = Canvas {}
     pub w: f32 = 1200.0
     pub h: f32 = 800.0
@@ -694,7 +696,7 @@ pub fn App.follow(mut a: App, path: str) -> bool needs { std.sys.Fs, std.sys.Pro
 /// Reads a file that isn't open yet, without giving it a tab.
 pub fn App.load_file(mut a: App, path: str) -> Option<u64> needs { std.sys.Fs } {
     let f = a.format_at(path, language_id(a.highlighter(base_name(path), path, "").language))
-    let l = try { load(path, "", f.encoding, f.guess, f.candidates)? } catch { e => { a.say("Can't open ${base_name(path)}. ${explain(e)}"); return .None } }
+    let l = try { load(path, "", f.encoding, f.guess, f.candidates)? } catch { e => { a.say_error("Can't open ${base_name(path)}. ${explain(e)}"); return .None } }
     // What a replacement did to it can be undone here, as if it had been open.
     let kept = a.with_swap(path, l)
     let had: Option<codered.core.Doc> = match move kept { .Some(d) => Option<codered.core.Doc>.Some(move d), .None => a.restored(path, l.text[..]) }
@@ -801,7 +803,7 @@ priv fn App.put_away(mut a: App, i: u64, force: bool, spare: bool) -> bool needs
     let text = a.files[i].doc.buf.read(0, a.files[i].doc.buf.len())
     let path = a.files[i].path.clone()
     let name = a.files[i].name.clone()
-    if a.files[i].damaged { a.say("$name isn't ${encoding_name(a.files[i].encoding)}, so saving it would damage it."); return false }
+    if a.files[i].damaged { a.say_error("$name isn't ${encoding_name(a.files[i].encoding)}, so saving it would damage it."); return false }
     let raw = match codered.core.encode(a.files[i].encoding, text) { .Ok(r) => r, .Err(at) => { a.unwritable(i, at); return false } }
     // A new file has nothing to compare with, unless somebody made one meanwhile.
     let on_remote = a.remote_file(path)
@@ -836,7 +838,7 @@ priv fn App.put_away(mut a: App, i: u64, force: bool, spare: bool) -> bool needs
             }
             false
         }
-        .Err(.Failed { why }) => { a.say("Couldn't save $name. $why Your changes are still here."); false }
+        .Err(.Failed { why }) => { a.say_error("Couldn't save $name. $why Your changes are still here."); false }
     }
 }
 
@@ -879,7 +881,7 @@ pub fn App.reload(mut a: App, i: u64) needs { std.sys.Fs, std.sys.Process } {
     if a.remote_file(path) { a.reload_remote(i); return }
     let f = a.format_of(i)
     let want = if a.files[i].chosen { a.files[i].encoding.clone() } else { "" }
-    let l = try { load(path, want, f.encoding, f.guess, f.candidates)? } catch { e => { a.say("Can't read ${base_name(path)}. ${explain(e)}"); return } }
+    let l = try { load(path, want, f.encoding, f.guess, f.candidates)? } catch { e => { a.say_error("Can't read ${base_name(path)}. ${explain(e)}"); return } }
     let doc = codered.core.Doc.new(move l.text)
     doc.read_only = a.sealed(path, l.damaged, l.locked)
     doc.indent = a.files[i].doc.indent
@@ -1010,6 +1012,7 @@ pub fn App.go_on(mut a: App) needs { std.sys.Fs, std.os.Libc, std.sys.Process } 
             a.kept.shape = ""
             a.take_up(a.settings.restore)
             a.note_root()
+            a.keep_full_screen()
             a.open_aux()
             a.open_startup()
         }
@@ -1048,7 +1051,7 @@ pub fn App.answer(mut a: App, n: u64) needs { std.sys.Fs, std.os.Libc, std.sys.P
         .DebugAbort => { if q.ticked { a.remember_task_errors("abort") }; a.debug_abort(q.file); return }
         .HaltRemove | .HaltToggle => { a.answer_halt(q.file, q.answers[n].1 is .HaltRemove); return }
         .QuitDebugging => { a.stop_debug_all(); a.confirm_close_or_quit(); return }
-        .LeaveSure => { a.quit_now(); return }
+        .LeaveSure => { if q.ticked { a.never_confirm_close() }; a.quit_now(); return }
         .DropEnds | .KeepEnds => { a.answer_ends(q.file, q.answers[n].1 is .DropEnds); return }
         .DeleteForever => { a.delete_now(); return }
         .DeleteReadonly => { a.confirm_delete(); return }
@@ -1056,7 +1059,7 @@ pub fn App.answer(mut a: App, n: u64) needs { std.sys.Fs, std.os.Libc, std.sys.P
         .UndoFiles => { a.reverse(false); return }
         .RedoFiles => { a.reverse(true); return }
         .LinkOpen | .LinkCopy | .LinkTrust => { a.link_answer(q.answers[n].1); return }
-        .SpaceSave | .SpaceDrop | .SpaceStay => { a.space_answer(q.answers[n].1); return }
+        .SpaceSave | .SpaceDrop | .SpaceStay => { if q.ticked && !(q.answers[n].1 is .SpaceStay) { a.never_ask_untitled() }; a.space_answer(q.answers[n].1); return }
         .Trust | .Distrust => { a.set_trust(q.answers[n].1 is .Trust); return }
         .ProfileDrop => { a.drop_profile(); return }
         .ProfileImport => { a.finish_profile_import(); return }
@@ -1414,7 +1417,7 @@ pub fn App.take_pick(mut a: App, n: u64) needs { std.sys.Fs, std.os.Libc, std.sy
         .TermProfile { what, name } => a.take_term_profile(what, name)
         .ProfileImportInto { name } => a.take_profile_import(name)
         .SyncAct { what } => a.take_sync_act(what)
-        .Typed { what, text } => if what == "profile-export-path" { a.export_profile_to(text) } else if what == "profile-import-path" { a.read_profile_file(text) } else if what == "profile-import-name" { a.finish_new_profile_import(text) } else if what == "sync-path" || what == "sync-path-on" { a.take_sync_path(what, text) } else if what == "sync-ignored" { a.take_sync_ignored(text) } else if what.starts_with("profile") { a.name_profile(what, text) } else if what.starts_with("task") { a.task_answered(what, text) } else if what == "history:create" { a.history_create(text) } else if what.starts_with("git:") { a.git_typed(what, text) } else if what == "trust-domain" { a.focus = .Editor; a.trust_domain(text) } else if what == "ask-chat" { a.ask_chat(text) } else if what.starts_with("pref:") { a.prefs_typed(what, text) } else { a.answer_typed(what, text) }
+        .Typed { what, text } => if what == "profile-export-path" { a.export_profile_to(text) } else if what == "profile-import-path" { a.read_profile_file(text) } else if what == "profile-import-name" { a.finish_new_profile_import(text) } else if what == "sync-path" || what == "sync-path-on" { a.take_sync_path(what, text) } else if what == "sync-ignored" { a.take_sync_ignored(text) } else if what.starts_with("profile") { a.name_profile(what, text) } else if what.starts_with("task") { a.task_answered(what, text) } else if what == "history:create" { a.history_create(text) } else if what.starts_with("git:") { a.git_typed(what, text) } else if what == "trust-domain" { a.focus = .Editor; a.trust_domain(text) } else if what == "ask-chat" { a.ask_chat(text) } else if what == "open-recent" { a.open_recent(text) } else if what.starts_with("pref:") { a.prefs_typed(what, text) } else { a.answer_typed(what, text) }
         .Leave { path } => { a.focus = .Editor; a.remove_folders([path.clone()]) }
         .RunTask { name } => { a.focus = .Editor; a.run_task(name) }
         .Kernel { path } => a.take_kernel(path)
@@ -1871,7 +1874,7 @@ pub fn App.load_config(mut a: App) needs { std.sys.Fs, std.sys.Process } {
     let extras = contributions(a.home, a.settings.theme, a.settings.icon_theme)
     a.keys = bindings(a.commands, (try std.sys.Fs.read_text(a.config("keybindings.json"))).ok() ?? "", extras.shortcuts)
     let problem = if a.settings.problem.is_empty() { a.keys.problem.clone() } else { a.settings.problem.clone() }
-    if !problem.is_empty() { a.say(problem) }
+    if !problem.is_empty() { a.say_error(problem) }
     let paints = a.settings.palette(a.home, extras)
     a.theme = paints.theme
     a.skins = skins_of(paints.theme, paints.shades)
@@ -1907,6 +1910,8 @@ pub fn App.load_config(mut a: App) needs { std.sys.Fs, std.sys.Process } {
     a.theme_terms()
     let known = (try std.sys.Fs.read_text(join(a.shared(), "recent"))).ok() ?? ""
     if a.recent.is_empty() { a.recent = [l.clone() for l in known.lines() if !l.is_empty()] }
+    // The languages seen before, which `historyBasedLanguageDetection` leans towards.
+    if a.tongues_seen.is_empty() { a.tongues_seen = [l.clone() for l in ((try std.sys.Fs.read_text(join(a.shared(), "languages"))).ok() ?? "").lines() if !l.is_empty()] }
     if font.0 != a.settings.font_size || font.1 != a.settings.font_family || font.2 != a.settings.term.size || font.3 != a.settings.term.family || font.4 != a.types_used() || glyphs != a.settings.glyphs.key() || console != a.settings.debugging.console_family || input_font != a.settings.git_opts.more.input_font || lens != a.settings.base.lang.lens_family || inlay != a.settings.base.lang.inlay_family { a.wants.push(.Font) }
     a.reseal()
     a.load_trust()
@@ -1924,6 +1929,7 @@ pub fn App.save_recent(a: App) needs { std.sys.Fs } {
     if a.home.is_empty() { return }
     let _ = try std.sys.Fs.make_dir_all(a.shared())
     let _ = try std.sys.Fs.write_atomic(join(a.shared(), "recent"), std.bytes.of_str(std.text.join(a.recent, "\n")))
+    if !a.tongues_seen.is_empty() { let _ = try std.sys.Fs.write_atomic(join(a.shared(), "languages"), std.bytes.of_str(std.text.join(a.tongues_seen, "\n"))) }
 }
 
 pub fn App.config_at(a: App, name: str) -> str { a.config(name) }
@@ -1940,7 +1946,7 @@ priv fn App.open_config(mut a: App, name: str, start: str) needs { std.sys.Fs, s
     if (try std.sys.Fs.stat(path)).is_err() {
         let _ = try std.sys.Fs.make_dir_all(a.home)
         let made = try std.sys.Fs.write_atomic(path, std.bytes.of_str(start))
-        if made is .Err(e) { a.say("Couldn't create $name. ${explain(e)}"); return }
+        if made is .Err(e) { a.say_error("Couldn't create $name. ${explain(e)}"); return }
     }
     let keys = name == "keybindings.json"
     let beside = if keys { a.settings.shell.default_keys } else { a.settings.shell.default_settings || a.settings.shell.split_json }
@@ -1965,6 +1971,8 @@ priv fn App.run_command(mut a: App, cmd: Cmd) needs { std.sys.Fs, std.os.Libc, s
         .NewFile => a.new_file()
         .Open => a.wants.push(.OpenFile)
         .OpenFolder => a.wants.push(.OpenFolder)
+        .OpenRecent => a.pick_recent()
+        .PrefReset | .PrefCopyId | .PrefCopyJson | .PrefAll => a.pref_do(cmd)
         .OpenSpace | .CloseFolder | .SpaceFile | .AddFolder | .DropFolder | .DropChosen | .SaveSpaceAs | .CopySpace | .NewWindow => a.space_do(cmd)
         .Save => if a.here() is .Some(i) { a.save_formatted(i) }
         .SaveAs => if a.here() is .Some(i) { a.wants.push(.SaveAs { file: a.files[i].id }) }

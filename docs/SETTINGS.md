@@ -17,10 +17,10 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `problems` | 5 | 1 | 0 | 0 |
 | `scm` | 23 | 7 | 2 | 0 |
 | `search` | 28 | 3 | 4 | 0 |
-| `window` | 14 | 10 | 5 | 4 |
-| `workbench` | 75 | 52 | 59 | 0 |
-| `zenMode` | 8 | 1 | 0 | 0 |
-| All | 563 | 123 | 102 | 39 |
+| `window` | 17 | 7 | 5 | 4 |
+| `workbench` | 80 | 48 | 58 | 0 |
+| `zenMode` | 9 | 0 | 0 | 0 |
+| All | 572 | 115 | 101 | 39 |
 
 ## Partly
 
@@ -89,13 +89,11 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `window.autoDetectColorScheme` | false | A change of the system's colours is noticed when the window gets the keyboard or within 30 seconds, not at once. |
 | `window.autoDetectHighContrast` | true | A change is noticed when the window gets the keyboard or within 30 seconds; on Windows, light or dark goes by the apps' theme. |
 | `window.clickThroughInactive` | true | The click is told apart by coming within 100 ms of the window getting the keyboard; not tried on a real window. |
-| `window.commandCenter` | true | No back and forward arrows beside it and no hover; where Linux and Windows have no painted menu strip (a compact or hidden menu bar) there is no command center. |
-| `window.confirmBeforeClose` | see source | The question has no "Do not ask me again" box. |
-| `window.confirmSaveUntitledWorkspace` | true | The question has no "Always discard untitled workspaces" box. |
-| `window.newWindowDimensions` | default | Only the Mac tells where a window is, so elsewhere "inherit" and "offset" give the size alone; "maximized" sizes the window to the free screen rather than maximizing it. |
-| `window.restoreFullscreen` | false | One choice for all windows, that of the last one closed, and not kept when the window is killed. |
+| `window.commandCenter` | true | No hover; where Linux and Windows have no painted menu strip (a compact or hidden menu bar) there is no command center. |
+| `window.newWindowDimensions` | default | Only the Mac tells where a window is, so elsewhere "inherit" and "offset" give the size alone, and "maximized" sizes the window to the free screen rather than maximizing it. |
 | `window.systemColorTheme` | default | What the system is set to is looked up when the window gets the keyboard or within 30 seconds of a change. |
-| `window.title` | by platform | `${remoteName}` and `${folderLocation}` are empty |
+| `window.title` | by platform | `${folderLocation}` is empty: upstream fills it from a label that a remote or an extension provides |
+| `workbench.activityBar.location` | default | "top" and "bottom" show the bar at the side, as "default" does. |
 | `workbench.commandPalette.showAskInChat` | true | Offered whenever an agent is configured, not only with natural language search; what is half written in the Chat view is kept. |
 | `workbench.editor.autoLockGroups` | defaultAutoLockGroupConfiguration | Only the text editor (`default`) and the notebook editor exist to be listed. |
 | `workbench.editor.decorations.badges` | true | Only Git status and problem marks decorate tabs; there are no extension decorations. |
@@ -104,15 +102,12 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `workbench.editor.dragToOpenWindow` | true | Only a saved file can be dragged out, and it opens in a new window, not where it is dropped or in a window under the pointer. |
 | `workbench.editor.editorActionsLocation` | default | The actions are Split, Unlock and a More Actions menu (Close All, Close Saved, Lock Group), and in the title bar they are missing where no title bar shows. |
 | `workbench.editor.experimental.emptyEditorHintActions` | true | The list has no New Chat Editor entry. |
-| `workbench.editor.historyBasedLanguageDetection` | true | History is the languages open since CodeRed started, and the guesser is not upstream's model. |
-| `workbench.editor.languageDetection` | true | A hand-written guesser of sixteen languages stands in for the model upstream uses, and notebook cells are not detected. |
-| `workbench.editor.languageDetectionHints` | an object | Notebook cells have no hint, so `notebookEditors` does nothing. |
+| `workbench.editor.historyBasedLanguageDetection` | true | The guesser is not upstream's model, and history is one list for all folders. |
+| `workbench.editor.languageDetection` | true | A hand-written guesser of sixteen languages stands in for the model upstream uses. |
 | `workbench.editor.mouseBackForwardToNavigate` | true | Mouse buttons 4 and 5 reach CodeRed on macOS only. |
-| `workbench.editor.navigationScope` | default | Places in notebooks are remembered by file, not by cell and line. |
 | `workbench.editor.newTabButton` | false | Its menu has the text file and Markdown entries; CodeRed has no chat editor or integrated browser. |
 | `workbench.editor.newWindowDimensions` | default | Maximized windows on macOS only, and only a saved file can be moved or copied into a new window. |
-| `workbench.editor.preferHistoryBasedLanguageDetection` | false | History is the languages open since CodeRed started, and the guesser is not upstream's model. |
-| `workbench.editor.splitOnDragAndDrop` | true | Applies to tabs and files from the explorer: a whole group cannot be dragged. |
+| `workbench.editor.preferHistoryBasedLanguageDetection` | false | The guesser is not upstream's model, and history is one list for all folders. |
 | `workbench.editor.titleScrollbarVisibility` | auto | In auto the tab and breadcrumb scroll bars show while the pointer is over them and do not fade. |
 | `workbench.editorAssociations` |  | Only the text editor (`default`) and the notebook editor can be named. |
 | `workbench.editorLargeFileConfirmation` | see source | The question is a dialog, not a page in the editor, and comparisons and remote files do not ask. |
@@ -127,28 +122,25 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `workbench.list.smoothScrolling` | false | The debug console, the breadcrumbs lists, the references beside a peek and the Source Control graph and timeline do not follow it. |
 | `workbench.list.typeNavigationMode` | automatic | Only the explorer goes to names by typing. |
 | `workbench.localHistory.enabled` | true | Remote files are not kept, and there is no Timeline view: entries are reached from the Local History commands. |
+| `workbench.navigationControl.enabled` | true | Where Linux and Windows have no painted menu strip (a compact or hidden menu bar) there are no arrows. |
 | `workbench.panel.showLabels` | true | With it off, the pictures have no hover that names them. |
 | `workbench.reduceMotion` | auto | On Windows the system's choice is not read, and a change elsewhere takes up to 30 seconds to be noticed. |
 | `workbench.secondarySideBar.defaultVisibility` | visibleInWorkspace | The secondary side bar holds the Chat view only; while the setting is not set and no agent is configured it stays closed, and a new installation does not show it in an empty window. |
 | `workbench.secondarySideBar.forceMaximized` | false | The secondary side bar holds the Chat view only, and the setting takes effect at startup and when the last editor closes, not the moment it is changed. |
 | `workbench.secondarySideBar.showLabels` | true | The secondary side bar holds the Chat view only, so only its title changes, and the picture has no hover that names it. |
 | `workbench.settings.alwaysShowAdvancedSettings` | product.quality !== 'stable' | Off by default, as in upstream's stable build; only the settings CodeRed reads are listed. |
-| `workbench.settings.applyToAllProfiles` | [] | Set in settings.json only: the settings editor has no "Apply Setting to all Profiles" item, and language blocks are not shared. |
-| `workbench.settings.editor` | ui | The settings editor lists only the settings CodeRed reads, in groups by name with no Commonly Used, language filter, reset or gear menu; objects and lists are changed in the file; a workspace file has no tab of its own. |
+| `workbench.settings.editor` | ui | The settings editor lists only the settings CodeRed reads, and is not an editor tab; there is no language filter or gear button (the row menu opens by right-click or Shift+F9); objects and lists are changed in the file; a workspace file has no tab of its own. |
 | `workbench.settings.openDefaultKeybindings` | false | The default shortcuts file lists CodeRed's own commands and keys, without `when` conditions or the list of unbound commands. |
 | `workbench.settings.openDefaultSettings` | false | The defaults and the user's file are two editor groups, not one split editor, and list only the settings CodeRed reads; defaults that differ between systems or are made by code are left out. |
 | `workbench.settings.settingsSearchTocBehavior` | filter | The table of contents is CodeRed's own, one level of groups by name. |
 | `workbench.settings.useSplitJSON` | false | The defaults and the user's file are two editor groups, not one split editor, and list only the settings CodeRed reads. |
-| `workbench.shadows` | true | Shadows fall from the title bar and the activity bar only, not from tabs or the panel onto the editor. |
 | `workbench.startupEditor` | welcomePage | The Welcome page is the start screen, not an editor tab, so the first file opened takes its place; `readme` opens the file as text, not a preview; `terminal` opens in the panel, not in the editor area, and only in a trusted folder. |
-| `workbench.tips.enabled` | true | The commands offered are not shuffled, and Open Recent is left out, as CodeRed has no such command. |
 | `workbench.tree.collapseRecursive` | false | Only the explorer folds recursively, by this setting or by Alt. |
 | `workbench.tree.enableStickyScroll` | true | Only the explorer keeps folders at the top. |
 | `workbench.tree.indent` | 8 | the explorer only; its folder marks take the room they always did |
 | `workbench.tree.renderIndentGuides` | onHover | Only the explorer draws indent guides. |
 | `workbench.tree.stickyScrollMaxItemCount` | 7 | Only the explorer keeps folders at the top. |
 | `workbench.view.alwaysShowHeaderActions` | false | Only the explorer's folder header hides its buttons; other views' header buttons always show. |
-| `zenMode.silentNotifications` | true | Errors still show, but they are told from other messages by their wording, so some may be misjudged. |
 
 ## Doesn't apply
 
@@ -712,6 +704,8 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | Setting | Default |
 |---|---|
 | `window.closeWhenEmpty` | false |
+| `window.confirmBeforeClose` | see source |
+| `window.confirmSaveUntitledWorkspace` | true |
 | `window.customMenuBarAltFocus` | true |
 | `window.customTitleBarVisibility` | auto |
 | `window.density.editorTabHeight` | default |
@@ -721,6 +715,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `window.openFilesInNewWindow` | off |
 | `window.openFoldersInNewWindow` | default |
 | `window.openWithoutArgumentsInNewWindow` | isMacintosh ? 'off': 'on' |
+| `window.restoreFullscreen` | false |
 | `window.restoreWindows` | all |
 | `window.titleSeparator` | defaultWindowTitleSeparator |
 | `window.zoomLevel` | 0 |
@@ -732,7 +727,6 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 |---|---|
 | `workbench.activityBar.compact` | false |
 | `workbench.activityBar.iconClickBehavior` | toggle |
-| `workbench.activityBar.location` | default |
 | `workbench.colorCustomizations` | {} |
 | `workbench.colorTheme` | the dark theme |
 | `workbench.commandPalette.history` | 50 |
@@ -752,10 +746,12 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `workbench.editor.hiddenEditorTypes` | [] |
 | `workbench.editor.highlightModifiedTabs` | false |
 | `workbench.editor.labelFormat` | default |
+| `workbench.editor.languageDetectionHints` | an object |
 | `workbench.editor.limit.enabled` | false |
 | `workbench.editor.limit.excludeDirty` | false |
 | `workbench.editor.limit.perEditorGroup` | false |
 | `workbench.editor.limit.value` | 10 |
+| `workbench.editor.navigationScope` | default |
 | `workbench.editor.openPositioning` | right |
 | `workbench.editor.openSideBySideDirection` | right |
 | `workbench.editor.pinnedTabSizing` | normal |
@@ -769,6 +765,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `workbench.editor.showIcons` | true |
 | `workbench.editor.showTabIndex` | false |
 | `workbench.editor.showTabs` | multiple |
+| `workbench.editor.splitOnDragAndDrop` | true |
 | `workbench.editor.splitSizing` | auto |
 | `workbench.editor.swipeToNavigate` | false |
 | `workbench.editor.tabActionCloseVisibility` | true |
@@ -801,8 +798,11 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `workbench.quickOpen.preserveInput` | false |
 | `workbench.sash.hoverDelay` | 300 |
 | `workbench.sash.size` | isIOS ? 20: 4 |
+| `workbench.settings.applyToAllProfiles` | [] |
+| `workbench.shadows` | true |
 | `workbench.sideBar.location` | left |
 | `workbench.statusBar.visible` | true |
+| `workbench.tips.enabled` | true |
 | `workbench.tree.expandMode` | singleClick |
 | `workbench.trustedDomains.promptInTrustedWorkspace` | false |
 
@@ -818,6 +818,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `zenMode.hideStatusBar` | true |
 | `zenMode.restore` | true |
 | `zenMode.showTabs` | multiple |
+| `zenMode.silentNotifications` | true |
 
 ## Not yet
 
@@ -952,7 +953,6 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `workbench.hover.reducedDelay` | 500 |
 | `workbench.modernUIFrostedGlass` | true |
 | `workbench.modernUIFrostedGlassOpacity` | see source |
-| `workbench.navigationControl.enabled` | true |
 | `workbench.panel.output` |  |
 | `workbench.productIconTheme` | see source |
 | `workbench.reduceTransparency` | off |
