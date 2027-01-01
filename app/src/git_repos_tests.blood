@@ -1,0 +1,188 @@
+/// Several repositories in one folder: found, listed, chosen.
+namespace codered
+
+/// A repository with one committed file in `dir`.
+priv fn gm_make(dir: str) needs { std.sys.Fs, std.sys.Process } {
+    assert (try std.sys.Fs.make_dir_all(dir)).is_ok()
+    let _ = sh(dir, ["init", "-q"])
+    assert (try write("$dir/f.txt", "1\n")).is_ok()
+    let _ = sh(dir, ["add", "-A"])
+    let _ = sh(dir, ["commit", "-q", "-m", "first"])
+}
+priv fn App.gm_names(a: App) -> str {
+    let names = [r.root[std.num.min(a.root.len() + 1, r.root.len())..].clone() for r in a.repos]
+    names.sort_by({ (x: str, y: str) -> Ordering => x.cmp(y) })
+    std.text.join(names, " ")
+}
+priv fn App.gm_scan(mut a: App, json: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    a.gt_with(json)
+    a.git.repos_due = true
+    a.gt_refresh()
+}
+priv fn App.gm_rows(a: App) -> str { std.text.join([if r.head { "[${base_name(a.repo_root(r.repo ?? 0))}]" } else { match r.change { .Some(k) => a.row_status(r).changes[k].path.clone(), .None => "part" } } for r in a.git_rows()], " ") }
+
+test "git.autoRepositoryDetection, the scan's depth, ignored folders, scanRepositories and ignoredRepositories" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.git_env = alone()
+            for sub in ["one", "node_modules/dep", "deep/er", "skip", "x/y/z"] { gm_make("$dir/$sub") }
+            a.gt_repo(dir)
+            a.gm_scan("")
+            assert a.gm_names() == " one skip"
+            a.gm_scan("{ \"git.repositoryScanMaxDepth\": 2 }")
+            assert a.gm_names() == " deep/er one skip"
+            a.gm_scan("{ \"git.repositoryScanMaxDepth\": -1, \"git.repositoryScanIgnoredFolders\": [\"skip\"] }")
+            assert a.gm_names() == " deep/er node_modules/dep one x/y/z"
+            a.gm_scan("{ \"git.scanRepositories\": [\"x/y/z\", \".git\", \"$dir/deep/er\"] }")
+            assert a.gm_names() == " one skip x/y/z"
+            a.gm_scan("{ \"git.ignoredRepositories\": [\"one\", \"$dir/skip\"] }")
+            assert a.gm_names() == ""
+            a.gm_scan("{ \"git.autoRepositoryDetection\": false }")
+            assert a.gm_names() == ""
+            // Only the files that are open.
+            assert a.open("$dir/deep/er/f.txt")
+            a.gm_scan("{ \"git.autoRepositoryDetection\": \"openEditors\" }")
+            assert a.gm_names() == " deep/er"
+            // The one the panel is about stays.
+            a.switch_repo(dir)
+            a.gt_calm()
+            a.gm_scan("{ \"git.autoRepositoryDetection\": \"subFolders\" }")
+            assert a.gm_names() == " one skip"
+            assert Settings.parse("{ \"git.autoRepositoryDetection\": \"x\" }").git_opts.more.detect == "true"
+        }?
+    }
+}
+
+test "git.detectSubmodules and git.detectWorktrees, with their limits" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.gt_repo(dir)
+            gm_make("$dir/lib/a/b")
+            gm_make("$dir/lib/c/d")
+            assert (try write("$dir/.gitmodules", "[submodule \"one\"]\n\tpath = lib/a/b\n\turl = ./x\n[submodule \"two\"]\n\tpath = lib/c/d\n\turl = ./y\n[submodule \"out\"]\n\tpath = ../../outside\n\turl = ./z\n")).is_ok()
+            a.gm_scan("")
+            assert a.gm_names() == " lib/a/b lib/c/d"
+            a.gm_scan("{ \"git.detectSubmodulesLimit\": 1 }")
+            assert a.gm_names() == " lib/a/b"
+            a.gm_scan("{ \"git.detectSubmodules\": false }")
+            assert a.gm_names() == ""
+            let _ = sh(dir, ["worktree", "add", "-q", "-b", "w1", "trees/deeper/w1"])
+            let _ = sh(dir, ["worktree", "add", "-q", "-b", "w2", "trees/deeper/w2"])
+            a.gm_scan("{ \"git.detectSubmodules\": false }")
+            assert a.gm_names() == ""
+            a.gm_scan("{ \"git.detectSubmodules\": false, \"git.detectWorktrees\": true }")
+            assert a.gm_names() == " trees/deeper/w1 trees/deeper/w2"
+            a.gm_scan("{ \"git.detectSubmodules\": false, \"git.detectWorktrees\": true, \"git.detectWorktreesLimit\": 1 }")
+            assert a.repos.len() == 2
+        }?
+    }
+}
+
+test "scm.repositories: the list, its order and badges, and one or several chosen" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.gt_repo(dir)
+            assert !a.lists_repos() && a.repos_h() == 0.0
+            a.gm_scan("{ \"scm.alwaysShowRepositories\": true }")
+            assert a.lists_repos() && a.repos_h() > 0.0
+            gm_make("$dir/zed")
+            gm_make("$dir/abc")
+            assert (try write("$dir/zed/f.txt", "2\n")).is_ok()
+            assert (try write("$dir/.gitignore", "zed/\nabc/\n")).is_ok()
+            a.gm_scan("")
+            let root = base_name(dir)
+            // Both kinds of chosen: by default all are listed, each with its changes.
+            assert a.repos.len() == 3 && a.gm_rows().contains("[$root] part .gitignore") && a.gm_rows().contains("[zed] part f.txt")
+            assert a.git_badge() == 2
+            a.gm_scan("{ \"scm.countBadge\": \"focused\" }")
+            assert a.git_badge() == 1
+            a.gm_scan("{ \"scm.repositories.sortOrder\": \"name\" }")
+            assert [base_name(r.root) for r in a.repos][0] == "abc"
+            // The rows' counts.
+            let zed = a.repos.len() - 1
+            let r = a.repos[zed].clone()
+            assert a.repo_badge(r) == ""
+            a.gt_with("{ \"scm.providerCountBadge\": \"auto\" }")
+            assert a.repo_badge(r) == "1" && a.repo_badge(a.repos[0].clone()) == ""
+            a.gt_with("{ \"scm.providerCountBadge\": \"visible\" }")
+            assert a.repo_badge(a.repos[0].clone()) == "0"
+            // `scm.repositories.visible` rows at most.
+            let tall = a.repos_h()
+            a.gt_with("{ \"scm.repositories.visible\": 2 }")
+            assert a.repos_h() < tall
+            a.gt_with("{ \"scm.repositories.visible\": 0 }")
+            assert a.repos_h() == tall
+            // Several: a second click on the chosen one hides its changes.
+            a.gt_with("")
+            a.take_repo(a.repos[zed].id)
+            a.gt_calm()
+            assert base_name(a.git.root) == "zed"
+            a.take_repo(a.repos[zed].id)
+            a.gt_calm()
+            assert base_name(a.git.root) != "zed" && !a.gm_rows().contains("[zed]")
+            // One: only the chosen one's changes.
+            a.gt_with("{ \"scm.repositories.selectionMode\": \"single\" }")
+            a.take_repo(a.repos[zed].id)
+            a.gt_calm()
+            assert base_name(a.git.root) == "zed" && a.gm_rows() == "part f.txt"
+        }?
+    }
+}
+
+test "scm.repositories.explorer lists the branches, tags and stash of the one chosen" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.gt_repo(dir)
+            let _ = sh(dir, ["branch", "side"])
+            let _ = sh(dir, ["tag", "v1"])
+            for json in ["{ \"scm.alwaysShowRepositories\": true, \"scm.repositories.selectionMode\": \"single\" }", "{ \"scm.alwaysShowRepositories\": true, \"scm.repositories.explorer\": true }"] {
+                a.gm_scan(json)
+                a.take_repo(a.repos[0].id)
+                a.gt_calm()
+                assert a.git.artifacts.is_empty() && !a.explores()
+            }
+            a.gm_scan("{ \"scm.alwaysShowRepositories\": true, \"scm.repositories.explorer\": true, \"scm.repositories.selectionMode\": \"single\" }")
+            a.take_repo(a.repos[0].id)
+            a.gt_calm()
+            assert std.text.join([x.name.clone() for x in a.git.artifacts], " ").contains("side") && a.git.artifacts.any({ (x: Artifact) -> bool => x.group == "Tags" && x.name == "v1" })
+            a.paint()
+            let at = 0u64
+            for i in 0..a.git.artifacts.len() { if a.git.artifacts[i].name == "side" { at = i } }
+            a.take_artifact(at)
+            a.gt_calm()
+            assert a.git.now.branch == "side"
+        }?
+    }
+}
+
+test "git.openRepositoryInParentFolders: asked, opened or left alone" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.gt_repo(dir)
+            let inner = "$dir/sub"
+            assert (try std.sys.Fs.make_dir_all(a.home)).is_ok()
+            assert (try write("${a.home}/settings.json", "{ \"git.openRepositoryInParentFolders\": \"never\" }")).is_ok()
+            a.set_root(inner)
+            a.gt_calm()
+            assert a.git.root == "" && a.question is .None
+            assert (try write("${a.home}/settings.json", "{}")).is_ok()
+            a.set_root(inner)
+            a.gt_calm()
+            assert a.git.root == "" && a.gt_asked().starts_with("A git repository was found in the parent folders")
+            // Yes, kept for this one folder.
+            a.answer(0)
+            a.gt_calm()
+            assert a.git.root == dir
+            a.git_parents = []
+            a.set_root(inner)
+            a.gt_calm()
+            assert a.git.root == dir && a.question is .None
+            let _ = try std.sys.Fs.remove("${a.shared()}/git_parent_repos")
+            a.git_parents = []
+            assert (try write("${a.home}/settings.json", "{ \"git.openRepositoryInParentFolders\": \"always\" }")).is_ok()
+            a.set_root(inner)
+            a.gt_calm()
+            assert a.git.root == dir && a.question is .None
+        }?
+    }
+}

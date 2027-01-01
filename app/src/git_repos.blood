@@ -1,0 +1,317 @@
+/// More than one repository: the ones found in the folders, which of them the panel is about, and
+/// the list of them.
+namespace codered
+
+@derive(Copy, Eq)
+pub enum RepoKind { Folder, Sub, Worktree }
+
+/// A repository that was found. `now` is what its status last said, for those the panel isn't
+/// about; `shown` whether its changes are listed with the others'.
+pub struct Repo { pub id: u64, pub root: str, pub kind: RepoKind, pub now: Status = Status {}, pub shown: bool = true, pub open: bool = false }
+
+/// Something listed under a repository by `scm.repositories.explorer`.
+pub struct Artifact { pub group: str, pub name: str, pub full: str }
+
+priv const REPOS_MAX: u64 = 50
+priv const FOLDERS_MAX: u64 = 5_000
+
+priv fn App.is_repo(a: App, dir: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.stat(join(dir, ".git"))) is .Ok(_) }
+
+/// `git.ignoredRepositories`: whole paths, or paths in a folder of the window.
+fn App.repo_ignored(a: App, root: str) -> bool {
+    a.settings.git_opts.more.ignored_repos.any({ (p: str) -> bool => {
+        let path = clean(p)
+        if path.starts_with("/") || (std.os.target() is .Windows && path.len() > 2 && path.byte(1) == ':') { return path == root }
+        a.roots().any({ (r: str) -> bool => join(r, path) == root })
+    } })
+}
+
+/// Git runs what a repository's settings name, so one outside the folders needs its own yes.
+priv fn App.may_look(a: App, path: str) -> bool { a.trust.all || a.settings.trust_all || a.trusts(path) || a.roots().any({ (r: str) -> bool => path == r || within(path, r) }) }
+
+priv fn App.found(mut a: App, mut all: Vec<Repo>, dir: str, kind: RepoKind) needs { std.sys.Fs } {
+    let root = real_path(dir)
+    if all.len() >= REPOS_MAX || all.any({ (r: Repo) -> bool => r.root == root }) || !a.may_look(root) || a.repo_ignored(root) || !a.is_repo(root) { return }
+    let was: Option<u64> = .None
+    for i in 0..a.repos.len() { if a.repos[i].root == root { was = .Some(i) } }
+    match was {
+        .Some(i) => { let r = a.repos[i].clone(); r.kind = kind; all.push(move r) }
+        .None => {
+            a.repo_ids += 1
+            all.push(Repo { id: a.repo_ids, root, kind, shown: !(a.settings.git_opts.more.selection == "single") })
+        }
+    }
+}
+
+/// The folder Git keeps a repository in: `.git`, or where a `.git` file points.
+priv fn App.dot_git(a: App, root: str) -> str needs { std.sys.Fs } {
+    let dot = join(root, ".git")
+    if (try std.sys.Fs.stat(dot)) is .Ok(s) && s.kind is .Dir { return dot }
+    let .Ok(d) = try std.sys.Fs.read(dot) else { return "" }
+    let line = std.text.from_utf8_lossy(d).trim().clone()
+    if !line.starts_with("gitdir: ") { return "" }
+    let to = clean(line[8..].clone())
+    if to.starts_with("/") || (std.os.target() is .Windows && to.len() > 2 && to.byte(1) == ':') { to } else { real_path(join(root, to)) }
+}
+
+priv fn App.is_submodule(a: App, root: str) -> bool needs { std.sys.Fs } { a.dot_git(root).contains("/modules/") }
+
+/// `git.repositoryScanMaxDepth` and `repositoryScanIgnoredFolders`: folder by folder, nearest first.
+priv fn App.scan(mut a: App, mut all: Vec<Repo>, top: str) needs { std.sys.Fs } {
+    let g = a.settings.git_opts.more.clone()
+    let queue: Vec<(str, i64)> = [(top.clone(), 0i64)]
+    let next: u64 = 0
+    while next < queue.len() && next < FOLDERS_MAX {
+        let (dir, depth) = (queue[next].0.clone(), queue[next].1)
+        next += 1
+        if depth > 0 && a.is_repo(dir) && (g.detect_submodules || !a.is_submodule(dir)) { a.found(mut all, dir, if a.is_submodule(dir) { .Sub } else { .Folder }) }
+        if g.scan_depth != -1 && depth >= g.scan_depth { continue }
+        let .Ok(entries) = try std.sys.Fs.list(dir) else { continue }
+        let names = [e.name.clone() for e in entries if e.kind is .Dir]
+        names.sort_by({ (x: str, y: str) -> Ordering => x.cmp(y) })
+        for n in names { if n != ".git" && !g.scan_ignored.contains(n) { queue.push((join(dir, n), depth + 1)) } }
+    }
+}
+
+/// The folder at or above `path` that has a `.git`.
+priv fn App.repo_above(a: App, path: str) -> Option<str> needs { std.sys.Fs } {
+    let dir = parent_of(path)
+    for _ in 0..64 {
+        if dir.is_empty() { break }
+        if a.is_repo(dir) { return .Some(dir) }
+        let up = parent_of(dir)
+        if up == dir { break }
+        dir = up
+    }
+    .None
+}
+
+/// The paths a `.gitmodules` file names.
+priv fn submodule_paths(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in text.lines() {
+        let t = l.trim()
+        if !t.starts_with("path") { continue }
+        if (try t.find("=")) is .Ok(k) && t[..k].trim() == "path" { out.push(t[k + 1..].trim().clone()) }
+    }
+    out
+}
+
+/// Looks for the repositories, as `git.autoRepositoryDetection` says how.
+pub fn App.find_repos(mut a: App) needs { std.sys.Fs } {
+    a.git.repos_due = false
+    if a.root.is_empty() || !a.trusted() || !a.settings.git || a.remote.connected() { a.repos = []; return }
+    let g = a.settings.git_opts.more.clone()
+    let all: Vec<Repo> = []
+    // What the folder itself is in is found by Git, and may be above it.
+    if !a.git.root.is_empty() { a.found(mut all, a.git.root.clone(), .Folder) }
+    for root in a.roots() {
+        a.found(mut all, root, .Folder)
+        if g.detect == "true" || g.detect == "subFolders" {
+            a.scan(mut all, root)
+            // `git.scanRepositories`.
+            for p in g.scan_repos {
+                let path = clean(p)
+                if path.is_empty() || path == ".git" || path.starts_with("/") || (std.os.target() is .Windows && path.len() > 2 && path.byte(1) == ':') { continue }
+                a.found(mut all, join(root, path), .Folder)
+            }
+        }
+    }
+    if g.detect == "true" || g.detect == "openEditors" {
+        for i in 0..a.files.len() {
+            let path = a.files[i].path.clone()
+            if path.is_empty() || !a.files[i].view.is_empty() { continue }
+            if a.repo_above(path) is .Some(top) { a.found(mut all, top, .Folder) }
+        }
+    }
+    let k: u64 = 0
+    let (subs, trees) = (0u64, 0u64)
+    while k < all.len() {
+        let root = all[k].root.clone()
+        k += 1
+        // `git.detectSubmodules` and its limit.
+        if g.detect_submodules && (try std.sys.Fs.read(join(root, ".gitmodules"))) is .Ok(d) {
+            for p in submodule_paths(std.text.from_utf8_lossy(d)) {
+                if subs >= g.submodules_limit { break }
+                let sub = real_path(join(root, clean(p)))
+                // A file in the repository mustn't send Git somewhere else.
+                if !within(sub, root) || !a.is_repo(sub) { continue }
+                subs += 1
+                a.found(mut all, sub, .Sub)
+            }
+        }
+        // `git.detectWorktrees` and its limit.
+        if g.detect_worktrees {
+            let dir = join(a.dot_git(root), "worktrees")
+            let .Ok(entries) = try std.sys.Fs.list(dir) else { continue }
+            for e in entries {
+                if trees >= g.worktrees_limit { break }
+                let .Ok(d) = try std.sys.Fs.read(join(join(dir, e.name), "gitdir")) else { continue }
+                let at = parent_of(clean(std.text.from_utf8_lossy(d).trim().clone()))
+                if at.is_empty() || !a.is_repo(at) { continue }
+                trees += 1
+                a.found(mut all, at, .Worktree)
+            }
+        }
+    }
+    a.repos = move all
+    a.sort_repos()
+    // A folder without a repository of its own takes the first one found.
+    if a.git.root.is_empty() && a.git.known && !a.repos.is_empty() { let first = a.repos[0].root.clone(); a.switch_repo(first) }
+    a.stale = true
+}
+
+/// `scm.repositories.sortOrder`.
+pub fn App.sort_repos(mut a: App) {
+    let order = a.settings.git_opts.more.repo_order.clone()
+    a.repos.sort_by({ (x: Repo, y: Repo) -> Ordering => {
+        let first: Ordering = if order == "name" { codered.core.name_order(base_name(x.root), base_name(y.root), .Mixed) } else if order == "path" { x.root.cmp(y.root) } else { x.id.cmp(y.id) }
+        if first is .Equal { x.id.cmp(y.id) } else { first }
+    } })
+}
+
+/// Makes the panel about another repository. Each keeps the message typed for it.
+pub fn App.switch_repo(mut a: App, root: str) {
+    if root == a.git.root || !a.git.busy.is_empty() { return }
+    for (_, j) in a.git.jobs { if j.changes() { return } }
+    let text = a.git.message.buf.all()
+    let from = a.git.root.clone()
+    let said = ""
+    for m in a.git_drafts { if m.0 == root { said = m.1.clone() } }
+    a.git_drafts = [m.clone() for m in a.git_drafts if m.0 != from && m.0 != root]
+    if !text.is_empty() && !from.is_empty() { a.git_drafts.push((from.clone(), text)) }
+    // What's known of the one left behind stays for its row.
+    let was = a.git.now.clone()
+    for i in 0..a.repos.len() { if a.repos[i].root == from { a.repos[i].now = was.clone() } }
+    a.git_pin = root.clone()
+    a.start_git()
+    a.git.message = field(said)
+    for i in 0..a.repos.len() {
+        if a.repos[i].root != root { continue }
+        a.repos[i].shown = true
+        // At once, from what was last known; Git is asked again.
+        a.git.root = root.clone()
+        a.git.known = true
+        let cached = a.repos[i].now.clone()
+        a.take_status(move cached)
+    }
+    // In "single", only the one chosen is listed.
+    if a.settings.git_opts.more.selection == "single" { for i in 0..a.repos.len() { a.repos[i].shown = a.repos[i].root == root } }
+}
+
+/// Whether the list of repositories shows: with more than one, or by `scm.alwaysShowRepositories`.
+pub fn App.lists_repos(a: App) -> bool { !a.git.root.is_empty() && (a.repos.len() > 1 || (a.settings.git_opts.more.always_repos && !a.repos.is_empty())) }
+
+/// A click on a repository. In "multiple" a second click hides its changes, as unchecking does.
+pub fn App.take_repo(mut a: App, id: u64) {
+    let root = ""
+    let shown = false
+    for r in a.repos { if r.id == id { root = r.root.clone(); shown = r.shown } }
+    if root.is_empty() { return }
+    if root != a.git.root { a.switch_repo(root); return }
+    if a.settings.git_opts.more.selection == "multiple" && shown {
+        let others = [r.root.clone() for r in a.repos if r.shown && r.root != root]
+        if others.is_empty() { return }
+        a.switch_repo(others[0])
+        for i in 0..a.repos.len() { if a.repos[i].id == id { a.repos[i].shown = false } }
+    } else if a.explores() {
+        for i in 0..a.repos.len() { if a.repos[i].id == id { a.repos[i].open = !a.repos[i].open } }
+        if a.repos.any({ (r: Repo) -> bool => r.id == id && r.open }) { a.load_artifacts() }
+    }
+    a.stale = true
+}
+
+/// `scm.repositories.explorer`: only with one repository chosen at a time.
+pub fn App.explores(a: App) -> bool { a.settings.git_opts.more.explorer && a.settings.git_opts.more.selection == "single" }
+
+pub fn App.load_artifacts(mut a: App) {
+    a.git.artifacts = []
+    let _ = a.git(.Artifacts, ["for-each-ref", "--sort=-creatordate", "--format=%(refname)", "refs/heads", "refs/tags", "refs/stash"])
+}
+
+pub fn App.take_artifacts(mut a: App, text: str) {
+    let all: Vec<Artifact> = []
+    for l in text.lines() {
+        if l.starts_with("refs/heads/") { all.push(Artifact { group: "Branches", name: l[11..].clone(), full: l.clone() }) }
+        else if l == "refs/stash" { all.push(Artifact { group: "Stashes", name: "Latest stash", full: l.clone() }) }
+        else if l.starts_with("refs/tags/") { all.push(Artifact { group: "Tags", name: l[10..].clone(), full: l.clone() }) }
+    }
+    a.git.artifacts = move all
+    a.stale = true
+}
+
+/// Checks out a branch or tag from the list, or pops the stash.
+pub fn App.take_artifact(mut a: App, at: u64) {
+    if at >= a.git.artifacts.len() { return }
+    let x = a.git.artifacts[at].clone()
+    if x.group == "Stashes" { a.stash_pop() } else { a.checkout(if x.group == "Tags" { x.full } else { x.name }, false) }
+}
+
+/// The count a repository's row has, by `scm.providerCountBadge`; "" for none.
+pub fn App.repo_badge(a: App, r: Repo) -> str {
+    let how = a.settings.git_opts.more.provider_badge.clone()
+    if how == "hidden" { return "" }
+    let changes = if r.root == a.git.root { a.git.now.changes.clone() } else { r.now.changes.clone() }
+    let n: u64 = 0
+    for c in changes { if a.settings.git_opts.badge == "all" || (a.settings.git_opts.badge == "tracked" && c.letter != "U") { n += 1 } }
+    if how == "auto" && n == 0 { "" } else { "$n" }
+}
+
+/// The repository that the file being edited is in: the innermost.
+priv fn App.repo_of(a: App, path: str) -> str {
+    let best = ""
+    for r in a.repos { if within(path, r.root) && r.root.len() > best.len() { best = r.root.clone() } }
+    best
+}
+
+/// With several folders or repositories, the panel follows the file that's being edited.
+pub fn App.follow_target(a: App) -> str {
+    let base = a.base_root()
+    if a.repos.len() > 1 && a.here() is .Some(i) && !a.files[i].path.is_empty() {
+        let inner = a.repo_of(a.files[i].path)
+        if !inner.is_empty() { return inner }
+    }
+    base
+}
+
+/// Asks for the other repositories' status too, for their rows.
+pub fn App.ask_others(mut a: App) {
+    for r in a.repos {
+        if r.root == a.git.root || a.git.jobs.any({ (j: (u64, GitJob)) -> bool => j.1 is .Other { at } && at == r.id }) { continue }
+        let _ = a.git(.Other { at: r.id }, a.status_args(), [], "git-other", r.root)
+    }
+}
+
+pub fn App.take_other(mut a: App, id: u64, ok: bool, out: [u8]) {
+    if !ok { return }
+    let g = a.settings.git_opts.clone()
+    for i in 0..a.repos.len() { if a.repos[i].id == id { a.repos[i].now = read_status(out, g.status_limit, g.untracked == "separate"); a.stale = true } }
+}
+
+/// `git.openRepositoryInParentFolders`, for a repository that begins above the folder. True when it
+/// may be opened now.
+pub fn App.may_open_parent(mut a: App, top: str) -> bool needs { std.sys.Fs } {
+    let how = a.settings.git_opts.more.parent_repos.clone()
+    let kept = match try std.sys.Fs.read(join(a.shared(), "git_parent_repos")) { .Ok(d) => std.text.from_utf8_lossy(d), .Err(_) => "" }
+    let said = a.git_parents.contains(top) || kept.lines().any({ (l: str) -> bool => l == top })
+    if how == "always" || said { return true }
+    if how == "never" { a.git.problem = "A git repository was found in a parent folder, ${base_name(top)}, and git.openRepositoryInParentFolders is \"never\"."; return false }
+    a.git.problem = "A git repository was found in a parent folder, ${base_name(top)}."
+    a.git.parent = top.clone()
+    if a.question is .None { a.ask_git("A git repository was found in the parent folders of the workspace or the open file(s). Would you like to open the repository?", top, [("Yes", .Git { pick: .ParentYes }), ("Always", .Git { pick: .ParentAlways }), ("Never", .Git { pick: .ParentNever })]) }
+    false
+}
+
+/// The answer: yes is kept for this folder, as upstream keeps it.
+pub fn App.answer_parent(mut a: App, pick: GitPick) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let top = a.git.parent.clone()
+    if pick is .ParentNever { let _ = a.set_setting("git.openRepositoryInParentFolders", "\"never\""); a.settings.git_opts.more.parent_repos = "never"; return }
+    if pick is .ParentAlways { let _ = a.set_setting("git.openRepositoryInParentFolders", "\"always\""); a.settings.git_opts.more.parent_repos = "always" } else {
+        a.git_parents.push(top.clone())
+        let file = join(a.shared(), "git_parent_repos")
+        let was = match try std.sys.Fs.read(file) { .Ok(d) => std.text.from_utf8_lossy(d), .Err(_) => "" }
+        let _ = try std.sys.Fs.make_dir_all(a.shared())
+        let _ = try std.sys.Fs.write_atomic(file, std.bytes.of_str("$was$top\n"))
+    }
+    a.start_git()
+}

@@ -30,7 +30,7 @@ pub enum ListFor { Checkout, From, Detach, Worktree }
 
 /// A `Try` may fail without a word. A `Pull` may fail over tags that would be overwritten.
 @derive(Copy, Eq)
-pub enum GitJob { Root, Status, Remotes, Branches { what: ListFor }, Command, Push, Commit, Pull { rebase: bool, sync: bool }, Try, Resume, AutoFetch, Original { file: u64 }, Was, Now, Clone, WorktreeAdd, WorktreeFiles { list: WorktreeList }, Template, Version, Rebased { rebase: bool, sync: bool } }
+pub enum GitJob { Root, Status, Remotes, Branches { what: ListFor }, Command, Push, Commit, Pull { rebase: bool, sync: bool }, Try, Resume, AutoFetch, Original { file: u64 }, Was, Now, Other { at: u64 }, Artifacts, Clone, WorktreeAdd, WorktreeFiles { list: WorktreeList }, Template, Version, Rebased { rebase: bool, sync: bool } }
 
 /// Whether it changes the repository, so that others wait for it.
 fn GitJob.changes(j: GitJob) -> bool { j is .Command | .Push | .Commit | .Pull { .. } | .Try | .Resume | .Template | .Rebased { .. } | .Clone | .WorktreeAdd }
@@ -54,7 +54,7 @@ pub struct CommitAsk {
 
 /// The answers to Git's own questions.
 @derive(Copy, Eq)
-pub enum GitPick { SaveAll, CommitUnsaved, SmartYes, SmartAlways, SmartNever, CreateEmpty, EmptyYes, EmptyAlways, NoVerify, NoVerifyAlways, NewBranch, CommitAnyway, ForcePush, ForceAlways, ReplaceTags, ReplaceAlways, DiagAnyway, DiagView, SaveStash, UnsavedStash, LimitIgnore, LimitAdd, MissingIgnore, MissingGet, LegacyIgnore, Win27Ignore, PullAnyway, PullAlways, CloneOpen, CloneWindow, CloneAdd }
+pub enum GitPick { SaveAll, CommitUnsaved, SmartYes, SmartAlways, SmartNever, CreateEmpty, EmptyYes, EmptyAlways, NoVerify, NoVerifyAlways, NewBranch, CommitAnyway, ForcePush, ForceAlways, ReplaceTags, ReplaceAlways, DiagAnyway, DiagView, SaveStash, UnsavedStash, LimitIgnore, LimitAdd, MissingIgnore, MissingGet, LegacyIgnore, Win27Ignore, PullAnyway, PullAlways, ParentYes, ParentAlways, ParentNever, CloneOpen, CloneWindow, CloneAdd }
 
 pub struct Git {
     /// The repository's top folder; empty when there's none or it isn't known.
@@ -90,6 +90,10 @@ pub struct Git {
     pub cloned: str = ""
     pub tree: Worktree = Worktree {}
     pub rolls: u64 = 0
+    pub repos_due: bool = false
+    pub parent: str = ""
+    pub artifacts: Vec<Artifact> = []
+    pub repo_top: f32 = 0.0
     /// The ids of the commands whose output `git.commandsToLog` wants.
     pub logged: Vec<u64> = []
     pub warned_limit: bool = false
@@ -193,7 +197,8 @@ pub fn App.git(mut a: App, job: GitJob, args: Vec<str>, move input: Vec<u8> = []
 pub fn App.start_git(mut a: App) {
     a.stop_git()
     if a.remote.connected() { return }
-    a.git.from = a.base_root()
+    // The one chosen from the list, while it's there.
+    a.git.from = if a.git_pin.is_empty() { a.base_root() } else { a.git_pin.clone() }
     if a.root.is_empty() || !a.trusted() || !a.settings.git { return }
     let _ = a.git(.Root, ["rev-parse", "--show-toplevel", "--absolute-git-dir"])
     // Upstream looks at Git's version once.
@@ -203,6 +208,7 @@ pub fn App.start_git(mut a: App) {
 pub fn App.stop_git(mut a: App) {
     let text = a.git.message.buf.all()
     a.git = Git.new()
+    a.git.repos_due = true
     a.git.message = field(text)
     a.stale = true
 }
@@ -210,27 +216,38 @@ pub fn App.stop_git(mut a: App) {
 /// Asks for the status soon; several calls make one question.
 pub fn App.git_soon(mut a: App) { if !a.git.root.is_empty() && a.git.due == 0 && a.settings.git_opts.autorefresh { a.git.due = a.now + 100 * MS } }
 
-/// With several folders, Git follows the file that's being edited or the row that's chosen. What was
-/// typed for one repository waits until it's that one's turn again.
+/// With several folders or repositories, Git follows the file that's being edited or the row that's
+/// chosen. What was typed for one repository waits until it's that one's turn again.
 pub fn App.follow_git(mut a: App) {
-    if a.folders.len() < 2 || !a.git.busy.is_empty() { return }
-    let to = a.base_root()
-    if to == a.git.from { return }
+    if (a.folders.len() < 2 && a.repos.len() < 2) || !a.git.busy.is_empty() { return }
+    let to = a.follow_target()
+    // Only when it turns to another, so that what was chosen from the list stays.
+    if to == a.followed { return }
     for (_, j) in a.git.jobs { if j.changes() { return } }
-    if !a.git.root.is_empty() && (to == a.git.root || within(to, a.git.root)) { a.git.from = to; return }
+    a.followed = to.clone()
+    if to == a.git.root || to == a.git.from { return }
+    if a.repos.len() < 2 && !a.git.root.is_empty() && within(to, a.git.root) { a.git.from = to; return }
+    if a.repos.any({ (r: Repo) -> bool => r.root == to }) { a.switch_repo(to); return }
     let text = a.git.message.buf.all()
     let from = a.git.from.clone()
     let said = ""
     for m in a.git_drafts { if m.0 == to { said = m.1.clone() } }
     a.git_drafts = [m.clone() for m in a.git_drafts if m.0 != from && m.0 != to]
     if !text.is_empty() { a.git_drafts.push((from, text)) }
+    a.git_pin = ""
+    let base = to.clone()
     a.start_git()
+    a.git.from = base
     a.git.message = field(said)
 }
 
 pub fn App.git_tick(mut a: App) needs { std.sys.Fs } {
     a.commit_written()
     a.follow_git()
+    // Files opened since may be in repositories of their own.
+    let detect = a.settings.git_opts.more.detect.clone()
+    if (detect == "true" || detect == "openEditors") && a.seen_files != a.files.len() { a.seen_files = a.files.len(); a.git.repos_due = true }
+    if a.git.repos_due && a.git.known { a.find_repos() }
     if a.git.root.is_empty() { return }
     a.autofetch()
     // Other programs commit too. Asking costs time, so a slow repository is asked less often.
@@ -242,6 +259,7 @@ pub fn App.git_tick(mut a: App) needs { std.sys.Fs } {
     a.git.due = 0
     a.git.asked = a.now
     let _ = a.git(.Status, a.status_args())
+    a.ask_others()
     if !asking_remotes { let _ = a.git(.Remotes, ["remote"]) }
 }
 
@@ -295,7 +313,7 @@ pub fn App.errand_done(mut a: App, d: Done) needs { std.sys.Fs, std.os.Libc, std
         .Root => {
             a.stale = true
             a.git.known = true
-            if d.code != 0 { if d.err.starts_with("Couldn't start") { a.git.problem = "Git isn't installed."; a.git_missing() }; return }
+            if d.code != 0 { if d.err.starts_with("Couldn't start") { a.git.problem = "Git isn't installed."; a.git_missing() } else { a.git_tick() }; return }
             let said = std.text.from_utf8_lossy(d.out)
             let lines = [l.clone() for l in said.lines()]
             if lines.is_empty() { return }
@@ -304,8 +322,10 @@ pub fn App.errand_done(mut a: App, d: Done) needs { std.sys.Fs, std.os.Libc, std
             if std.os.target() is .Windows && top != a.git.from && (try std.sys.Fs.stat(top)) is .Ok(s) && (try std.sys.Fs.stat(a.git.from)) is .Ok(t) {
                 if std.sys.Stat.file_id(s) is .Some(_) && std.sys.Stat.file_id(s) == std.sys.Stat.file_id(t) { top = a.git.from.clone() }
             }
+            if a.repo_ignored(top) { a.git_tick(); return }
             // A folder above has settings of its own, and nobody was asked about those.
             if top != a.git.from && !(a.trust.all || a.settings.trust_all || a.trusts(top)) { a.git.problem = "The repository begins in a folder above, ${base_name(top)}. Open that one to use Git."; return }
+            if top != a.git.from && within(a.git.from, top) && a.git_pin.is_empty() && !a.may_open_parent(top) { return }
             a.git.root = top
             a.git.dir = if lines.len() > 1 { lines[1].clone() } else { join(a.git.root, ".git") }
             a.git.due = a.now
@@ -327,6 +347,8 @@ pub fn App.errand_done(mut a: App, d: Done) needs { std.sys.Fs, std.os.Libc, std
             }
         }
         .Branches { what } => if d.code == 0 { a.pick_branch(std.text.from_utf8_lossy(d.out), what) } else { a.say(complaint(d.err)) }
+        .Other { at } => a.take_other(at, d.code == 0, d.out)
+        .Artifacts => if d.code == 0 { a.take_artifacts(std.text.from_utf8_lossy(d.out)) }
         .Clone => { a.stale = true; if d.code == 0 { a.after_clone() } else { a.say("Git: ${complaint(d.err)}") } }
         .WorktreeAdd => { a.git.busy = ""; if !a.git.root.is_empty() { a.git.due = a.now }; if d.code == 0 { a.worktree_made() } else { a.say("Git: ${complaint(d.err)}") } }
         .WorktreeFiles { list } => a.take_worktree_list(list, d.out)
@@ -697,6 +719,7 @@ priv fn App.after_commit(mut a: App) needs { std.sys.Fs, std.os.Libc } {
 
 pub fn App.git_answer(mut a: App, pick: GitPick) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
     if a.git_warning_answered(pick) { return }
+    if pick is .ParentYes | .ParentAlways | .ParentNever { a.answer_parent(pick); return }
     let ask = std.mem.take(mut a.git.commit_ask)
     match pick {
         .DiagAnyway => { ask.diag_ok = true; ask.unsaved_ok = true; a.commit_with(move ask) }
@@ -706,7 +729,7 @@ pub fn App.git_answer(mut a: App, pick: GitPick) needs { std.sys.Fs, std.os.Libc
         .CloneOpen => a.open_folder(a.git.cloned.clone())
         .CloneWindow => a.wants.push(.Window { path: a.git.cloned.clone() })
         .CloneAdd => a.add_folders([a.git.cloned.clone()])
-        .LimitIgnore | .LimitAdd | .MissingIgnore | .MissingGet | .LegacyIgnore | .Win27Ignore | .PullAnyway | .PullAlways => ()
+        .ParentYes | .ParentAlways | .ParentNever | .LimitIgnore | .LimitAdd | .MissingIgnore | .MissingGet | .LegacyIgnore | .Win27Ignore | .PullAnyway | .PullAlways => ()
         .SaveAll => a.save_and_commit(move ask)
         .CommitUnsaved => { ask.unsaved_ok = true; a.commit_with(move ask) }
         .SmartYes => { ask.all = true; ask.unsaved_ok = true; a.commit_with(move ask) }

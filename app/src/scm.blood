@@ -14,28 +14,49 @@ pub struct Base { pub key: str = "", pub known: bool = false, pub text: Vec<u8> 
 
 /// A line in the list of changes: the head of a part, or one of its files.
 @derive(Copy, Eq)
-pub struct ScmRow { pub part: Part, pub change: Option<u64> = .None }
+/// With several repositories listed, each has a line of its own, `head`, and those the panel isn't
+/// about say which they are.
+pub struct ScmRow { pub part: Part, pub change: Option<u64> = .None, pub repo: Option<u64> = .None, pub head: bool = false }
 
 pub fn App.git_rows(a: App) -> Vec<ScmRow> {
     let out: Vec<ScmRow> = []
-    for part in [Part.Merge, .Staged, .Changes, .Untracked] {
-        // `git.alwaysShowStagedChangesResourceGroup` keeps the stage in view.
-        if a.git.now.count(part) == 0 && !(part is .Staged && a.settings.git_opts.always_staged && !a.git.now.changes.is_empty()) { continue }
-        out.push(ScmRow { part })
-        if a.git.shut.contains(part) { continue }
-        for k in 0..a.git.now.changes.len() { if a.git.now.changes[k].part == part { out.push(ScmRow { part, change: .Some(k) }) } }
+    let shown = [r.clone() for r in a.repos if r.shown || r.root == a.git.root]
+    if shown.len() < 2 || a.git.root.is_empty() { a.part_rows(a.git.now, .None, mut out); return out }
+    for r in shown {
+        let own = r.root == a.git.root
+        out.push(ScmRow { part: .Changes, repo: .Some(r.id), head: true })
+        if own { a.part_rows(a.git.now, .None, mut out) } else { a.part_rows(r.now, .Some(r.id), mut out) }
     }
     out
 }
+
+priv fn App.part_rows(a: App, now: Status, repo: Option<u64>, mut out: Vec<ScmRow>) {
+    for part in [Part.Merge, .Staged, .Changes, .Untracked] {
+        // `git.alwaysShowStagedChangesResourceGroup` keeps the stage in view.
+        if now.count(part) == 0 && !(part is .Staged && a.settings.git_opts.always_staged && !now.changes.is_empty()) { continue }
+        out.push(ScmRow { part, repo })
+        if repo is .None && a.git.shut.contains(part) { continue }
+        for k in 0..now.changes.len() { if now.changes[k].part == part { out.push(ScmRow { part, change: .Some(k), repo }) } }
+    }
+}
+
+/// The status a row's change is in.
+fn App.row_status(a: App, r: ScmRow) -> Status {
+    if r.repo is .Some(id) { for x in a.repos { if x.id == id && x.root != a.git.root { return x.now.clone() } } }
+    a.git.now.clone()
+}
+
+fn App.repo_root(a: App, id: u64) -> str { for r in a.repos { if r.id == id { return r.root.clone() } }; "" }
 
 priv fn part_name(p: Part) -> str { match p { .Merge => "Merge Changes", .Staged => "Staged Changes", .Changes => "Changes", .Untracked => "Untracked Changes" } }
 
 pub fn App.say_scm(a: App, at: u64) -> str {
     let rows = a.git_rows()
     if at >= rows.len() { return "" }
+    if rows[at].head && rows[at].repo is .Some(id) { return "Repository ${base_name(a.repo_root(id))}" }
     match rows[at].change {
-        .Some(k) => { let c = a.git.now.changes[k]; "${c.path}, ${match c.letter { "M" => "modified", "A" => "added", "D" => "deleted", "R" => "renamed", "C" => "copied", "U" => "untracked", "T" => "type changed", _ => "conflict" }}" }
-        .None => "${part_name(rows[at].part)}, ${a.git.now.count(rows[at].part)}"
+        .Some(k) => { let c = a.row_status(rows[at]).changes[k]; "${c.path}, ${match c.letter { "M" => "modified", "A" => "added", "D" => "deleted", "R" => "renamed", "C" => "copied", "U" => "untracked", "T" => "type changed", _ => "conflict" }}" }
+        .None => "${part_name(rows[at].part)}, ${a.row_status(rows[at]).count(rows[at].part)}"
     }
 }
 
@@ -53,7 +74,7 @@ pub fn App.open_scm(mut a: App) {
 priv fn App.scm_target(a: App, staged: bool) -> Option<ScmRow> {
     if a.focus is .Scm {
         let rows = a.git_rows()
-        return match a.git.at { .Some(k) => if k < rows.len() { .Some(rows[k]) } else { .None }, .None => .None }
+        return match a.git.at { .Some(k) => if k < rows.len() && rows[k].repo is .None && !rows[k].head { .Some(rows[k]) } else { .None }, .None => .None }
     }
     let .Some(i) = a.here() else { return .None }
     for k in 0..a.git.now.changes.len() { let c = a.git.now.changes[k]; if (c.part is .Staged) == staged && join(a.git.root, c.path) == a.files[i].path { return .Some(ScmRow { part: c.part, change: .Some(k) }) } }
@@ -81,6 +102,21 @@ pub fn App.take_scm(mut a: App, at: u64) needs { std.sys.Fs, std.sys.Process } {
     a.git.at = .Some(at)
     a.focus = .Scm
     a.stale = true
+    // A line of another repository: the panel turns to it, and the line is found there.
+    if rows[at].repo is .Some(id) {
+        let root = a.repo_root(id)
+        let r = rows[at]
+        if r.head { a.take_repo(id); return }
+        let path = match r.change { .Some(k) => a.row_status(r).changes[k].path.clone(), .None => "" }
+        a.switch_repo(root)
+        if a.git.root != root { return }
+        let there = a.git_rows()
+        for i in 0..there.len() {
+            let x = there[i]
+            if x.repo is .None && !x.head && x.part == r.part && (match x.change { .Some(k) => a.git.now.changes[k].path == path, .None => path.is_empty() }) { a.take_scm(i); return }
+        }
+        return
+    }
     if rows[at].change is .Some(_) { a.scm_do(if a.settings.git_diff_click { .GitChanges } else { .GitOpen }); a.focus = .Scm; return }
     let part = rows[at].part
     if a.git.shut.contains(part) { a.git.shut = [p for p in a.git.shut if p != part] } else { a.git.shut.push(part) }
@@ -90,7 +126,7 @@ pub fn App.take_scm(mut a: App, at: u64) needs { std.sys.Fs, std.sys.Process } {
 pub fn App.scm_items(a: App) -> Vec<(str, Cmd)> {
     let rows = a.git_rows()
     let .Some(k) = a.git.at else { return [("Refresh", .GitRefresh)] }
-    if k >= rows.len() { return [("Refresh", .GitRefresh)] }
+    if k >= rows.len() || rows[k].repo is .Some(_) { return [("Refresh", .GitRefresh)] }
     let one = rows[k].change is .Some(_)
     let out: Vec<(str, Cmd)> = if one { [("Open Changes", .GitChanges), ("Open File", .GitOpen)] } else { [] }
     match rows[k].part {
@@ -277,7 +313,7 @@ priv fn App.message_line(a: App) -> f32 { std.f32.round(a.settings.git_opts.inpu
 priv fn App.message_box_h(a: App) -> f32 { if a.settings.git_commit_input { a.message_rows().to_f32() * a.message_line() + 10.0 } else { 0.0 } }
 priv fn App.warning_h(a: App) -> f32 { if a.message_warning().is_empty() { 0.0 } else { 18.0 } }
 /// Everything above the list: the box, the Commit button and their gaps.
-fn App.scm_head(a: App) -> f32 { TABS_H + a.message_box_h() + a.warning_h() + a.button_h() + if a.git_can_cancel() { 24.0 } else { 0.0 } + 14.0 }
+fn App.scm_head(a: App) -> f32 { TABS_H + a.repos_h() + a.message_box_h() + a.warning_h() + a.button_h() + if a.git_can_cancel() { 24.0 } else { 0.0 } + 14.0 }
 priv fn App.button_h(a: App) -> f32 { if a.action_button() is .Some(_) { 32.0 } else { 0.0 } }
 
 /// The action button, and beside Commit a menu of what may follow.
@@ -307,7 +343,8 @@ pub fn App.paint_scm(mut a: App, at: ui.Rect) {
         if hot { a.canvas.fill(r, t.active, 4.0) }
         a.canvas.icon(r, icon, 12.0, if hot { t.text } else { t.dim })
     }
-    let box = rect(at.x + 12.0, at.y + TABS_H, at.w - 24.0, a.message_box_h())
+    let repos_h = a.paint_repos(rect(at.x, at.y + TABS_H, at.w - 1.0, at.h - TABS_H))
+    let box = rect(at.x + 12.0, at.y + TABS_H + repos_h, at.w - 24.0, a.message_box_h())
     if a.settings.git_commit_input { a.paint_message(box) }
     a.canvas.sheet(at, .None)
     let warning = a.message_warning()
@@ -334,15 +371,17 @@ pub fn App.paint_scm(mut a: App, at: ui.Rect) {
         if chosen { a.canvas.fill(r, if a.focus is .Scm { t.select } else { t.active }) } else if hot { a.canvas.fill(r, t.hover) }
         let part = rows[i].part
         let right = r.x + r.w - 10.0
+        if rows[i].head && rows[i].repo is .Some(id) { a.paint_repo_row(r, id); continue }
+        let now = a.row_status(rows[i])
         let (label, detail, letter) = match rows[i].change {
-            .Some(k) => { let c = a.git.now.changes[k]; (base_name(c.path), if c.from.is_empty() { if c.path.contains("/") { parent_of(c.path) } else { "" } } else { "from ${c.from}" }, c.letter.clone()) }
-            .None => (part_name(part), "", "${a.git.now.count(part)}")
+            .Some(k) => { let c = now.changes[k]; (base_name(c.path), if c.from.is_empty() { if c.path.contains("/") { parent_of(c.path) } else { "" } } else { "from ${c.from}" }, c.letter.clone()) }
+            .None => (part_name(part), "", "${now.count(part)}")
         }
         let head = rows[i].change is .None
         let lw = a.canvas.width(letter, T_SMALL)
         let _ = a.canvas.label(rect(right - lw, r.y, lw + 1.0, ROW_H), letter, T_SMALL, if head { t.dim } else { a.git_ink(letter) })
         let edge = right - lw - 6.0
-        if hot || chosen {
+        if (hot || chosen) && rows[i].repo is .None {
             let acts: Vec<(str, Cmd)> = match part { .Staged => [("minus", .GitUnstage)], .Merge => [("plus", .GitStage)], .Changes | .Untracked => [("plus", .GitStage), ("arrow.uturn.backward", .GitDiscard)] }
             if a.settings.git_inline_open && rows[i].change is .Some(_) {
                 if a.settings.git_diff_click { acts.push(("arrow.up.forward.square", .GitOpen)) } else { acts.push(("arrow.left.arrow.right", .GitChanges)) }
@@ -454,4 +493,70 @@ pub fn App.paint_branch(mut a: App, at: ui.Rect) -> f32 {
         x += w + 2.0
     }
     x
+}
+
+priv fn App.artifact_rows(a: App) -> u64 {
+    if !a.explores() || !a.repos.any({ (r: Repo) -> bool => r.open && r.root == a.git.root }) { return 0 }
+    let n = a.git.artifacts.len()
+    let last = ""
+    for x in a.git.artifacts { if x.group != last { last = x.group.clone(); n += 1 } }
+    n
+}
+
+/// How tall the list of repositories is: `scm.repositories.visible` rows at most, 0 for all.
+pub fn App.repos_h(a: App) -> f32 {
+    if !a.lists_repos() { return 0.0 }
+    let n = a.repos.len() + a.artifact_rows()
+    let most = a.settings.git_opts.more.repos_visible
+    let shown = if most == 0 { n } else { std.num.min(n, most) }
+    ROW_H * (shown.to_f32() + 1.0) + 4.0
+}
+
+priv fn App.paint_repo_row(mut a: App, r: ui.Rect, id: u64) {
+    let t = a.skin(.Side)
+    for x in a.repos.clone() {
+        if x.id != id { continue }
+        let own = x.root == a.git.root
+        a.canvas.icon(rect(r.x + 8.0, r.y, 14.0, ROW_H), "arrow.triangle.branch", 9.0, if own { t.text } else { t.dim })
+        let badge = a.repo_badge(x)
+        let bw = a.canvas.width(badge, T_SMALL)
+        let _ = a.canvas.label(rect(r.x + r.w - 10.0 - bw, r.y, bw + 1.0, ROW_H), badge, T_SMALL, t.dim)
+        let used = a.canvas.label(rect(r.x + 26.0, r.y, std.f32.max(r.w - 46.0 - bw, 0.0), ROW_H), base_name(x.root), if own { T_BOLD } else { T_UI }, t.text)
+        let branch = if own { a.git.now.head() } else { x.now.head() }
+        let _ = a.canvas.label(rect(r.x + 34.0 + used, r.y, std.f32.max(r.w - 56.0 - used - bw, 0.0), ROW_H), branch, T_SMALL, t.dim)
+    }
+}
+
+/// The repositories, and under the chosen one what `scm.repositories.explorer` lists. Returns the
+/// height it took.
+priv fn App.paint_repos(mut a: App, at: ui.Rect) -> f32 {
+    let h = a.repos_h()
+    if h == 0.0 { return 0.0 }
+    let t = a.skin(.Side)
+    let _ = a.canvas.label(rect(at.x + 14.0, at.y, at.w - 20.0, ROW_H), "REPOSITORIES", T_HEAD, t.dim)
+    let list = rect(at.x, at.y + ROW_H, at.w, h - ROW_H - 4.0)
+    // The rows: repositories, with -1 for none of the artifacts under them.
+    let rows: Vec<(u64, Option<u64>, str)> = []
+    for r in a.repos {
+        rows.push((r.id, .None, ""))
+        if !a.explores() || !r.open || r.root != a.git.root { continue }
+        let last = ""
+        for k in 0..a.git.artifacts.len() {
+            let x = a.git.artifacts[k]
+            if x.group != last { last = x.group.clone(); rows.push((r.id, .None, x.group.clone())) }
+            rows.push((r.id, .Some(k), x.name.clone()))
+        }
+    }
+    a.git.repo_top = std.f32.clamp(a.git.repo_top, 0.0, std.f32.max(rows.len().to_f32() * ROW_H - list.h, 0.0))
+    a.canvas.sheet(list, .None)
+    let first = (a.git.repo_top / ROW_H).to_u64()
+    for i in first..std.num.min(rows.len(), first + (list.h / ROW_H).to_u64() + 2) {
+        let r = rect(list.x, list.y + i.to_f32() * ROW_H - a.git.repo_top, list.w, ROW_H)
+        let (id, what, name) = (rows[i].0, rows[i].1, rows[i].2.clone())
+        let act: Act = match what { .Some(k) => .Artifact { at: k }, .None => if name.is_empty() { .Repo { id } } else { .None } }
+        if a.canvas.spot(r, act, .Hand) { a.canvas.fill(r, t.hover) }
+        if name.is_empty() { a.paint_repo_row(r, id) } else { let indent: f32 = if what is .Some(_) { 44.0 } else { 30.0 }; let _ = a.canvas.label(rect(r.x + indent, r.y, std.f32.max(r.w - indent - 6.0, 0.0), ROW_H), name, if what is .Some(_) { T_UI } else { T_SMALL }, if what is .Some(_) { t.text } else { t.dim }) }
+    }
+    a.canvas.sheet(at, .None)
+    h
 }
