@@ -1,95 +1,248 @@
 /// `editor.rename.enablePreview`: Command or Control with Enter in the rename box shows every change
-/// first, each to be taken or left, as upstream's Refactor Preview does.
+/// in the panel first, as upstream's Refactor Preview does (bulkEditPane.ts): files and changes to
+/// tick, and nothing changes until it's applied.
 namespace codered
+
+/// Changes whose lines are read to be shown; those past it say only where they are.
+priv const PREVIEW_SHOWN: u64 = 2_000
+
+/// A change as listed: which file of the edit, and what the line reads now and would read.
+pub struct Renaming { pub file: u64, pub line: u64, pub col: u64, pub was: str, pub will: str }
 
 pub struct Proposed {
     pub work: Work
     pub files: Vec<(str, Vec<(codered.lsp.Range, str)>)>
     pub deeds: Vec<codered.lsp.FileDeed>
-    /// Which changes, counted across the files, are left out.
+    /// Which changes, counted across the files, and which file operations are left out.
     pub off: Vec<u64> = []
+    pub deeds_off: Vec<u64> = []
+    pub items: Vec<Renaming> = []
+    pub at: u64 = 0
+    pub top: f32 = 0.0
 }
+
+/// A line of the panel.
+@derive(Copy, Eq, Show)
+pub enum PreviewLine { Apply, Discard, Deed { d: u64 }, File { f: u64, from: u64, to: u64 }, Change { n: u64 } }
 
 /// Holds back the answer to a rename that wanted a preview. False when it didn't.
 pub fn App.preview_rename(mut a: App, files: Vec<(str, Vec<(codered.lsp.Range, str)>)>, whole: bool, deeds: Vec<codered.lsp.FileDeed>) -> bool needs { std.sys.Fs } {
     let wanted = match a.work { .Some(w) => w.id == a.preview_id && w.job is .Rename, .None => false }
-    if !wanted || !whole || files.is_empty() { return false }
+    if !wanted || !whole || (files.is_empty() && deeds.is_empty()) { return false }
     let held = std.mem.take(mut a.work)
     let .Some(work) = move held else { return false }
     a.preview_id = 0
-    a.proposed = .Some(Proposed { work, files: files.clone(), deeds: deeds.clone() })
-    a.list_changes(0)
+    let items: Vec<Renaming> = []
+    for f in 0..files.len() {
+        let path = a.named_path(files[f].0, work.file)
+        // The file's lines are read once for all its changes.
+        let rows: Vec<str> = []
+        let open: Option<u64> = .None
+        let real = real_path(path)
+        for i in 0..a.files.len() { if a.files[i].path == real { open = .Some(i) } }
+        if open is .None && items.len() < PREVIEW_SHOWN && (try std.sys.Fs.stat(real)) is .Ok(st) && st.len <= 8_000_000 { rows = ((try std.sys.Fs.read_text(real)).ok() ?? "").split("\n").clone() }
+        for (r, new) in files[f].1 {
+            let was = ""
+            let will = new.clone()
+            if items.len() < PREVIEW_SHOWN {
+                let line = match open { .Some(i) => { if r.start.line < a.files[i].doc.buf.line_count() { a.files[i].doc.row_text(r.start.line) } else { "" } }, .None => if r.start.line < rows.len() { rows[r.start.line].clone() } else { "" } }
+                if !line.is_empty() && line.len() <= 2000 && r.end.line == r.start.line {
+                    let from = codered.core.utf16_to_byte(line, r.start.ch)
+                    let to = std.num.max(from, codered.core.utf16_to_byte(line, r.end.ch))
+                    was = line.trim().clone()
+                    will = "${line[..from]}$new${line[to..]}".trim().clone()
+                }
+            }
+            items.push(Renaming { file: f, line: r.start.line, col: r.start.ch, was, will })
+        }
+    }
+    a.proposed = .Some(Proposed { work, files: files.clone(), deeds: deeds.clone(), items: move items })
+    a.close_picker()
+    a.dock.open = false
+    a.open_dock(.Refactor)
     true
 }
 
-/// A line of a file as it will read once `edit` is in it.
-priv fn App.changed_line(a: App, path: str, r: codered.lsp.Range, new: str) -> str needs { std.sys.Fs } {
-    let real = real_path(path)
-    let line = ""
-    let open = false
-    for f in a.files {
-        if f.path == real && r.start.line < f.doc.buf.line_count() { line = f.doc.buf.text(f.doc.buf.line_start(r.start.line), std.num.min(f.doc.buf.line_end(r.start.line), f.doc.buf.line_start(r.start.line) + 500)); open = true }
-    }
-    if !open {
-        let all = (try std.sys.Fs.read_text(real)).ok() ?? ""
-        let rows = all.split("\n")
-        if r.start.line < rows.len() { line = rows[r.start.line].trim_end().clone() }
-    }
-    if line.is_empty() || r.end.line != r.start.line { return new.clone() }
-    let from = codered.core.utf16_to_byte(line, r.start.ch)
-    let to = std.num.max(from, codered.core.utf16_to_byte(line, r.end.ch))
-    "${line[..from]}$new${line[to..]}".trim().clone()
+/// Without a name it's the file that was asked about.
+priv fn App.named_path(a: App, named: str, asked: u64) -> str {
+    if !named.is_empty() { return named.clone() }
+    match a.index(asked) { .Some(i) => a.files[i].path.clone(), .None => "" }
 }
 
-priv fn App.list_changes(mut a: App, at: u64) needs { std.sys.Fs } {
-    let held = std.mem.take(mut a.proposed)
-    let .Some(p) = move held else { return }
-    let q = move p
-    let rows: Vec<Pick> = [Pick { label: "Apply Rename", detail: "", choice: .RenameApply }]
+/// What the panel lists.
+pub fn App.preview_lines(a: App) -> Vec<PreviewLine> {
+    let .Some(p) = a.proposed else { return [] }
+    let out: Vec<PreviewLine> = [.Apply, .Discard]
+    for d in 0..p.deeds.len() { out.push(.Deed { d }) }
     let n: u64 = 0
-    for (named, edits) in q.files {
-        // Without a name it's the file that was asked about.
-        let path = if named.is_empty() { match a.index(q.work.file) { .Some(i) => a.files[i].path.clone(), .None => "" } } else { named.clone() }
-        for (r, new) in edits {
-            let mark = if q.off.contains(n) { "\u{2610}" } else { "\u{2611}" }
-            rows.push(Pick { label: "$mark ${a.changed_line(path, r, new)}", detail: "${base_name(path)}:${r.start.line + 1}", choice: .RenameChange { at: n } })
-            n += 1
+    for f in 0..p.files.len() {
+        let count = p.files[f].1.len()
+        if count == 0 { continue }
+        out.push(.File { f, from: n, to: n + count })
+        for k in 0..count { out.push(.Change { n: n + k }) }
+        n += count
+    }
+    out
+}
+
+/// A line's words, and whether it's ticked.
+pub fn App.preview_words(a: App, line: PreviewLine) -> (str, str, Option<bool>) {
+    let .Some(p) = a.proposed else { return ("", "", .None) }
+    match line {
+        .Apply => ("Apply Refactoring", "", .None)
+        .Discard => ("Discard Refactoring", "", .None)
+        .Deed { d } => {
+            let x = p.deeds[d]
+            let words = match x.kind { .Make => "Create ${base_name(x.path)}", .Move => "Rename ${base_name(x.path)} to ${base_name(x.to)}", .Drop => "Delete ${base_name(x.path)}" }
+            (words, x.path.clone(), .Some(!p.deeds_off.contains(d)))
+        }
+        .File { f, from, to } => {
+            let path = a.named_path(p.files[f].0, p.work.file)
+            let some = false
+            for n in from..to { if !p.off.contains(n) { some = true } }
+            (base_name(path), path, .Some(some))
+        }
+        .Change { n } => {
+            let x = p.items[n]
+            let words = if x.was.is_empty() { x.will.clone() } else { "${x.was} \u{2192} ${x.will}" }
+            (words, "Ln ${x.line + 1}", .Some(!p.off.contains(n)))
         }
     }
-    a.proposed = .Some(move q)
-    a.close_picker()
-    a.picker = .Some(Picker { field: field(""), given: move rows, fixed: true, hint: "Enter takes or leaves a change; Escape renames nothing" })
-    a.focus = .In { field: .Palette }
-    a.refill()
-    let shown = std.mem.take(mut a.picker)
-    if shown is .Some(box) {
-        let b = box.clone()
-        b.at = at
-        b.top = if at >= 10 { at - 9 } else { 0 }
-        a.picker = .Some(move b)
+}
+
+/// Ticks or unticks the line: a file's ticks all of its changes.
+priv fn App.preview_toggle(mut a: App, line: PreviewLine) {
+    let held = std.mem.take(mut a.proposed)
+    let .Some(x) = move held else { return }
+    let p = move x
+    match line {
+        .Deed { d } => { if p.deeds_off.contains(d) { p.deeds_off.retain({ (n: u64) -> bool => n != d }) } else { p.deeds_off.push(d) } }
+        .File { from, to, .. } => {
+            let all_off = true
+            for n in from..to { if !p.off.contains(n) { all_off = false } }
+            p.off.retain({ (n: u64) -> bool => n < from || n >= to })
+            if !all_off { for n in from..to { p.off.push(n) } }
+        }
+        .Change { n } => { if p.off.contains(n) { p.off.retain({ (k: u64) -> bool => k != n }) } else { p.off.push(n) } }
+        _ => ()
+    }
+    a.proposed = .Some(move p)
+    a.stale = true
+}
+
+/// Takes line `at`: with `tick` its box is turned, else what it names is shown.
+pub fn App.preview_take(mut a: App, at: u64, tick: bool) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let lines = a.preview_lines()
+    if at >= lines.len() { return }
+    if a.proposed is .Some(_) { let held = std.mem.take(mut a.proposed); let .Some(x) = move held else { return }; let p = move x; p.at = at; a.proposed = .Some(move p) }
+    a.focus = .Dock
+    a.stale = true
+    match lines[at] {
+        .Apply => a.apply_proposed()
+        .Discard => a.discard_proposed()
+        .Change { n } => {
+            if tick { a.preview_toggle(lines[at]); return }
+            let (path, line, col) = match a.proposed { .Some(p) => (a.named_path(p.files[p.items[n].file].0, p.work.file), p.items[n].line, p.items[n].col), .None => ("", 0u64, 0u64) }
+            if !path.is_empty() && a.peek(path) { a.go_to(line, col + 1) }
+        }
+        _ => a.preview_toggle(lines[at])
     }
 }
 
-pub fn App.toggle_change(mut a: App, at: u64) needs { std.sys.Fs } {
+pub fn App.preview_key(mut a: App, c: str) -> bool needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let n = a.preview_lines().len()
+    let at = match a.proposed { .Some(p) => p.at, .None => 0 }
+    if n == 0 { return false }
+    let page = std.num.max((std.f32.max(a.frame().dock.h - DOCK_HEAD, 0.0) / ROW_H).to_u64(), 2) - 1
+    let to = match c {
+        "down" => std.num.min(at + 1, n - 1)
+        "up" => at - std.num.min(at, 1)
+        "pagedown" => std.num.min(at + page, n - 1)
+        "pageup" => at - std.num.min(at, page)
+        "home" => 0
+        "end" => n - 1
+        "enter" => { a.preview_take(at, false); return true }
+        "space" => { a.preview_take(at, true); return true }
+        _ => return false
+    }
     let held = std.mem.take(mut a.proposed)
-    let .Some(p) = move held else { return }
-    let q = move p
-    if q.off.contains(at) { q.off.retain({ (n: u64) -> bool => n != at }) } else { q.off.push(at) }
-    a.proposed = .Some(move q)
-    a.list_changes(at + 1)
+    let .Some(x) = move held else { return false }
+    let p = move x
+    p.at = to
+    let y = to.to_f32() * ROW_H
+    let h = std.f32.max(a.frame().dock.h - DOCK_HEAD, ROW_H)
+    if y < p.top { p.top = y } else if y + ROW_H > p.top + h { p.top = y + ROW_H - h }
+    a.proposed = .Some(move p)
+    a.stale = true
+    true
+}
+
+pub fn App.preview_scroll(mut a: App, by: f32) {
+    let held = std.mem.take(mut a.proposed)
+    let .Some(x) = move held else { return }
+    let p = move x
+    p.top = std.f32.max(p.top + by, 0.0)
+    a.proposed = .Some(move p)
+    a.stale = true
+}
+
+/// Only the rows in view are drawn.
+pub fn App.paint_preview(mut a: App, list: ui.Rect) {
+    let t = a.skin(.Panel)
+    a.canvas.sheet(list, .None)
+    let lines = a.preview_lines()
+    let n = lines.len()
+    if n == 0 { let _ = a.canvas.label(rect(list.x + 24.0, list.y + 4.0, list.w - 30.0, ROW_H), "Nothing is waiting to be applied.", T_UI, t.dim); return }
+    let top = std.f32.clamp(match a.proposed { .Some(p) => p.top, .None => 0.0 }, 0.0, std.f32.max(n.to_f32() * ROW_H - list.h, 0.0))
+    let at = match a.proposed { .Some(p) => p.at, .None => 0 }
+    let i = (top / ROW_H).to_u64()
+    while i < n && i.to_f32() * ROW_H - top < list.h {
+        let r = rect(list.x, list.y + i.to_f32() * ROW_H - top, list.w, ROW_H)
+        let hot = a.canvas.spot(r, .DockLine { at: i }, .Hand)
+        if at == i { a.canvas.fill(r, if a.focus is .Dock { t.select } else { t.active }) } else if hot { a.canvas.fill(r, t.hover) }
+        let (words, said, ticked) = a.preview_words(lines[i])
+        let x = r.x + match lines[i] { .Change { .. } => 30.0, _ => 12.0 }
+        if ticked is .Some(on) { let _ = a.canvas.label(rect(x, r.y, 18.0, ROW_H), if on { "\u{2611}" } else { "\u{2610}" }, T_UI, t.text) }
+        let from = x + if ticked is .Some(_) { 22.0 } else { 0.0 }
+        let used = a.canvas.label(rect(from, r.y, std.f32.max(r.x + r.w - from - 80.0, 40.0), ROW_H), words, T_UI, t.text)
+        let _ = a.canvas.label(rect(from + used + 10.0, r.y, std.f32.max(r.x + r.w - from - used - 16.0, 0.0), ROW_H), said, T_SMALL, t.dim)
+        i += 1
+    }
+    let held = std.mem.take(mut a.proposed)
+    let .Some(x) = move held else { return }
+    let p = move x
+    p.top = top
+    a.proposed = .Some(move p)
+}
+
+pub fn App.discard_proposed(mut a: App) {
+    a.proposed = .None
+    a.close_dock()
+    a.stale = true
 }
 
 /// Puts in what wasn't left out. A file that has changed since the question stops all of it.
 pub fn App.apply_proposed(mut a: App) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
     let held = std.mem.take(mut a.proposed)
     let .Some(p) = move held else { return }
+    let deeds: Vec<codered.lsp.FileDeed> = []
+    for d in 0..p.deeds.len() { if !p.deeds_off.contains(d) { deeds.push(p.deeds[d].clone()) } }
     let files: Vec<(str, Vec<(codered.lsp.Range, str)>)> = []
     let n: u64 = 0
     for (named, edits) in p.files {
         let kept: Vec<(codered.lsp.Range, str)> = []
         for (r, new) in edits { if !p.off.contains(n) { kept.push((r, new.clone())) }; n += 1 }
-        files.push((named.clone(), move kept))
+        let path = named.clone()
+        for d in 0..p.deeds.len() {
+            if !p.deeds_off.contains(d) { continue }
+            let x = p.deeds[d]
+            // A file that isn't made takes no text, and one that isn't renamed keeps its name.
+            if x.kind is .Make && path == x.path { kept = [] }
+            if x.kind is .Move && path == x.to { path = x.path.clone() }
+        }
+        files.push((path, move kept))
     }
-    if a.put_edits(p.work, files, p.deeds) is .Some(why) { a.say_error(why) }
+    a.close_dock()
+    if a.put_edits(p.work, files, deeds) is .Some(why) { a.say_error(why) }
     a.stale = true
 }
