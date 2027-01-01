@@ -13,6 +13,8 @@ pub struct File {
     pub name: str
     pub doc: codered.core.Doc
     pub paint: Highlight
+    /// `editor.largeFileOptimizations` is off.
+    pub unlimited: bool = false
     /// One of `codered.core.ENCODINGS`; `chosen` when somebody picked it, so that it stays.
     pub encoding: str = "utf8"
     pub chosen: bool = false
@@ -94,7 +96,7 @@ pub enum Then { Close, Quit, Folder { path: str }, Remote { host: str, path: str
 pub struct Leaving { pub files: Vec<u64>, pub dropped: Vec<u64> = [], pub then: Then, pub space_settled: bool = false }
 
 @derive(Copy, Eq)
-pub enum Answer { Save, Discard, Cancel, Overwrite, Reload, Import, Trash, Replace, Trust, Distrust, GitDiscard, Git { pick: GitPick }, GitPublish, GitSync, GitSyncAlways, TermPaste, TermLine, TaskRestart, TaskEnd, TaskSave, TaskSkip, LookSwap, PasteFiles, MoveFiles, ReplaceFiles, MergeFiles, UndoFiles, SpaceSave, SpaceDrop, SpaceStay, LinkOpen, LinkCopy, ProfileDrop, ChatWrite, ChatRefuse, ChatHalt, ChatClear, ChatUndo, ChatSwitch, ChatForget, AutoAllow, AutoDeny, AutoOpen, NbDeleteRunning, ProfileImport, RedoFiles, DebugAnyway, DebugShowErrors, DebugAbort, QuitDebugging, DeleteForever, DeleteReadonly, Unlock }
+pub enum Answer { Save, Discard, Cancel, Overwrite, Reload, Import, Trash, Replace, Trust, Distrust, GitDiscard, Git { pick: GitPick }, GitPublish, GitSync, GitSyncAlways, TermPaste, TermLine, TaskRestart, TaskEnd, TaskSave, TaskSkip, LookSwap, PasteFiles, MoveFiles, ReplaceFiles, MergeFiles, UndoFiles, SpaceSave, SpaceDrop, SpaceStay, LinkOpen, LinkCopy, ProfileDrop, ChatWrite, ChatRefuse, ChatHalt, ChatClear, ChatUndo, ChatSwitch, ChatForget, AutoAllow, AutoDeny, AutoOpen, NbDeleteRunning, ProfileImport, RedoFiles, DebugAnyway, DebugShowErrors, DebugAbort, QuitDebugging, DeleteForever, DeleteReadonly, Unlock, DropEnds, KeepEnds }
 pub struct Question { pub file: u64, pub title: str, pub detail: str, pub answers: Vec<(str, Answer)> }
 
 /// What only the window can do.
@@ -264,6 +266,10 @@ pub struct App {
     pub overtyped: Vec<str> = []
     /// Overtype mode, for every editor: Insert, or Option+Cmd+O on a Mac.
     pub overtype: bool = false
+    /// `editor.action.toggleTabFocusMode`, against what the setting says.
+    pub tab_flipped: bool = false
+    /// Files whose unusual line endings were to be left.
+    pub left_ends: Vec<u64> = []
     /// The cursor whose word's matches wait for `editor.occurrencesHighlightDelay`.
     pub word_rest: WordRest = WordRest {}
     /// The time zone's name, such as Europe/Paris.
@@ -488,6 +494,7 @@ pub fn App.open(mut a: App, given: str) -> bool needs { std.sys.Fs, std.sys.Proc
     a.show(id)
     a.auto_reveal_active(false)
     a.remember(path)
+    a.check_ends(i)
     true
 }
 
@@ -888,6 +895,7 @@ pub fn App.answer(mut a: App, n: u64) needs { std.sys.Fs, std.os.Libc, std.sys.P
         .DebugShowErrors => { a.debug_show_errors(q.file); return }
         .DebugAbort => { a.debug_abort(q.file); return }
         .QuitDebugging => { a.stop_debug_all(); a.quit_now(); return }
+        .DropEnds | .KeepEnds => { a.answer_ends(q.file, q.answers[n].1 is .DropEnds); return }
         .DeleteForever => { a.delete_now(); return }
         .DeleteReadonly => { a.confirm_delete(); return }
         .ReplaceFiles | .MergeFiles => { a.place_taken(q.answers[n].1 is .MergeFiles); return }
@@ -920,6 +928,7 @@ pub fn App.answer(mut a: App, n: u64) needs { std.sys.Fs, std.os.Libc, std.sys.P
     let .Some(i) = a.index(q.file) else { return }
     match q.answers[n].1 {
         .Replace => { let path = a.going.clone(); a.save_to(q.file, .Some(path)) }
+        .DropEnds | .KeepEnds => ()
         .Cancel | .Import | .Trash | .Trust | .Distrust | .GitDiscard | .Git { .. } | .GitPublish | .GitSync | .GitSyncAlways | .TermPaste | .TermLine | .TaskRestart | .TaskEnd | .TaskSave | .TaskSkip | .LookSwap | .PasteFiles | .MoveFiles | .ReplaceFiles | .MergeFiles | .UndoFiles | .LinkOpen | .LinkCopy | .ProfileDrop | .ProfileImport | .SpaceSave | .SpaceDrop | .SpaceStay | .ChatWrite | .ChatRefuse | .ChatHalt | .ChatClear | .ChatUndo | .ChatSwitch | .ChatForget | .AutoAllow | .AutoDeny | .AutoOpen | .NbDeleteRunning | .RedoFiles | .DebugAnyway | .DebugShowErrors | .DebugAbort | .QuitDebugging | .DeleteForever | .DeleteReadonly => a.leaving = .None
         // Only an untitled file, or one with a new question, still has a way on from here. Anything
         // else that couldn't be saved calls the leaving off, or it would happen much later.
@@ -1606,7 +1615,7 @@ pub fn App.pasted(mut a: App, text: str) {
     // With one cursor, what was pasted runs from where the selection began to the cursor.
     let from: Option<(u64, u64, u64)> = match a.here() { .Some(i) => if a.focus is .Editor && a.files[i].doc.sels.len() == 1 { .Some((i, a.files[i].doc.cursor().from(), a.files[i].doc.version)) } else { .None }, .None => .None }
     a.with_doc { mut d => { let _ = d.paste(clip) } }
-    if from is .Some((i, at, was)) && a.files[i].doc.version != was { a.format_pasted(i, at) }
+    if from is .Some((i, at, was)) && a.files[i].doc.version != was { a.indent_after_paste(i, at); a.format_pasted(i, at); a.check_ends(i) }
 }
 
 pub fn App.config(a: App, name: str) -> str { join(a.home, name) }
@@ -1760,8 +1769,8 @@ pub fn App.run(mut a: App, cmd: Cmd) needs { std.sys.Fs, std.os.Libc, std.sys.Pr
         .ReplaceNow => a.replace_one()
         .ReplaceEvery => a.replace_all()
         .FindNext | .FindPrev => { if !a.finder.open { a.open_find(false); a.focus = .Editor }; a.find_step(cmd is .FindPrev) }
-        .AddNext => a.with_doc { mut d => { let _ = d.add_next() } }
-        .SelectSame => a.with_doc { mut d => { let _ = d.select_same() } }
+        .AddNext => { a.pick_rule(); a.with_doc { mut d => { let _ = d.add_next() } } }
+        .SelectSame => { a.pick_rule(); a.with_doc { mut d => { let _ = d.select_same() } } }
         .CursorAbove | .CursorBelow => if a.focus is .Editor { a.cursor_row(cmd is .CursorBelow) }
         .Wrap => a.toggle_wrap()
         .StickyScroll => { a.sticky_flipped = !a.sticky_flipped; a.stale = true }
@@ -1904,6 +1913,7 @@ pub fn App.run(mut a: App, cmd: Cmd) needs { std.sys.Fs, std.os.Libc, std.sys.Pr
         .NextChange | .PrevChange => a.go_change(cmd is .PrevChange)
         .IndentTabs => a.edit { mut d => d.indent.tabs = true }
         .Overtype => { a.overtype = !a.overtype; a.stale = true }
+        .TabFocusMode => { a.tab_flipped = !a.tab_flipped; a.say_brief(if a.tab_leaves() { "Pressing Tab will now move focus to the next focusable element" } else { "Pressing Tab will now insert the tab character" }); a.stale = true }
         // Taken by nb_run / test_run_cmd, above.
         .Nb { .. } | .Test { .. } | .Remote { .. } => ()
     }

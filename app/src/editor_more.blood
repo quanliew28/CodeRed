@@ -1,0 +1,146 @@
+/// Settings of the editor that have no older home: pasting, double clicks, Tab, line endings,
+/// brackets to colour and how big a file may be.
+namespace codered
+
+/// What `Format.more` holds.
+pub struct EditorMore {
+    /// `editor.autoIndentOnPaste` and `autoIndentOnPasteWithinString`.
+    pub indent_paste: bool = false
+    pub paste_in_string: bool = true
+    /// `editor.doubleClickSelectsBlock`.
+    pub block_click: bool = true
+    /// `editor.accessibilityPageSize`: lines a screen reader gets at a time.
+    pub page: u64 = 500
+    /// `editor.selectionHighlightMultiline`.
+    pub same_lines: bool = false
+    /// `editor.selectedTextMatchMode`.
+    pub match_mode: str = "findOptions"
+    /// `editor.largeFileOptimizations` and `maxTokenizationLineLength`.
+    pub large_care: bool = true
+    pub line_max: u64 = LEX_MAX
+    /// `editor.language.colorizedBracketPairs`, when set.
+    pub pairs: Option<Vec<(u8, u8)>> = .None
+    /// `editor.unusualLineTerminators`: "auto", "off" or "prompt".
+    pub odd_ends: str = "prompt"
+    /// `editor.tabFocusMode`.
+    pub tab_leaves: bool = false
+}
+
+pub fn EditorMore.take(mut m: EditorMore, v: std.json.Value) {
+    m.indent_paste = em_flag(v, "editor.autoIndentOnPaste", m.indent_paste)
+    m.paste_in_string = em_flag(v, "editor.autoIndentOnPasteWithinString", m.paste_in_string)
+    m.block_click = em_flag(v, "editor.doubleClickSelectsBlock", m.block_click)
+    if v.get_view("editor.accessibilityPageSize") is .Some(x) && x.as_u64() is .Some(n) && n >= 1 { m.page = std.num.min(n, 1_000_000_000) }
+    m.same_lines = em_flag(v, "editor.selectionHighlightMultiline", m.same_lines)
+    if v.get_view("editor.selectedTextMatchMode") is .Some(x) && x.as_str() is .Some(w) && (w == "findOptions" || w == "caseSensitive" || w == "caseInsensitive") { m.match_mode = w.clone() }
+    m.large_care = em_flag(v, "editor.largeFileOptimizations", m.large_care)
+    if v.get_view("editor.maxTokenizationLineLength") is .Some(x) && x.as_u64() is .Some(n) { m.line_max = std.num.min(n, 1_000_000_000) }
+    if v.get_view("editor.language.colorizedBracketPairs") is .Some(x) {
+        if x.is_array() {
+            let out: Vec<(u8, u8)> = []
+            for i in 0..x.len() {
+                let .Some(pair) = x.at_view(i) else { continue }
+                if pair.len() != 2 { continue }
+                let .Some(a) = pair.at_view(0) else { continue }
+                let .Some(b) = pair.at_view(1) else { continue }
+                if a.as_str() is .Some(open) && b.as_str() is .Some(close) && open.len() == 1 && close.len() == 1 && open != close { out.push((open.byte(0), close.byte(0))) }
+            }
+            m.pairs = .Some(out)
+        } else if x.as_str() is .None { m.pairs = .None }
+    }
+    if v.get_view("editor.unusualLineTerminators") is .Some(x) && x.as_str() is .Some(w) && (w == "auto" || w == "off" || w == "prompt") { m.odd_ends = w.clone() }
+    m.tab_leaves = em_flag(v, "editor.tabFocusMode", m.tab_leaves)
+}
+
+priv fn em_flag(v: std.json.Value, name: str, was: bool) -> bool { match v.get_view(name) { .Some(x) => x.as_bool() ?? was, .None => was } }
+
+/// Gives file `i` what of these settings lives with the file rather than being asked each time.
+pub fn App.tune_file(mut a: App, i: u64) {
+    let m = a.format_of(i).more.clone()
+    a.files[i].unlimited = !m.large_care
+    a.files[i].paint.tune(m.line_max, m.pairs.clone())
+}
+
+/// Cmd+D on a selection looks the way `editor.selectedTextMatchMode` says.
+pub fn App.pick_rule(mut a: App) {
+    let .Some(i) = a.here() else { return }
+    let (case, word) = match a.format_of(i).more.match_mode { "caseSensitive" => (true, false), "caseInsensitive" => (false, false), _ => (a.finder.case, a.finder.word) }
+    a.files[i].doc.pick_case = case
+    a.files[i].doc.pick_word = word
+}
+
+/// Whether the place is inside a string, by the colours.
+priv fn App.in_string(mut a: App, i: u64, at: u64) -> bool {
+    let line = a.files[i].doc.buf.line_of(at)
+    let col = at - a.files[i].doc.buf.line_start(line)
+    let spans = a.files[i].colours(line, line + 1)
+    if spans.is_empty() { return false }
+    for s in spans[0] { if s.tone is .StringLit && s.start < col && col < s.end { return true } }
+    false
+}
+
+/// After a paste that began at `from` and ends at the cursor: `editor.autoIndentOnPaste`.
+pub fn App.indent_after_paste(mut a: App, i: u64, from: u64) {
+    let fmt = a.format_of(i)
+    if !fmt.more.indent_paste || a.files[i].doc.sels.len() != 1 || a.book_here() is .Some(_) { return }
+    let to = a.files[i].doc.cursor().head
+    if to <= from { return }
+    if !fmt.more.paste_in_string && (a.in_string(i, from) || a.in_string(i, to)) { return }
+    if a.files[i].doc.indent_pasted(from, to) { a.edited(i) }
+}
+
+/// What a double click right inside brackets or a string's quotes selects, by
+/// `editor.doubleClickSelectsBlock`.
+pub fn App.block_clicked(mut a: App, i: u64, at: u64) -> Option<(u64, u64)> {
+    if !a.format_of(i).more.block_click { return .None }
+    if a.files[i].doc.block_at(at) is .Some(found) { return .Some(found) }
+    // A string: the run of string colour, quoted alike at both ends, clicked at one of them.
+    let line = a.files[i].doc.buf.line_of(at)
+    let start = a.files[i].doc.buf.line_start(line)
+    let col = at - start
+    let spans = a.files[i].colours(line, line + 1)
+    if spans.is_empty() { return .None }
+    let from: u64 = 0
+    let to: u64 = 0
+    for s in spans[0] {
+        if !(s.tone is .StringLit) { continue }
+        if s.start <= to && to > from { to = s.end } else { if from <= col && col <= to && to > from { break }; from = s.start; to = s.end }
+    }
+    if to <= from + 1 || (col != from + 1 && col + 1 != to) { return .None }
+    let first = a.files[i].doc.buf.byte_at(start + from)
+    if (first != '"' && first != '\'' && first != '`') || a.files[i].doc.buf.byte_at(start + to - 1) != first { return .None }
+    .Some((start + from + 1, start + to - 1))
+}
+
+/// `editor.unusualLineTerminators`: U+2028 and U+2029 in a file that can be written to are taken
+/// out, asked about first, or left.
+pub fn App.check_ends(mut a: App, i: u64) {
+    let how = a.format_of(i).more.odd_ends.clone()
+    let id = a.files[i].id
+    if how == "off" || a.files[i].doc.read_only || a.files[i].locked || a.left_ends.contains(id) || !a.files[i].doc.has_odd_ends() { return }
+    if how == "auto" { if a.files[i].doc.drop_odd_ends() { a.edited(i) }; return }
+    // A question that's open keeps the keyboard; this one comes the next time.
+    if a.question is .Some(_) { return }
+    let name = a.files[i].name.clone()
+    a.question = .Some(Question { file: id, title: "Unusual Line Terminators", detail: "The file '$name' contains one or more unusual line terminator characters, like Line Separator (LS) or Paragraph Separator (PS). It is recommended to remove them from the file. This can be configured via `editor.unusualLineTerminators`.", answers: [("Remove Unusual Line Terminators", .DropEnds), ("Ignore", .KeepEnds)] })
+    a.stale = true
+}
+
+/// The answer to that question.
+pub fn App.answer_ends(mut a: App, file: u64, drop: bool) {
+    if !drop { a.left_ends.push(file); return }
+    let .Some(i) = a.index(file) else { return }
+    if a.files[i].doc.drop_odd_ends() { a.edited(i) }
+}
+
+/// Whether Tab in the editor goes to the next part of the window rather than into the text.
+pub fn App.tab_leaves(a: App) -> bool {
+    let set = match a.here() { .Some(i) => a.format_of(i).more.tab_leaves, .None => a.settings.base.more.tab_leaves }
+    set != a.tab_flipped
+}
+
+/// Where the keyboard goes then: the side bar, else the panel, else nowhere.
+pub fn App.leave_by_tab(mut a: App) {
+    if a.side_open { a.focus = .Tree } else if a.dock.open { a.focus = .Dock }
+    a.stale = true
+}

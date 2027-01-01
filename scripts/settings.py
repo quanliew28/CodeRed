@@ -159,6 +159,14 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # Read, but not all of it does what upstream does.
 PARTLY = {
+    'editor.autoClosingComments': 'Only the `/*` and `/**` pairs of C, C++, Java, JavaScript, TypeScript, PHP and Dart, and typing one inside a string or comment closes it too.',
+    'editor.autoIndentOnPasteWithinString': 'A string is recognised by the colouring of the line the paste starts or ends on.',
+    'editor.doubleClickSelectsBlock': 'Brackets in strings and comments count, and a string is recognised by its colouring.',
+    'editor.language.colorizedBracketPairs': 'Pairs of more than one character, such as `begin` and `end`, are left out.',
+    'editor.largeFileOptimizations': "CodeRed's limits for large files turn off wrapping, folding, sticky lines and symbols, not colouring.",
+    'editor.tabFocusMode': 'Tab only goes to the side bar or the panel, not through every control.',
+    'editor.accessibilityPageSize': 'A page of more than 20,000 bytes is cut round the cursor.',
+    'editor.unusualLineTerminators': 'Looked for when a file is opened and after a paste, not after other edits.',
     'git.inputValidation': 'Warns in one line under the commit message, about the line with the cursor; no underlines in the box and no quick fix to wrap lines.',
     'git.inputValidationLength': 'As git.inputValidation: only the line with the cursor is reported.',
     'git.inputValidationSubjectLength': 'As git.inputValidation: only the line with the cursor is reported.',

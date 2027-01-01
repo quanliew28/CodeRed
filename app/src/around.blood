@@ -11,6 +11,8 @@ pub struct Around {
     blanks: codered.core.Blanks
     /// What's looked for on each line, and whether it's the word at the cursor.
     same: str
+    /// Matches over several lines, for `editor.selectionHighlightMultiline`: where, in bytes of the text.
+    spans: Vec<(u64, u64)> = []
     fold: bool
     whole: bool
     is_word: bool
@@ -35,22 +37,47 @@ pub fn Around.of(a: App, g: u64, i: u64, fmt: Format, sels: Vec<codered.core.Sel
     // Upstream leaves out text over several lines, blanks alone and anything past
     // `editor.selectionHighlightMaxLength`, which is in UTF-16 units.
     let most = fmt.same_most
-    if !fmt.show_same || (most > 0 && first.to() - first.from() > most * 4) || a.files[i].doc.buf.line_of(first.from()) != a.files[i].doc.buf.line_of(first.to()) { return out }
+    let many = a.files[i].doc.buf.line_of(first.from()) != a.files[i].doc.buf.line_of(first.to())
+    if !fmt.show_same || (most > 0 && first.to() - first.from() > most * 4) || (many && !fmt.more.same_lines) { return out }
     let text = a.files[i].doc.buf.text(first.from(), first.to())
     if text.trim().is_empty() || (most > 0 && a.files[i].doc.buf.measure_to(first.to()).utf16 - a.files[i].doc.buf.measure_to(first.from()).utf16 > most) { return out }
-    out.fold = !a.finder.case
-    out.whole = a.finder.word
+    // `editor.selectedTextMatchMode`.
+    out.fold = match fmt.more.match_mode { "caseSensitive" => false, "caseInsensitive" => true, _ => !a.finder.case }
+    out.whole = fmt.more.match_mode == "findOptions" && a.finder.word
     for s in sels {
         let other = a.files[i].doc.buf.text(s.from(), std.num.min(s.to(), s.from() + text.len() + 1))
         if !(if out.fold { std.text.eq_fold(other, text) } else { other == text }) { return out }
     }
     // What the find box marks already isn't marked twice.
     if a.finder.open && !a.finder.regex && std.text.eq_fold(a.finder.committed, text) { return out }
+    if many { out.spans = a.same_over_lines(i, text, out.fold, texts); return out }
     out.same = text.clone()
     out
 }
 
+/// The matches of a text of several lines that reach into the lines in view.
+priv fn App.same_over_lines(a: App, i: u64, text: str, fold: bool, texts: Vec<(u64, str)>) -> Vec<(u64, u64)> {
+    if texts.is_empty() { return [] }
+    let d = a.files[i].doc
+    let from = d.buf.line_start(texts[0].0)
+    let to = d.buf.line_end(texts[texts.len() - 1].0)
+    let lo = d.snap(if from > text.len() { from - text.len() } else { 0 })
+    let hi = d.snap(std.num.min(to + text.len(), d.buf.len()))
+    if hi - lo > 200_000 { return [] }
+    let hay = d.buf.text(lo, hi)
+    let q = codered.core.Query { text: text.clone(), match_case: !fold }
+    [(lo + h.from, lo + h.to) for h in q.compile().find_all(std.bytes.of_str(hay), 1000)]
+}
+
 pub fn App.paint_same(mut a: App, l: Around, text: str, r: Strip, x0: f32, y: f32, size: u64) {
+    for (from, to) in l.spans {
+        if to <= r.start + r.lo || from >= r.start + r.hi { continue }
+        let under = false
+        for s in l.busy { if s.from() < to && s.to() > from { under = true } }
+        if under { continue }
+        let (x, w) = a.stretch(text, r, from, to, size)
+        a.canvas.fill(rect(x0 + x, y, w, a.line_h()), a.theme.same, 2.0)
+    }
     if l.same.is_empty() { return }
     let ink = if l.is_word { a.theme.word } else { a.theme.same }
     let lh = a.line_h()
