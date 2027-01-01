@@ -48,7 +48,7 @@ Use `build/codered --profile "Work" PATH` to create or reopen a named profile. E
 - Multiple cursors, moving and copying lines, comments, bracket pairs, full undo and redo
 - Word wrap, and folding by indentation and region comments
 - Find and replace with case, whole word and regular expressions, in a file or through the folder, where you see each change beforehand and can undo it all
-- VS Code's colour themes, for the window as well as the text, with matches, problems and changes marked beside the scroll bar
+- VS Code's colour themes, tried on as you go through the list (Cmd+K Cmd+T), for the window as well as the text, with matches, problems and changes marked beside the scroll bar
 - Colours for Blood, Rust, C, C++, Python, JavaScript, TypeScript, JSON, Markdown, Shell, HTML, CSS and others
 - Suggestions while you type, problems, documentation and errors when you point at a word, definitions, references, renaming and formatting (also on save) from language servers you choose
 - Git: what changed, staging, commits, branches, push and pull, marks beside changed lines, and each change side by side with what it was
@@ -70,7 +70,7 @@ The first time you open a folder, CodeRed asks whether you trust it. Until you s
 
 **Typing** follows `editor.autoClosingBrackets`, `editor.autoClosingQuotes`, `editor.autoSurround`, `editor.autoIndent` and `editor.trimAutoWhitespace`, also per language. Enter and closing brackets indent by the language's own rules, as VS Code has them, and comments like `/**` go on.
 
-**Appearance** uses `editor.lineNumbers` (`on`, `off`, `relative` or `interval`), `editor.lineNumbersMinChars`, `editor.rulers`, `editor.renderWhitespace`, `editor.guides.indentation`, `editor.selectionHighlight`, `editor.occurrencesHighlight`, `editor.find.autoFindInSelection`, `editor.find.seedSearchStringFromSelection` and `editor.find.loop`. To try a local theme, put `themes/Paper.json` beside your profile's `settings.json` and set `"workbench.colorTheme": "Paper"`. The loader reads a subset of `colors` and inline `tokenColors`. You can override individual colors with `workbench.colorCustomizations`.
+**Appearance** uses `window.zoomLevel` and `window.zoomPerWindow`, `editor.lineNumbers` (`on`, `off`, `relative` or `interval`), `editor.lineNumbersMinChars`, `editor.rulers`, `editor.renderWhitespace`, `editor.guides.indentation`, `editor.selectionHighlight`, `editor.occurrencesHighlight`, `editor.find.autoFindInSelection`, `editor.find.seedSearchStringFromSelection` and `editor.find.loop`. To try a local theme, put `themes/Paper.json` beside your profile's `settings.json` and set `"workbench.colorTheme": "Paper"`. The loader reads a subset of `colors` and inline `tokenColors`. You can override individual colors with `workbench.colorCustomizations`.
 
 **Snippets** live in your profile's `snippets` directory. Use `c.json` for C or a `.code-snippets` file with a comma-separated `scope`. Type the prefix and accept the suggestion with Tab. Tab and Shift+Tab move between placeholders, and typing in one fills in every other with the same number. Nested placeholders, choices such as `${1|int,long|}`, variables such as `$TM_FILENAME_BASE` and `$CURRENT_YEAR`, and transforms work as in VS Code. For example, a C snippet can look like this.
 

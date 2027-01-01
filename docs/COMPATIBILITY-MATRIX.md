@@ -34,8 +34,8 @@ PY
 | Area | Features | TESTED or VERIFIED | Progress |
 |---|---|---|---|
 | core | 61 | 57 | 93% |
-| ui | 22 | 16 | 72% |
-| workbench | 53 | 39 | 73% |
+| ui | 22 | 17 | 77% |
+| workbench | 53 | 40 | 75% |
 | extensions | 6 | 0 | 0% |
 | platform | 12 | 3 | 25% |
 | performance | 11 | 10 | 90% |
@@ -126,7 +126,7 @@ PY
 | `ui.view.selection-highlight` | P2 | TESTED | Highlight occurrences of selection | Either case only for plain Latin letters; The word at the cursor goes by its text, not by the language server |
 | `ui.view.unicode-width` | P1 | TESTED | Tabs, wide characters, emoji widths |  |
 | `ui.view.ligatures-fonts` | P2 | PARTIAL | Font family, size, ligatures | Font family can be set; ligatures aren't controlled |
-| `ui.view.zoom` | P2 | IMPLEMENTED | Zoom |  |
+| `ui.view.zoom` | P2 | TESTED | Zoom | Reset Zoom has the number pad's key, as upstream, which the window can't tell apart yet: use the menu or the palette |
 | `ui.view.themes` | P1 | TESTED | Light and dark colour themes | About 110 of upstream's colour names; the others are read and not used; What a theme leaves out falls back to CodeRed's own colours, not to upstream's defaults; Two built-in themes, and no picker for the installed ones |
 | `ui.view.theme-import` | P3 | PARTIAL | Load VS Code theme JSON | JSON files under 1 MB; no .tmTheme files; Text has eight kinds of colour, each by the theme's nearest rule; rules for one scope inside another are left out; No bold or italics, and no semantic token colours |
 | `ui.view.high-dpi` | P0 | VERIFIED | Sharp text on high-DPI displays |  |
@@ -189,7 +189,7 @@ PY
 | `workbench.lang.format` | P2 | TESTED | Format document and selection | One formatter per language, from its language server |
 | `workbench.lang.snippets` | P2 | PARTIAL | Snippets | Profile files and extensions only, not a folder's own .code-snippets; One cursor when expanding; A snippet inside another's stop ends the outer one; CLIPBOARD, selected text and the time zone's name are left empty; Snippets from language servers go in as plain text |
 | `workbench.output.notifications` | P2 | PARTIAL | Notifications and output channels | One short message at a time |
-| `workbench.window.multi` | P2 | NOT STARTED | Multiple windows |  |
+| `workbench.window.multi` | P2 | TESTED | Multiple windows | Each window is a process of its own; Editors can't be moved into a window of their own; Quitting one window leaves the others, and only the last one's files come back |
 
 ## extensions
 

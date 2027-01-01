@@ -1,0 +1,110 @@
+/// Choosing the colours and the file icons from what's installed. The one that's lit in the list
+/// shows in the whole window before it's taken, and closing the list brings the old one back.
+namespace codered
+
+@derive(Eq)
+pub struct Worn { pub theme: str = "", pub icons: str = "" }
+
+/// The installed themes of a kind, by name, and what they're made for: "vs", "vs-dark" and so on.
+priv fn installed_looks(home: str, kind: str) -> Vec<(str, str, str)> needs { std.sys.Fs } {
+    let out: Vec<(str, str, str)> = []
+    if home.is_empty() { return out }
+    let dir = join(home, "extensions")
+    for e in (try std.sys.Fs.list(dir)).ok() ?? Vec.new<std.sys.DirEntry>() {
+        if !(e.kind is .Dir) || e.name.starts_with(".") { continue }
+        let .Some(folder) = (try std.sys.Fs.resolve(join(dir, e.name))).ok() else { continue }
+        let root = clean(folder)
+        let .Some(manifest) = asset_path(root, "package.json") else { continue }
+        let .Some(v) = read(small_text(manifest)) else { continue }
+        let .Some(c) = v.get_view("contributes") else { continue }
+        let .Some(all) = c.get_view(kind) else { continue }
+        if !all.is_array() { continue }
+        for k in 0..all.len() {
+            let .Some(x) = all.at_view(k) else { continue }
+            let label = json_s(x, "label")
+            let id = json_s(x, "id")
+            if kind == "themes" && !json_s(x, "path").ends_with(".json") { continue }
+            if id.is_empty() { id = label.clone() }
+            if label.is_empty() { label = id.clone() }
+            // A name that stands for itself in the manifest's translations is no name.
+            if label.starts_with("%") { label = id.clone() }
+            if !id.is_empty() && !out.any({ (o: (str, str, str)) -> bool => o.0 == id }) { out.push((id, label, json_s(x, "uiTheme"))) }
+        }
+    }
+    out
+}
+
+/// Color Theme: light ones, dark ones, then those with high contrast, as upstream lists them.
+pub fn App.pick_theme(mut a: App) needs { std.sys.Fs } {
+    let all = installed_looks(a.home, "themes")
+    all.push(("CodeRed Light", "CodeRed Light", "vs"))
+    all.push(("CodeRed Dark", "CodeRed Dark", "vs-dark"))
+    for e in (try std.sys.Fs.list(join(a.home, "themes"))).ok() ?? Vec.new<std.sys.DirEntry>() {
+        if !(e.kind is .File) || !e.name.ends_with(".json") { continue }
+        let name = e.name[..e.name.len() - 5].clone()
+        if !all.any({ (o: (str, str, str)) -> bool => o.0 == name }) { all.push((name.clone(), name.clone(), if read(small_text(join(join(a.home, "themes"), e.name))) is .Some(v) && json_s(v, "type") == "light" { "vs" } else { "vs-dark" })) }
+    }
+    all.sort_by_key({ (x: (str, str, str)) -> str => std.text.ascii_lower_str(x.1) })
+    let picks: Vec<Pick> = []
+    for (group, kinds) in [("light", ["vs", ""]), ("dark", ["vs-dark", ""]), ("high contrast", ["hc-black", "hc-light"])] {
+        for (id, label, base) in all {
+            let mine = base == kinds[0] || base == kinds[1]
+            // One that doesn't say is taken for a dark one.
+            if base.is_empty() { mine = group == "dark" }
+            if mine { picks.push(Pick { label: label.clone(), detail: group.clone(), choice: .Theme { name: id.clone() } }) }
+        }
+    }
+    let now = a.settings.theme.clone()
+    a.offer_looks(move picks, .Theme { name: now }, "Select Color Theme (Up/Down Keys to Preview)")
+}
+
+/// File Icon Theme.
+pub fn App.pick_icons(mut a: App) needs { std.sys.Fs } {
+    let picks: Vec<Pick> = [Pick { label: "None", detail: "Disable File Icons", choice: .Icons { name: "" } }]
+    for (id, label, _) in installed_looks(a.home, "iconThemes") { picks.push(Pick { label: label.clone(), detail: "", choice: .Icons { name: id.clone() } }) }
+    let now = a.settings.icon_theme.clone()
+    a.offer_looks(move picks, .Icons { name: now }, "Select File Icon Theme (Up/Down Keys to Preview)")
+}
+
+priv fn App.offer_looks(mut a: App, move picks: Vec<Pick>, now: Choice, hint: str) {
+    let at: u64 = 0
+    for i in 0..picks.len() { if picks[i].choice == now { at = i } }
+    a.picker = .Some(Picker { field: field(""), given: move picks, fixed: true, hint: hint.clone() })
+    a.focus = .In { field: .Palette }
+    a.refill()
+    a.point_pick(at)
+    a.stale = true
+}
+
+/// Shows the look that's lit in the list, or the chosen one again when there's no such list.
+pub fn App.try_look(mut a: App) needs { std.sys.Fs } {
+    let want = Worn { theme: a.settings.theme.clone(), icons: a.settings.icon_theme.clone() }
+    if a.picker is .Some(p) && p.at < p.picks.len() {
+        match p.picks[p.at].choice { .Theme { name } => want.theme = name.clone(), .Icons { name } => want.icons = name.clone(), _ => () }
+    }
+    if want == a.worn { return }
+    a.wear(want.theme, want.icons)
+}
+
+/// Puts on colours and icons without choosing them.
+pub fn App.wear(mut a: App, theme: str, icons: str) needs { std.sys.Fs } {
+    let extras = contributions(a.home, theme, icons)
+    let s = a.settings.clone()
+    s.theme = theme.clone()
+    let paints = s.palette(a.home, extras)
+    a.theme = paints.theme
+    a.skins = skins_of(paints.theme, paints.shades)
+    a.shades = paints.shades.clone()
+    a.theme_terms()
+    a.file_icons = FileIcons.load(extras.icons, a.theme.dark)
+    a.worn = Worn { theme: theme.clone(), icons: icons.clone() }
+    a.stale = true
+}
+
+pub fn App.take_look_of(mut a: App, c: Choice) needs { std.sys.Fs } {
+    let (key, value) = match c { .Theme { name } => ("workbench.colorTheme", name.clone()), .Icons { name } => ("workbench.iconTheme", name.clone()), _ => return }
+    if value == (if c is .Theme { .. } { a.settings.theme.clone() } else { a.settings.icon_theme.clone() }) { return }
+    if !a.set_setting(key, if value.is_empty() { "null" } else { quoted(value) }) { return }
+    let now = if c is .Theme { .. } { a.settings.theme.clone() } else { a.settings.icon_theme.clone() }
+    if now != value { a.say("It's saved, but the settings of this folder name another one.") }
+}

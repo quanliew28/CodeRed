@@ -1,0 +1,91 @@
+/// The window's zoom, and settings written where they stand.
+namespace codered
+
+test "a setting goes into the file and leaves the rest of it alone" {
+    assert with_setting("", "a", "1") == Option<str>.Some("{\n    \"a\": 1\n}\n")
+    assert with_setting("{}", "a", "1") == Option<str>.Some("{\n    \"a\": 1\n}")
+    assert with_setting("{ \"a\": [1, 2], \"b\": 3 }", "a", "{}") == Option<str>.Some("{ \"a\": {}, \"b\": 3 }")
+    assert with_setting("// mine\n{\n\t\"b\": { \"a\": 2 } // last\n}\n", "a", "1") == Option<str>.Some("// mine\n{\n\t\"b\": { \"a\": 2 },\n\t\"a\": 1 // last\n}\n")
+    assert with_setting("{\n  \"b\": 2,\n  // \"a\": 5,\n  \"c\": \"}\",\n}", "a", "1") == Option<str>.Some("{\n  \"b\": 2,\n  // \"a\": 5,\n  \"c\": \"}\",\n  \"a\": 1\n}")
+    assert with_setting("{ \"b\": 2 }", "a", "1") == Option<str>.Some("{ \"b\": 2, \"a\": 1 }")
+    assert with_setting("{\r\n  \"b\": 2\r\n}", "a", "1") == Option<str>.Some("{\r\n  \"b\": 2,\r\n  \"a\": 1\r\n}")
+    assert with_setting("[1]", "a", "1") is .None && with_setting("{ \"b\": ", "a", "1") is .None
+    // What comes out is always read again, with the new value.
+    for t in ["{/* x */}", "{ // c\n}", "{\"a b\":\"\\\"\"}", "{\n}"] {
+        assert with_setting(t, "a", "7") is .Some(n) && read(n) is .Some(v) && v.get_view("a") is .Some(x) && x.as_u64() == Option<u64>.Some(7)
+    }
+}
+
+test "zooming makes everything in the window bigger and the mouse still hits it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.txt", "one two\nthree\n")).is_ok()
+            assert a.open("$dir/a.txt")
+            a.sized(1200.0, 900.0)
+            a.wants.clear()
+            a.keys("cmd+=")
+            assert std.f32.abs(a.scale - 1.2) < 0.001 && std.f32.abs(a.w - 1000.0) < 0.1 && std.f32.abs(a.h - 750.0) < 0.1
+            assert a.wants.any({ (w: Want) -> bool => w is .Font })
+            a.sized(600.0, 480.0)
+            assert std.f32.abs(a.w - 500.0) < 0.1
+            a.paint()
+            // A press at a letter as it's seen.
+            let f = a.frame().groups[0].text
+            let e = ui.InputEvent { kind: .Down { button: .Left, clicks: 1 }, x: (f.x + a.cell * 3.1) * a.scale, y: (f.y + a.line_h() * 0.5) * a.scale, rect: f, mods: ui.Mods {}, time_ns: 0 }
+            a.input(shrunk(move e, a.scale))
+            assert a.files[0].doc.cursor().head == 3
+            let g = grown(rect(1.0, 1.0, 1.0, 1.0), 1.2)
+            assert g.w >= 0.5 && g.x == 1.0
+            // Eight steps and no further; then back.
+            for _ in 0..12 { a.keys("cmd+=") }
+            assert a.zoom_level() == 8.0
+            a.paint()
+            a.run(.ZoomReset)
+            assert a.scale == 1.0 && a.zoomed is .None
+            for _ in 0..12 { a.keys("cmd+-") }
+            assert a.zoom_level() == -8.0
+            a.paint()
+            // The Mac's buttons don't shrink with the title bar.
+            a.bar_here = false
+            assert a.title_h() * a.scale > 31.9
+            // For this window only, so nothing is written.
+            assert (try std.sys.Fs.stat(a.config("settings.json"))).is_err()
+        }?
+    }
+}
+
+test "the settings have a zoom of their own, and can be what's changed" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try std.sys.Fs.make_dir_all(a.home)).is_ok()
+            assert (try write(a.config("settings.json"), "{\n    // big\n    \"window.zoomLevel\": 1.5\n}\n")).is_ok()
+            a.load_config()
+            assert a.zoom_level() == 1.5 && a.scale > 1.3
+            a.keys("cmd+=")
+            assert a.zoom_level() == 3.0
+            a.run(.ZoomReset)
+            assert a.zoom_level() == 1.5
+            assert (try write(a.config("settings.json"), "{\n    // big\n    \"window.zoomLevel\": 1,\n    \"window.zoomPerWindow\": false\n}\n")).is_ok()
+            a.load_config()
+            a.keys("cmd+- cmd+- cmd+-")
+            assert (try got(a.config("settings.json"))).ok() == Option<str>.Some("{\n    // big\n    \"window.zoomLevel\": -2,\n    \"window.zoomPerWindow\": false\n}\n")
+            assert a.zoom_level() == -2.0 && a.zoomed is .None
+            // Unsaved text in the file is never written over.
+            assert a.open(a.config("settings.json"))
+            a.put("x")
+            a.keys("cmd+=")
+            assert a.zoom_level() == -2.0 && a.toast.contains("Save settings.json first")
+            a.keys("cmd+z")
+            // The text alone, and it stays so when the settings are read again.
+            let was = a.settings.font_size
+            a.run(.TextIn)
+            a.run(.TextIn)
+            assert std.f32.abs(a.settings.font_size - was * 1.2) < 0.01
+            a.load_config()
+            assert std.f32.abs(a.settings.font_size - was * 1.2) < 0.01
+            a.run(.TextReset)
+            assert std.f32.abs(a.settings.font_size - was) < 0.01
+            let _ = dir
+        }?
+    }
+}
