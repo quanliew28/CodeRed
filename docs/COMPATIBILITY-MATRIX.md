@@ -33,7 +33,7 @@ PY
 
 | Area | Features | TESTED or VERIFIED | Progress |
 |---|---|---|---|
-| core | 61 | 57 | 93% |
+| core | 61 | 58 | 95% |
 | ui | 22 | 18 | 81% |
 | workbench | 53 | 48 | 90% |
 | extensions | 6 | 0 | 0% |
@@ -100,7 +100,7 @@ PY
 | `core.search.in-selection` | P2 | TESTED | Find in selection |  |
 | `core.syntax.highlight` | P0 | TESTED | Incremental syntax highlighting | Lexers, not TextMate grammars. Markdown, HTML and CSS are basic |
 | `core.syntax.textmate` | P3 | PARTIAL | TextMate grammar compatibility | JSON grammars only, not .tmLanguage plists; No injections, and conditionals in expressions are refused; Recursive groups are unrolled three deep; Only for files without a native lexer; Scopes come down to twelve colours, so a theme's finer rules are lost |
-| `core.syntax.semantic-tokens` | P3 | NOT STARTED | Semantic highlighting |  |
+| `core.syntax.semantic-tokens` | P3 | TESTED | Semantic highlighting | No bold, italics or underlines from a rule; Not in the minimap, peeks or the old side of a comparison; The whole file is asked for each time, not what changed; Token types that extensions add have no colours of their own |
 | `core.syntax.brackets` | P1 | TESTED | Bracket matching and jump |  |
 | `core.syntax.bracket-colors` | P3 | TESTED | Bracket pair colorisation | Only round, square and curly brackets, whatever a language's configuration says; A bracket that's never closed turns red once the end of what holds it is in view; After a far jump, depths start from nought until the lexer has caught up; No guides between brackets |
 | `core.syntax.language-detect` | P1 | TESTED | Language from file name and first line | An untitled file's language isn't guessed as it's typed; The language can't be picked from a list |
@@ -128,7 +128,7 @@ PY
 | `ui.view.ligatures-fonts` | P2 | PARTIAL | Font family, size, ligatures | Font family can be set; ligatures aren't controlled |
 | `ui.view.zoom` | P2 | TESTED | Zoom | Reset Zoom has the number pad's key, as upstream, which the window can't tell apart yet: use the menu or the palette |
 | `ui.view.themes` | P1 | TESTED | Light and dark colour themes | About 110 of upstream's colour names; the others are read and not used; What a theme leaves out falls back to CodeRed's own colours, not to upstream's defaults; Two built-in themes, and no picker for the installed ones |
-| `ui.view.theme-import` | P3 | PARTIAL | Load VS Code theme JSON | JSON files under 1 MB; no .tmTheme files; Text has eight kinds of colour, each by the theme's nearest rule; rules for one scope inside another are left out; No bold or italics, and no semantic token colours |
+| `ui.view.theme-import` | P3 | PARTIAL | Load VS Code theme JSON | JSON files under 1 MB; no .tmTheme files; Text has eight kinds of colour, each by the theme's nearest rule; rules for one scope inside another are left out; No bold or italics |
 | `ui.view.high-dpi` | P0 | VERIFIED | Sharp text on high-DPI displays |  |
 | `ui.view.accessibility` | P2 | PARTIAL | Screen reader support | macOS only; names, roles, focus, text, selection and presses were read back through the system's accessibility interface, not yet listened to with VoiceOver; The text comes 20 lines at a time; Pointing at things with VoiceOver finds the picture, not the control under it |
 | `ui.view.rtl` | P3 | PARTIAL | Right-to-left and bidi text | Joined scripts are shaped, but lines always run left to right |

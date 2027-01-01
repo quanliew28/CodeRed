@@ -1,0 +1,276 @@
+/// Colours for what a name means, as the language server says: over those the text itself gives.
+/// Follows upstream's semanticTokens and the scoring in tokenClassificationRegistry.ts.
+namespace codered
+
+/// Tokens are asked for once typing has paused this long, and again this long after a refusal.
+priv const MEANT_WAIT: u64 = 300
+priv const MEANT_AGAIN: u64 = 2000
+priv const MEANT_TRIES: u64 = 5
+
+/// A stretch of the text, from byte to byte, and which of its file's words it is.
+@derive(Copy, Eq, Show)
+pub struct Tinge { pub from: u64, pub to: u64, pub word: u64 }
+
+/// What's known of one file.
+@derive(std.Default)
+pub struct Meant {
+    /// The text it was last asked about, and the one the marks fit.
+    pub version: u64 = 0
+    pub seen: u64 = 0
+    pub marks: Vec<Tinge> = []
+    /// The kinds that occur, with what else is said of them, and the colour of each.
+    words: Vec<(str, Vec<str>)> = []
+    inks: Vec<Option<ui.Color>> = []
+    due: OutlineAsk = OutlineAsk {}
+    tries: u64 = 0
+    rest: u64 = 0
+}
+
+/// A theme's rule for tokens: `kind` may be `*`, and with a `language` it's only for that.
+@derive(std.Eq, std.Show)
+pub struct MeantRule { pub kind: str, pub mods: Vec<str>, pub language: str, pub rgb: u32, pub solid: f32 }
+
+/// What a theme and the settings say about tokens, and the rules for scopes to fall back on.
+@derive(std.Default)
+pub struct Meanings { pub on: bool = false, pub rules: Vec<MeantRule> = [], pub scopes: Vec<Shade> = [] }
+
+/// Where the colour of a kind comes from when no rule names it: scopes of grammars, the first that has one.
+priv const PROBES: [(str, str); 34] = [
+    ("comment", "comment"), ("string", "string"), ("keyword", "keyword.control"), ("number", "constant.numeric"), ("regexp", "constant.regexp"), ("operator", "keyword.operator")
+    ("namespace", "entity.name.namespace"), ("type", "entity.name.type|support.type"), ("struct", "entity.name.type.struct"), ("class", "entity.name.type.class|support.class")
+    ("interface", "entity.name.type.interface"), ("enum", "entity.name.type.enum"), ("typeParameter", "entity.name.type.parameter"), ("function", "entity.name.function|support.function")
+    ("method", "entity.name.function.member|support.function"), ("macro", "entity.name.function.preprocessor"), ("variable", "variable.other.readwrite|entity.name.variable")
+    ("parameter", "variable.parameter"), ("property", "variable.other.property"), ("enumMember", "variable.other.enummember"), ("event", "variable.other.event")
+    ("decorator", "entity.name.decorator|entity.name.function"), ("variable.readonly", "variable.other.constant"), ("property.readonly", "variable.other.constant.property")
+    ("type.defaultLibrary", "support.type"), ("class.defaultLibrary", "support.class"), ("interface.defaultLibrary", "support.class"), ("variable.defaultLibrary", "support.variable|support.other.variable")
+    ("variable.defaultLibrary.readonly", "support.constant"), ("property.defaultLibrary", "support.variable.property"), ("property.defaultLibrary.readonly", "support.constant.property")
+    ("function.defaultLibrary", "support.function"), ("member.defaultLibrary", "support.function"), ("method.defaultLibrary", "support.function")
+]
+
+/// Reads `kind.mod.mod:language`.
+pub fn meant_rule(text: str, rgb: u32, solid: f32) -> Option<MeantRule> {
+    let halves = text.trim().split(":")
+    if halves.len() > 2 || halves[0].is_empty() { return .None }
+    let parts = halves[0].split(".")
+    for p in parts { if p.is_empty() { return .None } }
+    .Some(MeantRule { kind: parts[0].clone(), mods: [p.clone() for p in parts[1..]], language: if halves.len() == 2 { halves[1].clone() } else { "" }, rgb, solid })
+}
+
+/// How well a rule fits, or none when it doesn't.
+pub fn MeantRule.fit(r: MeantRule, kind: str, mods: Vec<str>, language: str) -> Option<u64> {
+    let score: u64 = 0
+    if !r.language.is_empty() { if r.language != language { return .None }; score += 10 }
+    // The old name for a method stands above it.
+    if r.kind != "*" { if r.kind == kind { score += 100 } else if r.kind == "member" && kind == "method" || r.kind == "method" && kind == "member" { score += 99 } else { return .None } }
+    for m in r.mods { if !mods.contains(m) { return .None } }
+    .Some(score + r.mods.len() * 100)
+}
+
+/// The colour for a kind, or none to leave the text as it is.
+pub fn Meanings.ink(m: Meanings, kind: str, mods: Vec<str>, language: str) -> Option<ui.Color> {
+    let best: Option<(u32, f32)> = .None
+    let most: u64 = 0
+    for r in m.rules { if r.fit(kind, mods, language) is .Some(n) && n >= most { most = n; best = .Some((r.rgb, r.solid)) } }
+    if best is .None {
+        for (name, scopes) in PROBES {
+            let .Some(r) = meant_rule(name, 0, 1.0) else { continue }
+            let .Some(n) = r.fit(kind, mods, language) else { continue }
+            if n < most { continue }
+            for scope in scopes.split("|") { if scope_shade(m.scopes, scope) is .Some(x) { most = n; best = .Some(x); break } }
+        }
+    }
+    match best { .Some((rgb, solid)) => .Some(ui.Color.from_rgb(rgb, solid)), .None => .None }
+}
+
+/// Moves the marks along with the last change. Typing in a name or at its end makes it longer.
+pub fn Meant.follow(mut m: Meant, d: codered.core.Doc) {
+    if m.seen == d.version { return }
+    let one = m.seen + 1 == d.version
+    m.seen = d.version
+    if m.marks.is_empty() { return }
+    if !one { m.marks.clear(); return }
+    let k: u64 = 0
+    while k < d.moved.len() {
+        // Pieces in the order of the text go in one pass; undoing may have several such runs.
+        let end = k + 1
+        while end < d.moved.len() && d.moved[end].at >= d.moved[end - 1].at + d.moved[end - 1].come { end += 1 }
+        m.shift(d, k, end)
+        k = end
+    }
+}
+
+priv fn Meant.shift(mut m: Meant, d: codered.core.Doc, lo: u64, hi: u64) {
+    let out: Vec<Tinge> = []
+    let (come, gone): (u64, u64) = (0, 0)
+    let k = lo
+    for x in m.marks {
+        while k < hi && d.moved[k].at + d.moved[k].gone <= x.from + come - gone { come += d.moved[k].come; gone += d.moved[k].gone; k += 1 }
+        let (from, to) = (x.from + come - gone, x.to + come - gone)
+        let whole = true
+        while k < hi && d.moved[k].at <= to {
+            let p = d.moved[k]
+            if p.at == to && p.gone > 0 { break }
+            let wordy = p.come <= 64 && joined(d.buf.read(p.at, std.num.min(p.at + p.come, d.buf.len())))
+            if p.at == to && !wordy { break }
+            if p.at < from || p.at + p.gone > to || !wordy { whole = false; break }
+            to = to + p.come - p.gone
+            come += p.come
+            gone += p.gone
+            k += 1
+        }
+        if whole && to > from { out.push(Tinge { from, to, word: x.word }) }
+    }
+    m.marks = move out
+}
+
+/// Whether all of it could be part of a name.
+priv fn joined(bytes: [u8]) -> bool {
+    for b in bytes { if !(b >= 128 || b == '_' || (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')) { return false } }
+    true
+}
+
+/// The colours from `lo` to `hi` in the line that starts at `start`, each from byte to byte of it,
+/// with those of brackets over them.
+pub fn Meant.dyes(m: Meant, start: u64, lo: u64, hi: u64, over: Vec<(u64, u64, ui.Color)>) -> Vec<(u64, u64, ui.Color)> {
+    let (a, b) = (0u64, m.marks.len())
+    while a < b { let mid = (a + b) / 2; if m.marks[mid].to <= start + lo { a = mid + 1 } else { b = mid } }
+    if a == m.marks.len() || m.marks[a].from >= start + hi { return over.clone() }
+    let out: Vec<(u64, u64, ui.Color)> = []
+    let j: u64 = 0
+    while a < m.marks.len() && m.marks[a].from < start + hi {
+        let x = m.marks[a]
+        a += 1
+        let .Some(ink) = m.inks[x.word] else { continue }
+        let from = if x.from > start { x.from - start } else { 0 }
+        let to = x.to - start
+        while j < over.len() && over[j].0 < to {
+            if over[j].0 > from { out.push((from, over[j].0, ink)) }
+            out.push(over[j])
+            from = std.num.max(from, over[j].1)
+            j += 1
+        }
+        if from < to { out.push((from, to, ink)) }
+    }
+    while j < over.len() { out.push(over[j]); j += 1 }
+    out
+}
+
+/// Whether the names in a file are coloured by what they mean.
+pub fn App.means(a: App, i: u64) -> bool { match a.format_of(i).meant { "on" => true, "off" => false, _ => a.meanings.on } }
+
+/// Works out the colours again, after a change of theme.
+pub fn App.dye_all(mut a: App) { for i in 0..a.files.len() { a.dye(i) } }
+
+priv fn App.dye(mut a: App, i: u64) {
+    let language = language_id(a.files[i].paint.language)
+    a.files[i].meant.inks = [a.meanings.ink(kind, mods, language) for (kind, mods) in a.files[i].meant.words]
+}
+
+/// Asks about what's in view, once the text has rested.
+pub fn App.ask_meant(mut a: App) {
+    for g in 0..a.groups.len() {
+        if a.groups[g].tabs.is_empty() { continue }
+        let .Some(i) = a.index(a.groups[g].tabs[a.groups[g].at].file) else { continue }
+        let m = a.files[i].meant.version
+        if m == a.files[i].doc.version || a.files[i].meant.due.id > 0 || a.now < a.files[i].meant.rest { continue }
+        if m > 0 && a.now < a.typed_at + MEANT_WAIT * MS { continue }
+        let .Some(t) = a.talk_of(i) else { continue }
+        if !(a.talks[t].session.phase is .Ready) || !a.talks[t].session.can.contains("semanticTokensProvider") || !a.means(i) { continue }
+        a.send_now()
+        let path = a.files[i].path.clone()
+        let lines = a.files[i].doc.buf.line_count()
+        a.files[i].meant.due = OutlineAsk { language: a.talks[t].language.clone(), id: a.talks[t].session.tokens(path, lines), version: a.files[i].doc.version }
+        a.asked_at = a.now
+    }
+}
+
+/// Takes an answer. False when it's to another question.
+pub fn App.take_meant(mut a: App, t: u64, id: u64, items: Vec<codered.lsp.Token>) -> bool {
+    let .Some(i) = a.meant_for(a.talks[t].language, id) else { return false }
+    let version = a.files[i].meant.due.version
+    a.files[i].meant.due = OutlineAsk {}
+    a.files[i].meant.tries = 0
+    // What was said of a text that has changed since would be off.
+    if version != a.files[i].doc.version { return true }
+    let words: Vec<(str, Vec<str>)> = []
+    let codes: Vec<(u64, u64)> = []
+    let marks: Vec<Tinge> = []
+    let (line, start, at, units, past): (u64, u64, u64, u64, u64) = (0, 0, 0, 0, 0)
+    let bytes: Vec<u8> = []
+    let fresh = true
+    let word: u64 = 0
+    let lines = a.files[i].doc.buf.line_count()
+    for x in items {
+        if x.line >= lines { break }
+        if fresh || x.line != line {
+            fresh = false
+            line = x.line
+            start = a.files[i].doc.buf.line_start(line)
+            bytes = a.files[i].doc.buf.read(start, if line + 1 < lines { a.files[i].doc.buf.line_start(line + 1) } else { a.files[i].doc.buf.len() })
+            at = 0
+            units = 0
+        }
+        if x.ch < units { continue }
+        at += codered.core.utf16_to_byte(bytes[at..], x.ch - units)
+        units = x.ch
+        let to = at + codered.core.utf16_to_byte(bytes[at..], x.len)
+        // Of two that overlap the first counts, as upstream.
+        if to == at || start + at < past || x.kind >= a.talks[t].session.kinds.len() { continue }
+        if word >= codes.len() || codes[word] != (x.kind, x.mods) {
+            word = 0
+            while word < codes.len() && codes[word] != (x.kind, x.mods) { word += 1 }
+            if word == codes.len() {
+                codes.push((x.kind, x.mods))
+                let mods: Vec<str> = []
+                let left = x.mods
+                for name in a.talks[t].session.mods { if left % 2 == 1 { mods.push(name.clone()) }; left /= 2 }
+                words.push((a.talks[t].session.kinds[x.kind].clone(), move mods))
+            }
+        }
+        past = start + to
+        marks.push(Tinge { from: start + at, to: past, word })
+    }
+    a.files[i].meant.version = version
+    a.files[i].meant.seen = version
+    a.files[i].meant.words = move words
+    a.files[i].meant.marks = move marks
+    a.dye(i)
+    a.stale = true
+    true
+}
+
+priv fn App.meant_for(a: App, language: str, id: u64) -> Option<u64> {
+    if id == 0 { return .None }
+    for i in 0..a.files.len() { if a.files[i].meant.due.id == id && a.files[i].meant.due.language == language { return .Some(i) } }
+    .None
+}
+
+/// A server that isn't ready yet refuses; it's asked some more times, and then not until the text changes.
+pub fn App.meant_not(mut a: App, language: str, id: u64) -> bool {
+    let .Some(i) = a.meant_for(language, id) else { return false }
+    let version = a.files[i].meant.due.version
+    a.files[i].meant.due = OutlineAsk {}
+    a.files[i].meant.tries += 1
+    if a.files[i].meant.tries >= MEANT_TRIES { a.files[i].meant.version = version; a.files[i].meant.tries = 0 } else { a.files[i].meant.rest = a.now + MEANT_AGAIN * MS }
+    true
+}
+
+/// What was said no longer holds; the colours stay until there are others.
+pub fn App.meant_again(mut a: App, language: str) {
+    for i in 0..a.files.len() { if language_id(a.files[i].paint.language) == language { a.files[i].meant.version = 0; a.files[i].meant.due = OutlineAsk {} } }
+}
+
+/// A server is gone, and what it said with it.
+pub fn App.drop_meant(mut a: App, language: str) {
+    for i in 0..a.files.len() { if language_id(a.files[i].paint.language) == language { a.files[i].meant = Meant {} } }
+    a.stale = true
+}
+
+/// `over`, with the meanings under them when they're wanted.
+pub fn App.dyed(a: App, i: u64, start: u64, lo: u64, hi: u64, over: Vec<(u64, u64, ui.Color)>, on: bool) -> Vec<(u64, u64, ui.Color)> {
+    if on && a.files[i].meant.seen == a.files[i].doc.version { a.files[i].meant.dyes(start, lo, hi, over) } else { over.clone() }
+}
+
+/// A kind with what else is said of it, and the question that's open.
+pub fn Meant.words_at(m: Meant, n: u64) -> str { let (kind, mods) = m.words[n].clone(); if mods.is_empty() { kind } else { "$kind+${std.text.join(mods, "+")}" } }
+pub fn Meant.due_id(m: Meant) -> u64 { m.due.id }

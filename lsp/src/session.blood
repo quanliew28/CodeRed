@@ -76,6 +76,10 @@ pub struct Action {
 @derive(Eq, Show)
 pub struct FileDeed { pub kind: FileKind, pub path: str, pub to: str = "", pub over: bool = false, pub skip: bool = false, pub after: u64 = 0 }
 
+/// What a stretch of text is: `kind` and the bits of `mods` count into the session's `kinds` and `mods`.
+@derive(Copy, Eq, Show)
+pub struct Token { pub line: u64, pub ch: u64, pub len: u64, pub kind: u64, pub mods: u64 }
+
 @derive(Copy, Eq, Show)
 pub enum FileKind { Make, Move, Drop }
 
@@ -89,6 +93,10 @@ pub enum Event {
     Hover { id: u64, text: str, plain: bool, range: Option<Range> }
     Places { id: u64, places: Vec<Place> }
     Symbols { id: u64, items: Vec<Symbol> }
+    /// In the order of the text.
+    Tokens { id: u64, items: Vec<Token> }
+    /// What was said of the tokens of any file may no longer hold.
+    Retint
     /// `at` is the one the server would pick.
     Signatures { id: u64, items: Vec<Signature>, at: u64 }
     /// `partial` when the server has more and wants to be asked again.
@@ -116,7 +124,11 @@ pub enum Event {
 pub enum Phase { Starting, Ready, Closing, Down }
 
 @derive(Copy, Eq)
-priv enum Ask { Start, Hover, Places, Symbols, Signatures, Actions, Resolve, Execute, Choices, Prepare, Rename, Format, Stop }
+priv enum Ask { Start, Hover, Places, Symbols, Tokens, Signatures, Actions, Resolve, Execute, Choices, Prepare, Rename, Format, Stop }
+
+/// What upstream's client says it knows.
+priv const KINDS: str = "\"namespace\",\"type\",\"class\",\"enum\",\"interface\",\"struct\",\"typeParameter\",\"parameter\",\"variable\",\"property\",\"enumMember\",\"event\",\"function\",\"method\",\"macro\",\"keyword\",\"modifier\",\"comment\",\"string\",\"number\",\"regexp\",\"operator\",\"decorator\",\"label\""
+priv const MODS: str = "\"declaration\",\"definition\",\"readonly\",\"static\",\"deprecated\",\"abstract\",\"async\",\"modification\",\"documentation\",\"defaultLibrary\""
 
 /// Larger messages than this end the conversation, since the length can't be trusted.
 priv const MESSAGE_MAX: u64 = 64_000_000
@@ -137,6 +149,11 @@ pub struct Session {
     pub can: Vec<str> = []
     /// Whether it wants to hear of folders that come and go.
     pub roams: bool = false
+    /// What its tokens can be, and what can be said about them besides.
+    pub kinds: Vec<str> = []
+    pub mods: Vec<str> = []
+    /// It gives the tokens of a whole file only when asked for a range.
+    priv ranged: bool = false
     priv inbox: Vec<u8> = []
     priv ids: u64 = 0
     priv asked: Vec<(u64, Ask)> = []
@@ -176,7 +193,7 @@ pub fn Session.new(root: str, pid: u64, folders: Vec<(str, str)> = []) -> Sessio
     let s = Session {}
     let uri = quote(to_uri(root))
     let all = if folders.is_empty() { folder_list([(root.clone(), root.clone())]) } else { folder_list(folders) }
-    let _ = s.ask(.Start, "initialize", "{\"processId\":${if pid == 0 { "null" } else { "$pid" }},\"clientInfo\":{\"name\":\"CodeRed\"},\"rootUri\":$uri,\"workspaceFolders\":$all,\"capabilities\":{\"general\":{\"positionEncodings\":[\"utf-16\"]},\"workspace\":{\"configuration\":true,\"workspaceFolders\":true,\"symbol\":{},\"applyEdit\":true,\"executeCommand\":{},\"workspaceEdit\":{\"documentChanges\":true,\"resourceOperations\":[\"create\",\"rename\",\"delete\"],\"failureHandling\":\"abort\"}},\"textDocument\":{\"synchronization\":{\"didSave\":true},\"publishDiagnostics\":{\"tagSupport\":{\"valueSet\":[1,2]}},\"hover\":{\"contentFormat\":[\"markdown\",\"plaintext\"]},\"definition\":{},\"declaration\":{},\"typeDefinition\":{},\"implementation\":{},\"codeAction\":{\"codeActionLiteralSupport\":{\"codeActionKind\":{\"valueSet\":[\"\",\"quickfix\",\"refactor\",\"refactor.extract\",\"refactor.inline\",\"refactor.rewrite\",\"source\",\"source.organizeImports\",\"source.fixAll\"]}},\"isPreferredSupport\":true,\"disabledSupport\":true,\"dataSupport\":true,\"resolveSupport\":{\"properties\":[\"edit\"]}},\"signatureHelp\":{\"contextSupport\":true,\"signatureInformation\":{\"documentationFormat\":[\"plaintext\"],\"activeParameterSupport\":true,\"parameterInformation\":{\"labelOffsetSupport\":true}}},\"documentSymbol\":{\"hierarchicalDocumentSymbolSupport\":true},\"references\":{},\"rename\":{\"prepareSupport\":true,\"prepareSupportDefaultBehavior\":1},\"formatting\":{},\"rangeFormatting\":{},\"completion\":{\"completionItem\":{\"snippetSupport\":true}}}}}")
+    let _ = s.ask(.Start, "initialize", "{\"processId\":${if pid == 0 { "null" } else { "$pid" }},\"clientInfo\":{\"name\":\"CodeRed\"},\"rootUri\":$uri,\"workspaceFolders\":$all,\"capabilities\":{\"general\":{\"positionEncodings\":[\"utf-16\"]},\"workspace\":{\"configuration\":true,\"workspaceFolders\":true,\"symbol\":{},\"semanticTokens\":{\"refreshSupport\":true},\"applyEdit\":true,\"executeCommand\":{},\"workspaceEdit\":{\"documentChanges\":true,\"resourceOperations\":[\"create\",\"rename\",\"delete\"],\"failureHandling\":\"abort\"}},\"textDocument\":{\"synchronization\":{\"didSave\":true},\"publishDiagnostics\":{\"tagSupport\":{\"valueSet\":[1,2]}},\"hover\":{\"contentFormat\":[\"markdown\",\"plaintext\"]},\"definition\":{},\"declaration\":{},\"typeDefinition\":{},\"implementation\":{},\"codeAction\":{\"codeActionLiteralSupport\":{\"codeActionKind\":{\"valueSet\":[\"\",\"quickfix\",\"refactor\",\"refactor.extract\",\"refactor.inline\",\"refactor.rewrite\",\"source\",\"source.organizeImports\",\"source.fixAll\"]}},\"isPreferredSupport\":true,\"disabledSupport\":true,\"dataSupport\":true,\"resolveSupport\":{\"properties\":[\"edit\"]}},\"signatureHelp\":{\"contextSupport\":true,\"signatureInformation\":{\"documentationFormat\":[\"plaintext\"],\"activeParameterSupport\":true,\"parameterInformation\":{\"labelOffsetSupport\":true}}},\"documentSymbol\":{\"hierarchicalDocumentSymbolSupport\":true},\"references\":{},\"semanticTokens\":{\"requests\":{\"range\":true,\"full\":true},\"tokenTypes\":[$KINDS],\"tokenModifiers\":[$MODS],\"formats\":[\"relative\"],\"overlappingTokenSupport\":false,\"multilineTokenSupport\":false,\"augmentsSyntaxTokens\":true},\"rename\":{\"prepareSupport\":true,\"prepareSupportDefaultBehavior\":1},\"formatting\":{},\"rangeFormatting\":{},\"completion\":{\"completionItem\":{\"snippetSupport\":true}}}}}")
     s
 }
 
@@ -223,6 +240,12 @@ pub fn Session.implementation(mut s: Session, path: str, p: Pos) -> u64 { s.ask(
 /// Everything with a name in a file, or whatever in the folder matches `want`.
 pub fn Session.symbols(mut s: Session, path: str) -> u64 { s.ask(.Symbols, "textDocument/documentSymbol", "{\"textDocument\":{\"uri\":${quote(to_uri(path))}}}") }
 pub fn Session.all_symbols(mut s: Session, want: str) -> u64 { s.ask(.Symbols, "workspace/symbol", "{\"query\":${quote(want)}}") }
+/// `lines` is how many the file has.
+pub fn Session.tokens(mut s: Session, path: str, lines: u64) -> u64 {
+    let file = "{\"textDocument\":{\"uri\":${quote(to_uri(path))}}"
+    if s.ranged { return s.ask(.Tokens, "textDocument/semanticTokens/range", "$file,\"range\":${range_json(Range { end: Pos { line: lines } })}}") }
+    s.ask(.Tokens, "textDocument/semanticTokens/full", "$file}")
+}
 pub fn Session.completion(mut s: Session, path: str, p: Pos) -> u64 { s.ask(.Choices, "textDocument/completion", at(path, p)) }
 
 priv fn range_json(r: Range) -> str { "{\"start\":{\"line\":${r.start.line},\"character\":${r.start.ch}},\"end\":{\"line\":${r.end.line},\"character\":${r.end.ch}}}" }
@@ -340,6 +363,10 @@ priv fn Session.take(mut s: Session, body: str) {
             }
             if v.get_view("result") is .Some(r) && r.get_view("capabilities") is .Some(c) {
                 if c.get_view("workspace") is .Some(w) && w.get_view("workspaceFolders") is .Some(f) && f.get_view("changeNotifications") is .Some(x) { s.roams = x.as_bool() ?? x.as_str() is .Some(_) }
+                if c.get_view("semanticTokensProvider") is .Some(p) {
+                    if p.get_view("legend") is .Some(l) { s.kinds = strings_of(l, "tokenTypes"); s.mods = strings_of(l, "tokenModifiers") }
+                    s.ranged = match p.get_view("full") { .Some(x) => x.as_bool() == Option<bool>.Some(false), .None => true }
+                }
                 if c.get_view("executeCommandProvider") is .Some(p) { s.commands = strings_of(p, "commands") }
                 if c.get_view("renameProvider") is .Some(p) && p.get_view("prepareProvider") is .Some(x) && (x.as_bool() ?? false) { s.can.push("prepareRename") }
                 if c.get_view("codeActionProvider") is .Some(p) && p.get_view("resolveProvider") is .Some(x) && (x.as_bool() ?? false) { s.can.push("codeActionResolve") }
@@ -390,6 +417,7 @@ priv fn Session.take(mut s: Session, body: str) {
             if v.get_view("result") is .Some(r) { symbols_of(r, "", 0, mut items) }
             s.events.push(.Symbols { id: n, items: move items })
         }
+        .Tokens => s.events.push(.Tokens { id: n, items: match v.get_view("result") { .Some(r) => tokens_of(r), .None => [] } })
         .Choices => s.events.push(.Choices { id: n, items: match v.get_view("result") { .Some(r) => choices_of(r), .None => [] }, partial: match v.get_view("result") { .Some(r) => match r.get_view("isIncomplete") { .Some(x) => x.as_bool() ?? false, .None => false }, .None => false } })
     }
 }
@@ -411,13 +439,14 @@ priv fn Session.answer(mut s: Session, method: str, id: str, v: std.json.Value) 
         s.events.push(.Apply { reply: id.clone(), files: move files, whole, deeds: move deeds })
         return
     }
+    if method == "workspace/semanticTokens/refresh" { s.events.push(.Retint) }
     let result: Option<str> = match method {
         "workspace/configuration" => {
             let n = match v.get_view("params") { .Some(p) => match p.get_view("items") { .Some(i) => i.len(), .None => 0 }, .None => 0 }
             let nulls: Vec<str> = ["null" for _ in 0..n]
             .Some("[${std.text.join(nulls, ",")}]")
         }
-        "client/registerCapability" | "client/unregisterCapability" | "window/workDoneProgress/create" | "window/showMessageRequest" => .Some("null")
+        "workspace/semanticTokens/refresh" | "client/registerCapability" | "client/unregisterCapability" | "window/workDoneProgress/create" | "window/showMessageRequest" => .Some("null")
         _ => .None
     }
     match result {
@@ -592,6 +621,24 @@ priv fn signatures_of(v: std.json.Value) -> Vec<Signature> {
 priv const SYMBOLS_MAX: u64 = 50_000
 
 /// Symbols in either form: a tree, whose branches name what holds them, or a flat list with places.
+/// Each is given by how far it starts after the one before.
+priv fn tokens_of(v: std.json.Value) -> Vec<Token> {
+    let .Some(d) = v.get_view("data") else { return [] }
+    let out: Vec<Token> = []
+    let line: u64 = 0
+    let ch: u64 = 0
+    for k in 0..d.len() / 5 {
+        let n: [u64; 5] = [0, 0, 0, 0, 0]
+        // No text is that long, and sums of these stay within bounds.
+        for i in 0..5 { if d.at_view(k * 5 + i) is .Some(x) { n[i] = std.num.min(x.as_u64() ?? 0, 4_000_000_000) } }
+        if n[0] > 0 { ch = 0 }
+        line += n[0]
+        ch += n[1]
+        out.push(Token { line, ch, len: n[2], kind: n[3], mods: n[4] })
+    }
+    out
+}
+
 priv fn symbols_of(v: std.json.Value, holder: str, deep: u64, mut out: Vec<Symbol>) {
     if !v.is_array() || deep > 64 { return }
     for i in 0..v.len() {
