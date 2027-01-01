@@ -360,10 +360,15 @@ priv fn Format.start(f: Format, mut d: codered.core.Doc) {
 pub fn App.new_file(mut a: App) {
     a.untitled += 1
     let doc = codered.core.Doc.from_str("")
-    a.settings.of("plaintext").start(mut doc)
+    // `files.defaultLanguage`, which may ask for the language of the file in front.
+    let id_of = match a.settings.default_language { "$${activeEditorLanguage}" => match a.here() { .Some(i) => language_id(a.files[i].paint.language), .None => "" }, other => other.clone() }
+    let paint: Option<Highlight> = if id_of.is_empty() { .None } else { a.highlighter_of(id_of) }
+    let language = match paint { .Some(h) => language_id(h.language), .None => "plaintext" }
+    a.settings.of(language).start(mut doc)
     let n = a.untitled
     let i = a.add("", "Untitled-$n", move doc)
-    a.files[i].encoding = a.settings.of("plaintext").encoding
+    a.files[i].encoding = a.settings.of(language).encoding
+    if move paint is .Some(h) { a.files[i].paint = move h }
     let id = a.files[i].id
     a.show(id)
 }
@@ -481,6 +486,8 @@ priv fn App.groom(mut a: App, i: u64, spare: bool) {
 /// Saves without being asked. Never puts a question in the way of somebody typing.
 priv fn App.auto_save(mut a: App, i: u64, spare: bool) needs { std.sys.Fs, std.os.Libc } {
     if a.question is .Some(_) || a.files[i].path.is_empty() || !a.files[i].doc.dirty() || a.files[i].conflict || a.files[i].damaged || a.files[i].doc.read_only { return }
+    let f = a.format_of(i)
+    if (f.auto_save_inside && !a.holds(a.files[i].path)) || (f.auto_save_clean && a.has_errors(a.files[i].path)) { a.files[i].tried = a.files[i].doc.version; return }
     let done = a.put_away(i, false, spare)
     a.files[i].tried = a.files[i].doc.version
     if done { a.after_save(i); return }
@@ -491,6 +498,8 @@ priv fn App.auto_save(mut a: App, i: u64, spare: bool) needs { std.sys.Fs, std.o
         a.say("$n has changed on disk, so it wasn't saved by itself. Save it to decide.")
     }
 }
+
+priv fn App.has_errors(a: App, path: str) -> bool { for t in a.troubles { if t.path == path { for p in t.items { if p.severity is .Error { return true } } } }; false }
 
 /// How long until a file has rested enough to be saved, in ms; `.None` when none is waiting.
 priv fn App.rest(a: App, i: u64) -> Option<u64> {
@@ -802,20 +811,42 @@ pub fn App.load_tree(mut a: App) needs { std.sys.Fs } {
     a.stale = true
 }
 
+priv struct Listed { dir: bool, name: str, time: i64 }
+
+/// Upstream's `FileSorter`, for `explorer.sortOrder`.
+priv fn tree_order(x: Listed, y: Listed, order: str, how: codered.core.Lexical) -> Ordering {
+    let folders = if x.dir == y.dir { Ordering.Equal } else if x.dir { Ordering.Less } else { Ordering.Greater }
+    match order {
+        "mixed" => ()
+        "filesFirst" => if !(folders is .Equal) { return folders.reverse() }
+        _ => if !(folders is .Equal) { return folders }
+    }
+    match order {
+        // Folders have no endings to go by.
+        "type" => if x.dir { codered.core.name_order(x.name, y.name, how) } else { codered.core.ending_order(x.name, y.name, how) }
+        "modified" => if x.time != y.time { y.time.cmp(x.time) } else { codered.core.name_order(x.name, y.name, how) }
+        _ => codered.core.name_order(x.name, y.name, how)
+    }
+}
+
 /// `ignored` when Git ignores the folder, and so all that's in it.
 priv fn App.list_into(a: App, dir: str, depth: u64, up: Option<u64>, ignored: bool, mut g: Ignores, mut out: Vec<Row>) needs { std.sys.Fs } {
     let items = (try std.sys.Fs.list(dir)).ok() ?? Vec.new<std.sys.DirEntry>()
-    let found: Vec<(bool, str, str)> = []
+    let found: Vec<Listed> = []
     let names = [e.name.clone() for e in items]
     let layer: Option<u64> = if ignored { .None } else { a.git_rules(mut g, dir, names, up) }
     for e in items {
         let path = join(dir, e.name)
         if a.left_out(g.root, below_dir(path, g.root), names) { continue }
         let is_dir = match e.kind { .Dir => true, .Symlink => match try std.sys.Fs.stat(path) { .Ok(s) => s.kind is .Dir, .Err(_) => false }, _ => false }
-        found.push((is_dir, std.text.ascii_lower_str(e.name), e.name.clone()))
+        // Only sorting by time looks at the time.
+        let time = if a.settings.sort_order == "modified" { match try std.sys.Fs.stat(path) { .Ok(s) => s.modified.ns, .Err(_) => 0 } } else { 0 }
+        found.push(Listed { dir: is_dir, name: e.name.clone(), time })
     }
-    found.sort_by({ (x: (bool, str, str), y: (bool, str, str)) -> Ordering => if x.0 != y.0 { if x.0 { Ordering.Less } else { Ordering.Greater } } else { x.1.cmp(y.1) } })
-    for (is_dir, _, name) in found {
+    let (order, reverse, how) = (a.settings.sort_order.clone(), a.settings.sort_reverse, a.settings.lexical())
+    found.sort_by({ (x: Listed, y: Listed) -> Ordering => if reverse { tree_order(y, x, order, how) } else { tree_order(x, y, order, how) } })
+    for x in found {
+        let (is_dir, name) = (x.dir, x.name.clone())
         let path = join(dir, name)
         let open = is_dir && a.opened.contains(path)
         let off = ignored || g.has(layer, below_dir(path, g.root), is_dir)
@@ -1289,6 +1320,8 @@ pub fn App.load_config(mut a: App) needs { std.sys.Fs } {
     if refresh {
         a.olds.clear()
         for i in 0..a.files.len() {
+            // A file with no name yet keeps the language it started as.
+            if a.files[i].path.is_empty() && a.files[i].view.is_empty() && a.files[i].paint.language != "Plain Text" { continue }
             if associated || !a.settings.associations.is_empty() || a.files[i].paint.by_grammar() || a.files[i].paint.language == "Plain Text" {
                 let paint = a.paint_for(i)
                 if paint.language != a.files[i].paint.language { a.untell(i) }

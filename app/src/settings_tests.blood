@@ -287,3 +287,101 @@ test "words end at the separators set, and the key that adds a cursor can be the
         }?
     }
 }
+
+/// Whether B.md has Git's letter beside it, and its colour.
+priv fn App.git_shows(a: App) -> (bool, bool) {
+    let (letter, ink) = (false, false)
+    for l in a.canvas.layers { for t in l.texts { if t.text == "M" { letter = true }; if t.text == "B.md" && t.color == a.theme.git_mod { ink = true } } }
+    (letter, ink)
+}
+
+priv fn App.language(a: App) -> str { match a.here() { .Some(i) => a.files[i].paint.language.clone(), .None => "" } }
+
+priv fn App.listed(a: App) -> str { std.text.join([r.name.clone() for r in a.rows], " ") }
+
+test "the explorer sorts and marks files as the settings say" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try std.sys.Fs.make_dir_all("$dir/zz")).is_ok()
+            for name in ["a10.rs", "a2.rs", "B.md"] { assert (try write("$dir/$name", "x")).is_ok() }
+            let ways: Vec<(str, str)> = [
+                ("", "sub zz a2.rs a10.rs B.md")
+                ("\"explorer.sortOrder\": \"mixed\"", "a2.rs a10.rs B.md sub zz")
+                ("\"explorer.sortOrder\": \"filesFirst\"", "a2.rs a10.rs B.md sub zz")
+                ("\"explorer.sortOrder\": \"type\"", "sub zz B.md a2.rs a10.rs")
+                ("\"explorer.sortOrderReverse\": true", "B.md a10.rs a2.rs zz sub")
+                ("\"explorer.sortOrderLexicographicOptions\": \"upper\"", "sub zz B.md a2.rs a10.rs")
+                ("\"explorer.sortOrderLexicographicOptions\": \"unicode\"", "sub zz B.md a10.rs a2.rs")
+            ]
+            for (setting, want) in ways {
+                a.settings = Settings.parse("{ $setting }")
+                a.load_tree()
+                let got = a.listed()
+                assert got == want
+            }
+            // By time: the newest first, among the files and among the folders.
+            std.time.sleep(std.time.millis(20))
+            assert (try write("$dir/B.md", "y")).is_ok()
+            a.settings = Settings.parse("{ \"explorer.sortOrder\": \"modified\" }")
+            a.load_tree()
+            assert a.listed().contains(" B.md a")
+            a.settings = Settings.parse("")
+            assert a.settings.tree_colours && a.settings.tree_badges && a.settings.git_marks
+            a.load_tree()
+            a.git.marks.insert("$dir/B.md", "M")
+            for (setting, want) in [("", (true, true)), ("\"explorer.decorations.badges\": false", (false, true)), ("\"explorer.decorations.colors\": false", (true, false)), ("\"git.decorations.enabled\": false", (false, false))] {
+                a.settings = Settings.parse("{ $setting }")
+                a.paint()
+                assert a.git_shows() == want
+            }
+        }?
+    }
+}
+
+test "a new file takes the language set, and saving by itself keeps to what's allowed" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.settings = Settings.parse("{ \"files.defaultLanguage\": \"python\", \"[python]\": { \"editor.tabSize\": 2 } }")
+            a.run(.NewFile)
+            assert a.language() == "Python" && a.files[a.here() ?? 9].doc.indent.size == 2
+            a.settings = Settings.parse("{ \"files.defaultLanguage\": \"$${activeEditorLanguage}\" }")
+            a.run(.NewFile)
+            assert a.language() == "Python"
+            a.settings = Settings.parse("{ \"files.defaultLanguage\": \"no-such-thing\" }")
+            a.run(.NewFile)
+            assert a.language() == "Plain Text"
+            // A file outside the folder isn't saved by itself when only those inside are to be.
+            assert (try std.sys.Fs.make_dir_all("$dir/../outside")).is_ok()
+            for (setting, inside, outside) in [("", "typed", "typed"), (", \"files.autoSaveWorkspaceFilesOnly\": true", "typed", "")] {
+                assert (try write("$dir/in.txt", "")).is_ok() && (try write("$dir/../outside/out.txt", "")).is_ok()
+                a.settings = Settings.parse("{ \"files.autoSave\": \"afterDelay\"$setting }")
+                for path in ["$dir/in.txt", "$dir/../outside/out.txt"] {
+                    assert a.open(path)
+                    a.put("typed")
+                    a.tick(a.now + 100 * MS)
+                    a.tick(a.now + 2000 * MS)
+                    let i = a.here() ?? 9
+                    a.files[i].doc.mark_saved()
+                    let at = a.group
+                    let k = a.groups[at].at
+                    a.close_tab(at, k)
+                }
+                assert (try got("$dir/in.txt")) == .Ok(inside.clone()) && (try got("$dir/../outside/out.txt")) == .Ok(outside.clone())
+            }
+            // Nor one with errors, until they're gone.
+            assert (try write("$dir/e.txt", "")).is_ok() && a.open("$dir/e.txt")
+            a.settings = Settings.parse("{ \"files.autoSave\": \"afterDelay\", \"files.autoSaveWhenNoErrors\": true }")
+            let path = a.files[a.here() ?? 9].path.clone()
+            a.troubles = [Trouble { path: path.clone(), language: "plaintext", items: [codered.lsp.Problem { range: codered.lsp.Range { start: codered.lsp.Pos { line: 0, ch: 0 }, end: codered.lsp.Pos { line: 0, ch: 1 } }, severity: .Error, message: "no", source: "" }] }]
+            a.put("typed")
+            a.tick(a.now + 100 * MS)
+            a.tick(a.now + 2000 * MS)
+            assert (try got(path)) == .Ok("")
+            a.troubles = []
+            a.put("!")
+            a.tick(a.now + 100 * MS)
+            a.tick(a.now + 2000 * MS)
+            assert (try got(path)) == .Ok("typed!")
+        }?
+    }
+}
