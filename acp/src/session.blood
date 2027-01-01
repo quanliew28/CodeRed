@@ -59,6 +59,8 @@ pub struct Item {
     pub call: Call = Call {}
     /// The agent's name for a message that comes in pieces.
     priv message: str = ""
+    /// What went with a message of yours, by name.
+    pub attached: Vec<str> = []
 }
 
 /// Something said, or a tool that ran, as it was written down.
@@ -94,6 +96,17 @@ pub struct Setting {
 /// A command the agent takes when a message starts with its name. `hint` says what may follow.
 @derive(Eq, Show)
 pub struct Slash { pub name: str, pub about: str, pub hint: str = "" }
+
+/// A file, or lines of one, that goes with a message. `label` is what it was shown as. With `text`
+/// it's embedded if the agent takes that; `part` is set when that's only some of the file.
+@derive(Eq, Show)
+pub struct Attach {
+    pub uri: str
+    pub name: str
+    pub label: str
+    pub text: Option<str> = .None
+    pub part: bool = false
+}
 
 /// What only the editor can do. `reply` goes back with the answer.
 @derive(Eq, Show)
@@ -134,6 +147,9 @@ pub struct Session {
     pub resumes: bool = false
     /// It couldn't take up the one it was asked to, so that one can only be read.
     pub lost: bool = false
+    /// The agent takes the text of files along with a message.
+    priv embeds: bool = false
+    priv held_with: Vec<Attach> = []
     /// Being told what was said before, which is here already.
     priv replaying: bool = false
     /// The earlier session this one is to go on with.
@@ -212,30 +228,46 @@ priv fn Session.hear(mut s: Session, who: Who, text: str, message: str) {
 }
 
 /// Sends what was typed. Before the session is there it waits.
-pub fn Session.prompt(mut s: Session, text: str) -> bool {
+pub fn Session.prompt(mut s: Session, text: str, with: Vec<Attach> = []) -> bool {
     if text.trim().is_empty() { return false }
+    let labels = [x.label.clone() for x in with]
     match s.phase {
         .Working | .Down => return false
-        .Ready => { s.add(Item { who: .You, text: text.clone() }); s.send_prompt(text) }
+        .Ready => { s.add(Item { who: .You, text: text.clone(), attached: move labels }); s.send_prompt(text, with.clone()) }
         _ => {
             if !s.held.is_empty() { return false }
-            s.add(Item { who: .You, text: text.clone() })
+            s.add(Item { who: .You, text: text.clone(), attached: move labels })
             s.held = text.clone()
+            s.held_with = with.clone()
         }
     }
     true
 }
 
-priv fn Session.send_prompt(mut s: Session, text: str) {
+/// The words first, since a command has to start the message, then what goes with them.
+priv fn Session.send_prompt(mut s: Session, text: str, with: Vec<Attach>) {
     s.phase = .Working
     s.cancelling = false
-    s.ask(.Prompt, "session/prompt", "{\"sessionId\":${quote(s.id)},\"prompt\":[{\"type\":\"text\",\"text\":${quote(text)}}]}")
+    let blocks: Vec<str> = [text_block(text)]
+    for x in with {
+        match x.text {
+            .Some(t) if s.embeds => blocks.push("{\"type\":\"resource\",\"resource\":{\"uri\":${quote(x.uri)},\"mimeType\":\"text/plain\",\"text\":${quote(t)}}}")
+            _ => {
+                blocks.push("{\"type\":\"resource_link\",\"uri\":${quote(x.uri)},\"name\":${quote(x.name)}}")
+                // A link can't say which lines, so those go as words.
+                if x.part && x.text is .Some(t) { blocks.push(text_block("${x.label}:\n```\n$t\n```")) }
+            }
+        }
+    }
+    s.ask(.Prompt, "session/prompt", "{\"sessionId\":${quote(s.id)},\"prompt\":[${std.text.join(blocks, ",")}]}")
     s.version += 1
 }
 
+priv fn text_block(text: str) -> str { "{\"type\":\"text\",\"text\":${quote(text)}}" }
+
 /// Stops the turn. Every question that waits is answered as cancelled, as the protocol demands.
 pub fn Session.cancel(mut s: Session) {
-    if !s.held.is_empty() { s.held = ""; s.note("Cancelled") }
+    if !s.held.is_empty() { s.held = ""; s.held_with.clear(); s.note("Cancelled") }
     if !(s.phase is .Working) || s.cancelling { return }
     s.cancelling = true
     s.send("{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":${quote(s.id)}}}")
@@ -310,6 +342,7 @@ pub fn Session.fail(mut s: Session, why: str) {
     s.scanned = 0
     s.asking.clear()
     s.held = ""
+    s.held_with.clear()
     s.cancelling = false
     for i in 0..s.items.len() { if s.items[i].who is .Tool && (s.items[i].call.status == "pending" || s.items[i].call.status == "in_progress") { s.items[i].call.status = "cancelled" } }
     if !why.is_empty() { s.wrong(why) }
@@ -343,7 +376,7 @@ pub fn Session.receive(mut s: Session, bytes: [u8]) {
     }
 }
 
-priv fn Session.send_held(mut s: Session) { if !s.held.is_empty() { let text = std.mem.take(mut s.held); s.send_prompt(text) } }
+priv fn Session.send_held(mut s: Session) { if !s.held.is_empty() { let text = std.mem.take(mut s.held); let with = std.mem.take(mut s.held_with); s.send_prompt(text, with) } }
 
 priv fn flag(v: std.json.Value, key: str) -> bool { match v.get_view(key) { .Some(x) => x.as_bool() ?? false, .None => false } }
 priv fn word(v: std.json.Value, key: str) -> str { match v.get_view(key) { .Some(x) => x.as_str() ?? "", .None => "" } }
@@ -399,6 +432,7 @@ priv fn Session.take(mut s: Session, line: str) {
             if r.get_view("agentInfo") is .Some(i) { let t = word(i, "title"); s.name = if t.is_empty() { word(i, "name") } else { t } }
             if r.get_view("agentCapabilities") is .Some(c) {
                 s.can_load = flag(c, "loadSession")
+                if c.get_view("promptCapabilities") is .Some(p) { s.embeds = flag(p.to_owned(), "embeddedContext") }
                 if c.get_view("sessionCapabilities") is .Some(k) { s.roams = there(k, "additionalDirectories"); s.can_resume = there(k, "resume") }
                 s.resumes = s.can_load || s.can_resume
             }

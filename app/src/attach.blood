@@ -1,0 +1,147 @@
+/// What goes with a message to the agent: files and lines of them, picked by name after `#` or from
+/// the editor. Nothing goes that isn't shown above the text first.
+namespace codered
+
+/// Lines count from 1, and 0 means the whole file. `outside` is set only where somebody asked for the
+/// file in the editor by name, which may be one from elsewhere.
+@derive(Eq, Show)
+pub struct Attached { pub path: str, pub from: u64 = 0, pub to: u64 = 0, pub outside: bool = false }
+
+/// More text than this isn't embedded; the agent gets a link.
+priv const EMBED_MAX: u64 = 1_000_000
+priv const ATTACHED_MAX: u64 = 20
+priv const FILES_SHOWN: u64 = 50
+
+pub fn App.attached_label(a: App, x: Attached) -> str {
+    let name = if x.outside { x.path.clone() } else { base_name(x.path) }
+    one_line(if x.from == 0 { name } else if x.from == x.to { "$name:${x.from}" } else { "$name:${x.from}-${x.to}" })
+}
+
+/// What a screen reader calls one, in upstream's words.
+pub fn App.attached_name(a: App, x: Attached) -> str {
+    let name = one_line(a.inside(x.path))
+    if x.from == 0 { "Attached file, $name" } else { "Attached file, $name, line ${x.from} to line ${x.to}" }
+}
+
+/// The file in the editor, and the lines selected there, if it's one that can go along.
+priv fn App.editor_part(a: App) -> Option<Attached> {
+    let .Some(i) = a.here() else { return .None }
+    if !a.files[i].view.is_empty() || a.files[i].path.is_empty() || a.files[i].damaged || a.files[i].unborn { return .None }
+    let doc = a.files[i].doc
+    let s = doc.cursor()
+    let x = Attached { path: a.files[i].path.clone() }
+    if !s.is_empty() {
+        let first = doc.buf.line_of(s.from())
+        let last = doc.buf.line_of(s.to())
+        // A selection that ends where a line starts hasn't taken any of it.
+        if last > first && doc.buf.line_start(last) == s.to() { last -= 1 }
+        x.from = first + 1
+        x.to = last + 1
+    }
+    .Some(move x)
+}
+
+/// What's offered without being attached: the editor's file, when it's in a folder that's open.
+pub fn App.suggested(a: App) -> Option<Attached> {
+    if !a.chat.locked.is_empty() || a.roots().is_empty() { return .None }
+    let .Some(x) = a.editor_part() else { return .None }
+    if !a.roots().any({ (r: str) -> bool => within(x.path, r) }) || a.chat.attached.contains(x) { return .None }
+    .Some(move x)
+}
+
+priv fn App.attach(mut a: App, move x: Attached) {
+    if a.chat.attached.contains(x) { return }
+    if a.chat.attached.len() >= ATTACHED_MAX { a.say("No more can be attached to one message."); return }
+    a.chat.attached.push(move x)
+    a.stale = true
+}
+
+pub fn App.attach_suggested(mut a: App) needs { std.sys.Fs } {
+    let .Some(x) = a.suggested() else { return }
+    if a.chat_path(x.path) is .None { a.say("${base_name(x.path)} leads outside the folders that are open, so it wasn't attached."); return }
+    a.attach(move x)
+}
+
+/// The commands: the file in the editor, or the lines selected in it.
+pub fn App.attach_here(mut a: App, lines: bool) needs { std.sys.Fs } {
+    let .Some(x) = a.editor_part() else { a.say("There's no file here to attach."); return }
+    if lines && x.from == 0 { a.say("Nothing is selected."); return }
+    if !lines { x.from = 0; x.to = 0 }
+    x.outside = a.chat_path(x.path) is .None
+    a.show_chat()
+    a.attach(move x)
+}
+
+/// "Add Context...": starts a `#` word, which lists the files.
+pub fn App.add_context(mut a: App) {
+    a.show_chat()
+    let text = a.chat.typed.buf.all()
+    let at = a.chat.typed.cursor().head
+    a.with_doc { mut d => { let _ = d.insert(if at == 0 || text[..at].ends_with(" ") || text[..at].ends_with("\n") { "#" } else { " #" }) } }
+    a.chat.shut = ""
+}
+
+// --- the `#` word -------------------------------------------------------------------------------------
+
+/// The word after a `#` that the cursor is at the end of: where the `#` is, and the word.
+pub fn App.hash_word(a: App) -> Option<(u64, str)> {
+    let text = a.chat.typed.buf.all()
+    let head = a.chat.typed.cursor().head
+    if head > text.len() { return .None }
+    let at = head
+    while at > 0 && text.byte(at - 1) != '#' && text.byte(at - 1) != ' ' && text.byte(at - 1) != '\n' { at -= 1 }
+    if at == 0 || text.byte(at - 1) != '#' || (at > 1 && text.byte(at - 2) != ' ' && text.byte(at - 2) != '\n') { return .None }
+    .Some((at - 1, text[at..head].clone()))
+}
+
+/// Brings the list of files that fit the `#` word up to date.
+pub fn App.find_attachable(mut a: App) {
+    let .Some((_, word)) = a.hash_word() else { a.chat.sought = ""; a.chat.found.clear(); return }
+    // The folder is read in slices between frames, as for Quick Open.
+    if a.lister.files.is_empty() && !a.lister.busy() { a.lister.due = true }
+    let key = "$word\n${a.lister.files.len()}"
+    if key == a.chat.sought { return }
+    a.chat.sought = key
+    a.chat.suggest_at = 0
+    let found: Vec<u64> = []
+    if word.is_empty() { for i in 0..std.num.min(a.lister.files.len(), FILES_SHOWN) { found.push(i) } } else {
+        let seeker = fuzzy.Matcher.new(.Smart)
+        for r in seeker.rank_lines(word, a.lister.files, FILES_SHOWN, .Fuzzy) { found.push(r.index) }
+    }
+    a.chat.found = [join(a.listed_in(i), a.lister.files[i]) for i in found]
+}
+
+/// Takes the file at `path` for the `#` word, which names it from then on.
+pub fn App.take_attachable(mut a: App, path: str) needs { std.sys.Fs } {
+    let .Some((from, _)) = a.hash_word() else { return }
+    if a.chat_path(path) is .None { a.say("${base_name(path)} leads outside the folders that are open, so it wasn't attached."); return }
+    let text = a.chat.typed.buf.all()
+    let head = a.chat.typed.cursor().head
+    let named = "#${base_name(path)} "
+    let d = codered.core.Doc.from_str("${text[..from]}$named${text[head..]}")
+    d.set_cursor(from + named.len())
+    a.chat.typed = move d
+    a.attach(Attached { path: path.clone() })
+}
+
+// --- what's sent --------------------------------------------------------------------------------------
+
+/// What's attached as it is now, unsaved text and all. `.Err` names the one that can't go.
+pub fn App.attachments(a: App) -> Result<Vec<codered.acp.Attach>, str> needs { std.sys.Fs } {
+    let out: Vec<codered.acp.Attach> = []
+    for x in a.chat.attached {
+        let label = a.attached_label(x)
+        let real = match a.chat_path(x.path) { .Some(p) => p, .None => if x.outside { real_path(x.path) } else { return .Err("$label isn't in the folders that are open any more.") } }
+        let text = match a.text_to_attach(real) { .Some(t) => t, .None => return .Err("$label can't be read as text.") }
+        let part = x.from > 0
+        let some = if !part { text } else {
+            let lines = text.split("\n")
+            if x.from > lines.len() { return .Err("$label isn't there any more.") }
+            std.text.join([lines[i].clone() for i in x.from - 1..std.num.min(x.to, lines.len())], "\n")
+        }
+        let uri = if part { "${codered.lsp.to_uri(real)}#L${x.from}-L${x.to}" } else { codered.lsp.to_uri(real) }
+        let given: Option<str> = if some.len() > EMBED_MAX { .None } else { .Some(move some) }
+        out.push(codered.acp.Attach { uri, name: base_name(x.path), label, text: move given, part })
+    }
+    .Ok(move out)
+}

@@ -761,3 +761,141 @@ test "chat: the agent's commands are completed after a slash" {
         }?
     }
 }
+
+// --- what goes with a message -------------------------------------------------------------------------
+
+/// A folder with two files, the first open.
+priv fn App.two_files(mut a: App, dir: str) needs { std.sys.Fs, std.os.Libc } {
+    assert (try write("$dir/a.txt", "one\ntwo\nthree\n")).is_ok()
+    assert (try write("$dir/sub/other.md", "# Other\n")).is_ok()
+    assert a.open("$dir/a.txt")
+}
+
+priv fn App.finds(mut a: App) needs { std.sys.Fs } { a.paint(); a.lister.due = true; a.list_some(100); a.paint() }
+
+test "chat: the editor's file is offered, and goes only when added" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.two_files(dir)
+            a.ready()
+            a.show_chat()
+            a.paint()
+            assert a.canvas.words().contains("+ a.txt") && a.chat.attached.is_empty()
+            a.types("go")
+            a.keys("enter")
+            let out = a.to_agent()
+            assert out.contains("\"prompt\":[{\"type\":\"text\",\"text\":\"go\"}]") && !out.contains("resource")
+            a.agent_says("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"stopReason\":\"end_turn\"}}")
+            assert a.press_on(.Chat { act: .Suggested })
+            assert a.chat.attached == [Attached { path: "$dir/a.txt" }] && a.chat_name(.Attached { at: 0 }) == "Attached file, a.txt"
+            a.paint()
+            assert a.press_on(.Chat { act: .Detach { at: 0 } }) && a.chat.attached.is_empty()
+            assert a.press_on(.Chat { act: .Suggested })
+            // This agent takes no text with a message, so it gets a link.
+            a.types("again")
+            a.keys("enter")
+            let sent = a.to_agent()
+            assert sent.contains("\"type\":\"resource_link\",\"uri\":\"${codered.lsp.to_uri("$dir/a.txt")}\",\"name\":\"a.txt\"") && !sent.contains("three")
+            assert a.chat.attached.is_empty()
+            a.paint()
+            assert a.canvas.words().contains("Attached: a.txt")
+        }?
+    }
+}
+
+test "chat: a selection goes as it is now, embedded where the agent takes that" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.two_files(dir)
+            let i = a.here() ?? 0
+            a.files[i].doc.set_cursor(4)
+            let _ = a.files[i].doc.insert("unsaved ")
+            a.files[i].doc.set_sel(4, 16)
+            a.ready_with("\"promptCapabilities\":{\"embeddedContext\":true}")
+            a.show_chat()
+            a.paint()
+            assert a.canvas.words().contains("+ a.txt:2")
+            a.run(.ChatAttachSelection)
+            assert a.chat_name(.Attached { at: 0 }) == "Attached file, a.txt, line 2 to line 2"
+            a.types("why")
+            a.keys("enter")
+            let out = a.to_agent()
+            assert out.contains("\"type\":\"resource\",\"resource\":{\"uri\":\"${codered.lsp.to_uri("$dir/a.txt")}#L2-L2\",\"mimeType\":\"text/plain\",\"text\":\"unsaved two\"}")
+            assert !out.contains("three")
+            // Saved with what was attached.
+            a.agent_says("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"stopReason\":\"end_turn\"}}")
+            a.run(.ChatNew)
+            a.reopen(0)
+            assert a.chat.talk[0].session.items[0].attached == ["a.txt:2"]
+        }?
+    }
+}
+
+test "chat: a selection for an agent without embedded context goes as a link and lines" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.two_files(dir)
+            let i = a.here() ?? 0
+            a.files[i].doc.set_sel(4, 7)
+            a.ready()
+            a.run(.ChatAttachSelection)
+            a.types("look")
+            a.keys("enter")
+            let out = a.to_agent()
+            assert out.contains("\"type\":\"resource_link\",\"uri\":\"${codered.lsp.to_uri("$dir/a.txt")}#L2-L2\"") && out.contains("a.txt:2:\\n```\\ntwo\\n```")
+        }?
+    }
+}
+
+test "chat: a # names a file of the folder, and one leading outside isn't taken" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.two_files(dir)
+            a.ready()
+            a.show_chat()
+            a.types("see #oth")
+            a.finds()
+            assert a.canvas.words().contains("other.md") && a.chat_completions().len() == 1
+            a.keys("enter")
+            assert a.chat.typed.buf.all() == "see #other.md " && a.chat.attached == [Attached { path: "$dir/sub/other.md" }]
+            assert a.to_agent().is_empty()
+            // Backspace takes it off only from an empty box.
+            a.chat.typed = codered.core.Doc.from_str("")
+            a.keys("backspace")
+            assert a.chat.attached.is_empty()
+            assert (try write("$dir/../secret", "no\n")).is_ok()
+            if (try std.sys.Fs.symlink("$dir/../secret", "$dir/out")).is_ok() {
+                a.chat.typed = codered.core.Doc.from_str("#out")
+                a.chat.typed.set_cursor(4)
+                a.take_attachable("$dir/out")
+                assert a.chat.attached.is_empty()
+                // Nor is it offered by itself when it's open.
+                assert a.open("$dir/out")
+                a.show_chat()
+                a.attach_suggested()
+                assert a.chat.attached.is_empty()
+            }
+            // Nor is a file from elsewhere offered.
+            assert a.open("$dir/../secret")
+            a.show_chat()
+            assert a.suggested() is .None
+            // Asked for by the command, it's shown with its whole path.
+            a.run(.ChatAttachFile)
+            assert a.chat.attached.len() == 1 && a.attached_label(a.chat.attached[0]).ends_with("/secret") && a.chat.attached[0].outside
+        }?
+    }
+}
+
+test "chat: nothing is sent when what's attached can't be read" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.two_files(dir)
+            a.ready()
+            a.show_chat()
+            a.chat.attached = [Attached { path: "$dir/gone.txt" }]
+            a.types("go")
+            a.keys("enter")
+            assert a.to_agent().is_empty() && a.chat.typed.buf.all() == "go" && a.chat.attached.len() == 1
+        }?
+    }
+}
