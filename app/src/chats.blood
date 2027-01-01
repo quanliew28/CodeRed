@@ -1,0 +1,322 @@
+/// Conversations with agents, kept after they're over: one file each in the profile's shared folder,
+/// for the user alone to read. Nothing goes into the workspace.
+namespace codered
+
+/// Beyond these the oldest go: whole conversations, and then what was said first in one.
+priv const CHATS_KEPT: u64 = 100
+priv const CHAT_BYTES: u64 = 1_000_000
+priv const TEXT_KEPT: u64 = 100_000
+priv const FIELD_KEPT: u64 = 8_000
+
+/// One in the list. `updated` is in ms since 1970.
+pub struct Past { pub file: str, pub title: str, pub agent: str, pub updated: u64 }
+
+/// The list while it's shown. `at` is the one the keys are on.
+pub struct History { pub list: Vec<Past> = [], pub at: u64 = 0, pub top: f32 = 0.0, pub follow: bool = true }
+
+priv fn App.chats_dir(a: App) -> str { join(a.shared(), "chats") }
+
+priv fn clipped(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    "${s[..std.text.floor_char_boundary(s, max)]}\n… (cut short when it was saved)"
+}
+
+priv fn who_word(who: codered.acp.Who) -> str { match who { .You => "you", .Agent => "agent", .Thought => "thought", .Tool => "tool", .Note => "note", .Wrong => "wrong" } }
+
+priv fn field_of(mut w: std.json.Writer, key: str, value: str) { w.key(key); w.str(value) }
+
+priv fn item_text(item: codered.acp.Item) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    field_of(mut w, "who", who_word(item.who))
+    if item.who is .Tool {
+        let c = item.call
+        field_of(mut w, "id", c.id)
+        field_of(mut w, "title", clipped(c.title, FIELD_KEPT))
+        field_of(mut w, "kind", c.kind)
+        field_of(mut w, "status", c.status)
+        field_of(mut w, "input", clipped(c.input, FIELD_KEPT))
+        w.key("places")
+        w.begin_array()
+        for i in 0..std.num.min(c.places.len(), 50) { w.str(c.places[i]) }
+        w.end_array()
+        w.key("content")
+        w.begin_array()
+        for i in 0..std.num.min(c.content.len(), 20) {
+            w.begin_object()
+            match c.content[i] {
+                .Words { text } => field_of(mut w, "text", clipped(text, FIELD_KEPT))
+                .Diff { path, old, new, made } => {
+                    field_of(mut w, "path", path)
+                    field_of(mut w, "old", clipped(old, FIELD_KEPT))
+                    field_of(mut w, "new", clipped(new, FIELD_KEPT))
+                    w.key("made")
+                    w.bool(made)
+                }
+                .Other { what } => field_of(mut w, "what", what)
+            }
+            w.end_object()
+        }
+        w.end_array()
+    } else { field_of(mut w, "text", clipped(item.text, TEXT_KEPT)) }
+    w.end_object()
+    std.json.Writer.finish(move w)
+}
+
+priv fn said_of(v: std.json.Value, key: str) -> str { match v.get_view(key) { .Some(x) => x.as_str() ?? "", .None => "" } }
+
+priv fn item_of(v: std.json.Value) -> codered.acp.Item {
+    let who = said_of(v, "who")
+    if who == "tool" {
+        let status = said_of(v, "status")
+        let c = codered.acp.Call { id: said_of(v, "id"), title: said_of(v, "title"), kind: said_of(v, "kind"), status: if status == "pending" || status == "in_progress" { "cancelled" } else { status }, input: said_of(v, "input") }
+        if v.get_view("places") is .Some(all) { for i in 0..all.len() { if all.at_view(i) is .Some(p) && p.as_str() is .Some(s) { c.places.push(s.clone()) } } }
+        if v.get_view("content") is .Some(all) {
+            for i in 0..all.len() {
+                let .Some(p) = all.at_view(i) else { continue }
+                let part = p.to_owned()
+                if part.get_view("path") is .Some(_) { c.content.push(.Diff { path: said_of(part, "path"), old: said_of(part, "old"), new: said_of(part, "new"), made: match part.get_view("made") { .Some(b) => b.as_bool() ?? false, .None => false } }) }
+                else if part.get_view("what") is .Some(_) { c.content.push(.Other { what: said_of(part, "what") }) }
+                else { c.content.push(.Words { text: said_of(part, "text") }) }
+            }
+        }
+        return codered.acp.Item.ran(move c)
+    }
+    codered.acp.Item.said(match who { "you" => .You, "agent" => .Agent, "thought" => .Thought, "wrong" => .Wrong, _ => .Note }, said_of(v, "text"))
+}
+
+/// What a conversation is called: what was first asked, on one line.
+priv fn title_of(s: codered.acp.Session) -> str {
+    for i in 0..s.items.len() {
+        if s.items[i].who is .You {
+            let line = codered.acp.shown(s.items[i].text.trim()).replace("\n", " ")
+            return if line.len() > 80 { "${line[..std.text.floor_char_boundary(line, 80)]}…" } else { line }
+        }
+    }
+    ""
+}
+
+/// Written beside it first and moved into place, so that it's never half there.
+priv fn write_private(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let tmp = "$path.tmp"
+    let _ = try std.sys.Fs.remove(tmp)
+    let opened = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), .CreateNew, 384u32)
+    let .Ok(fd) = move opened else { return false }
+    let written = (try std.sys.Fs.write_all(fd, std.bytes.of_str(text))).is_ok()
+    let closed = (try std.sys.Fs.close(move fd)).is_ok()
+    if written && closed && (try std.sys.Fs.rename(tmp, path)).is_ok() { return true }
+    let _ = try std.sys.Fs.remove(tmp)
+    false
+}
+
+/// Writes the conversation down if it has changed. Without `now` a turn that's going on is left
+/// until it's over.
+pub fn App.keep_chat(mut a: App, now: bool) needs { std.sys.Fs } {
+    if a.chat.talk.is_empty() { return }
+    let v = a.chat.talk[0].session.version
+    if v == a.chat.saved || (!now && a.chat.talk[0].session.phase is .Working) { return }
+    let title = title_of(a.chat.talk[0].session)
+    if title.is_empty() { return }
+    a.chat.saved = v
+    let failed = !a.write_chat(title)
+    if failed && !a.chat.unsaved { a.say("This conversation couldn't be saved.") }
+    a.chat.unsaved = failed
+}
+
+priv fn App.write_chat(mut a: App, title: str) -> bool needs { std.sys.Fs } {
+    if a.shared().is_empty() { return false }
+    let dir = a.chats_dir()
+    let _ = try std.sys.Fs.make_dir_all(a.shared())
+    let _ = try std.sys.Fs.create_dir_mode(dir, 448u32)
+    if a.chat.file.is_empty() {
+        let n: u64 = 0
+        while a.chat.file.is_empty() {
+            let name = "c${std.num.max(a.wall.ns, 0i64)}-${std.hash.fnv1a(std.bytes.of_str(a.kept.owner))}-$n"
+            if (try std.sys.Fs.stat(join(dir, "$name.json"))).is_err() { a.chat.file = name }
+            n += 1
+        }
+    }
+    let items: Vec<str> = []
+    let size: u64 = 0
+    let n = a.chat.talk[0].session.items.len()
+    // From the newest back, so what's left out is what was said first.
+    for back in 0..n {
+        let text = item_text(a.chat.talk[0].session.items[n - 1 - back])
+        if size + text.len() > CHAT_BYTES { break }
+        size += text.len() + 1
+        items.push(move text)
+    }
+    let ordered = [items[items.len() - 1 - i].clone() for i in 0..items.len()]
+    let w = std.json.Writer.new()
+    w.begin_object()
+    field_of(mut w, "place", a.place_key())
+    field_of(mut w, "title", title)
+    field_of(mut w, "agent", a.chat.agent)
+    field_of(mut w, "session", a.chat.talk[0].session.sid())
+    w.key("resumes")
+    w.bool(a.chat.talk[0].session.resumes)
+    w.key("updated")
+    w.u64(std.num.max(a.wall.ns, 0i64).to_u64() / 1_000_000)
+    w.key("plan")
+    w.begin_array()
+    for i in 0..a.chat.talk[0].session.plan.len() {
+        w.begin_object()
+        field_of(mut w, "text", clipped(a.chat.talk[0].session.plan[i].text, FIELD_KEPT))
+        field_of(mut w, "status", a.chat.talk[0].session.plan[i].status)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    let head = std.json.Writer.finish(move w)
+    let all = "${head[..head.len() - 1]},\"items\":[${std.text.join(ordered, ",")}]}"
+    let fresh = (try std.sys.Fs.stat(join(dir, "${a.chat.file}.json"))).is_err()
+    if !write_private(join(dir, "${a.chat.file}.json"), all) { return false }
+    if fresh { a.prune_chats() }
+    true
+}
+
+/// The names of what's kept, without their ending, the longest untouched first.
+priv fn App.chat_files(a: App) -> Vec<str> needs { std.sys.Fs } {
+    let dir = a.chats_dir()
+    let all = (try std.sys.Fs.list(dir)).ok() ?? []
+    let found: Vec<(i64, str)> = []
+    for e in all {
+        if !(e.kind is .File) || !e.name.ends_with(".json") { continue }
+        let .Ok(s) = try std.sys.Fs.stat(join(dir, e.name)) else { continue }
+        found.push((s.modified.ns, e.name[..e.name.len() - 5].clone()))
+    }
+    found.sort_by_key({ (x: (i64, str)) -> i64 => x.0 })
+    [x.1.clone() for x in found]
+}
+
+priv fn App.prune_chats(a: App) needs { std.sys.Fs } {
+    let all = a.chat_files()
+    if all.len() <= CHATS_KEPT { return }
+    let over = all.len() - CHATS_KEPT
+    let gone: u64 = 0
+    for name in all {
+        if gone == over { break }
+        if name == a.chat.file { continue }
+        let _ = try std.sys.Fs.remove(join(a.chats_dir(), "$name.json"))
+        gone += 1
+    }
+}
+
+priv fn App.read_chat(a: App, file: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let path = join(a.chats_dir(), "$file.json")
+    let .Ok(s) = try std.sys.Fs.stat(path) else { return .None }
+    if !(s.kind is .File) || s.len > CHAT_BYTES * 8 { return .None }
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(t) = text else { return .None }
+    let v = try { std.json.Value.parse(t)? } catch { std.json.Bad { .. } => { return .None } }
+    .Some(move v)
+}
+
+/// This folder's conversations, the latest first.
+pub fn App.past_chats(a: App) -> Vec<Past> needs { std.sys.Fs } {
+    let out: Vec<Past> = []
+    let place = a.place_key()
+    for file in a.chat_files() {
+        let .Some(v) = a.read_chat(file) else { continue }
+        if said_of(v, "place") != place { continue }
+        let updated = match v.get_view("updated") { .Some(x) => x.as_u64() ?? 0, .None => 0 }
+        out.push(Past { file: file.clone(), title: said_of(v, "title"), agent: said_of(v, "agent"), updated })
+    }
+    // Where the times are the same, the file written last comes first.
+    let turned = [Past { file: out[out.len() - 1 - i].file.clone(), title: out[out.len() - 1 - i].title.clone(), agent: out[out.len() - 1 - i].agent.clone(), updated: out[out.len() - 1 - i].updated } for i in 0..out.len()]
+    turned.sort_by_key({ (p: Past) -> u64 => u64.MAX - p.updated })
+    turned
+}
+
+pub fn App.show_history(mut a: App) needs { std.sys.Fs } {
+    a.show_chat()
+    if a.chat.history is .Some(_) { a.chat.history = .None; return }
+    a.keep_chat(true)
+    a.chat.history = .Some(History { list: a.past_chats() })
+}
+
+/// Puts a kept conversation in the view. It's only read until something is sent.
+pub fn App.open_past(mut a: App, k: u64, sure: bool) needs { std.sys.Fs } {
+    let .Some(h) = a.chat.history else { return }
+    if k >= h.list.len() { return }
+    let file = h.list[k].file.clone()
+    if file == a.chat.file && !a.chat.talk.is_empty() { a.chat.history = .None; a.stale = true; return }
+    if !sure && a.chat_busy() {
+        a.question = .Some(Question { file: k, title: "Open the other chat?", detail: "The request that's running will be stopped.", answers: [("Stop and Open", .ChatSwitch), ("Cancel", .Cancel)] })
+        a.stale = true
+        return
+    }
+    let .Some(v) = a.read_chat(file) else { a.say("That conversation can't be read any more."); return }
+    a.stop_agent()
+    a.keep_chat(true)
+    a.drop_chat()
+    let items: Vec<codered.acp.Item> = []
+    if v.get_view("items") is .Some(all) { for i in 0..all.len() { if all.at_view(i) is .Some(x) { items.push(item_of(x.to_owned())) } } }
+    let plan: Vec<codered.acp.Step> = []
+    if v.get_view("plan") is .Some(all) { for i in 0..all.len() { if all.at_view(i) is .Some(x) { let s = x.to_owned(); plan.push(codered.acp.Step { text: said_of(s, "text"), status: said_of(s, "status") }) } } }
+    let sid = said_of(v, "session")
+    let resumes = match v.get_view("resumes") { .Some(x) => x.as_bool() ?? false, .None => false }
+    let agent = said_of(v, "agent")
+    let known = a.settings.agents.any({ (s: AgentSpec) -> bool => s.name == agent })
+    let locked = if !resumes || sid.is_empty() { "$agent can't take up an earlier conversation, so this one can only be read." } else if !known { "No agent called $agent is set up, so this one can only be read." } else { "" }
+    a.chat.talk.push(Talking { session: codered.acp.Session.kept(sid, resumes, move items, move plan), command: [], env: [], dir: "" })
+    a.chat.agent = agent
+    a.chat.file = file
+    a.chat.locked = locked
+    a.chat.history = .None
+    a.stale = true
+}
+
+/// Asks before a kept conversation is deleted.
+pub fn App.forget_chat(mut a: App, k: u64, sure: bool) needs { std.sys.Fs } {
+    let .Some(h) = a.chat.history else { return }
+    if k >= h.list.len() { return }
+    if !sure {
+        a.question = .Some(Question { file: k, title: "Are you sure you want to delete this chat session?", detail: "${h.list[k].title}\nThis action cannot be undone.", answers: [("Delete", .ChatForget), ("Cancel", .Cancel)] })
+        a.stale = true
+        return
+    }
+    let file = h.list[k].file.clone()
+    // The one that's shown goes with its file.
+    if file == a.chat.file { a.stop_agent(); a.drop_chat() }
+    if (try std.sys.Fs.remove(join(a.chats_dir(), "$file.json"))).is_err() { a.say("The conversation couldn't be deleted.") }
+    let list = a.past_chats()
+    let at = if list.is_empty() { 0 } else { std.num.min(k, list.len() - 1) }
+    a.chat.history = .Some(History { list, at })
+    a.stale = true
+}
+
+/// The keys of the list. True when the key is used up.
+pub fn App.history_key(mut a: App, c: str) -> bool needs { std.sys.Fs } {
+    let .Some(h) = a.chat.history else { return false }
+    let (n, at) = (h.list.len(), h.at)
+    match c {
+        "up" => a.move_history(if at > 0 { at - 1 } else { 0 })
+        "down" => a.move_history(if at + 1 < n { at + 1 } else { at })
+        "enter" => a.open_past(at, false)
+        "delete" | "cmd+backspace" => a.forget_chat(at, false)
+        "escape" => a.chat.history = .None
+        _ => return false
+    }
+    a.stale = true
+    true
+}
+
+priv fn App.move_history(mut a: App, to: u64) {
+    let held = std.mem.take(mut a.chat.history)
+    if move held is .Some(h) { let x = move h; x.at = to; x.follow = true; a.chat.history = .Some(move x) }
+}
+
+/// The section a time belongs under, as upstream groups sessions.
+pub fn App.chat_age(a: App, updated: u64) -> str {
+    let then = (updated.to_i64() + a.zone * 1000) / 86_400_000
+    let today = (std.num.max(a.wall.ns, 0i64) / 1_000_000 + a.zone * 1000) / 86_400_000
+    if then >= today { "Today" } else if then == today - 1 { "Yesterday" } else if then > today - 7 { "Last 7 days" } else { "Older" }
+}
+
+/// The time of day for the latest, else the date.
+pub fn App.chat_when(a: App, updated: u64) -> str {
+    let at = std.time.at_offset(std.time.Timestamp { ns: updated.to_i64() * 1_000_000 }, a.zone)
+    let section = a.chat_age(updated)
+    std.time.format_civil(at, if section == "Today" || section == "Yesterday" { "%H:%M" } else { "%Y-%m-%d" })
+}

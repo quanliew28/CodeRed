@@ -61,6 +61,10 @@ pub struct Item {
     priv message: str = ""
 }
 
+/// Something said, or a tool that ran, as it was written down.
+pub fn Item.said(who: Who, text: str) -> Item { Item { who, text: text.clone() } }
+pub fn Item.ran(move call: Call) -> Item { Item { who: .Tool, call: move call } }
+
 /// A question about a tool call, waiting for somebody to choose. The call is as it was when asked.
 @derive(Eq, Show)
 pub struct Asking { pub reply: str, pub call: Call, pub choices: Vec<Choice> }
@@ -80,7 +84,7 @@ pub enum Event {
 }
 
 @derive(Eq)
-priv enum Ask { Start, Open, SignIn, Prompt }
+priv enum Ask { Start, Open, Resume, SignIn, Prompt }
 
 pub struct Session {
     pub phase: Phase = .Starting
@@ -99,6 +103,16 @@ pub struct Session {
     pub version: u64 = 0
     /// Items let go of from the front.
     pub dropped: u64 = 0
+    /// The agent can take this conversation up again later, as it said itself.
+    pub resumes: bool = false
+    /// It couldn't take up the one it was asked to, so that one can only be read.
+    pub lost: bool = false
+    /// Being told what was said before, which is here already.
+    priv replaying: bool = false
+    /// The earlier session this one is to go on with.
+    priv past: str = ""
+    priv can_load: bool = false
+    priv can_resume: bool = false
     priv id: str = ""
     priv root: str = ""
     priv more: Vec<str> = []
@@ -114,12 +128,20 @@ pub struct Session {
 priv fn quote(s: str) -> str { let w = std.json.Writer.new(); w.str(s); std.json.Writer.finish(move w) }
 
 /// Begins by introducing the editor. `root` is where the session works and `more` the other folders
-/// of a workspace; both are absolute.
-pub fn Session.new(root: str, version: str, more: Vec<str> = []) -> Session {
-    let s = Session { root: root.clone(), more: more.clone() }
+/// of a workspace; both are absolute. With `past`, an earlier session's name, it goes on with that.
+pub fn Session.new(root: str, version: str, more: Vec<str> = [], past: str = "") -> Session {
+    let s = Session { root: root.clone(), more: more.clone(), past: past.clone() }
     s.ask(.Start, "initialize", "{\"protocolVersion\":$PROTOCOL,\"clientCapabilities\":{\"fs\":{\"readTextFile\":true,\"writeTextFile\":true},\"terminal\":false},\"clientInfo\":{\"name\":\"codered\",\"title\":\"CodeRed\",\"version\":${quote(version)}}}")
     s
 }
+
+/// A conversation from before, with no agent on the other end. `sid` is the agent's name for it.
+pub fn Session.kept(sid: str, resumes: bool, move items: Vec<Item>, move plan: Vec<Step>) -> Session {
+    Session { phase: .Down, id: sid.clone(), resumes, items: move items, plan: move plan }
+}
+
+/// The agent's name for the session; empty before it has one.
+pub fn Session.sid(s: Session) -> str { s.id.clone() }
 
 priv fn Session.send(mut s: Session, body: str) { s.out.push_bytes(std.bytes.of_str("$body\n")) }
 
@@ -220,7 +242,19 @@ pub fn Session.sign_in(mut s: Session, method: str) {
 priv fn Session.open(mut s: Session) {
     s.phase = .Opening
     let more = if s.roams && !s.more.is_empty() { ",\"additionalDirectories\":[${std.text.join([quote(p) for p in s.more], ",")}]" } else { "" }
-    s.ask(.Open, "session/new", "{\"cwd\":${quote(s.root)},\"mcpServers\":[]$more}")
+    let rest = "\"cwd\":${quote(s.root)},\"mcpServers\":[]$more}"
+    if s.past.is_empty() { s.ask(.Open, "session/new", "{$rest"); return }
+    if !s.can_resume && !s.can_load { s.lose("It can't go on with an earlier one."); return }
+    s.id = s.past.clone()
+    // Resuming says nothing again. Loading does, before it answers.
+    s.replaying = !s.can_resume
+    s.ask(.Resume, if s.can_resume { "session/resume" } else { "session/load" }, "{\"sessionId\":${quote(s.id)},$rest")
+}
+
+priv fn Session.lose(mut s: Session, why: str) {
+    s.lost = true
+    s.resumes = false
+    s.fail("The agent couldn't take up this conversation. $why")
 }
 
 /// The conversation is over. What was said stays.
@@ -265,6 +299,9 @@ pub fn Session.receive(mut s: Session, bytes: [u8]) {
     }
 }
 
+priv fn Session.send_held(mut s: Session) { if !s.held.is_empty() { let text = std.mem.take(mut s.held); s.send_prompt(text) } }
+
+priv fn flag(v: std.json.Value, key: str) -> bool { match v.get_view(key) { .Some(x) => x.as_bool() ?? false, .None => false } }
 priv fn word(v: std.json.Value, key: str) -> str { match v.get_view(key) { .Some(x) => x.as_str() ?? "", .None => "" } }
 priv fn number(v: std.json.Value, key: str) -> u64 { match v.get_view(key) { .Some(x) => x.as_u64() ?? 0, .None => 0 } }
 priv fn there(v: std.json.Value, key: str) -> bool { match v.get_view(key) { .Some(x) => !x.is_null(), .None => false } }
@@ -286,7 +323,7 @@ priv fn Session.take(mut s: Session, line: str) {
     let id: Option<u64> = match v.get_view("id") { .Some(i) => i.as_u64(), .None => .None }
     let .Some(n) = id else { return }
     let what: Option<Ask> = .None
-    for i in 0..s.asked.len() { if s.asked[i].0 == n { what = .Some(if s.asked[i].1 is .Start { .Start } else if s.asked[i].1 is .Open { .Open } else if s.asked[i].1 is .SignIn { .SignIn } else { .Prompt }); let _ = try s.asked.remove(i); break } }
+    for i in 0..s.asked.len() { if s.asked[i].0 == n { what = .Some(if s.asked[i].1 is .Start { .Start } else if s.asked[i].1 is .Open { .Open } else if s.asked[i].1 is .Resume { .Resume } else if s.asked[i].1 is .SignIn { .SignIn } else { .Prompt }); let _ = try s.asked.remove(i); break } }
     let .Some(w) = what else { return }
     if v.get_view("error") is .Some(e) {
         let why = word(e, "message")
@@ -295,6 +332,7 @@ priv fn Session.take(mut s: Session, line: str) {
             .Start => s.fail("The agent wouldn't start. $why")
             .Open => if auth && !s.methods.is_empty() { s.phase = .SignIn; s.note("The agent asks you to sign in.") } else { s.fail(if auth { "The agent asks you to sign in. Do that with its own program first. $why" } else { "The agent couldn't open a session. $why" }) }
             .SignIn => { s.phase = .SignIn; s.wrong("Signing in didn't work. $why") }
+            .Resume => if auth && !s.methods.is_empty() { s.phase = .SignIn; s.note("The agent asks you to sign in.") } else if auth { s.fail("The agent asks you to sign in. Do that with its own program first. $why") } else { s.lose(why) }
             .Prompt => { s.phase = .Ready; s.cancelling = false; s.drop_asking(); s.wrong(if why.is_empty() { "The request failed." } else { why }) }
         }
         s.version += 1
@@ -306,7 +344,11 @@ priv fn Session.take(mut s: Session, line: str) {
         .Start => {
             if number(r, "protocolVersion") != PROTOCOL { s.fail("The agent speaks version ${number(r, "protocolVersion")} of the protocol, and CodeRed only version $PROTOCOL."); return }
             if r.get_view("agentInfo") is .Some(i) { let t = word(i, "title"); s.name = if t.is_empty() { word(i, "name") } else { t } }
-            if r.get_view("agentCapabilities") is .Some(c) && c.get_view("sessionCapabilities") is .Some(k) { s.roams = there(k, "additionalDirectories") }
+            if r.get_view("agentCapabilities") is .Some(c) {
+                s.can_load = flag(c, "loadSession")
+                if c.get_view("sessionCapabilities") is .Some(k) { s.roams = there(k, "additionalDirectories"); s.can_resume = there(k, "resume") }
+                s.resumes = s.can_load || s.can_resume
+            }
             if r.get_view("authMethods") is .Some(all) && all.is_array() {
                 for i in 0..all.len() {
                     let .Some(m) = all.at_view(i) else { continue }
@@ -322,7 +364,13 @@ priv fn Session.take(mut s: Session, line: str) {
             if s.id.is_empty() { s.fail("The agent opened a session without a name."); return }
             s.phase = .Ready
             s.version += 1
-            if !s.held.is_empty() { let text = std.mem.take(mut s.held); s.send_prompt(text) }
+            s.send_held()
+        }
+        .Resume => {
+            s.replaying = false
+            s.phase = .Ready
+            s.version += 1
+            s.send_held()
         }
         .Prompt => {
             s.phase = .Ready
@@ -344,6 +392,8 @@ priv fn Session.take(mut s: Session, line: str) {
 
 priv fn Session.update(mut s: Session, u: std.json.Value) {
     let what = word(u, "sessionUpdate")
+    // The conversation told again is here already, as it was written down.
+    if s.replaying && (what.ends_with("_chunk") || what == "tool_call" || what == "tool_call_update" || what == "plan") { return }
     match what {
         "agent_message_chunk" | "agent_thought_chunk" => if u.get_view("content") is .Some(c) {
             let text = block(c.to_owned())
@@ -446,6 +496,8 @@ priv fn Session.asked_of_us(mut s: Session, method: str, reply: str, p: std.json
     let path = word(p, "path")
     if path.is_empty() { s.refuse(reply, -32602, "No path"); return }
     if method == "fs/read_text_file" { s.events.push(.Read { reply: reply.clone(), path, line: number(p, "line"), limit: number(p, "limit") }); return }
+    // Nothing of an old conversation is done again.
+    if s.replaying { s.refuse(reply, -32603, "The conversation is being loaded."); return }
     if s.cancelling { s.refuse(reply, -32800, "Request cancelled"); return }
     let .Some(text) = p.get_view("content") else { s.refuse(reply, -32602, "No content"); return }
     let .Some(t) = text.as_str() else { s.refuse(reply, -32602, "No content"); return }

@@ -57,6 +57,14 @@ pub struct Chat {
     pub laid: Vec<ChatLaid> = []
     /// The rows of what's typed, for clicks: where each is in the text.
     pub rows: Vec<(u64, u64, ui.Rect)> = []
+    /// The conversation's file among those kept, and the version of it that was last written.
+    pub file: str = ""
+    pub saved: u64 = 0
+    pub unsaved: bool = false
+    /// Why this one can only be read; empty when it can go on.
+    pub locked: str = ""
+    /// The list of earlier conversations, while it's shown.
+    pub history: Option<History> = .None
     ids: u64 = 0
 }
 
@@ -64,7 +72,7 @@ pub fn Chat.new() -> Chat { Chat { typed: codered.core.Doc.from_str("") } }
 
 /// What a click in the view means.
 @derive(Copy, Eq)
-pub enum ChatAct { Close, New, Stop, Cancel, Send, Agent, Settings, Flip { at: u64 }, Choose { at: u64 }, SignIn { at: u64 }, Show { at: u64 }, Keep { at: u64 }, Undo { at: u64 }, Edge }
+pub enum ChatAct { Close, New, Stop, Cancel, Send, Agent, Settings, Flip { at: u64 }, Choose { at: u64 }, SignIn { at: u64 }, Show { at: u64 }, Keep { at: u64 }, Undo { at: u64 }, Edge, History, Past { at: u64 }, Forget { at: u64 } }
 
 /// More than this isn't handed to an agent or taken from one.
 priv const FILE_MAX: u64 = 10_000_000
@@ -98,6 +106,7 @@ pub fn App.chat_do(mut a: App, cmd: Cmd) needs { std.sys.Fs, std.os.Libc } {
         .ChatStart => { a.show_chat(); if !a.chat_running() { let _ = a.start_agent() } }
         .ChatStop => a.stop_agent()
         .ChatCancel => a.cancel_turn()
+        .ChatHistory => a.show_history()
         _ => ()
     }
 }
@@ -108,16 +117,26 @@ pub fn App.start_agent(mut a: App) -> bool needs { std.sys.Fs } {
     // A session works in a folder, and a window without one isn't anybody's to trust.
     if a.roots().is_empty() { a.say("Open a folder to chat with an agent."); return false }
     if !a.trusted() { a.ask_trust(true); return false }
+    if !a.chat.locked.is_empty() { a.say(a.chat.locked); return false }
     let .Some(spec) = a.chat_agent() else { a.say("No agent is set up. Name one under codered.agents in your own settings."); return false }
     let all = [real_path(r) for r in a.roots()]
     let dir = all[0].clone()
     let more = [all[i].clone() for i in 1..all.len()]
-    let session = codered.acp.Session.new(dir, "0.4.0", more)
+    // The same agent goes on with the conversation, if it can.
+    let past = if !a.chat.talk.is_empty() && a.chat.talk[0].session.resumes && spec.name == a.chat.agent { a.chat.talk[0].session.sid() } else { "" }
+    let on = !past.is_empty()
+    let session = codered.acp.Session.new(dir, "0.4.0", more, past)
     if !a.chat.talk.is_empty() {
         let items = std.mem.take(mut a.chat.talk[0].session.items)
-        if !items.is_empty() { session.items = move items; session.note("New session") }
+        if !items.is_empty() {
+            session.items = move items
+            session.plan = std.mem.take(mut a.chat.talk[0].session.plan)
+            if !on { session.note("New session") }
+        }
         a.chat.talk.clear()
     }
+    a.chat.saved = 0
+    a.chat.history = .None
     a.chat.gen += 1
     a.chat.agent = spec.name.clone()
     a.chat.talk.push(Talking { session: move session, command: spec.command.clone(), env: spec.env.clone(), dir })
@@ -136,30 +155,42 @@ pub fn App.stop_agent(mut a: App) {
     a.stale = true
 }
 
-/// Throws the conversation away, after asking when there is one. Files it changed stay listed.
-pub fn App.new_chat(mut a: App, sure: bool) {
+/// Puts the conversation away. It's kept, so this asks only when a request would be stopped or it
+/// couldn't be saved. Files it changed stay listed.
+pub fn App.new_chat(mut a: App, sure: bool) needs { std.sys.Fs } {
+    a.keep_chat(true)
     let said = !a.chat.talk.is_empty() && !a.chat.talk[0].session.items.is_empty()
-    if said && !sure {
-        a.question = .Some(Question { file: 0, title: "Start a new chat?", detail: "This conversation isn't saved anywhere, so it will be gone.", answers: [("Start New Chat", .ChatClear), ("Cancel", .Cancel)] })
+    if said && !sure && (a.chat_busy() || a.chat.unsaved) {
+        a.question = .Some(Question { file: 0, title: "Start a new chat?", detail: if a.chat.unsaved { "This conversation couldn't be saved, so it will be gone." } else { "The request that's running will be stopped." }, answers: [("Start New Chat", .ChatClear), ("Cancel", .Cancel)] })
         a.stale = true
         return
     }
     a.stop_agent()
+    a.keep_chat(true)
+    a.drop_chat()
+    a.chat.history = .None
+}
+
+/// Takes the conversation out of the view.
+pub fn App.drop_chat(mut a: App) {
     a.chat.talk.clear()
     a.chat.flipped.clear()
     a.chat.laid.clear()
     a.chat.back = 0.0
+    a.chat.file = ""
+    a.chat.saved = 0
+    a.chat.unsaved = false
+    a.chat.locked = ""
     a.stale = true
 }
 
 /// Leaving the folder ends everything that belongs to it.
-pub fn App.leave_chat(mut a: App) {
+pub fn App.leave_chat(mut a: App) needs { std.sys.Fs } {
     a.stop_agent()
-    a.chat.talk.clear()
+    a.keep_chat(true)
+    a.drop_chat()
     a.chat.edits.clear()
-    a.chat.flipped.clear()
-    a.chat.laid.clear()
-    a.chat.back = 0.0
+    a.chat.history = .None
 }
 
 pub fn App.send_chat(mut a: App) needs { std.sys.Fs } {
@@ -170,6 +201,7 @@ pub fn App.send_chat(mut a: App) needs { std.sys.Fs } {
         a.chat.typed = codered.core.Doc.from_str("")
         a.chat.back = 0.0
         a.stale = true
+        a.keep_chat(true)
     }
 }
 
@@ -188,7 +220,10 @@ pub fn App.chat_events(mut a: App) needs { std.sys.Fs, std.os.Libc } {
     for e in std.mem.take(mut a.chat.talk[0].session.events) {
         match e {
             .Said { text } => a.log("Agent", text)
-            .Down { .. } => a.refuse_writes("The session ended.")
+            .Down { .. } => {
+                a.refuse_writes("The session ended.")
+                if a.chat.talk[0].session.lost { a.chat.locked = "${a.chat.agent} can't take up this conversation, so it can only be read." }
+            }
             .Read { reply, path, line, limit } => a.chat_read(reply, path, line, limit)
             .Write { reply, path, text } => {
                 a.chat.ids += 1
@@ -197,6 +232,7 @@ pub fn App.chat_events(mut a: App) needs { std.sys.Fs, std.os.Libc } {
         }
     }
     a.chat_writes()
+    a.keep_chat(false)
 }
 
 /// Where `path` really is, if that's a place inside the folders that are open. Links are followed
@@ -476,6 +512,8 @@ pub fn App.chat_answer(mut a: App, answer: Answer, about: u64) needs { std.sys.F
     let waiting = !a.chat.writes.is_empty() && a.chat.writes[0].id == about
     match answer {
         .ChatClear => a.new_chat(true)
+        .ChatSwitch => a.open_past(about, true)
+        .ChatForget => a.forget_chat(about, true)
         .ChatUndo => a.undo_edit(about, true)
         .ChatWrite => { if waiting { a.chat.writes[0].cleared = true }; a.chat_writes() }
         .ChatRefuse => { if waiting { let reply = a.chat.writes[0].reply.clone(); a.finish_write(reply, .Some("Somebody refused the change.")) }; a.chat_writes() }
@@ -488,6 +526,7 @@ pub fn App.chat_answer(mut a: App, answer: Answer, about: u64) needs { std.sys.F
 
 /// Enter sends and Shift+Enter starts a line, as upstream's input does. True when the key is used up.
 pub fn App.chat_key(mut a: App, c: str) -> bool needs { std.sys.Fs } {
+    if a.history_key(c) { return true }
     match c {
         "enter" => a.send_chat()
         "shift+enter" => a.with_doc { mut d => { let _ = d.insert("\n") } }
@@ -528,6 +567,9 @@ pub fn App.chat_press(mut a: App, act: ChatAct) needs { std.sys.Fs, std.os.Libc 
         .Keep { at } => a.keep_edit(at)
         .Undo { at } => a.undo_edit(at, false)
         .Edge => a.grab = .Chat
+        .History => a.show_history()
+        .Past { at } => a.open_past(at, false)
+        .Forget { at } => a.forget_chat(at, false)
     }
 }
 

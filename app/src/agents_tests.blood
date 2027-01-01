@@ -274,7 +274,7 @@ test "chat: undoing the agent's changes asks when more would be lost" {
     }
 }
 
-test "chat: a new chat asks before dropping the conversation, and stopping keeps it" {
+test "chat: a new chat keeps the conversation, and asks before it stops a request" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
         at_work { mut a, dir =>
             a.asked_something()
@@ -283,16 +283,16 @@ test "chat: a new chat asks before dropping the conversation, and stopping keeps
             a.paint()
             let words = a.canvas.words()
             assert words.contains("Hello") && words.contains("Todos (1/2)") && words.contains("Working...")
-            a.run(.ChatStop)
-            assert !a.chat_running() && a.chat.talk[0].session.items.len() >= 3
             a.chat.typed = field("half a thought")
             a.run(.ChatNew)
-            assert a.question is .Some(_) && !a.chat.talk.is_empty()
+            assert a.question is .Some(q) && q.detail.contains("running") && !a.chat.talk.is_empty()
             a.keys("escape")
-            assert !a.chat.talk.is_empty()
+            assert !a.chat.talk.is_empty() && a.chat_busy()
+            a.run(.ChatStop)
+            assert !a.chat_running() && a.chat.talk[0].session.items.len() >= 3
             a.run(.ChatNew)
-            a.keys("enter")
-            assert a.chat.talk.is_empty() && a.chat.typed.buf.all() == "half a thought"
+            assert a.question is .None && a.chat.talk.is_empty() && a.chat.typed.buf.all() == "half a thought"
+            assert a.past_chats().len() == 1
         }?
     }
 }
@@ -439,6 +439,230 @@ test "chat: ending an agent ends what it started, and nothing else" {
                 a.stop_agent()
             }
             std.sys.IoChild.abort(move other)
+        }?
+    }
+}
+
+// --- conversations that are kept ----------------------------------------------------------------------
+
+/// A session whose agent says it can do `can`, which are fields of `agentCapabilities`.
+priv fn App.ready_with(mut a: App, can: str) needs { std.sys.Fs, std.os.Libc } {
+    a.with_agents()
+    assert a.start_agent()
+    a.agent_says("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{$can}}}")
+    a.agent_says("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s1\"}}")
+    let _ = a.to_agent()
+}
+
+priv fn App.agent_tells(mut a: App, update: str) needs { std.sys.Fs, std.os.Libc } {
+    a.agent_says("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":$update}}")
+}
+
+priv fn chunk(who: str, text: str) -> str { "{\"sessionUpdate\":\"${who}_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"$text\"}}" }
+
+/// A whole turn: `ask` is typed and `answer` comes back.
+priv fn App.chat_turn(mut a: App, ask: str, answer: str, id: u64) needs { std.sys.Fs, std.os.Libc } {
+    a.show_chat()
+    a.types(ask)
+    a.keys("enter")
+    a.agent_tells(chunk("agent", answer))
+    a.agent_says("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"stopReason\":\"end_turn\"}}")
+    let _ = a.to_agent()
+}
+
+priv fn kept_in(a: App) -> Vec<str> needs { std.sys.Fs } {
+    let all = (try std.sys.Fs.list(join(a.shared(), "chats"))).ok() ?? []
+    [e.name.clone() for e in all if e.name.ends_with(".json")]
+}
+
+/// Opens the list and then the one at `k`.
+priv fn App.reopen(mut a: App, k: u64) needs { std.sys.Fs, std.os.Libc } {
+    a.run(.ChatHistory)
+    a.paint()
+    assert a.press_on(.Chat { act: .Past { at: k } })
+}
+
+test "chat: a conversation is kept for the user alone, outside the workspace" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            let before = (try std.sys.Fs.list(dir)).ok() ?? []
+            a.ready_with("")
+            a.chat_turn("first question", "the answer", 3)
+            let all = kept_in(a)
+            assert all.len() == 1
+            let file = join(join(a.shared(), "chats"), all[0])
+            let text = read_file(file)
+            assert text.contains("first question") && text.contains("the answer") && !dir.starts_with(a.shared())
+            if !(std.os.target() is .Windows) {
+                assert (try std.sys.Fs.stat(file)).ok() is .Some(s) && s.mode % 512 == 384
+                assert (try std.sys.Fs.stat(join(a.shared(), "chats"))).ok() is .Some(d) && d.mode % 512 == 448
+            }
+            assert ((try std.sys.Fs.list(dir)).ok() ?? []).len() == before.len()
+            // The same one is written again, not another.
+            a.chat_turn("second question", "more", 4)
+            assert kept_in(a).len() == 1 && read_file(file).contains("second question")
+        }?
+    }
+}
+
+test "chat: a kept conversation is listed and read, and only read when the agent can't go on" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.ready_with("")
+            a.chat_turn("first question", "the answer", 3)
+            a.agent_tells("{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"t\",\"title\":\"Edit it\",\"kind\":\"edit\",\"status\":\"pending\",\"content\":[{\"type\":\"diff\",\"path\":\"/w/a\",\"oldText\":\"o\",\"newText\":\"n\"}]}")
+            a.run(.ChatStop)
+            a.run(.ChatNew)
+            assert a.chat.talk.is_empty()
+            a.run(.ChatHistory)
+            a.paint()
+            assert a.canvas.words().contains("first question") && a.canvas.words().contains("Fake · ")
+            assert a.chat_name(.Past { at: 0 }).contains("Open chat, first question")
+            assert a.press_on(.Chat { act: .Past { at: 0 } })
+            assert a.chat.history is .None && !a.chat_running()
+            let items = a.chat.talk[0].session.items.len()
+            assert a.chat.talk[0].session.items[0].text == "first question" && a.chat.talk[0].session.items[2].call.status == "cancelled"
+            assert a.chat.talk[0].session.items[2].call.content == [codered.acp.Part.Diff { path: "/w/a", old: "o", new: "n", made: false }]
+            a.paint()
+            assert a.canvas.words().contains("only be read")
+            a.types("go on")
+            a.keys("enter")
+            assert !a.chat_running() && a.chat.typed.buf.all() == "go on" && a.chat.talk[0].session.items.len() == items
+            // Another folder doesn't list it.
+            a.set_root("$dir/sub")
+            assert a.past_chats().is_empty() && a.chat.talk.is_empty()
+            a.set_root(dir)
+            assert a.past_chats().len() == 1
+        }?
+    }
+}
+
+test "chat: an agent that can resume goes on with the kept conversation" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.ready_with("\"loadSession\":true,\"sessionCapabilities\":{\"resume\":{}}")
+            a.chat_turn("first question", "the answer", 3)
+            a.run(.ChatNew)
+            a.reopen(0)
+            assert a.chat.locked.is_empty()
+            // Nothing starts for a look.
+            assert !a.chat_running()
+            a.types("go on")
+            a.keys("enter")
+            assert a.chat_running()
+            a.agent_says("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true,\"sessionCapabilities\":{\"resume\":{}}}}}")
+            let out = a.to_agent()
+            assert out.contains("\"method\":\"session/resume\",\"params\":{\"sessionId\":\"s1\",\"cwd\":") && !out.contains("session/new")
+            a.agent_says("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}")
+            assert a.to_agent().contains("\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"s1\"")
+            assert !a.chat.talk[0].session.items.any({ (i: codered.acp.Item) -> bool => i.text == "New session" })
+            assert kept_in(a).len() == 1
+        }?
+    }
+}
+
+test "chat: loading says the conversation again, which is neither shown twice nor done again" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.ready_with("\"loadSession\":true")
+            a.chat_turn("first question", "the answer", 3)
+            a.run(.ChatNew)
+            a.reopen(0)
+            let items = a.chat.talk[0].session.items.len()
+            a.types("go on")
+            a.keys("enter")
+            a.agent_says("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true}}}")
+            assert a.to_agent().contains("\"method\":\"session/load\"")
+            a.agent_tells(chunk("user", "first question"))
+            a.agent_tells(chunk("agent", "the answer"))
+            a.agent_asks(9, "fs/write_text_file", write_params("$dir/x.txt", "again\n"))
+            a.agent_asks(10, "session/request_permission", "\"toolCall\":{\"toolCallId\":\"t\"},\"options\":[{\"optionId\":\"y\",\"name\":\"Allow\",\"kind\":\"allow_once\"}]")
+            let out = a.to_agent()
+            assert out.contains("\"id\":9,\"error\"") && out.contains("\"id\":10,\"result\":{\"outcome\":{\"outcome\":\"cancelled\"}}")
+            assert read_file("$dir/x.txt") == "(none)" && a.chat.talk[0].session.items.len() == items + 1
+            a.agent_says("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":null}")
+            assert a.to_agent().contains("session/prompt") && a.chat_busy()
+        }?
+    }
+}
+
+test "chat: when the agent won't take a conversation up, it can only be read" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.ready_with("\"loadSession\":true")
+            a.chat_turn("first question", "the answer", 3)
+            a.run(.ChatNew)
+            a.reopen(0)
+            a.types("go on")
+            a.keys("enter")
+            a.agent_says("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true}}}")
+            a.agent_says("{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32002,\"message\":\"gone\"}}")
+            assert !a.chat_running() && a.chat.locked.contains("only be read")
+            assert a.chat.talk[0].session.items.any({ (i: codered.acp.Item) -> bool => i.text.contains("gone") })
+            a.chat.typed = field("still here")
+            a.keys("enter")
+            assert !a.chat_running() && a.chat.typed.buf.all() == "still here"
+        }?
+    }
+}
+
+test "chat: a conversation is deleted only after asking" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.ready_with("")
+            a.chat_turn("first question", "the answer", 3)
+            a.run(.ChatNew)
+            a.run(.ChatHistory)
+            a.paint()
+            assert a.press_on(.Chat { act: .Forget { at: 0 } })
+            assert a.question is .Some(q) && q.title.contains("delete") && kept_in(a).len() == 1
+            a.keys("escape")
+            assert kept_in(a).len() == 1
+            // By the keys too.
+            a.focus = .In { field: .Chat }
+            a.keys("cmd+backspace")
+            assert a.question is .Some(_)
+            a.keys("enter")
+            assert kept_in(a).is_empty() && a.chat.history is .Some(h) && h.list.is_empty()
+            a.paint()
+            assert a.canvas.words().contains("No chats yet.")
+        }?
+    }
+}
+
+test "chat: what is kept is bounded in size and number" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            let chats = join(a.shared(), "chats")
+            let _ = try std.sys.Fs.make_dir_all(chats)
+            for k in 0..105 { assert (try write("$chats/old$k.json", "{\"place\":\"$dir\",\"title\":\"old\",\"items\":[]}")).is_ok() }
+            assert a.past_chats().len() == 105
+            a.ready_with("")
+            a.show_chat()
+            a.types("first question")
+            a.keys("enter")
+            for _ in 0..40 { a.agent_tells(chunk("agent", "x".repeat(39_000))) }
+            a.agent_says("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"stopReason\":\"end_turn\"}}")
+            let all = kept_in(a)
+            assert all.len() == 100
+            let mine = read_file(join(chats, "${a.chat.file}.json"))
+            // What was said first went, and the title stayed.
+            assert mine.len() < 1_100_000 && mine.len() > 500_000 && mine.contains("\"title\":\"first question\"")
+        }?
+    }
+}
+
+test "chat: conversations are listed by how long ago" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            let day: u64 = 86_400_000
+            a.wall = std.time.Timestamp { ns: 20_000 * 86_400_000_000_000 + 3_600_000_000_000 }
+            let now: u64 = 20_000 * day + 3_600_000
+            assert a.chat_age(now) == "Today" && a.chat_age(now - day) == "Yesterday" && a.chat_age(now - 3 * day) == "Last 7 days" && a.chat_age(now - 30 * day) == "Older"
+            // The time zone decides where a day ends.
+            assert a.chat_age(now - 2 * 3_600_000) == "Yesterday"
+            a.zone = 3 * 3600
+            assert a.chat_age(now - 2 * 3_600_000) == "Today"
         }?
     }
 }
