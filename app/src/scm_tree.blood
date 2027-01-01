@@ -1,0 +1,117 @@
+/// The changes as a tree of folders (`scm.defaultViewMode`), and the line of the file being edited
+/// (`scm.autoReveal`).
+namespace codered
+
+/// Whether the changes show as a tree: what was chosen for this folder, or the setting.
+pub fn App.as_tree(a: App) -> bool { if a.git_view.is_empty() { a.settings.git_opts.more.view_mode == "tree" } else { a.git_view == "tree" } }
+
+priv fn App.view_file(a: App) -> str { join(a.shared(), "git_view_modes") }
+
+/// What was chosen with View as Tree or View as List is kept for each folder.
+pub fn App.load_view_mode(mut a: App) needs { std.sys.Fs } {
+    a.git_view = ""
+    let .Ok(d) = try std.sys.Fs.read(a.view_file()) else { return }
+    for l in std.text.from_utf8_lossy(d).lines() { if (try l.find("\t")) is .Ok(k) && l[k + 1..] == a.root { a.git_view = l[..k].clone() } }
+}
+
+pub fn App.view_as(mut a: App, mode: str) needs { std.sys.Fs } {
+    a.git_view = mode.clone()
+    a.git.at = .None
+    a.stale = true
+    let was = match try std.sys.Fs.read(a.view_file()) { .Ok(d) => std.text.from_utf8_lossy(d), .Err(_) => "" }
+    let lines = [l.clone() for l in was.lines() if !l.ends_with("\t${a.root}") && !l.is_empty()]
+    lines.push("$mode\t${a.root}")
+    let _ = try std.sys.Fs.make_dir_all(a.shared())
+    let _ = try std.sys.Fs.write_atomic(a.view_file(), std.bytes.of_str(std.text.join(["$l\n" for l in lines], "")))
+}
+
+/// The key a shut folder is remembered by.
+pub fn folder_key(part: Part, dir: str) -> str { "${match part { .Merge => "m", .Staged => "s", .Changes => "c", .Untracked => "u" }}:$dir" }
+
+/// One part's changes as folders and files: folders first, and with `scm.compactFolders` a folder
+/// with nothing but one folder in it shares its line.
+pub fn App.tree_rows(a: App, now: Status, part: Part, repo: Option<u64>, mut out: Vec<ScmRow>) {
+    let mine = [k for k in 0..now.changes.len() if now.changes[k].part == part]
+    a.tree_level(now, part, repo, mine, "", 0, mut out)
+}
+
+/// Whether a path goes through a folder; a submodule's or new folder's ends in `/`.
+priv fn deeper(rest: str) -> bool {
+    let .Ok(i) = try rest.find("/") else { return false }
+    i > 0 && i + 1 < rest.len()
+}
+
+/// The rows under the folder `at` ("" or ending in `/`), whose changes are `mine`.
+priv fn App.tree_level(a: App, now: Status, part: Part, repo: Option<u64>, mine: Vec<u64>, at: str, depth: u64, mut out: Vec<ScmRow>) {
+    let dirs: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for k in mine {
+        let rest = now.changes[k].path[at.len()..].clone()
+        if (try rest.find("/")) is .Ok(i) && i > 0 && i + 1 < rest.len() {
+            let name = rest[..i].clone()
+            if !seen.contains(name) { seen.insert(name.clone()); dirs.push(name) }
+        }
+    }
+    dirs.sort_by({ (x: str, y: str) -> Ordering => codered.core.name_order(x, y, .Mixed) })
+    for name in dirs {
+        let dir = "$at$name/"
+        let under = [k for k in mine if now.changes[k].path.starts_with(dir)]
+        if a.settings.git_opts.more.compact_folders {
+            loop {
+                let first = now.changes[under[0]].path[dir.len()..].clone()
+                let .Ok(i) = try first.find("/") else { break }
+                if i + 1 == first.len() { break }
+                let next = "$dir${first[..i]}/"
+                if !under.all({ (k: u64) -> bool => now.changes[k].path.starts_with(next) }) { break }
+                dir = next
+            }
+        }
+        out.push(ScmRow { part, repo, dir: dir.clone(), label: dir[at.len()..dir.len() - 1].clone(), depth })
+        if repo is .None && a.git.shut_dirs.contains(folder_key(part, dir)) { continue }
+        a.tree_level(now, part, repo, under, dir, depth + 1, mut out)
+    }
+    let files = [k for k in mine if deeper(now.changes[k].path[at.len()..].clone()) == false]
+    files.sort_by({ (x: u64, y: u64) -> Ordering => codered.core.name_order(now.changes[x].path, now.changes[y].path, .Mixed) })
+    for k in files { out.push(ScmRow { part, repo, change: .Some(k), depth }) }
+}
+
+pub fn App.shut_folder(mut a: App, part: Part, dir: str) {
+    let key = folder_key(part, dir)
+    if a.git.shut_dirs.contains(key) { a.git.shut_dirs = [d.clone() for d in a.git.shut_dirs if d != key] } else { a.git.shut_dirs.push(key) }
+}
+
+/// What Git is given for all that's in a folder.
+pub fn App.paths_under(a: App, part: Part, dir: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in 0..a.git.now.changes.len() {
+        let c = a.git.now.changes[k]
+        if c.part == part && c.path.starts_with(dir) { for p in a.git_paths(part, .Some(k)) { out.push(p.clone()) } }
+    }
+    out
+}
+
+/// `scm.autoReveal`: the line of the file just brought to the front is chosen, and what hides it
+/// opened.
+pub fn App.reveal_change(mut a: App) {
+    let file = match a.here() { .Some(i) => a.files[i].id, .None => 0 }
+    if file == a.git.revealed { return }
+    a.git.revealed = file
+    if !a.settings.git_opts.more.auto_reveal || !a.side_open || !(a.panel is .Scm) || a.focus is .Scm { return }
+    let .Some(i) = a.here() else { return }
+    let path = a.files[i].path.clone()
+    let found: Option<u64> = .None
+    // The last part first, so that Changes goes before Staged.
+    for k in 0..a.git.now.changes.len() { if join(a.git.root, a.git.now.changes[k].path) == path && (found is .None || !(a.git.now.changes[k].part is .Staged)) { found = .Some(k) } }
+    let .Some(k) = found else { return }
+    let c = a.git.now.changes[k].clone()
+    a.git.shut = [p for p in a.git.shut if p != c.part]
+    a.git.shut_dirs = [d.clone() for d in a.git.shut_dirs if !(d.starts_with(folder_key(c.part, "")) && join(a.git.root, c.path).starts_with(join(a.git.root, d[2..].clone())))]
+    let rows = a.git_rows()
+    for at in 0..rows.len() {
+        if rows[at].repo is .None && rows[at].part == c.part && rows[at].change == Option<u64>.Some(k) {
+            a.git.at = .Some(at)
+            a.scroll_change(at)
+            a.stale = true
+        }
+    }
+}

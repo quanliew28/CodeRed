@@ -1,0 +1,210 @@
+/// Working sets of editors by branch, Git as the terminal's editor, wrapping a commit message's long
+/// lines, and the change behind a mark in the gutter.
+namespace codered
+
+// --- `scm.workingSets` ---------------------------------------------------------------------------------
+
+/// The branch whose editors are open, and in which repository.
+pub struct WorkingSets { pub root: str = "", pub branch: str = "" }
+
+priv fn App.sets_file(a: App) -> str { join(a.shared(), "git_working_sets") }
+
+priv fn App.sets_lines(a: App) -> Vec<str> needs { std.sys.Fs } {
+    let .Ok(d) = try std.sys.Fs.read(a.sets_file()) else { return [] }
+    [l.clone() for l in std.text.from_utf8_lossy(d).lines() if !l.is_empty()]
+}
+
+priv fn App.write_sets(a: App, lines: Vec<str>) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.make_dir_all(a.shared())
+    let _ = try std.sys.Fs.write_atomic(a.sets_file(), std.bytes.of_str(std.text.join(["$l\n" for l in lines], "")))
+}
+
+/// Lines are `root, branch, kind, value`: "now" for the branch last seen, "front" and "open" for the
+/// files of a branch's set, "has" to say there is one.
+priv fn App.keep_set(mut a: App, root: str, branch: str) needs { std.sys.Fs } {
+    let mine = "$root\t$branch\t"
+    let lines = [l.clone() for l in a.sets_lines() if !l.starts_with(mine)]
+    lines.push("${mine}has\t")
+    let front = match a.here() { .Some(i) => a.files[i].path.clone(), .None => "" }
+    for g in a.groups {
+        for t in g.tabs {
+            let .Some(i) = a.index(t.file) else { continue }
+            let path = a.files[i].path.clone()
+            if path.is_empty() || !a.files[i].view.is_empty() { continue }
+            let line = "${mine}open\t$path"
+            if !lines.contains(line) { lines.push(line) }
+        }
+    }
+    if !front.is_empty() { lines.push("${mine}front\t$front") }
+    a.write_sets(lines)
+}
+
+/// Closes what's open and saved, and opens a branch's files. What isn't saved stays.
+priv fn App.take_set(mut a: App, root: str, branch: str) needs { std.sys.Fs, std.sys.Process } {
+    let mine = "$root\t$branch\t"
+    let lines = a.sets_lines()
+    let has = lines.contains("${mine}has\t")
+    // `scm.workingSets.default`.
+    if !has && a.settings.git_opts.more.sets_default != "empty" { return }
+    let closing = [f.id for f in a.files if !f.doc.dirty()]
+    for id in closing { a.forget(id) }
+    let front = ""
+    for l in lines {
+        if !l.starts_with(mine) { continue }
+        let rest = l[mine.len()..].clone()
+        if rest.starts_with("open\t") { let path = rest[5..].clone(); if (try std.sys.Fs.stat(path)) is .Ok(_) { let _ = a.open(path) } }
+        else if rest.starts_with("front\t") { front = rest[6..].clone() }
+    }
+    if !front.is_empty() && (try std.sys.Fs.stat(front)) is .Ok(_) { let _ = a.open(front) }
+}
+
+/// `scm.workingSets.enabled`: a change of branch keeps the editors of the one left and brings back
+/// those of the one taken.
+pub fn App.working_sets_tick(mut a: App) needs { std.sys.Fs, std.sys.Process } {
+    if a.git.root.is_empty() || !a.git.known || !a.git.busy.is_empty() { return }
+    let branch = if a.git.now.branch.is_empty() { a.git.now.commit.clone() } else { a.git.now.branch.clone() }
+    if branch.is_empty() { return }
+    if !a.settings.git_opts.more.sets {
+        // Switched off, what was kept for this repository goes.
+        if a.sets.root != a.git.root || !a.sets.branch.is_empty() {
+            let mine = "${a.git.root}\t"
+            let lines = a.sets_lines()
+            if lines.any({ (l: str) -> bool => l.starts_with(mine) }) { a.write_sets([l.clone() for l in lines if !l.starts_with(mine)]) }
+            a.sets = WorkingSets { root: a.git.root.clone() }
+        }
+        return
+    }
+    let root = a.git.root.clone()
+    let seen = "$root\t\tnow\t"
+    if a.sets.root != root || a.sets.branch.is_empty() {
+        let was = branch.clone()
+        for l in a.sets_lines() { if l.starts_with(seen) { was = l[seen.len()..].clone() } }
+        a.sets = WorkingSets { root: root.clone(), branch: was.clone() }
+        if was == branch { a.note_branch(root, branch) }
+    }
+    if a.sets.branch == branch { return }
+    let from = a.sets.branch.clone()
+    a.sets.branch = branch.clone()
+    a.keep_set(root, from)
+    a.take_set(root, branch)
+    a.note_branch(root, branch)
+}
+
+priv fn App.note_branch(mut a: App, root: str, branch: str) needs { std.sys.Fs } {
+    let seen = "$root\t\tnow\t"
+    let lines = [l.clone() for l in a.sets_lines() if !l.starts_with(seen)]
+    lines.push("$seen$branch")
+    a.write_sets(lines)
+}
+
+// --- `git.terminalGitEditor` ------------------------------------------------------------------------
+
+/// What makes Git, run in a terminal, have its messages written here.
+pub fn App.git_editor_env(a: App, program: str) -> Vec<(str, str)> {
+    if !a.settings.git_opts.more.terminal_editor || program.is_empty() { return [] }
+    [("GIT_EDITOR", "\"$program\" --reuse-window --wait")]
+}
+
+// --- a commit message's long lines ------------------------------------------------------------------
+
+priv fn App.longest(a: App, line: u64) -> u64 { let g = a.settings.git_opts; if line == 0 { g.validate_subject ?? g.validate_length } else { g.validate_length } }
+
+/// The byte of a line where it goes over, counting as JavaScript does.
+pub fn App.over_from(a: App, line: u64, text: str) -> Option<u64> {
+    if !a.settings.git_opts.validate { return .None }
+    units_end(text, a.longest(line))
+}
+
+/// Where the first `most` code units end, counting as JavaScript does; none if the text is no longer.
+priv fn units_end(text: str, most: u64) -> Option<u64> {
+    let units: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b & 0xC0 == 0x80 { continue }
+        units += if b >= 0xF0 { 2 } else { 1 }
+        if units > most { return .Some(i) }
+    }
+    .None
+}
+
+pub fn App.long_lines(a: App) -> Vec<u64> { [k for k in 0..a.git.message.buf.line_count() if a.over_from(k, a.git.message.buf.line(k)) is .Some(_)] }
+
+/// Upstream's hard wrap: at the last space before the limit, or else the first after it.
+pub fn wrapped(text: str, most: u64) -> str {
+    let line = text.trim().clone()
+    let limit = std.num.max(most, 1)
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while units_end(line[at..].clone(), limit) is .Some(over) {
+        let space: Option<u64> = .None
+        let i = at + over
+        while i > at { if line.byte(i) == ' ' { space = .Some(i); break }; i -= 1 }
+        if space is .None {
+            let k = at + over
+            while k < line.len() && line.byte(k) != ' ' { k += 1 }
+            if k < line.len() { space = .Some(k) }
+        }
+        let .Some(cut) = space else { break }
+        out.push(line[at..cut].clone())
+        at = cut + 1
+    }
+    if at < line.len() { out.push(line[at..].clone()) }
+    std.text.join(out, "\n")
+}
+
+/// The quick fixes for the message: "Hard wrap line", "Hard wrap all lines" and "Clear whitespace
+/// characters".
+pub fn App.fix_message(mut a: App, all: bool) {
+    let buf_all = a.git.message.buf.all()
+    let lines = [l.clone() for l in buf_all.split("\n")]
+    let cursor = a.git.message.buf.line_of(a.git.message.cursor().head)
+    let text = if buf_all.trim().is_empty() { "" } else {
+        std.text.join([if (all || k == cursor) && a.over_from(k, lines[k]) is .Some(_) { wrapped(lines[k], a.longest(k)) } else { lines[k].clone() } for k in 0..lines.len()], "\n")
+    }
+    a.git.message.select_all()
+    let _ = a.git.message.insert(text)
+    a.stale = true
+}
+
+// --- the change behind a mark ------------------------------------------------------------------------
+
+/// Which mark of which file is open, and where its line was painted.
+pub struct ChangePeek { pub file: u64 = 0, pub mark: u64 = 0, pub gen: u64 = 0, pub y: f32 = 0.0, pub x: f32 = 0.0, pub w: f32 = 0.0, pub seen: bool = false }
+
+pub fn App.take_mark(mut a: App, k: u64) {
+    let .Some(i) = a.here() else { return }
+    if a.peek_open(i) && a.change.mark == k { a.change = ChangePeek {} } else { a.change = ChangePeek { file: a.files[i].id, mark: k, gen: a.files[i].doc.version } }
+    a.stale = true
+}
+
+/// Whether a change is shown for this file, as it is now.
+pub fn App.peek_open(a: App, i: u64) -> bool { a.change.file == a.files[i].id && a.change.gen == a.files[i].doc.version && a.change.mark < a.files[i].base.marks.len() }
+
+/// The lines that were there and those that are, over the text under the change.
+pub fn App.paint_change(mut a: App) {
+    let .Some(i) = a.here() else { return }
+    if !a.peek_open(i) || !a.change.seen { return }
+    let m = a.files[i].base.marks[a.change.mark]
+    let t = a.skin(.Side)
+    let old = [l.clone() for l in std.text.from_utf8_lossy(a.files[i].base.text).split("\n")]
+    let rows: Vec<(str, bool)> = []
+    for k in m.old..std.num.min(m.old + m.gone, old.len()) { if rows.len() < 12 { rows.push((old[k].clone(), false)) } }
+    for k in m.from..std.num.min(m.to, a.files[i].doc.buf.line_count()) { if rows.len() < 24 { rows.push((a.files[i].doc.buf.line(k), true)) } }
+    let lh = a.line_h()
+    let h = lh * rows.len().to_f32() + 26.0
+    let at = rect(a.change.x, a.change.y, a.change.w, h)
+    let ty = a.code_type()
+    a.canvas.sheet(at, .Some(t.panel))
+    a.canvas.fill(rect(at.x, at.y, at.w, 1.0), t.accent)
+    a.canvas.fill(rect(at.x, at.y + at.h - 1.0, at.w, 1.0), t.accent)
+    let _ = a.canvas.label(rect(at.x + 8.0, at.y + 2.0, at.w - 40.0, 22.0), "Change ${a.change.mark + 1} of ${a.files[i].base.marks.len()}", T_SMALL, t.dim)
+    let close = rect(at.x + at.w - 26.0, at.y + 2.0, 22.0, 22.0)
+    if a.canvas.spot(close, .ChangeClose, .Hand) { a.canvas.fill(close, t.hover, 4.0) }
+    a.canvas.icon(close, "xmark", 9.0, t.dim)
+    for k in 0..rows.len() {
+        let y = at.y + 25.0 + k.to_f32() * lh
+        a.canvas.fill(rect(at.x, y, at.w, lh), if rows[k].1 { t.mark_new.with_alpha(0.15) } else { t.mark_gone.with_alpha(0.18) })
+        a.canvas.text(at.x + 8.0, y + 3.0, "${if rows[k].1 { "+" } else { "-" }} ${rows[k].0}", ty, t.text)
+    }
+    a.canvas.sheet(rect(0.0, 0.0, a.w, a.h), .None)
+}

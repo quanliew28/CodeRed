@@ -1,0 +1,138 @@
+/// The settings about branches, clones and worktrees.
+namespace codered
+
+priv fn App.gr_rows(a: App) -> str { match a.picker { .Some(p) => std.text.join(["${x.label} [${x.detail}]" for x in p.picks], "\n"), .None => "" } }
+priv fn App.gr_field(a: App) -> str { match a.picker { .Some(p) => p.field.buf.all(), .None => "" } }
+
+test "git.checkoutType, git.showReferenceDetails and git.commitShortHashLength in the checkout list" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.gt_repo(dir)
+            let _ = a.gt_server(dir)
+            let _ = sh(dir, ["tag", "v1"])
+            let full = sh(dir, ["rev-parse", "HEAD"])
+            a.run(.GitCheckout)
+            a.gt_calm()
+            let rows = a.gr_rows()
+            assert rows.starts_with("+ Create new branch... []\n+ Create new branch from... []\nCheckout detached... []\nmain [")
+            // A remote branch is listed although there's a local one of its name.
+            assert rows.contains("origin/main [") && rows.contains(" • Other • ${full[..7]} • first]")
+            a.keys("escape")
+            a.gt_with("{ \"git.showReferenceDetails\": false, \"git.commitShortHashLength\": 12, \"git.checkoutType\": [\"tags\", \"remote\"] }")
+            a.run(.GitCheckout)
+            a.gt_calm()
+            assert a.gr_rows().ends_with("v1 [Tag at ${full[..12]}]\norigin/main [Remote branch at ${full[..12]}]") && !a.gr_rows().contains("\nmain [")
+            // Detached: tags are left out.
+            a.take_pick(2)
+            a.gt_calm()
+            assert a.gr_rows() == "origin/main [Remote branch at ${full[..12]}]"
+            a.take_pick(0)
+            a.gt_calm()
+            assert a.git.now.branch == "" && sh(dir, ["rev-parse", "HEAD"]) == full
+            assert Settings.parse("{ \"git.commitShortHashLength\": 2 }").git_opts.more.short_hash == 7
+        }?
+    }
+}
+
+test "git.branchRandomName makes up the name of a new branch" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.gt_repo(dir)
+            a.run(.GitBranch)
+            assert a.gr_field() == "" && !a.gr_rows().contains("Regenerate")
+            a.keys("escape")
+            a.gt_with("{ \"git.branchRandomName.enable\": true, \"git.branchPrefix\": \"me/\" }")
+            a.run(.GitBranch)
+            let first = a.gr_field()
+            let parts = [p.clone() for p in first.split("-")]
+            assert first.starts_with("me/") && parts.len() == 2 && a.gr_rows().contains("Regenerate Branch Name")
+            a.take_pick(1)
+            assert a.gr_field().starts_with("me/") && a.gr_field() != first
+            a.keys("enter")
+            a.gt_calm()
+            assert a.git.now.branch.starts_with("me/")
+            a.gt_with("{ \"git.branchRandomName.enable\": true, \"git.branchRandomName.dictionary\": [\"numbers\", \"nonsense\", \"colors\", \"animals\"], \"git.branchWhitespaceChar\": \"_\" }")
+            let made = a.random_branch_name() ?? ""
+            let words = [p.clone() for p in made.split("_")]
+            assert words.len() == 3 && words[0].len() == 3 && (try std.num.parse_u64(words[0])).ok() is .Some(_)
+            a.gt_with("{ \"git.branchRandomName.enable\": true, \"git.branchRandomName.dictionary\": [] }")
+            assert a.random_branch_name() is .None
+        }?
+    }
+}
+
+test "git.defaultCloneDirectory and git.openAfterClone" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.gt_repo(dir)
+            let (far, _) = a.gt_server(dir)
+            let into = "${parent_of(dir)}/clones"
+            assert (try std.sys.Fs.make_dir_all(into)).is_ok()
+            a.user_home = parent_of(dir)
+            assert clone_name("https://example.com/a/b.git/") == "b" && clone_name("host:c") == "c"
+            a.run(.GitClone)
+            a.types(far)
+            a.keys("enter")
+            assert a.gr_field() == parent_of(dir)
+            a.keys("escape")
+            a.gt_with("{ \"git.defaultCloneDirectory\": \"~/clones\" }")
+            a.run(.GitClone)
+            a.types(far)
+            a.keys("enter")
+            assert a.gr_field() == into
+            a.keys("enter")
+            a.gt_calm()
+            assert (try got("$into/far/a.txt")).is_ok() && a.gt_asked() == "Would you like to open the repository, or add it to the current workspace?"
+            a.question = .None
+            a.gt_with("{ \"git.openAfterClone\": \"alwaysNewWindow\" }")
+            a.git.clone_url = far.clone()
+            assert (try std.sys.Fs.make_dir_all("$into/two")).is_ok()
+            a.clone_into("$into/two")
+            a.gt_calm()
+            assert a.question is .None && a.wants.any({ (w: Want) -> bool => w is .Window { .. } })
+            a.gt_with("{ \"git.openAfterClone\": \"always\" }")
+            assert (try std.sys.Fs.make_dir_all("$into/three")).is_ok()
+            a.git.clone_url = far.clone()
+            a.clone_into("$into/three")
+            a.gt_calm()
+            assert a.root == "$into/three/far"
+            // A workspace's own settings don't choose the folder, and no program is run for an address.
+            assert Settings.parse("{}", "{ \"git.defaultCloneDirectory\": \"/x\" }").git_opts.more.clone_dir == ""
+            a.run(.GitClone)
+            a.types("ext::sh")
+            a.keys("enter")
+            assert a.picker is .None && a.toast == "Invalid repository URL."
+        }?
+    }
+}
+
+test "git.worktreeIncludeFiles copies ignored files, and git.worktreeSymlinkFolders links folders" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.gt_repo(dir)
+            assert (try write("$dir/.gitignore", "*.env\ndeps/\nlog.txt\n")).is_ok()
+            let _ = sh(dir, ["add", "-A"])
+            let _ = sh(dir, ["commit", "-q", "-m", "ignore"])
+            assert (try std.sys.Fs.make_dir_all("$dir/deps/pkg")).is_ok()
+            for (name, text) in [("local.env", "secret"), ("log.txt", "log"), ("deps/pkg/x", "dep")] { assert (try write("$dir/$name", text)).is_ok() }
+            a.gt_refresh()
+            let first = "${parent_of(dir)}/plain"
+            a.git.from_ref = "main"
+            a.add_worktree(first)
+            a.gt_calm()
+            assert (try got("$first/a.txt")).is_ok() && (try got("$first/local.env")).is_err() && (try std.sys.Fs.stat("$first/deps")).is_err()
+            let second = "${parent_of(dir)}/full"
+            let links = if std.os.target() is .Windows { "" } else { ", \"git.worktreeSymlinkFolders\": [\"deps\"]" }
+            a.gt_with("{ \"git.worktreeIncludeFiles\": [\"*.env\"]$links }")
+            a.git.from_ref = "main"
+            a.add_worktree(second)
+            a.gt_calm()
+            assert (try got("$second/local.env")).ok() is .Some(text) && text == "secret"
+            assert (try got("$second/log.txt")).is_err()
+            if !(std.os.target() is .Windows) {
+                assert (try std.sys.Fs.lstat("$second/deps")) is .Ok(s) && s.kind is .Symlink
+                assert (try got("$second/deps/pkg/x")).is_ok()
+            }
+        }?
+    }
+}

@@ -1,0 +1,332 @@
+/// Committing as upstream's settings have it: the message in an editor or a box, the action button
+/// and what follows a commit, the check for problems, stashing, and what a command does to the list
+/// and the comparisons before Git has answered.
+namespace codered
+
+/// A commit whose message is being written in an editor.
+pub struct Writing { pub path: str, pub all: bool, pub tracked: bool, pub empty: bool, pub no_verify: bool, pub branch: str, pub file: u64 = 0 }
+
+priv const SCISSORS: str = "------------------------ >8"
+
+/// The flags a commit gets from the settings.
+priv fn App.commit_flags(a: App, empty: bool, no_verify: bool) -> Vec<str> {
+    let g = a.settings.git_opts
+    let args: Vec<str> = []
+    if g.sign_off { args.push("--signoff") }
+    // Otherwise Git's own configuration says.
+    if g.sign { args.push("-S") }
+    if empty { args.push("--allow-empty") }
+    if no_verify { args.push("--no-verify") }
+    args
+}
+
+/// Makes the commit: the new branch, the staging and the commit, one after the other.
+pub fn App.run_commit(mut a: App, all: bool, tracked: bool, empty: bool, no_verify: bool, branch: str, words: str, stripped: bool) {
+    a.git.busy = "committing"
+    a.stale = true
+    if !branch.is_empty() { let _ = a.git(.Command, ["checkout", "-q", "-b", branch.clone(), "--no-track"]) }
+    // `git.smartCommitChanges` and `git.untrackedChanges` may leave new files out.
+    if all { let _ = a.git(.Command, ["add", if tracked { "-u" } else { "-A" }]) }
+    // `git.requireGitUserConfig` stops Git from guessing a name and address.
+    let args: Vec<str> = if a.settings.git_opts.require_user { ["-c", "user.useConfigOnly=true"] } else { [] }
+    for w in ["commit", "--quiet", "--file", "-"] { args.push(w.clone()) }
+    if stripped { args.push("--cleanup=strip") }
+    for w in a.commit_flags(empty, no_verify) { args.push(w.clone()) }
+    let _ = a.git(.Commit, args, std.bytes.of_str(words))
+    a.git_hopes_commit(all, tracked)
+    a.git_closes("*")
+}
+
+/// `git.useEditorAsCommitInput`: Git writes what the editor begins with, `git.verboseCommit`'s
+/// changes too, and then gives up for want of an editor.
+pub fn App.commit_in_editor(mut a: App, all: bool, tracked: bool, empty: bool, no_verify: bool, branch: str) {
+    if a.git.dir.is_empty() { a.say("This repository's own folder couldn't be found."); return }
+    let args: Vec<str> = if a.settings.git_opts.require_user { ["-c", "user.useConfigOnly=true"] } else { [] }
+    for w in ["commit", "--edit", "--no-verify", "--allow-empty"] { args.push(w.clone()) }
+    if a.settings.git_opts.more.verbose_commit { args.push("--verbose") }
+    if all { args.push("-a") }
+    for w in a.commit_flags(false, false) { args.push(w.clone()) }
+    a.git.writing = .Some(Writing { path: join(a.git.dir, "COMMIT_EDITMSG"), all, tracked, empty, no_verify, branch: branch.clone() })
+    let _ = a.git(.Template, args)
+}
+
+/// The file Git prepared is here: it's opened to be written in.
+pub fn App.take_template(mut a: App, code: u8, err: str) needs { std.sys.Fs, std.sys.Process } {
+    let .Some(w) = a.git.writing else { return }
+    // Any other failure leaves an old file, which mustn't be committed.
+    if code == 0 || !err.contains("editor") { a.git.writing = .None; a.say("Git: ${complaint(err)}"); return }
+    if !a.open(w.path) { a.git.writing = .None; return }
+    let .Some(i) = a.here() else { a.git.writing = .None; return }
+    let w2 = w.clone()
+    w2.file = a.files[i].id
+    a.git.writing = .Some(move w2)
+}
+
+/// The message without what's below the scissors, as `--verbose` puts the changes there.
+pub fn commit_words(text: str) -> str {
+    let out = ""
+    for l in text.lines() {
+        if l.starts_with("#") && l.contains(SCISSORS) { break }
+        out = "$out$l\n"
+    }
+    out
+}
+
+/// Whether nothing but comments and blanks is left.
+priv fn nothing_said(text: str) -> bool { for l in text.lines() { if !l.starts_with("#") && !l.trim().is_empty() { return false } }; true }
+
+/// Commits once the editor with the message is closed, with what's in the file.
+pub fn App.commit_written(mut a: App) needs { std.sys.Fs } {
+    let file = match a.git.writing { .Some(w) => w.file, .None => 0 }
+    if file == 0 { return }
+    for g in 0..a.groups.len() { for t in a.groups[g].tabs { if t.file == file { return } } }
+    let held = a.git.writing.clone()
+    let .Some(w) = held else { return }
+    a.git.writing = .None
+    let said = match try std.sys.Fs.read(w.path) { .Ok(d) => commit_words(std.text.from_utf8_lossy(d)), .Err(_) => "" }
+    if nothing_said(said) { a.say("Aborting commit due to empty commit message."); return }
+    if !a.git_ready() { return }
+    a.run_commit(w.all, w.tracked, w.empty, w.no_verify, w.branch, said, true)
+}
+
+// --- the button --------------------------------------------------------------------------------------
+
+/// What the button under the message does: upstream commits when there's something to commit, and
+/// otherwise publishes or syncs the branch.
+pub struct ActionButton { pub label: str, pub cmd: Cmd, pub enabled: bool, pub more: bool }
+
+/// Whether the commit button has something to do, as upstream's repositoryHasChangesToCommit.
+priv fn App.something_to_commit(a: App) -> bool {
+    if a.git.now.count(.Staged) > 0 { return true }
+    let smart = a.settings.smart_commit
+    let suggest = a.settings.git_opts.suggest_smart
+    let all = (smart && a.settings.smart_changes == "all") || (!smart && suggest)
+    for c in a.git.now.changes {
+        if c.part is .Changes && (all || (smart && a.settings.smart_changes == "tracked" && c.letter != "U")) { return true }
+    }
+    false
+}
+
+/// `git.showActionButton` and `scm.showActionButton`; none when switched off.
+pub fn App.action_button(a: App) -> Option<ActionButton> {
+    let g = a.settings.git_opts.more.clone()
+    if !g.scm_action { return .None }
+    let s = a.git.now
+    let words = match a.post_command() { "push" => "Commit & Push", "sync" => "Commit & Sync", _ => "Commit" }
+    let commit = ActionButton { label: words, cmd: .GitCommit, enabled: true, more: !s.branch.is_empty() }
+    let busy = a.git.busy.clone()
+    let syncing = busy == "syncing" || busy == "pushing" || busy == "pulling" || busy == "publishing"
+    let committing = busy == "committing"
+    let changes = a.something_to_commit()
+    if changes && g.action_commit { commit.enabled = !committing; return .Some(move commit) }
+    if g.action_publish && !s.branch.is_empty() && s.upstream.is_empty() && !s.commit.is_empty() && !committing { return .Some(ActionButton { label: "Publish Branch", cmd: .GitPublish, enabled: !syncing, more: false }) }
+    if g.action_sync && !s.upstream.is_empty() && s.ahead + s.behind > 0 && !committing {
+        let behind = if s.behind > 0 { " ${s.behind}↓" } else { "" }
+        let ahead = if s.ahead > 0 { " ${s.ahead}↑" } else { "" }
+        return .Some(ActionButton { label: "Sync Changes$behind$ahead", cmd: .GitSync, enabled: !syncing, more: false })
+    }
+    if !g.action_commit { return .None }
+    commit.enabled = changes && !committing
+    .Some(move commit)
+}
+
+/// What follows the next commit: what was kept by `git.rememberPostCommitCommand`, or else
+/// `git.postCommitCommand`.
+pub fn App.post_command(a: App) -> str {
+    if a.settings.git_opts.more.remember_post { for (root, what) in a.git_posts { if root == a.git.root { return what.clone() } } }
+    a.settings.git_opts.after_commit.clone()
+}
+
+/// The button's menu.
+pub fn App.commit_menu(mut a: App, x: f32, y: f32) {
+    a.menu = .Some(Menu { x, y, items: [("Commit", .GitCommitOnly), ("Commit & Push", .GitCommitPush), ("Commit & Sync", .GitCommitSync)] })
+    a.stale = true
+}
+
+priv fn App.posts_file(a: App) -> str { join(a.shared(), "git_post_commit") }
+
+pub fn App.load_posts(mut a: App) needs { std.sys.Fs } {
+    a.git_posts = []
+    let .Ok(d) = try std.sys.Fs.read(a.posts_file()) else { return }
+    for l in std.text.from_utf8_lossy(d).lines() {
+        if (try l.find("\t")) is .Ok(k) { a.git_posts.push((l[k + 1..].clone(), l[..k].clone())) }
+    }
+}
+
+/// Commits, and then does the chosen thing; it's kept when the setting says to.
+pub fn App.commit_then(mut a: App, what: str) needs { std.sys.Fs, std.os.Libc } {
+    if a.settings.git_opts.more.remember_post && !a.git.root.is_empty() {
+        a.git_posts = [p.clone() for p in a.git_posts if p.0 != a.git.root]
+        a.git_posts.push((a.git.root.clone(), what.clone()))
+        let text = std.text.join(["${p.1}\t${p.0}\n" for p in a.git_posts], "")
+        let _ = try std.sys.Fs.make_dir_all(a.shared())
+        let _ = try std.sys.Fs.write_atomic(a.posts_file(), std.bytes.of_str(text))
+    }
+    a.commit_with(CommitAsk { then: what.clone() })
+}
+
+// --- problems ----------------------------------------------------------------------------------------
+
+priv fn level_of(name: str) -> u64 { match name { "error" => 1, "warning" => 2, "information" => 3, "hint" => 4, _ => 0 } }
+
+/// How many of the files that would be committed have problems that
+/// `git.diagnosticsCommitHook.sources` counts, and the name of one.
+pub fn App.troubled_files(a: App, tracked: bool) -> (u64, str) {
+    let staged = a.git.now.count(.Staged) > 0
+    let sources = a.settings.git_opts.more.diag_sources.clone()
+    let (n, name) = (0u64, "")
+    let seen: Set<str> = Set.new()
+    for c in a.git.now.changes {
+        if staged != (c.part is .Staged) || (!staged && tracked && c.letter == "U") { continue }
+        let path = join(a.git.root, c.path)
+        if !seen.insert(path.clone()) { continue }
+        let bad = a.troubles.any({ (t: Trouble) -> bool => t.path == path && t.items.any({ (p: codered.lsp.Problem) -> bool => {
+            if p.source.is_empty() { return false }
+            let own: u64 = 99
+            let any: u64 = 99
+            let k: u64 = 0
+            while k + 1 < sources.len() { if sources[k] == p.source { own = level_of(sources[k + 1]) } else if sources[k] == "*" { any = level_of(sources[k + 1]) }; k += 2 }
+            if own == 0 { return false }
+            let rank: u64 = match p.severity { .Error => 1, .Warning => 2, .Info => 3, .Hint => 4 }
+            (own != 99 && rank <= own) || (any != 99 && rank <= any)
+        } }) })
+        if bad { n += 1; name = base_name(path) }
+    }
+    (n, name)
+}
+
+// --- stashing ----------------------------------------------------------------------------------------
+
+/// "all", "untracked" or "staged": what `git stash push` takes.
+pub fn App.git_stash(mut a: App, kind: str, unsaved_ok: bool = false) needs { std.sys.Fs, std.os.Libc } {
+    if !a.git_ready() { return }
+    // `git.promptToSaveFilesBeforeStash`.
+    let how = a.settings.git_opts.more.save_stash.clone()
+    if !unsaved_ok && how != "never" {
+        let n = a.unsaved(how == "staged" || a.git.now.count(.Staged) > 0).len()
+        if n > 0 {
+            a.git.stash_kind = kind.clone()
+            let title = if n == 1 { "A file isn't saved, and won't be in the stash. Save it before stashing?" } else { "There are $n unsaved files. Save them before stashing?" }
+            a.ask_git(title, "", [("Save All & Stash", .Git { pick: .SaveStash }), ("Stash Anyway", .Git { pick: .UnsavedStash }), ("Cancel", .Cancel)])
+            return
+        }
+    }
+    // `git.useCommitInputAsStashMessage`.
+    let begun = codered.core.Doc.from_str(if a.settings.git_opts.more.input_stash { a.git.message.buf.all() } else { "" })
+    let end = begun.buf.len()
+    begun.set_cursor(end)
+    a.picker = .Some(Picker { field: move begun, fixed: true, asking: "git:stash:$kind", hint: "Optionally provide a stash message" })
+    a.focus = .In { field: .Palette }
+    a.refill()
+}
+
+/// Saves the unsaved files of the repository, and goes on to stash.
+pub fn App.save_and_stash(mut a: App) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let only = a.settings.git_opts.more.save_stash == "staged" || a.git.now.count(.Staged) > 0
+    for i in a.unsaved(only) { if !a.save(i, false) { return } }
+    let kind = a.git.stash_kind.clone()
+    a.git_stash(kind, true)
+}
+
+pub fn App.stash_now(mut a: App, kind: str, message: str) {
+    if !a.git_ready() { return }
+    let args: Vec<str> = ["stash", "push"]
+    if kind == "untracked" { args.push("--include-untracked") }
+    if kind == "staged" { args.push("--staged") }
+    if !message.is_empty() { args.push("-m"); args.push(message.clone()) }
+    a.git_closes("*")
+    a.git_do("stashing", args)
+}
+
+pub fn App.stash_pop(mut a: App) { a.git_do("popping the stash", ["stash", "pop"]) }
+
+// --- before Git answers ------------------------------------------------------------------------------
+
+/// `git.closeDiffOnOperation`: the comparisons of these files close once the command has worked;
+/// "*" for all of them.
+pub fn App.git_closes(mut a: App, path: str) { if a.settings.git_opts.more.close_diff && !a.git.closing.contains(path) { a.git.closing.push(path.clone()) } }
+
+/// Closes them. A comparison of Git's own texts goes; one with a file on the right stops being one,
+/// so that nothing unsaved is lost.
+pub fn App.close_compared(mut a: App) {
+    let which = std.mem.take(mut a.git.closing)
+    if which.is_empty() { return }
+    for g in 0..a.groups.len() {
+        let k: u64 = 0
+        while k < a.groups[g].tabs.len() {
+            let t = a.groups[g].tabs[k]
+            let i = a.index(t.file)
+            let path = match i { .Some(i) => if a.files[i].view.is_empty() { a.files[i].path.clone() } else { join(a.git.root, a.files[i].view[if a.files[i].view.starts_with("gone ") { 5 } else { 6 }..].clone()) }, .None => "" }
+            if !t.diff || !(which.contains("*") || which.contains(path)) { k += 1; continue }
+            if i is .Some(i) && !a.files[i].view.is_empty() {
+                let _ = try a.groups[g].tabs.remove(k)
+                if a.groups[g].at >= k && a.groups[g].at > 0 { a.groups[g].at -= 1 }
+            } else { a.groups[g].tabs[k].diff = false; k += 1 }
+        }
+    }
+    a.stale = true
+}
+
+/// What a command will have done to the list.
+pub struct Hope { pub paths: Vec<str>, pub from: Vec<Part>, pub to: Option<Part> }
+
+priv fn App.git_hopes(mut a: App, paths: Vec<str>, from: Vec<Part>, to: Option<Part>) {
+    if a.settings.git_opts.more.optimistic { a.git.hopes.push(Hope { paths: paths.clone(), from: from.clone(), to }) }
+}
+
+/// `git.optimisticUpdate`: once Git has done it, the list shows so at once, without waiting for the
+/// status that's asked next.
+pub fn App.come_true(mut a: App) {
+    for h in std.mem.take(mut a.git.hopes) {
+        let s = a.git.now.clone()
+        let out: Vec<Change> = []
+        for c in s.changes {
+            if !h.from.contains(c.part) || !(h.paths.is_empty() || h.paths.contains(c.path)) { out.push(c.clone()); continue }
+            let .Some(part) = h.to else { continue }
+            // One file is listed once in a part.
+            if s.changes.any({ (d: Change) -> bool => d.part == part && d.path == c.path }) { continue }
+            let moved = c.clone()
+            moved.part = part
+            if part is .Staged && moved.letter == "U" { moved.letter = "A" }
+            if part is .Changes && moved.letter == "A" { moved.letter = "U" }
+            out.push(move moved)
+        }
+        s.changes = move out
+        a.take_status(move s)
+    }
+}
+
+pub fn App.git_hopes_staged(mut a: App, paths: Vec<str>) { a.git_hopes(paths, [.Changes, .Untracked, .Merge], .Some(.Staged)) }
+pub fn App.git_hopes_unstaged(mut a: App, paths: Vec<str>) { a.git_hopes(paths, [.Staged], .Some(.Changes)) }
+pub fn App.git_hopes_discarded(mut a: App, paths: Vec<str>) { a.git_hopes(paths, [.Changes, .Untracked], .None) }
+priv fn App.git_hopes_commit(mut a: App, all: bool, tracked: bool) {
+    if all {
+        let gone = [c.path.clone() for c in a.git.now.changes if !(tracked && c.letter == "U")]
+        if !gone.is_empty() { a.git_hopes(gone, [.Staged, .Changes, .Untracked], .None) }
+    } else { a.git_hopes([], [.Staged], .None) }
+}
+
+// --- while it runs -----------------------------------------------------------------------------------
+
+/// `git.showProgress`: whether the panel shows that Git is at work.
+pub fn App.git_shows_progress(a: App) -> bool {
+    let busy = a.git.busy.clone()
+    // Upstream shows none for these when the list is updated at once.
+    let quick = a.settings.git_opts.more.optimistic && (busy == "staging" || busy == "unstaging" || busy == "discarding")
+    a.settings.git_opts.more.progress && !busy.is_empty() && !quick
+}
+
+/// `git.supportCancellation`: a sync can be called off.
+pub fn App.git_can_cancel(a: App) -> bool { a.settings.git_opts.more.cancellation && a.git.busy == "syncing" }
+
+pub fn App.cancel_git(mut a: App) {
+    if !a.git_can_cancel() { return }
+    a.git.cancel = true
+    // Kept from starting what waits behind the one that runs.
+    let off = [e.id for e in a.errands if e.lane == "git"]
+    a.errands = [e.clone() for e in a.errands if e.lane != "git"]
+    a.git.jobs = [(id, k) for (id, k) in a.git.jobs if !off.contains(id)]
+    a.git.busy = ""
+    a.running = true
+    a.stale = true
+}

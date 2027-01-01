@@ -1,0 +1,236 @@
+/// Who last changed the line the cursor is on, after the line and in the status bar.
+namespace codered
+
+/// A commit that lines of the file come from.
+pub struct BlameNote { pub hash: str, pub author: str = "", pub email: str = "", pub authored: i64 = 0, pub committed: i64 = 0, pub subject: str = "" }
+
+/// What `git blame` said of the file in front, as it is in the last commit.
+pub struct Blame {
+    pub file: u64 = 0
+    /// What was asked: the commit, the path and whether blanks count.
+    pub key: str = ""
+    pub notes: Vec<BlameNote> = []
+    /// First and last line from 1, and which note.
+    pub ranges: Vec<(u64, u64, u64)> = []
+    pub head: Vec<u8> = []
+    pub got_notes: bool = false
+    pub got_head: bool = false
+    /// How the text differs from the commit, and the version that was compared.
+    pub changes: Vec<Edited> = []
+    pub seen: u64 = 0
+    /// The version when the cursor was last looked at, and whether it has moved without typing.
+    pub typed: u64 = 0
+    pub place: u64 = 0
+    pub navigated: bool = false
+    /// The commit pointed at, its whole message once Git has said it, and where to show it.
+    pub pointed: Option<(u64, f32, f32)> = .None
+    pub bodies: Vec<(str, str)> = []
+    pub asked_body: str = ""
+}
+
+/// A line's answer: a commit, or not committed yet, staged or not.
+pub enum Blamed { Commit { note: u64 }, Fresh, Staged }
+
+priv const BLAME_MAX: u64 = 2_000_000
+
+pub fn App.wants_blame(a: App) -> bool { a.settings.git_opts.more.blame_line || a.settings.git_opts.more.blame_status }
+
+/// The file in front, when it's one of the repository's.
+priv fn App.blame_file(a: App) -> Option<u64> {
+    if !a.wants_blame() || a.git.root.is_empty() || a.git.now.commit.is_empty() { return .None }
+    let .Some(i) = a.here() else { return .None }
+    if !a.files[i].view.is_empty() || !within(a.files[i].path, a.git.root) || a.files[i].doc.buf.len() > BLAME_MAX { return .None }
+    .Some(i)
+}
+
+/// Asks about the file in front when there's something new to ask, and compares it with the commit.
+pub fn App.blame_tick(mut a: App) {
+    let .Some(i) = a.blame_file() else { if a.blame.file != 0 { a.blame = Blame {}; a.stale = true }; return }
+    let below = a.files[i].path[join(a.git.root, "").len()..].clone()
+    let w = a.settings.git_opts.more.blame_spaces
+    let key = "${a.git.now.commit} $w $below"
+    let id = a.files[i].id
+    if a.blame.file != id || a.blame.key != key {
+        let same = a.blame.file == id
+        let (place, navigated, typed) = (a.blame.place, a.blame.navigated, a.blame.typed)
+        a.blame = Blame { file: id, key }
+        if same { a.blame.place = place; a.blame.navigated = navigated; a.blame.typed = typed } else { a.blame.place = a.files[i].doc.cursor().head; a.blame.typed = a.files[i].doc.version }
+        let args: Vec<str> = ["--literal-pathspecs", "-c", "i18n.logOutputEncoding=UTF-8", "blame", "--root", "--incremental"]
+        // `git.blame.ignoreWhitespace`.
+        if w { args.push("-w") }
+        for x in [a.git.now.commit.clone(), "--", below.clone()] { args.push(x.clone()) }
+        let _ = a.git(.Blame { file: id }, args, [], "blame")
+        let _ = a.git(.BlameHead { file: id }, ["cat-file", "blob", "${a.git.now.commit}:$below"], [], "blame")
+        return
+    }
+    let head = a.files[i].doc.cursor().head
+    let version = a.files[i].doc.version
+    // Moving there is what makes it say "Not Committed Yet"; typing isn't.
+    if version != a.blame.typed { a.blame.typed = version; a.blame.place = head; a.blame.navigated = false; a.stale = true }
+    else if head != a.blame.place { a.blame.place = head; a.blame.navigated = true; a.stale = true }
+    if a.blame.got_head && a.blame.seen != version && (a.blame.seen == 0 || a.now - std.num.min(a.typed_at, a.now) >= 200 * MS) {
+        a.blame.seen = version
+        a.blame.changes = marks_of(a.blame.head, without_cr(a.files[i].doc.buf.read(0, a.files[i].doc.buf.len())))
+        a.stale = true
+    }
+    // The whole message of the commit pointed at.
+    if a.blame.pointed is .Some(p) && p.0 < a.blame.notes.len() {
+        let hash = a.blame.notes[p.0].hash.clone()
+        if a.blame.asked_body != hash && !a.blame.bodies.any({ (b: (str, str)) -> bool => b.0 == hash }) {
+            a.blame.asked_body = hash.clone()
+            let _ = a.git(.BlameBody { file: id }, ["show", "--shortstat", "--format=%B", hash, "--"], [], "blame")
+        }
+    }
+}
+
+priv fn take_word(line: str, name: str) -> Option<str> { if line.starts_with(name) { .Some(line[name.len()..].clone()) } else { .None } }
+
+/// `git blame --incremental`: a line with the commit and its lines, what's known of the commit the
+/// first time, and `filename` at the end of each.
+pub fn App.take_blame(mut a: App, file: u64, ok: bool, text: str) {
+    if a.blame.file != file { return }
+    a.blame.got_notes = true
+    a.blame.notes = []
+    a.blame.ranges = []
+    a.stale = true
+    if !ok { return }
+    let at: Option<(u64, u64, u64)> = .None
+    for line in text.lines() {
+        if at is .None {
+            let words = [w.clone() for w in line.split(" ")]
+            if words.len() < 4 { continue }
+            let (from, n) = ((try std.num.parse_u64(words[2])).ok() ?? 0, (try std.num.parse_u64(words[3])).ok() ?? 0)
+            if from == 0 || n == 0 { continue }
+            let note = a.blame.notes.len()
+            for k in 0..a.blame.notes.len() { if a.blame.notes[k].hash == words[0] { note = k } }
+            if note == a.blame.notes.len() { a.blame.notes.push(BlameNote { hash: words[0].clone() }) }
+            at = .Some((from, from + n - 1, note))
+            continue
+        }
+        let r = at ?? (0, 0, 0)
+        if take_word(line, "author ") is .Some(x) { a.blame.notes[r.2].author = x }
+        else if take_word(line, "author-mail ") is .Some(x) { a.blame.notes[r.2].email = x.replace("<", "").replace(">", "") }
+        else if take_word(line, "author-time ") is .Some(x) { a.blame.notes[r.2].authored = seconds_of(x) }
+        else if take_word(line, "committer-time ") is .Some(x) { a.blame.notes[r.2].committed = seconds_of(x) }
+        else if take_word(line, "summary ") is .Some(x) { a.blame.notes[r.2].subject = x }
+        else if line.starts_with("filename ") { a.blame.ranges.push(r); at = .None }
+    }
+}
+
+pub fn App.take_blame_head(mut a: App, file: u64, ok: bool, text: Vec<u8>) {
+    if a.blame.file != file || !ok { return }
+    a.blame.head = without_cr(text)
+    a.blame.got_head = true
+    a.blame.seen = 0
+    a.stale = true
+}
+
+pub fn App.take_blame_body(mut a: App, file: u64, ok: bool, text: str) {
+    if a.blame.file != file || !ok || a.blame.asked_body.is_empty() { return }
+    let hash = a.blame.asked_body.clone()
+    a.blame.bodies.push((hash, text.trim().clone()))
+    a.stale = true
+}
+
+/// Who a line of the text as it is now comes from; none while that isn't known.
+pub fn App.blamed(a: App, i: u64, line: u64) -> Option<Blamed> {
+    if a.blame.file != a.files[i].id || !a.blame.got_notes || a.blame.seen == 0 || a.blame.notes.is_empty() { return .None }
+    // Against the index first: what isn't staged.
+    for m in a.files[i].base.marks { if line >= m.from && line < m.to { return .Some(.Fresh) } }
+    let original = line
+    for m in a.blame.changes {
+        if line >= m.from && line < m.to { return .Some(.Staged) }
+        if m.from <= line { original = original + m.gone - std.num.min(m.to - m.from, original + m.gone) }
+    }
+    for r in a.blame.ranges { if original + 1 >= r.0 && original + 1 <= r.1 { return .Some(.Commit { note: r.2 }) } }
+    .None
+}
+
+/// `${name}` in a blame template; what isn't known stays as it is.
+priv fn App.blame_text(a: App, template: str, n: BlameNote) -> str {
+    let subject = if n.subject.len() <= 50 { n.subject.clone() } else { "${cut_at(n.subject, 50)}\u{2026}" }
+    let words = [("hash", n.hash.clone()), ("hashShort", a.short_hash(n.hash)), ("subject", subject), ("authorName", n.author.clone()), ("authorEmail", n.email.clone()),
+        ("authorDate", a.moment(n.authored)), ("authorDateAgo", a.ago(n.authored)), ("committerDate", a.moment(n.committed)), ("committerDateAgo", a.ago(n.committed))]
+    // One pass, so that what a commit says is never taken for a name.
+    let out = ""
+    let rest = template.clone()
+    while (try rest.find("$${")) is .Ok(k) {
+        let .Ok(e) = try rest[k..].find("}") else { break }
+        let name = rest[k + 2..k + e].clone()
+        let value = rest[k..k + e + 1].clone()
+        for w in words { if w.0 == name { value = w.1.clone() } }
+        out = "$out${rest[..k]}$value"
+        rest = rest[k + e + 1..].clone()
+    }
+    "$out$rest"
+}
+
+/// At most `n` bytes, without cutting a character in two.
+priv fn cut_at(s: str, n: u64) -> str {
+    let end = n
+    while end > 0 && s.byte(end) & 0xC0 == 0x80 { end -= 1 }
+    s[..end].clone()
+}
+
+/// Date and time in the local zone.
+pub fn App.moment(a: App, when: i64) -> str {
+    let local = std.num.clamp(when + a.zone, 0i64, 9_000_000_000i64)
+    let day = local - local / 86_400 * 86_400
+    "${a.date_of(when)} ${two(day / 3_600)}:${two(day / 60 - day / 3_600 * 60)}:${two(day - day / 60 * 60)}"
+}
+priv fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// What's said of a line. `navigated` is needed for "Not Committed Yet".
+priv fn App.blame_say(a: App, i: u64, line: u64, template: str) -> Option<str> {
+    let .Some(b) = a.blamed(i, line) else { return .None }
+    match b {
+        .Commit { note } => .Some(a.blame_text(template, a.blame.notes[note]))
+        .Fresh => if a.blame.navigated { .Some("Not Committed Yet") } else { .None }
+        .Staged => .Some("Not Committed Yet (Staged)")
+    }
+}
+
+/// Nothing is said at the very start of a file until the cursor is taken there.
+priv fn App.blame_quiet(a: App, i: u64) -> bool {
+    let c = a.files[i].doc.cursor()
+    a.files[i].doc.sels.len() == 1 && c.is_empty() && c.head == 0 && !a.blame.navigated
+}
+
+/// The words after a line, by `git.blame.editorDecoration.template`.
+pub fn App.blame_after(a: App, i: u64, line: u64) -> Option<str> {
+    if !a.settings.git_opts.more.blame_line || a.blame_quiet(i) { return .None }
+    a.blame_say(i, line, a.settings.git_opts.more.blame_line_text)
+}
+
+/// The words in the status bar, for the main cursor's line.
+pub fn App.blame_status(a: App) -> Option<str> {
+    if !a.settings.git_opts.more.blame_status { return .None }
+    let .Some(i) = a.here() else { return .None }
+    if a.blame_quiet(i) { return .None }
+    a.blame_say(i, a.files[i].doc.buf.line_of(a.files[i].doc.cursor().head), a.settings.git_opts.more.blame_status_text)
+}
+
+/// Notes that the pointer is on a line's words, or on the status bar's.
+pub fn App.point_blame(mut a: App, i: u64, line: u64, x: f32, y: f32) {
+    if a.blamed(i, line) is .Some(.Commit { note }) { a.blame.pointed = .Some((note, x, y)) }
+}
+
+/// The box about the commit pointed at.
+pub fn App.paint_blame_box(mut a: App) {
+    let .Some(p) = a.blame.pointed else { return }
+    if p.0 >= a.blame.notes.len() { return }
+    let n = a.blame.notes[p.0].clone()
+    let t = a.skin(.Side)
+    let body = n.subject.clone()
+    for b in a.blame.bodies { if b.0 == n.hash { body = b.1.clone() } }
+    let lines: Vec<str> = ["${n.author}${if n.email.is_empty() { "" } else { " <${n.email}>" }}", "${a.ago(n.authored)} (${a.moment(n.authored)})", ""]
+    for l in body.lines() { if lines.len() < 20 { lines.push(l.clone()) } }
+    lines.push(a.short_hash(n.hash))
+    let w: f32 = 420.0
+    let h = lines.len().to_f32() * 18.0 + 12.0
+    let x = std.f32.max(std.f32.min(p.1, a.w - w - 8.0), 4.0)
+    let y = if p.2 > h + 8.0 { p.2 - h - 4.0 } else { p.2 + 22.0 }
+    a.canvas.sheet(rect(0.0, 0.0, a.w, a.h), .None)
+    a.canvas.outline(rect(x, y, w, h), t.panel, t.line, 5.0)
+    for k in 0..lines.len() { let _ = a.canvas.label(rect(x + 10.0, y + 6.0 + k.to_f32() * 18.0, w - 20.0, 18.0), lines[k], if k == 0 { T_BOLD } else { T_UI }, if k == 1 { t.dim } else { t.text }) }
+}

@@ -1,0 +1,73 @@
+/// The warnings of upstream's Git, each of which a setting can silence for good.
+namespace codered
+
+/// Says yes to not being warned again.
+priv fn App.git_ignore(mut a: App, name: str) needs { std.sys.Fs, std.os.Libc, std.sys.Process } { let _ = a.set_setting(name, "true") }
+
+/// `git.ignoreMissingGitWarning`: only when a folder that's open has a repository.
+pub fn App.git_missing(mut a: App) needs { std.sys.Fs } {
+    if a.settings.git_opts.more.ignore_missing || a.question is .Some(_) || (try std.sys.Fs.stat(join(a.git.from, ".git"))) is .Err(_) { return }
+    a.ask_git("Git not found. Install it or configure it using the \"git.path\" setting.", "", [("Download Git", .Git { pick: .MissingGet }), ("Don't Show Again", .Git { pick: .MissingIgnore }), ("Cancel", .Cancel)])
+}
+
+/// `git.ignoreLegacyWarning` and `git.ignoreWindowsGit27Warning`, from what `git version` said.
+pub fn App.take_version(mut a: App, said: str) {
+    a.git.warned_version = true
+    let words = [w.clone() for w in said.trim().split(" ")]
+    if words.len() < 3 || a.question is .Some(_) { return }
+    let version = words[2].clone()
+    let g = a.settings.git_opts.more.clone()
+    if !g.ignore_legacy && (version.starts_with("0.") || version.starts_with("1.")) {
+        a.ask_git("You seem to have git \"$version\" installed. Code works best with git >= 2", "", [("Update Git", .Git { pick: .MissingGet }), ("Don't Show Again", .Git { pick: .LegacyIgnore }), ("Cancel", .Cancel)])
+    } else if std.os.target() is .Windows && !g.ignore_win27 && (version.starts_with("2.25.") || version.starts_with("2.26.")) {
+        a.ask_git("There are known issues with the installed Git \"$version\". Please update to Git >= 2.27 for the git features to work correctly.", "", [("Update Git", .Git { pick: .MissingGet }), ("Don't Show Again", .Git { pick: .Win27Ignore }), ("Cancel", .Cancel)])
+    }
+}
+
+/// `git.ignoreLimitWarning`: once for a repository, with an offer to ignore `node_modules`.
+pub fn App.warn_limit(mut a: App) {
+    if a.settings.git_opts.more.ignore_limit || a.git.warned_limit || a.question is .Some(_) { return }
+    a.git.warned_limit = true
+    let huge = a.git.now.changes.any({ (c: Change) -> bool => c.letter == "U" && c.path.starts_with("node_modules/") })
+    a.git.huge = if huge { "node_modules" } else { "" }
+    let said = "The git repository at \"${a.git.root}\" has too many active changes, only a subset of Git features will be enabled."
+    if huge { a.ask_git("$said Would you like to add \"node_modules\" to .gitignore?", "", [("Yes", .Git { pick: .LimitAdd }), ("No", .Cancel), ("Don't Show Again", .Git { pick: .LimitIgnore })]) }
+    else { a.ask_git(said, "", [("OK", .Cancel), ("Don't Show Again", .Git { pick: .LimitIgnore })]) }
+}
+
+/// `git.ignoreRebaseWarning`.
+pub fn App.ask_rebased(mut a: App, rebase: bool, sync: bool) {
+    a.git.busy = ""
+    a.git.retry_rebase = rebase
+    a.git.retry_sync = sync
+    let branch = a.git.now.branch.clone()
+    a.ask_git("It looks like the current branch \"$branch\" might have been rebased. Are you sure you still want to pull into it?", "", [("Always Pull", .Git { pick: .PullAlways }), ("Pull", .Git { pick: .PullAnyway }), ("Don't Pull", .Cancel)])
+}
+
+/// The answers to these warnings; false for any other.
+pub fn App.git_warning_answered(mut a: App, pick: GitPick) -> bool needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    match pick {
+        .LimitIgnore => { a.git_ignore("git.ignoreLimitWarning"); a.settings.git_opts.more.ignore_limit = true }
+        .LimitAdd => {
+            let path = join(a.git.root, ".gitignore")
+            let was = match try std.sys.Fs.read(path) { .Ok(d) => std.text.from_utf8_lossy(d), .Err(_) => "" }
+            let gap = if was.is_empty() || was.ends_with("\n") { "" } else { "\n" }
+            if (try std.sys.Fs.write_atomic(path, std.bytes.of_str("$was$gap${a.git.huge}\n"))) is .Err(_) { a.say("Couldn't write .gitignore.") }
+            a.git_soon()
+        }
+        .MissingIgnore => { a.git_ignore("git.ignoreMissingGitWarning"); a.settings.git_opts.more.ignore_missing = true }
+        .MissingGet => a.wants.push(.Link { url: "https://git-scm.com/downloads" })
+        .LegacyIgnore => { a.git_ignore("git.ignoreLegacyWarning"); a.settings.git_opts.more.ignore_legacy = true }
+        .Win27Ignore => { a.git_ignore("git.ignoreWindowsGit27Warning"); a.settings.git_opts.more.ignore_win27 = true }
+        .PullAnyway | .PullAlways => {
+            if pick is .PullAlways { a.git_ignore("git.ignoreRebaseWarning"); a.settings.git_opts.more.ignore_rebase = true }
+            let (rebase, sync) = (a.git.retry_rebase, a.git.retry_sync)
+            if !a.git_ready() { return true }
+            a.git.busy = if sync { "syncing" } else { "pulling" }
+            a.stale = true
+            a.pull_rest(rebase, sync)
+        }
+        _ => return false
+    }
+    true
+}

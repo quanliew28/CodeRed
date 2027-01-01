@@ -1,0 +1,304 @@
+/// The settings about committing, on temporary repositories.
+namespace codered
+
+priv fn gc_field(a: App) -> str { match a.picker { .Some(p) => p.field.buf.all(), .None => "" } }
+priv fn App.gc_asking(a: App) -> str { match a.picker { .Some(p) => p.asking.clone(), .None => "" } }
+priv fn App.gc_change(mut a: App, dir: str, text: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    assert (try write("$dir/a.txt", text)).is_ok()
+    a.gt_refresh()
+}
+priv fn App.gc_button(a: App) -> str { match a.action_button() { .Some(b) => "${b.label}${if b.enabled { "" } else { " (off)" }}", .None => "none" } }
+priv fn App.gc_logged(a: App) -> str { std.text.join([std.text.join(l.lines.clone(), "\n") for l in a.logs if l.name == "Git"], "\n") }
+
+test "git.useEditorAsCommitInput writes the message in an editor, or asks in a box; git.verboseCommit shows the changes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.gt_repo(dir)
+            let head = sh(dir, ["rev-parse", "HEAD"])
+            a.gt_with("{ \"git.enableSmartCommit\": true }")
+            a.gc_change(dir, "edited\n")
+            a.run(.GitCommit)
+            a.gt_calm()
+            assert a.here() is .Some(i) && a.files[i].name == "COMMIT_EDITMSG"
+            assert a.text().contains("# Please enter the commit message") && !a.text().contains(">8") && !a.text().contains("+edited")
+            // Closed without a word: nothing is committed.
+            a.keys("cmd+w")
+            a.gt_calm()
+            assert sh(dir, ["rev-parse", "HEAD"]) == head && a.toast == "Aborting commit due to empty commit message."
+            a.gt_with("{ \"git.enableSmartCommit\": true, \"git.verboseCommit\": true }")
+            a.run(.GitCommit)
+            a.gt_calm()
+            assert a.text().contains(">8") && a.text().contains("+edited")
+            a.types("from the editor")
+            a.keys("cmd+s")
+            a.keys("cmd+w")
+            a.gt_calm()
+            assert sh(dir, ["log", "-1", "--format=%B"]) == "from the editor"
+            // Anything but true or false is the default.
+            assert Settings.parse("{ \"git.useEditorAsCommitInput\": 3 }").git_opts.more.editor_input
+            a.gt_with("{ \"git.enableSmartCommit\": true, \"git.useEditorAsCommitInput\": false }")
+            a.gc_change(dir, "again\n")
+            a.run(.GitCommit)
+            assert a.gc_asking() == "git:message" && a.errands.is_empty()
+            a.types("from the box")
+            a.keys("enter")
+            a.gt_calm()
+            assert sh(dir, ["log", "-1", "--format=%B"]) == "from the box"
+        }?
+    }
+}
+
+test "git.showActionButton and scm.showActionButton: commit, publish or sync" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.gt_repo(dir)
+            // Nothing to commit, and the branch is on no server.
+            assert a.gc_button() == "Publish Branch"
+            a.gc_change(dir, "x\n")
+            assert a.gc_button() == "Commit"
+            a.gt_with("{ \"git.showActionButton\": { \"commit\": false } }")
+            assert a.gc_button() == "Publish Branch" || a.gc_button() == "none"
+            let _ = a.gt_server(dir)
+            let _ = sh(dir, ["commit", "-qam", "second"])
+            a.gt_refresh()
+            a.gt_with("")
+            assert a.gc_button() == "Sync Changes 1↑"
+            a.gt_with("{ \"git.showActionButton\": { \"sync\": false } }")
+            assert a.gc_button() == "Commit (off)"
+            let _ = sh(dir, ["checkout", "-q", "-b", "topic"])
+            a.gt_refresh()
+            a.gt_with("")
+            assert a.gc_button() == "Publish Branch"
+            a.gt_with("{ \"git.showActionButton\": { \"publish\": false } }")
+            assert a.gc_button() == "Commit (off)"
+            a.gt_with("{ \"scm.showActionButton\": false }")
+            assert a.gc_button() == "none"
+        }?
+    }
+}
+
+test "git.rememberPostCommitCommand keeps what the button's menu chose" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.gt_repo(dir)
+            let (far, _) = a.gt_server(dir)
+            assert (try std.sys.Fs.make_dir_all(a.home)).is_ok()
+            a.gc_change(dir, "1\n")
+            a.git.message = field("one")
+            a.gt_with("{ \"git.enableSmartCommit\": true, \"git.confirmSync\": false }")
+            a.run(.GitCommitPush)
+            a.gt_calm()
+            // Once, and then forgotten.
+            assert sh(far, ["log", "-1", "--format=%s", "main"]) == "one" && a.post_command() == "none"
+            a.gt_with("{ \"git.enableSmartCommit\": true, \"git.rememberPostCommitCommand\": true }")
+            a.gc_change(dir, "2\n")
+            a.git.message = field("two")
+            a.run(.GitCommitPush)
+            a.gt_calm()
+            assert a.post_command() == "push" && a.gc_button().starts_with("Commit & Push")
+            a.git_posts = []
+            a.load_posts()
+            assert a.post_command() == "push"
+            // The plain command then pushes too.
+            a.gc_change(dir, "3\n")
+            a.git.message = field("three")
+            a.run(.GitCommit)
+            a.gt_calm()
+            assert sh(far, ["log", "-1", "--format=%s", "main"]) == "three"
+        }?
+    }
+}
+
+test "git.diagnosticsCommitHook asks before committing files with problems" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.gt_repo(dir)
+            a.gc_change(dir, "bad\n")
+            let at = codered.lsp.Range { start: codered.lsp.Pos { line: 0, ch: 0 }, end: codered.lsp.Pos { line: 0, ch: 1 } }
+            a.troubles = [Trouble { path: "$dir/a.txt", language: "plaintext", items: [codered.lsp.Problem { range: at, severity: .Warning, message: "no", source: "lint" }] }]
+            a.git.message = field("m")
+            let on = "\"git.enableSmartCommit\": true, \"git.diagnosticsCommitHook.enabled\": true"
+            // Only errors count unless told otherwise.
+            a.gt_with("{ $on }")
+            assert a.troubled_files(false).0 == 0
+            a.gt_with("{ $on, \"git.diagnosticsCommitHook.sources\": { \"*\": \"warning\", \"lint\": \"none\" } }")
+            assert a.troubled_files(false).0 == 0
+            a.gt_with("{ $on, \"git.diagnosticsCommitHook.sources\": { \"lint\": \"information\" } }")
+            a.run(.GitCommit)
+            assert a.gt_asked() == "The following file has unresolved diagnostics: 'a.txt'. How would you like to proceed?" && a.errands.is_empty()
+            a.answer(2)
+            let head = sh(dir, ["rev-parse", "HEAD"])
+            a.run(.GitCommit)
+            a.answer(0)
+            a.gt_calm()
+            assert sh(dir, ["rev-parse", "HEAD"]) != head
+            // Off by default.
+            a.gc_change(dir, "worse\n")
+            a.git.message = field("n")
+            a.gt_with("{ \"git.enableSmartCommit\": true, \"git.diagnosticsCommitHook.sources\": { \"lint\": \"hint\" } }")
+            a.run(.GitCommit)
+            assert a.question is .None
+            a.gt_calm()
+        }?
+    }
+}
+
+test "git stash asks about unsaved files, and takes the commit message when told to" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.gt_repo(dir)
+            a.gc_change(dir, "x\n")
+            assert a.open("$dir/a.txt")
+            a.types("typed ")
+            a.git.message = field("for later")
+            a.run(.GitStash)
+            assert a.gt_asked().starts_with("A file isn't saved") && sh(dir, ["stash", "list"]) == ""
+            a.answer(2)
+            assert a.picker is .None && sh(dir, ["stash", "list"]) == ""
+            a.gt_with("{ \"git.promptToSaveFilesBeforeStash\": \"never\" }")
+            a.run(.GitStash)
+            assert a.question is .None && a.gc_asking() == "git:stash:all" && gc_field(a) == ""
+            a.keys("escape")
+            a.gt_with("{ \"git.promptToSaveFilesBeforeStash\": \"bogus\", \"git.useCommitInputAsStashMessage\": true }")
+            a.run(.GitStash)
+            assert a.gt_asked().starts_with("A file isn't saved")
+            // Save All & Stash
+            a.answer(0)
+            assert gc_field(a) == "for later"
+            a.keys("enter")
+            a.gt_calm()
+            assert sh(dir, ["stash", "list", "--format=%gs"]) == "On main: for later" && (try got("$dir/a.txt")).ok() is .Some(now) && now == "one\ntwo\nthree\n"
+            a.run(.GitStashPop)
+            a.gt_calm()
+            assert sh(dir, ["stash", "list"]) == ""
+        }?
+    }
+}
+
+test "git.closeDiffOnOperation closes comparisons, and git.optimisticUpdate updates the list without waiting" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.gt_repo(dir)
+            a.gc_change(dir, "x\n")
+            for on in [false, true] {
+                a.gt_with(if on { "" } else { "{ \"git.optimisticUpdate\": false }" })
+                a.stage(.Changes, .None)
+                let id = a.errands[0].id
+                a.errands.clear()
+                assert a.git.now.count(.Staged) == 0
+                a.errand_done(Done { id, code: 0, out: [], err: "" })
+                assert (a.git.now.count(.Staged) == 1) == on
+                a.gt_refresh()
+            }
+            a.open_changes(0)
+            a.gt_calm()
+            a.unstage(.None)
+            a.gt_calm()
+            a.open_changes(0)
+            a.gt_calm()
+            assert a.tab() is .Some(t) && t.diff
+            a.stage(.Changes, .None)
+            a.gt_calm()
+            assert a.tab() is .Some(t2) && t2.diff
+            a.gt_with("{ \"git.closeDiffOnOperation\": true }")
+            a.unstage(.None)
+            a.gt_calm()
+            assert a.tab() is .Some(t3) && !t3.diff
+        }?
+    }
+}
+
+test "git.showProgress, git.supportCancellation and git.commandsToLog" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.gt_repo(dir)
+            let _ = a.gt_server(dir)
+            assert !a.gc_logged().contains("refs/heads/main")
+            a.gt_with("{ \"git.commandsToLog\": [\"for-each-ref\", 7] }")
+            a.run(.GitCheckout)
+            a.gt_calm()
+            assert a.gc_logged().contains("refs/heads/main")
+            a.keys("escape")
+            a.git.busy = "syncing"
+            a.gt_with("")
+            assert a.git_shows_progress() && !a.git_can_cancel()
+            a.gt_with("{ \"git.showProgress\": false, \"git.supportCancellation\": true }")
+            assert !a.git_shows_progress() && a.git_can_cancel()
+            a.git.busy = ""
+            assert !a.git_can_cancel()
+            a.gt_with("{ \"git.supportCancellation\": true, \"git.confirmSync\": false }")
+            a.git_sync()
+            assert !a.errands.is_empty()
+            a.run(.GitCancel)
+            assert a.errands.is_empty() && a.git.busy == "" && a.git.cancel
+            a.gt_calm()
+            assert !a.git.cancel && a.toast == "The sync was cancelled."
+        }?
+    }
+}
+
+test "git's warnings, and the settings that silence them" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.gt_repo(dir)
+            assert (try std.sys.Fs.make_dir_all(a.home)).is_ok()
+            a.take_version("git version 1.9.5")
+            assert a.gt_asked() == "You seem to have git \"1.9.5\" installed. Code works best with git >= 2"
+            // Don't Show Again
+            a.answer(1)
+            assert a.settings.git_opts.more.ignore_legacy && (try got("${a.home}/settings.json")).ok() is .Some(kept) && kept.contains("\"git.ignoreLegacyWarning\": true")
+            a.take_version("git version 1.9.5")
+            assert a.question is .None
+            a.take_version("git version 2.26.1.windows.1")
+            assert (a.question is .Some(_)) == (std.os.target() is .Windows)
+            a.question = .None
+            a.git_missing()
+            assert a.gt_asked().starts_with("Git not found.")
+            a.question = .None
+            a.gt_with("{ \"git.ignoreMissingGitWarning\": true }")
+            a.git_missing()
+            assert a.question is .None
+            assert (try std.sys.Fs.make_dir_all("$dir/node_modules")).is_ok()
+            assert (try write("$dir/node_modules/x", "1")).is_ok()
+            assert (try write("$dir/node_modules/y", "1")).is_ok()
+            a.gt_with("{ \"git.statusLimit\": 1, \"git.ignoreLimitWarning\": true }")
+            a.gt_refresh()
+            assert a.git.now.cut && a.question is .None
+            a.gt_with("{ \"git.statusLimit\": 1 }")
+            a.gt_refresh()
+            assert a.gt_asked().ends_with("Would you like to add \"node_modules\" to .gitignore?")
+            a.answer(0)
+            assert (try got("$dir/.gitignore")).ok() is .Some(ignored) && ignored == "node_modules\n"
+        }?
+    }
+}
+
+test "git.ignoreRebaseWarning: a branch that looks rebased is asked about before a pull" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.gt_repo(dir)
+            let (_, other) = a.gt_server(dir)
+            theirs(other, "b.txt")
+            // The same change on both sides, as a rebase leaves it.
+            let _ = sh(dir, ["fetch", "-q"])
+            let _ = sh(dir, ["cherry-pick", "origin/main"])
+            let _ = sh(dir, ["commit", "-q", "--amend", "-m", "picked"])
+            a.gt_refresh()
+            let head = sh(dir, ["rev-parse", "HEAD"])
+            a.gt_with("{ \"git.rebaseWhenSync\": true }")
+            a.run(.GitPull)
+            a.gt_calm()
+            assert a.gt_asked().starts_with("It looks like the current branch \"main\" might have been rebased.")
+            assert sh(dir, ["rev-parse", "HEAD"]) == head
+            // Don't Pull
+            a.answer(2)
+            a.gt_calm()
+            assert sh(dir, ["rev-parse", "HEAD"]) == head
+            let _ = sh(dir, ["config", "pull.rebase", "true"])
+            a.gt_with("{ \"git.ignoreRebaseWarning\": true }")
+            a.run(.GitPull)
+            a.gt_calm()
+            assert a.question is .None && sh(dir, ["rev-parse", "HEAD"]) != head
+        }?
+    }
+}

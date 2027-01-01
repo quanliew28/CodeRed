@@ -74,6 +74,9 @@ pub fn App.frame(a: App) -> Frame {
 }
 
 pub fn App.paint(mut a: App) {
+    // Set again below while the pointer stays.
+    a.blame.pointed = .None
+    a.change.seen = false
     a.sync_zen_silent()
     a.take_view()
     a.check_peek()
@@ -102,6 +105,8 @@ pub fn App.paint(mut a: App) {
     if a.finder.open && !f.full && a.here() is .Some(_) { a.paint_find(f.groups[a.group]) }
     if a.debugging() { a.paint_debug_bar(f.groups[a.group].text) }
     if !a.tip.is_empty() { a.paint_over() }
+    a.paint_change()
+    a.paint_blame_box()
     if a.hinting() { a.paint_hints() }
     if a.list is .Some(_) { a.paint_list() }
     if a.crumbing is .Some(_) { a.paint_crumb_list() }
@@ -201,7 +206,8 @@ priv fn App.paint_side(mut a: App, at: ui.Rect) {
         let _ = a.canvas.label(rect(at.x + 14.0, at.y + 44.0, at.w - 28.0, 20.0), text, T_UI, t.dim)
         a.button(rect(at.x + 14.0, at.y + 72.0, at.w - 28.0, 28.0), button, .Run { cmd }, true)
     } else {
-        let list = rect(at.x, at.y + TABS_H, at.w - 1.0, at.h - TABS_H)
+        let time = a.timeline_h(at.h)
+        let list = rect(at.x, at.y + TABS_H, at.w - 1.0, at.h - TABS_H - time)
         a.tree_top = std.f32.clamp(a.tree_top, 0.0, std.f32.max(a.rows.len().to_f32() * ROW_H - list.h + ROW_H, 0.0))
         let heads: [(str, Cmd); 3] = [("doc.badge.plus", .TreeFile), ("folder.badge.plus", .TreeFolder), ("arrow.clockwise", .RefreshTree)]
         for k in 0..3 {
@@ -248,6 +254,7 @@ priv fn App.paint_side(mut a: App, at: ui.Rect) {
             if !mark.is_empty() { let _ = a.canvas.label(rect(r.x + r.w - 4.0 - mark_w, y, mark_w, ROW_H), mark, T_SMALL, ink) }
         }
     }
+    if !a.root.is_empty() { let time = a.timeline_h(at.h); a.paint_timeline(rect(at.x, at.y + at.h - time, at.w - 1.0, time)) }
     a.side_edge(at)
 }
 
@@ -551,7 +558,13 @@ priv fn App.paint_text(mut a: App, g: u64, i: u64, tab: Tab, f: GroupFrame) {
         for r in rows {
             // Lines that are gone show where they were, at the top of the line after them.
             if m.to == m.from { if (r.line == m.from && r.first) || (r.line + 1 == m.from && r.last && m.from == a.files[i].doc.buf.line_count()) { a.canvas.fill(rect(mx, if r.line == m.from { r.y - 2.0 } else { r.y + lh - 2.0 }, a.cell, 4.0), t.mark_gone, 1.0) }; continue }
-            if r.line >= m.from && r.line < m.to { a.canvas.fill(rect(mx, r.y, a.settings.git_opts.mark_width, lh), if m.new { t.mark_new } else { t.mark_mod }) }
+            if r.line < m.from || r.line >= m.to { continue }
+            let ink = if m.new { t.mark_new } else { t.mark_mod }
+            let width = a.settings.git_opts.mark_width
+            // `scm.diffDecorationsGutterPattern`.
+            if !(if m.new { a.settings.git_opts.more.pattern_added } else { a.settings.git_opts.more.pattern_modified }) { a.canvas.fill(rect(mx, r.y, width, lh), ink); continue }
+            let down: f32 = 0.0
+            while down < lh { a.canvas.fill(rect(mx, r.y + down, width, std.f32.min(2.0, lh - down)), ink); down += 4.0 }
         }
     }
     if arrows != "off" && arrows != "never" {
@@ -566,6 +579,23 @@ priv fn App.paint_text(mut a: App, g: u64, i: u64, tab: Tab, f: GroupFrame) {
                 a.canvas.icon(at, if shut { "chevron.right" } else { "chevron.down" }, 9.0, if hot { t.text } else { t.dim })
             }
         }
+    }
+
+    // `scm.diffDecorationsGutterAction`: a click on a mark shows what was there.
+    if !tab.diff && a.settings.marks_in("gutter") {
+        for k in 0..a.files[i].base.marks.len() {
+            let m = a.files[i].base.marks[k]
+            for r in rows {
+                let here = if m.to == m.from { r.line == m.from } else { r.line >= m.from && r.line < m.to }
+                if !here || a.settings.git_opts.more.gutter_action == "none" { continue }
+                let _ = a.canvas.spot(rect(mx - 2.0, r.y, a.settings.git_opts.mark_width + 4.0, lh), .ChangeMark { group: g, at: k }, .Hand)
+            }
+        }
+    }
+    if g == a.group && a.peek_open(i) {
+        let m = a.files[i].base.marks[a.change.mark]
+        let last = if m.to > m.from { m.to - 1 } else { m.from }
+        for r in rows { if r.line == last && r.last { a.change.x = f.gutter.x; a.change.y = r.y + lh; a.change.w = f.gutter.w + f.text.w; a.change.seen = true } }
     }
 
     // The light bulb, among the numbers only where no line has room for it.
@@ -670,6 +700,15 @@ priv fn App.paint_text(mut a: App, g: u64, i: u64, tab: Tab, f: GroupFrame) {
             if x.old && fmt.lang.strike_old { a.canvas.fill(rect(x0 + from, y + lh * 0.55, wide, 1.0), t.text) }
             // Where fading or a line through it says it already, a hint has no mark of its own.
             if !(x.severity is .Hint && (x.idle || x.old)) { a.paint_wave(x0 + from, y + lh - 4.0, wide, f.text, x.severity) }
+        }
+        // `git.blame.editorDecoration.enabled`: after the lines with cursors.
+        if r.last && !tab.diff && g == a.group && cursor_lines.contains(r.line) && a.blame_after(i, r.line) is .Some(words) {
+            let x = x0 + codered.core.visual_len(text, size).to_f32() * a.cell + 50.0
+            if x < f.text.x + f.text.w {
+                let w = std.f32.min(a.canvas.width(words, ty), f.text.x + f.text.w - x)
+                let _ = a.canvas.label(rect(x, y, w + 1.0, lh), words, ty, t.faint)
+                if !a.settings.git_opts.more.blame_no_hover && a.canvas.spot(rect(x, y, w, lh), .BlameWords, .Arrow) { a.point_blame(i, r.line, x, y) }
+            }
         }
         if r.last && a.files[i].doc.buf.line_end(r.line) > r.start + text.len() {
             // The rest of a very long line isn't drawn, and that has to be said.
@@ -1006,11 +1045,14 @@ priv fn App.paint_status(mut a: App, at: ui.Rect) {
     if a.tab_leaves() { items.push(("Tab Moves Focus", .Some(Cmd.TabFocusMode))) }
     if a.book_here() is .Some(k) { items = a.nb_status(k) }
     let x = at.x + at.w - bell
+    let blame = a.blame_status()
+    if blame is .Some(words) { items.push(("\u{25cb} $words", .None)) }
     for (text, cmd) in items {
         let w = a.canvas.width(text, T_SMALL) + 16.0
         x -= w
         let r = rect(x, at.y + 1.0, w, at.h - 1.0)
         if cmd is .Some(c) && a.canvas.spot(r, .Run { cmd: c }, .Hand) { a.canvas.fill(r, t.active) }
+        if blame is .Some(words) && text == "\u{25cb} $words" && a.canvas.spot(r, .BlameWords, .Arrow) { a.point_blame(i, line, x, r.y) }
         let _ = a.canvas.label(rect(x + 8.0, at.y + 1.0, w, at.h - 1.0), text, T_SMALL, t.dim)
     }
     let (bad, warned) = a.counts()
