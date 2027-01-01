@@ -21,6 +21,7 @@ Blood 0.0.28, pinned in `workspace.blood`. `scripts/dev` lists every command; it
 - `core/src/doc/habits.blood` what Enter and typing do to indentation, by language; `habits_table.blood` is made by `scripts/habits.py`, not by hand.
 - `lsp/` the language server protocol as plain data (`session.blood`) and the process (`server.blood`).
 - `dap/` the debug adapter protocol and child process. `app/src/debug.blood` handles launch configurations, breakpoints, session state, console and debugger views. Check folder trust before starting any adapter.
+- `acp/` the Agent Client Protocol as plain data (`session.blood`) and the agent's process (`agent.blood`).
 - `app/` the workbench. `app.blood` state and commands, `input.blood` keys and mouse, `paint.blood` layout and drawing, `canvas.blood` the display list, `main.blood` the window's loop, `file.blood` loading and saving, `servers.blood` language servers, `symbols.blood` Go to Symbol, `hints.blood` parameter hints, `actions.blood` code actions, `bulb.blood` the light bulb for them, `saves.blood` what runs before a file is written, `refactor.blood` their renames and formatting, `dock.blood` the panel below the text.
 - `app/src/explorer.blood` naming, deleting and the right-click menus; `carry.blood` several files at once: choosing, copying, moving, dragging; `deeds.blood` undoing all that, and names that are taken.
 - `core/src/encoding/` text that isn't UTF-8; `tables.blood` is made by `scripts/encodings.py`, not by hand. `app/src/encodings.blood` choosing one.
@@ -47,6 +48,7 @@ Blood 0.0.28, pinned in `workspace.blood`. `scripts/dev` lists every command; it
 - `app/src/watching.blood` changes on disk as they happen: the window's loop holds the watcher, `App.heard` takes what it says and `App.heed` acts on it.
 - `app/src/settings.blood` the layers of settings; a new one also goes in `PER_LANGUAGE` or `OVERALL`, or it's reported as unused. `glob.blood` patterns, `import.blood` VS Code's settings.
 - `app/src/textmate.blood` grammars from extensions, `oniguruma.blood` their expressions in our engine's terms, `snippet_text.blood` and `snippets.blood` snippets.
+- `app/src/agents.blood` the Chat view's agent: settings, starting and stopping, what it may read and write, what it changed; `agents_paint.blood` paints it. Only `pump_chat` has the process. Check `App.trusted()` before starting one.
 - `menubar/` the Mac's menu bar, the only native code of our own; what's in the menus is `app/src/menubar.blood`. Elsewhere the same menus are painted in the window; `a.bar_here` turns that on in a test.
 - `assets/icon.svg` the icon. After a change, make `icon.png` from it with `sips -s format png`.
 - `probes/` a separate package that proves what the compiler can do.
