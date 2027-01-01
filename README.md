@@ -10,19 +10,20 @@ A native, cross-platform code editor that works the way VS Code does, written in
 No Electron, no browser engine, no JavaScript. For macOS and Linux, with Windows on the way. The Mac program is 5.3 MB.
 
 [![Listed on blood.so](https://blood.so/badges/quanliew28--codered.svg)](https://blood.so/project/quanliew28--codered/?utm_source=github&utm_medium=badge)
-[![Stars](https://img.shields.io/github/stars/quanliew28/CodeRed?style=flat-square&color=FF3347&labelColor=16181D)](https://github.com/quanliew28/CodeRed/stargazers)
-[![License: MIT](https://img.shields.io/github/license/quanliew28/CodeRed?style=flat-square&color=FF3347&labelColor=16181D)](LICENSE)
-[![Last commit](https://img.shields.io/github/last-commit/quanliew28/CodeRed?style=flat-square&color=FF3347&labelColor=16181D)](https://github.com/quanliew28/CodeRed/commits/main)
-[![Status: developer preview](https://img.shields.io/badge/status-developer_preview-FF3347?style=flat-square&labelColor=16181D)](docs/PROGRESS.md)
-[![macOS: works](https://img.shields.io/badge/macOS-works-FF3347?style=flat-square&labelColor=16181D)](#platforms)
-[![Linux: early](https://img.shields.io/badge/Linux-early-9198A6?style=flat-square&labelColor=16181D)](#platforms)
-[![Windows: in progress](https://img.shields.io/badge/Windows-in_progress-9198A6?style=flat-square&labelColor=16181D)](#platforms)
+<a href="https://github.com/quanliew28/CodeRed/stargazers"><img alt="Stars" height="26" src="https://img.shields.io/github/stars/quanliew28/CodeRed?style=flat&amp;color=dc1019&amp;labelColor=18181b"></a>
+<a href="LICENSE"><img alt="License: MIT" height="26" src="https://img.shields.io/github/license/quanliew28/CodeRed?style=flat&amp;color=dc1019&amp;labelColor=18181b"></a>
+<a href="https://github.com/quanliew28/CodeRed/commits/main"><img alt="Last commit" height="26" src="https://img.shields.io/github/last-commit/quanliew28/CodeRed?style=flat&amp;color=dc1019&amp;labelColor=18181b"></a>
+<br>
+<a href="docs/PROGRESS.md"><img alt="Status: developer preview" height="26" src="https://img.shields.io/badge/status-developer_preview-dc1019?style=flat&amp;labelColor=18181b"></a>
+<a href="#platforms"><img alt="macOS: works" height="26" src="https://img.shields.io/badge/macOS-works-dc1019?style=flat&amp;labelColor=18181b"></a>
+<a href="#platforms"><img alt="Linux: early" height="26" src="https://img.shields.io/badge/Linux-early-dc1019?style=flat&amp;labelColor=18181b"></a>
+<a href="#platforms"><img alt="Windows: in progress" height="26" src="https://img.shields.io/badge/Windows-in_progress-dc1019?style=flat&amp;labelColor=18181b"></a>
 
-[![Website](https://img.shields.io/badge/Website-16181D?style=for-the-badge)](https://quanliew28.github.io/CodeRed/)
-[![Build it](https://img.shields.io/badge/Build_it-FF3347?style=for-the-badge)](#build-and-run)
-[![What works](https://img.shields.io/badge/What_works-16181D?style=for-the-badge)](docs/COMPATIBILITY-MATRIX.md)
-[![Roadmap](https://img.shields.io/badge/Roadmap-16181D?style=for-the-badge)](docs/ROADMAP.md)
-[![Report a bug](https://img.shields.io/badge/Report_a_bug-16181D?style=for-the-badge)](https://github.com/quanliew28/CodeRed/issues/new)
+<a href="https://quanliew28.github.io/CodeRed/"><img alt="Website" height="26" src="https://img.shields.io/badge/Website-18181b?style=flat"></a>
+<a href="#build-and-run"><img alt="Build it" height="26" src="https://img.shields.io/badge/Build_it-dc1019?style=flat"></a>
+<a href="docs/COMPATIBILITY-MATRIX.md"><img alt="What works" height="26" src="https://img.shields.io/badge/What_works-18181b?style=flat"></a>
+<a href="docs/ROADMAP.md"><img alt="Roadmap" height="26" src="https://img.shields.io/badge/Roadmap-18181b?style=flat"></a>
+<a href="https://github.com/quanliew28/CodeRed/issues/new"><img alt="Report a bug" height="26" src="https://img.shields.io/badge/Report_a_bug-18181b?style=flat"></a>
 
 ![The editor, with a problem found by a language server](docs/images/servers.png)
 
