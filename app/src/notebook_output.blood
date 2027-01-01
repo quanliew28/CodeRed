@@ -1,0 +1,267 @@
+/// What notebook cells put out, made ready to paint. It's untrusted: text is only ever drawn, nothing
+/// is fetched or run, and pictures and text are kept within bounds.
+namespace codered
+
+/// Upstream's `notebook.output.textLineLimit`.
+pub const OUTPUT_LINES: u64 = 30
+priv const NB_LINE_WIDE: u64 = 2000
+priv const NB_PICTURE_SIDE: u64 = 8192
+priv const NB_PICTURE_AREA: u64 = 16_000_000
+priv const NB_SVG_MOST: u64 = 2_000_000
+
+/// A stretch of a line in one colour. `ink` is -1 for the text's own, 0 to 255 for the terminal's
+/// colours, or 256 and an RGB value.
+@derive(Eq, Show)
+pub struct AnsiRun { pub text: str, pub ink: i64 = -1, pub bold: bool = false }
+
+/// The first `most` lines of `text`, coloured by its ANSI codes, and how many more there are.
+/// A carriage return starts the line over, as progress bars expect.
+pub fn ansi_lines(text: str, most: u64) -> (Vec<Vec<AnsiRun>>, u64) {
+    let out: Vec<Vec<AnsiRun>> = []
+    let line: Vec<AnsiRun> = []
+    let ink: i64 = -1
+    let bold = false
+    let held = ""
+    let wide: u64 = 0
+    let at: u64 = 0
+    let n = text.len()
+    while at < n && out.len() < most {
+        let b = text.byte(at)
+        if b == '\n' {
+            flush(mut line, mut held, ink, bold)
+            out.push(std.mem.take(mut line))
+            wide = 0
+            at += 1
+        } else if b == '\r' {
+            // Only when more of the line follows is it written over.
+            if at + 1 < n && text.byte(at + 1) != '\n' && text.byte(at + 1) != '\r' { held = ""; line.clear(); wide = 0 }
+            at += 1
+        } else if b == 27 {
+            flush(mut line, mut held, ink, bold)
+            at = escape(text, at, mut ink, mut bold)
+        } else if b == '\t' {
+            let to = 8 - wide % 8
+            if wide < NB_LINE_WIDE { held.push(" ".repeat(to)); wide += to }
+            at += 1
+        } else if b == 8 {
+            if held.len() > 0 { let k = held.len() - 1; while k > 0 && !held.is_char_boundary(k) { k -= 1 }; held = held[..k].clone(); wide -= std.num.min(wide, 1) }
+            at += 1
+        } else if b < 32 || b == 127 { at += 1 } else {
+            let end = at
+            while end < n && text.byte(end) >= 32 && text.byte(end) != 127 { end += 1 }
+            if wide < NB_LINE_WIDE {
+                let stop = std.num.min(end, at + (NB_LINE_WIDE - wide))
+                while stop > at && !text.is_char_boundary(stop) { stop -= 1 }
+                held.push(text[at..stop])
+                wide += stop - at
+            }
+            at = end
+        }
+    }
+    flush(mut line, mut held, ink, bold)
+    if out.len() < most && !line.is_empty() { out.push(std.mem.take(mut line)) }
+    let more: u64 = 0
+    if at < n { for k in at..n { if text.byte(k) == '\n' { more += 1 } }; if text.byte(n - 1) != '\n' { more += 1 } }
+    (move out, more)
+}
+
+priv fn flush(mut line: Vec<AnsiRun>, mut held: str, ink: i64, bold: bool) {
+    if held.is_empty() { return }
+    line.push(AnsiRun { text: std.mem.take(mut held), ink, bold })
+}
+
+/// Reads the escape sequence at `at` and gives where it ends. Only colours and bold mean anything.
+priv fn escape(text: str, at: u64, mut ink: i64, mut bold: bool) -> u64 {
+    let n = text.len()
+    if at + 1 >= n { return n }
+    let kind = text.byte(at + 1)
+    if kind == ']' {
+        let k = at + 2
+        while k < n && text.byte(k) != 7 && text.byte(k) != 27 && text.byte(k) != '\n' { k += 1 }
+        if k < n && text.byte(k) == 7 { return k + 1 }
+        if k + 1 < n && text.byte(k) == 27 && text.byte(k + 1) == '\\' { return k + 2 }
+        return k
+    }
+    if kind != '[' { return at + 2 }
+    let k = at + 2
+    let codes: Vec<i64> = [0]
+    while k < n && text.byte(k) >= 0x20 && text.byte(k) < 0x40 {
+        let b = text.byte(k)
+        if b >= '0' && b <= '9' { let l = codes.len() - 1; if codes[l] < 100_000 { codes[l] = codes[l] * 10 + (b - '0').to_i64() } } else if (b == ';' || b == ':') && codes.len() < 32 { codes.push(0) }
+        k += 1
+    }
+    if k >= n || text.byte(k) < 0x40 || text.byte(k) > 0x7E { return k }
+    if text.byte(k) != 'm' { return k + 1 }
+    let i: u64 = 0
+    while i < codes.len() {
+        let c = codes[i]
+        if c == 0 { ink = -1; bold = false }
+        else if c == 1 { bold = true }
+        else if c == 22 { bold = false }
+        else if c >= 30 && c <= 37 { ink = c - 30 }
+        else if c >= 90 && c <= 97 { ink = c - 90 + 8 }
+        else if c == 39 { ink = -1 }
+        else if (c == 38 || c == 48) && i + 2 < codes.len() && codes[i + 1] == 5 { if c == 38 && codes[i + 2] < 256 { ink = codes[i + 2] }; i += 2 }
+        else if (c == 38 || c == 48) && i + 4 < codes.len() && codes[i + 1] == 2 { if c == 38 { ink = 256 + (std.num.min(codes[i + 2], 255) * 65536 + std.num.min(codes[i + 3], 255) * 256 + std.num.min(codes[i + 4], 255)) }; i += 4 }
+        i += 1
+    }
+    k + 1
+}
+
+/// The colour of an ANSI run.
+pub fn App.ansi_ink(a: App, ink: i64) -> ui.Color {
+    if ink < 0 { return a.theme.text }
+    if ink >= 256 { return ui.Color.from_rgb((ink - 256).to_u32(), 1.0) }
+    let i = ink.to_u64()
+    if i < 16 {
+        let own = match shade(a.shades, "terminal.${ANSI_NAMES[i]}") { .Some(x) => x.0, .None => if a.theme.dark { ANSI_DARK[i] } else { ANSI_LIGHT[i] } }
+        return ui.Color.from_rgb(own, 1.0)
+    }
+    if i >= 232 { let v = (8 + (i - 232) * 10).to_u32(); return ui.Color.from_rgb(v * 65536 + v * 256 + v, 1.0) }
+    let k = i - 16
+    ui.Color.from_rgb(cube(k / 36) * 65536 + cube(k / 6 % 6) * 256 + cube(k % 6), 1.0)
+}
+
+priv fn cube(x: u64) -> u32 { if x == 0 { 0 } else { (55 + x * 40).to_u32() } }
+
+/// The picture an output has, as its MIME type and data: PNG before SVG.
+pub fn picture_in(o: codered.core.NbOutput) -> Option<(str, str)> {
+    for want in ["image/png", "image/svg+xml"] { for (mime, data) in o.data { if mime == want && !data.is_empty() { return .Some((mime.clone(), data.clone())) } } }
+    .None
+}
+
+/// Base64 as notebooks have it, with line breaks.
+pub fn from_base64(s: str) -> Option<Vec<u8>> {
+    let clean: Vec<u8> = Vec.with_capacity(s.len())
+    for i in 0..s.len() { let b = s.byte(i); if b > 32 { clean.push(b) } }
+    (try std.enc.base64_decode_vec(clean[..], .Standard)).ok()
+}
+
+priv fn be_word(d: [u8], at: u64) -> u64 { d[at].to_u64() * 16_777_216 + d[at + 1].to_u64() * 65536 + d[at + 2].to_u64() * 256 + d[at + 3].to_u64() }
+
+/// A picture's size in points, from its first bytes. None when it isn't one, or is too large.
+pub fn picture_size(mime: str, data: str) -> Option<(u32, u32)> {
+    let (w, h) = if mime == "image/png" {
+        // Enough for the signature and the header chunk.
+        let head = ""
+        let i: u64 = 0
+        while i < data.len() && head.len() < 32 { let b = data.byte(i); if b > 32 && b < 128 { head.push_byte(b) }; i += 1 }
+        let .Some(d) = from_base64(head) else { return .None }
+        if d.len() < 24 || d[1] != 'P' || d[2] != 'N' || d[3] != 'G' { return .None }
+        (be_word(d[..], 16), be_word(d[..], 20))
+    } else {
+        if data.len() > NB_SVG_MOST { return .None }
+        let .Some(from) = found(data, "<svg") else { return .None }
+        let tag = data[from..]
+        let end = found(tag, ">") ?? tag.len()
+        let tag = tag[..end].clone()
+        let w = attribute(tag, "width")
+        let h = attribute(tag, "height")
+        match (w, h) {
+            (.Some(w), .Some(h)) => (w, h)
+            _ => {
+                let parts = [p.clone() for p in tag_value(tag, "viewBox").replace(",", " ").split(" ") if !p.is_empty()]
+                if parts.len() == 4 { let (vw, vh): (u64, u64) = (leading_number(parts[2]) ?? 300, leading_number(parts[3]) ?? 150); (vw, vh) } else { let (vw, vh): (u64, u64) = (300, 150); (vw, vh) }
+            }
+        }
+    }
+    if w == 0 || h == 0 || w > NB_PICTURE_SIDE || h > NB_PICTURE_SIDE || w * h > NB_PICTURE_AREA { return .None }
+    .Some((w.to_u32(), h.to_u32()))
+}
+
+priv fn found(s: str, what: str) -> Option<u64> { (try s.find(what)).ok() }
+
+/// What's between the quotes of an attribute.
+priv fn tag_value(tag: str, name: str) -> str {
+    for mark in ["\"", "'"] {
+        if found(tag, " $name=$mark") is .Some(at) {
+            let rest = tag[at + name.len() + 3..]
+            if found(rest, mark) is .Some(end) { return rest[..end].clone() }
+        }
+    }
+    ""
+}
+
+priv fn leading_number(s: str) -> Option<u64> {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' && n < 1_000_000 { n = n * 10 + (s.byte(i) - '0').to_u64(); i += 1 }
+    if i == 0 { .None } else { .Some(n) }
+}
+
+/// A length in points or pixels; one in percent says nothing.
+priv fn attribute(tag: str, name: str) -> Option<u64> { let v = tag_value(tag, name); if v.ends_with("%") { .None } else { leading_number(v) } }
+
+/// The pictures among a cell's outputs.
+pub fn pictures_of(outputs: Vec<codered.core.NbOutput>) -> Vec<Pic> {
+    let out: Vec<Pic> = []
+    for i in 0..outputs.len() {
+        let .Some((mime, data)) = picture_in(outputs[i]) else { continue }
+        if picture_size(mime, data) is .Some((w, h)) { out.push(Pic { output: i, hash: std.hash.fnv1a(std.bytes.of_str(data)), w, h }) }
+    }
+    out
+}
+
+/// What an HTML output says, with its tags and its scripts and styles left out.
+pub fn html_text(html: str) -> str {
+    let out = ""
+    let low = std.text.ascii_lower_str(html)
+    let at: u64 = 0
+    let from: u64 = 0
+    let n = html.len()
+    while at < n && out.len() < 100_000 {
+        if html.byte(at) != '<' { at += 1; continue }
+        out.push(html[from..at])
+        let end = at + 1
+        while end < n && html.byte(end) != '>' { end += 1 }
+        let tag = low[at..std.num.min(end, n)]
+        let stop = std.num.min(end + 1, n)
+        for hidden in ["script", "style"] {
+            if tag.starts_with("<$hidden") {
+                let rest = low[stop..]
+                stop = after_close(rest, stop, n, "</$hidden")
+            }
+        }
+        // Rows and paragraphs end lines, and cells stand apart.
+        if tag.starts_with("<br") || tag.starts_with("</p") || tag.starts_with("</tr") || tag.starts_with("</div") || tag.starts_with("</li") || tag.starts_with("</h") { out.push("\n") } else if tag.starts_with("</td") || tag.starts_with("</th") { out.push("  ") }
+        at = stop
+        from = stop
+    }
+    if from < n && at >= n { out.push(html[from..]) }
+    let plain = out.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&nbsp;", " ").replace("&amp;", "&")
+    let lines = [l.trim().clone() for l in plain.split("\n") if !l.trim().is_empty()]
+    std.text.join(lines, "\n")
+}
+
+/// Where the tag that `close` starts ends, looking in what follows `from`.
+priv fn after_close(rest: str, from: u64, n: u64, close: str) -> u64 {
+    let .Some(k) = found(rest, close) else { return n }
+    let k = from + k
+    while k < n && rest.byte(k - from) != '>' { k += 1 }
+    std.num.min(k + 1, n)
+}
+
+/// One piece of an output to paint: a note about it, its lines of text, or its picture.
+pub enum Block { Note { text: str }, Lines { lines: Vec<Vec<AnsiRun>>, more: u64, error: bool }, Picture { output: u64 } }
+
+/// What to paint for one output, the `n`th of its cell.
+pub fn blocks_of(o: codered.core.NbOutput, n: u64, pics: Vec<Pic>, mut out: Vec<Block>) {
+    if o.kind is .Stream { words(mut out, o.text, o.name == "stderr"); return }
+    if o.kind is .Error { words(mut out, o.text, true); return }
+    if pics.any({ (p: Pic) -> bool => p.output == n }) { out.push(.Picture { output: n }); return }
+    if picture_in(o) is .Some(_) { out.push(.Note { text: "The picture can't be shown: it isn't one, or it's too large." }) }
+    let html = data_of(o, "text/html")
+    if html is .Some(h) {
+        out.push(.Note { text: "HTML output is shown as its plain text." })
+        words(mut out, data_of(o, "text/plain") ?? html_text(h), false)
+    } else if data_of(o, "text/markdown") is .Some(t) { words(mut out, t, false) }
+    else if data_of(o, "text/plain") is .Some(t) { words(mut out, t, false) }
+    else if picture_in(o) is .None {
+        let kinds = std.text.join([m.clone() for (m, _) in o.data], ", ")
+        out.push(.Note { text: "No renderer for this output (${if kinds.is_empty() { "no data" } else { kinds.clone() }})." })
+    }
+}
+
+priv fn words(mut out: Vec<Block>, text: str, error: bool) { let (lines, more) = ansi_lines(text, OUTPUT_LINES); out.push(.Lines { lines: move lines, more, error }) }
+
+priv fn data_of(o: codered.core.NbOutput, want: str) -> Option<str> { for (mime, d) in o.data { if mime == want { return .Some(d.clone()) } }; .None }

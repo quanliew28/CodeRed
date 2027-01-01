@@ -1,0 +1,348 @@
+namespace codered
+
+priv const BOOK: str = """
+    {
+     "cells": [
+      {
+       "cell_type": "markdown",
+       "metadata": {},
+       "source": [
+        "# Title"
+       ]
+      },
+      {
+       "cell_type": "code",
+       "execution_count": 3,
+       "metadata": {
+        "kept": true
+       },
+       "outputs": [
+        {
+         "name": "stdout",
+         "output_type": "stream",
+         "text": [
+          "one\\n",
+          "two\\n"
+         ]
+        }
+       ],
+       "source": [
+        "a = 1\\n",
+        "b = 2"
+       ]
+      },
+      {
+       "cell_type": "code",
+       "execution_count": null,
+       "metadata": {},
+       "outputs": [],
+       "source": []
+      }
+     ],
+     "metadata": {
+      "language_info": {
+       "name": "python"
+      }
+     },
+     "nbformat": 4,
+     "nbformat_minor": 5
+    }
+
+    """
+
+priv fn nb_write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.write_atomic(path, std.bytes.of_str(text))? }
+priv fn nb_got(path: str) -> str needs { std.sys.Fs } { std.text.from_utf8_lossy((try std.sys.Fs.read(path)).ok() ?? []) }
+
+priv fn nb_at_work(f: (mut App, str) -> ()) needs { std.sys.Fs, std.sys.Env, std.os.Libc } fails { std.sys.IoError } {
+    let td = std.r#test.TempDir.with_prefix("codered")?
+    defer std.r#test.TempDir.close_quiet(move td)
+    let root = clean(std.sys.Fs.resolve(std.r#test.TempDir.path(td))?)
+    std.sys.Fs.make_dir_all("$root/work")?
+    let a = App.new("$root/home")
+    a.trust.all = true
+    a.now = 1000 * MS
+    a.set_root("$root/work")
+    f(mut a, "$root/work")
+}
+
+/// Writes `text` as a.ipynb and opens it.
+priv fn App.with_book(mut a: App, dir: str, text: str) -> str needs { std.sys.Fs, std.os.Libc } {
+    let path = "$dir/a.ipynb"
+    assert (try nb_write(path, text)).is_ok()
+    assert a.open(path)
+    a.paint()
+    path
+}
+
+priv fn App.sources(a: App) -> Vec<str> { [c.source.clone() for c in a.books[0].nb.cells] }
+priv fn App.kinds(a: App) -> str { std.text.join([match c.kind { .Code => "c", .Markdown => "m", .Raw => "r" } for c in a.books[0].nb.cells], "") }
+
+test "a notebook opens as cells, and saving it untouched changes nothing" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        nb_at_work { mut a, dir =>
+            let path = a.with_book(dir, BOOK)
+            assert a.book_here() is .Some(_)
+            assert a.kinds() == "mcc" && a.books[0].cells.len() == 3
+            assert !a.files[0].doc.dirty()
+            // With the keyboard on the list, typing goes nowhere.
+            a.types("zzz")
+            a.keys("backspace")
+            assert a.files[0].doc.buf.all() == BOOK && !a.files[0].doc.dirty()
+            a.keys("cmd+s")
+            assert nb_got(path) == BOOK
+        }?
+    }
+}
+
+test "text typed in a cell goes into the file's own text, and undo gives it back" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        nb_at_work { mut a, dir =>
+            let path = a.with_book(dir, BOOK)
+            a.keys("down enter")
+            assert a.books[0].at == 1 && a.books[0].editing
+            a.keys("cmd+down")
+            a.types("3")
+            a.keys("enter")
+            a.types("c = 4")
+            assert a.sources()[1] == "a = 1\nb = 23\nc = 4"
+            assert a.files[0].doc.dirty()
+            assert a.files[0].doc.buf.all().contains("\"b = 23\\n\",")
+            a.keys("cmd+s")
+            assert nb_got(path).contains("\"c = 4\"") && nb_got(path).contains("\"kept\": true")
+            a.keys("cmd+z cmd+z cmd+z cmd+z")
+            assert a.files[0].doc.buf.all() == BOOK
+            assert a.sources()[1] == "a = 1\nb = 2" && a.books[0].cells[1].doc.buf.all() == "a = 1\nb = 2"
+            a.keys("cmd+shift+z")
+            assert a.files[0].doc.buf.all() != BOOK
+        }?
+    }
+}
+
+test "cells are added, moved, copied, deleted, and each is one step of undo" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        nb_at_work { mut a, dir =>
+            let _ = a.with_book(dir, BOOK)
+            a.keys("down cmd+enter")
+            assert a.kinds() == "mccc" && a.books[0].at == 2 && a.books[0].editing
+            a.types("new")
+            a.keys("escape")
+            assert !a.books[0].editing
+            a.keys("alt+up")
+            assert a.sources()[1] == "new" && a.books[0].at == 1
+            a.keys("shift+alt+down")
+            assert a.sources()[1] == "new" && a.sources()[2] == "new" && a.books[0].at == 2
+            assert a.books[0].nb.cells[1].id != a.books[0].nb.cells[2].id
+            a.keys("cmd+backspace")
+            assert a.kinds() == "mccc" && a.books[0].at == 2 && a.sources()[2] == "a = 1\nb = 2"
+            // The delete, the copy, the move, the typing and the new cell.
+            a.keys("cmd+z cmd+z cmd+z cmd+z cmd+z")
+            assert a.files[0].doc.buf.all() == BOOK
+            assert a.kinds() == "mcc"
+        }?
+    }
+}
+
+test "splitting and joining cells, and changing their kind" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        nb_at_work { mut a, dir =>
+            let _ = a.with_book(dir, BOOK)
+            a.keys("down enter")
+            a.books[0].cells[1].doc.set_cursor(5)
+            a.keys("cmd+k cmd+shift+\\")
+            // At the end of a line, the cut is at the start of the next.
+            assert a.kinds() == "mccc" && a.sources()[1] == "a = 1\n" && a.sources()[2] == "b = 2"
+            assert a.books[0].nb.cells[1].outputs.len() == 1 && a.books[0].nb.cells[2].outputs.len() == 0
+            a.keys("cmd+z")
+            assert a.files[0].doc.buf.all() == BOOK
+            a.keys("escape")
+            a.run(.Nb { act: .JoinAbove })
+            assert a.kinds() == "mc" && a.sources()[0] == "# Title\na = 1\nb = 2" && a.books[0].at == 0 && a.books[0].editing
+            a.keys("cmd+z")
+            assert a.files[0].doc.buf.all() == BOOK
+            a.run(.Nb { act: .JoinBelow })
+            assert a.books[0].at == 0 && a.sources()[0] == "# Title\na = 1\nb = 2"
+            a.keys("cmd+z")
+            a.keys("escape")
+            a.run(.Nb { act: .FocusTop })
+            a.types("y")
+            assert a.kinds() == "ccc" && a.sources()[0] == "# Title"
+            a.types("m")
+            assert a.kinds() == "mcc"
+            a.keys("cmd+z cmd+z")
+            assert a.files[0].doc.buf.all() == BOOK
+        }?
+    }
+}
+
+test "outputs are cleared and undone, and cells cut and pasted" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        nb_at_work { mut a, dir =>
+            let _ = a.with_book(dir, BOOK)
+            a.run(.Nb { act: .ClearAll })
+            assert a.books[0].nb.cells[1].outputs.is_empty() && a.books[0].nb.cells[1].count is .None
+            assert a.files[0].doc.buf.all().contains("\"kept\": true")
+            a.keys("cmd+z")
+            assert a.files[0].doc.buf.all() == BOOK
+            a.run(.Nb { act: .FocusTop })
+            a.keys("down cmd+x")
+            assert a.kinds() == "mc"
+            a.keys("cmd+v")
+            assert a.kinds() == "mcc" && a.sources()[2] == "a = 1\nb = 2" && a.books[0].nb.cells[2].outputs.len() == 1
+            a.run(.Nb { act: .PasteAbove })
+            assert a.kinds() == "mccc" && a.sources()[2] == "a = 1\nb = 2"
+            a.keys("cmd+z cmd+z cmd+z")
+            assert a.files[0].doc.buf.all() == BOOK
+        }?
+    }
+}
+
+test "the arrows walk from cell to cell" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        nb_at_work { mut a, dir =>
+            let _ = a.with_book(dir, BOOK)
+            a.keys("down down down")
+            assert a.books[0].at == 2 && !a.books[0].editing
+            a.keys("up enter cmd+up")
+            assert a.books[0].at == 1
+            a.keys("up")
+            assert a.books[0].at == 0 && a.books[0].editing
+            a.keys("down down")
+            assert a.books[0].at == 1
+            a.keys("down down")
+            assert a.books[0].at == 2 && a.books[0].editing
+        }?
+    }
+}
+
+test "a press puts the cursor in the cell it was on" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        nb_at_work { mut a, dir =>
+            let _ = a.with_book(dir, BOOK)
+            assert a.press_on(.Nb { hit: .Text { at: 1 } })
+            assert a.books[0].at == 1 && a.books[0].editing
+            a.types("!")
+            assert a.sources()[1].contains("!")
+            a.paint()
+            assert a.press_on(.Nb { hit: .Do { act: .ClearAll, at: 1 } })
+            assert a.books[0].nb.cells[1].outputs.is_empty()
+        }?
+    }
+}
+
+test "closing a changed notebook asks first" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        nb_at_work { mut a, dir =>
+            let path = a.with_book(dir, BOOK)
+            a.keys("down cmd+backspace")
+            assert a.kinds() == "mc" && a.files[0].doc.dirty()
+            a.keys("cmd+w")
+            assert a.question is .Some(_) && a.files.len() == 1
+            a.keys("escape")
+            assert a.files.len() == 1 && nb_got(path) == BOOK
+        }?
+    }
+}
+
+test "what can't be read as a notebook is shown as text and never written" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        nb_at_work { mut a, dir =>
+            let text = "{\"nbformat\": 3, \"worksheets\": []}\n"
+            let path = a.with_book(dir, text)
+            assert a.book_here() is .None && a.files[0].doc.read_only
+            a.types("abc")
+            a.keys("enter backspace cmd+x cmd+s")
+            a.run(.Nb { act: .Delete })
+            assert a.files[0].doc.buf.all() == text && nb_got(path) == text
+        }?
+    }
+}
+
+test "a notebook changed on disk is read again, and unsaved cells are kept" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        nb_at_work { mut a, dir =>
+            let path = a.with_book(dir, BOOK)
+            assert (try nb_write(path, BOOK.replace("# Title", "# Another title"))).is_ok()
+            a.check_disk()
+            a.paint()
+            assert a.sources()[0] == "# Another title"
+            a.keys("down cmd+backspace")
+            assert (try nb_write(path, BOOK)).is_ok()
+            a.check_disk()
+            assert a.kinds() == "mc" && a.files[0].conflict
+        }?
+    }
+}
+
+test "unsaved cells come back after a crash" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        nb_at_work { mut a, dir =>
+            a.kept.owner = "one"
+            let path = a.with_book(dir, BOOK)
+            a.keys("down enter")
+            a.types("kept = 1; ")
+            assert a.keep(true)
+            let b = App.new(a.home)
+            b.now = 1000 * MS
+            b.kept.owner = "two"
+            b.set_root(dir)
+            b.take_up(true)
+            b.sync_books()
+            assert b.files.len() == 1 && b.books.len() == 1
+            assert b.books[0].nb.cells[1].source == "kept = 1; a = 1\nb = 2"
+            assert b.files[0].doc.dirty() && nb_got(path) == BOOK
+        }?
+    }
+}
+
+test "a new notebook has one empty cell and is not yet saved" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        nb_at_work { mut a, _dir =>
+            a.run(.Nb { act: .New })
+            assert a.book_here() is .Some(_)
+            assert a.kinds() == "c" && a.files[0].doc.dirty()
+            a.keys("enter")
+            a.types("print(1)")
+            assert a.sources()[0] == "print(1)"
+        }?
+    }
+}
+
+test "copying in a cell copies the cell's own text" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        nb_at_work { mut a, dir =>
+            let _ = a.with_book(dir, BOOK)
+            a.keys("down enter cmd+a cmd+c")
+            assert a.clip is .Some(c) && c.text == "a = 1\nb = 2"
+            a.keys("cmd+x")
+            assert a.sources()[1].is_empty()
+            a.keys("cmd+z")
+            assert a.files[0].doc.buf.all() == BOOK
+        }?
+    }
+}
+
+test "output colours, carriage returns and long text" {
+    let (lines, more) = ansi_lines("\u{1b}[0;31mred\u{1b}[0m plain\r\n10%\r100%\n\u{1b}[38;5;200mx\u{1b}]0;title\u{7}y\n", 10)
+    assert lines.len() == 3 && more == 0
+    assert lines[0] == [AnsiRun { text: "red", ink: 1 }, AnsiRun { text: " plain" }]
+    assert lines[1] == [AnsiRun { text: "100%" }]
+    assert lines[2][0] == AnsiRun { text: "x", ink: 200 } && lines[2][1] == AnsiRun { text: "y", ink: 200 }
+    let (lines, more) = ansi_lines("a\n".repeat(50), 30)
+    assert lines.len() == 30 && more == 20
+}
+
+test "html is shown as its words, without scripts" {
+    let said = html_text("<style>p { color: red }</style><table><tr><td>a</td><td>b &amp; c</td></tr></table><script>alert(1)</script><p>end</p><img src=\"http://example.invalid/x.png\">")
+    assert said == "a  b & c\nend"
+}
+
+test "pictures too large or not pictures are refused" {
+    assert picture_size("image/png", "bm90IGEgcGljdHVyZQ==") is .None
+    // 1 by 1.
+    assert picture_size("image/png", "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ") == Option<(u32, u32)>.Some((1, 1))
+    // 100000 by 100000.
+    assert picture_size("image/png", "iVBORw0KGgoAAAANSUhEUgABhqAAAYagCAYAAAAfFcSJ") is .None
+    assert picture_size("image/svg+xml", "<svg xmlns=\"x\" width=\"40\" height=\"20px\"></svg>") == Option<(u32, u32)>.Some((40, 20))
+    assert picture_size("image/svg+xml", "<svg width=\"100%\" viewBox=\"0 0 64 32\"></svg>") == Option<(u32, u32)>.Some((64, 32))
+    assert picture_size("image/svg+xml", "<svg width=\"999999\" height=\"2\"></svg>") is .None
+}
