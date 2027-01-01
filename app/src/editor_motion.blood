@@ -1,0 +1,257 @@
+/// How things move and how selections are shaped: `editor.cursorShape`, `roundedSelection`,
+/// `cursorSmoothCaretAnimation`, `smoothScrolling` and `inertialScroll`.
+namespace codered
+
+/// What `Format.motion` holds.
+pub struct EditorMotion {
+    /// `editor.cursorShape` is "rounded".
+    pub round_caret: bool = false
+    pub round_select: bool = true
+    /// `editor.cursorSmoothCaretAnimation`: "off", "explicit" or "on".
+    pub smooth_caret: str = "off"
+    pub smooth_scroll: bool = false
+    pub inertial: bool = false
+}
+
+pub fn EditorMotion.take(mut m: EditorMotion, v: std.json.Value) {
+    if v.get_view("editor.cursorShape") is .Some(x) && x.as_str() is .Some(w) && (w == "square" || w == "rounded") { m.round_caret = w == "rounded" }
+    if v.get_view("editor.cursorSmoothCaretAnimation") is .Some(x) && x.as_str() is .Some(w) && (w == "off" || w == "explicit" || w == "on") { m.smooth_caret = w.clone() }
+    if v.get_view("editor.roundedSelection") is .Some(x) && x.as_bool() is .Some(b) { m.round_select = b }
+    if v.get_view("editor.smoothScrolling") is .Some(x) && x.as_bool() is .Some(b) { m.smooth_scroll = b }
+    if v.get_view("editor.inertialScroll") is .Some(x) && x.as_bool() is .Some(b) { m.inertial = b }
+}
+
+// --- rounded selections ----------------------------------------------------------------------------------
+
+/// How a corner of one row of a selection goes: rounded, square, or rounded inwards where the row
+/// beside it reaches further.
+@derive(Copy, Eq)
+pub enum Corner { Out, Flat, In }
+
+/// The corners on the left and on the right of a row, against the row above or below it.
+pub fn corners(row: (f32, f32), beside: Option<(f32, f32)>, near: f32) -> (Corner, Corner) {
+    let .Some(other) = beside else { return (.Out, .Out) }
+    let left: Corner = if std.f32.abs(row.0 - other.0) < near { .Flat } else if row.0 > other.0 { .In } else { .Out }
+    let right: Corner = if std.f32.abs(row.1 - other.1) < near { .Flat } else if other.0 < row.1 && row.1 < other.1 { .In } else { .Out }
+    // A row wholly past the other one touches nothing, so nothing curves inwards.
+    (if left is .In && row.0 >= other.1 { .Out } else { left }, right)
+}
+
+/// The same for the row below, where the inward curve is on the other side.
+pub fn corners_below(row: (f32, f32), beside: Option<(f32, f32)>, near: f32) -> (Corner, Corner) {
+    let .Some(other) = beside else { return (.Out, .Out) }
+    let left: Corner = if std.f32.abs(row.0 - other.0) < near { .Flat } else if other.0 < row.0 && row.0 < other.1 { .In } else { .Out }
+    let right: Corner = if std.f32.abs(row.1 - other.1) < near { .Flat } else if row.1 < other.1 { .In } else { .Out }
+    (left, right)
+}
+
+/// A quarter of a circle three points across, a line at a time: how far in each line starts.
+priv const CURVE: [f32; 3] = [1.34, 0.4, 0.04]
+
+priv fn left_of(c: Corner, x: f32, by: f32) -> f32 { match c { .Out => x + by, .Flat => x, .In => x - by } }
+priv fn right_of(c: Corner, x: f32, by: f32) -> f32 { match c { .Out => x - by, .Flat => x, .In => x + by } }
+
+/// One row of a selection from `left` to `right`, with its corners as given: top left and right,
+/// bottom left and right.
+pub fn Canvas.rounded(mut c: Canvas, at: ui.Rect, top: (Corner, Corner), bottom: (Corner, Corner), color: ui.Color) {
+    if top.0 is .Out && top.1 is .Out && bottom.0 is .Out && bottom.1 is .Out { c.fill(at, color, 3.0); return }
+    let above: f32 = if top.0 is .Flat && top.1 is .Flat { 0.0 } else { 3.0 }
+    let below: f32 = if bottom.0 is .Flat && bottom.1 is .Flat { 0.0 } else { 3.0 }
+    c.fill(rect(at.x, at.y + above, at.w, at.h - above - below), color)
+    for k in 0..3u64 {
+        let down = k.to_f32()
+        if above > 0.0 { let l = left_of(top.0, at.x, CURVE[k]); c.fill(rect(l, at.y + down, right_of(top.1, at.x + at.w, CURVE[k]) - l, 1.0), color) }
+        if below > 0.0 { let l = left_of(bottom.0, at.x, CURVE[k]); c.fill(rect(l, at.y + at.h - 1.0 - down, right_of(bottom.1, at.x + at.w, CURVE[k]) - l, 1.0), color) }
+    }
+}
+
+// --- the caret -------------------------------------------------------------------------------------------
+
+/// Upstream's CSS transition.
+priv const CARET_TAKES: u64 = 80
+
+@derive(Copy)
+pub struct CaretWay { pub k: u64, pub from: (f32, f32), pub to: (f32, f32), pub since: u64 }
+
+/// Where the carets of one file were last, in the text's own coordinates.
+pub struct CaretMotion {
+    pub file: u64 = 0
+    pub version: u64 = 0
+    pub count: u64 = 0
+    pub ways: Vec<CaretWay> = []
+    pub until: u64 = 0
+}
+
+/// CSS `ease`: the curve through (0.25, 0.1) and (0.25, 1), at time `t` from 0 to 1.
+fn ease(t: f32) -> f32 {
+    let lo: f32 = 0.0
+    let hi: f32 = 1.0
+    for _ in 0..20 {
+        let s = (lo + hi) / 2.0
+        let x = 3.0 * (1.0 - s) * (1.0 - s) * s * 0.25 + 3.0 * (1.0 - s) * s * s * 0.25 + s * s * s
+        if x < t { lo = s } else { hi = s }
+    }
+    let s = (lo + hi) / 2.0
+    3.0 * (1.0 - s) * (1.0 - s) * s * 0.1 + 3.0 * (1.0 - s) * s * s + s * s * s
+}
+
+priv fn way_at(w: CaretWay, now: u64) -> (f32, f32) {
+    let passed = (now - std.num.min(now, w.since)) / MS
+    if passed >= CARET_TAKES { return w.to }
+    let t = ease(passed.to_f32() / CARET_TAKES.to_f32())
+    (w.from.0 + (w.to.0 - w.from.0) * t, w.from.1 + (w.to.1 - w.from.1) * t)
+}
+
+/// Where to draw caret `k` of file `i`, which belongs at `to`. With "explicit" it only glides when
+/// the text is as it was, so not while typing; with more or fewer carets than before none does.
+pub fn App.caret_way(mut a: App, i: u64, k: u64, to: (f32, f32), how: str) -> (f32, f32) {
+    let file = a.files[i].id
+    let version = a.files[i].doc.version
+    let count = a.files[i].doc.sels.len()
+    if how == "off" { a.caret_motion = CaretMotion {}; return to }
+    let jump = a.caret_motion.file != file || a.caret_motion.count != count
+    if jump { a.caret_motion = CaretMotion { file, version, count } }
+    for n in 0..a.caret_motion.ways.len() {
+        let w = a.caret_motion.ways[n]
+        if w.k != k { continue }
+        if w.to.0 != to.0 || w.to.1 != to.1 {
+            let typed = how == "explicit" && a.caret_motion.version != version
+            let from = if typed { to } else { way_at(w, a.now) }
+            a.caret_motion.ways[n] = CaretWay { k, from, to, since: a.now }
+            if !typed { a.caret_motion.until = a.now + CARET_TAKES * MS }
+        }
+        a.caret_motion.version = version
+        return way_at(a.caret_motion.ways[n], a.now)
+    }
+    a.caret_motion.ways.push(CaretWay { k, from: to, to, since: a.now })
+    a.caret_motion.version = version
+    to
+}
+
+// --- scrolling -------------------------------------------------------------------------------------------
+
+/// Upstream's SMOOTH_SCROLLING_TIME, and the head start it gives itself.
+priv const GLIDE_TAKES: u64 = 125
+priv const GLIDE_AHEAD: u64 = 10
+
+/// A view on its way to where it was sent: `editor.smoothScrolling`.
+@derive(Copy)
+pub struct Glide {
+    pub group: u64
+    pub file: u64
+    pub from: (f64, f32)
+    pub to: (f64, f32)
+    /// Where it was put last, so that anything else moving the view ends this.
+    pub at: (f64, f32)
+    pub since: u64
+}
+
+/// A view still running on after a swipe: `editor.inertialScroll`.
+@derive(Copy)
+pub struct Coast {
+    pub group: u64
+    pub file: u64
+    pub vx: f64
+    pub vy: f64
+    pub next: u64
+}
+
+priv fn App.shown_tab(a: App, group: u64, file: u64) -> Option<u64> {
+    if group >= a.groups.len() || a.groups[group].tabs.is_empty() { return .None }
+    let n = a.groups[group].at
+    if a.groups[group].tabs[n].file == file { .Some(n) } else { .None }
+}
+
+/// Puts group `g` where it was on its way to, if it was, before something reckons from there.
+pub fn App.glide_end(mut a: App, g: u64) {
+    let .Some(way) = a.glide else { return }
+    if way.group != g { return }
+    if a.shown_tab(g, way.file) is .Some(n) && a.groups[g].tabs[n].top == way.at.0 && a.groups[g].tabs[n].left == way.at.1 {
+        a.groups[g].tabs[n].top = way.to.0
+        a.groups[g].tabs[n].left = way.to.1
+    }
+    a.glide = .None
+}
+
+/// Group `g` has just been moved from `was`: goes back there and glides over.
+pub fn App.glide_from(mut a: App, g: u64, was: (f64, f32)) {
+    if g >= a.groups.len() || a.groups[g].tabs.is_empty() { return }
+    let n = a.groups[g].at
+    let t = a.groups[g].tabs[n]
+    if t.top == was.0 && t.left == was.1 { return }
+    a.groups[g].tabs[n].top = was.0
+    a.groups[g].tabs[n].left = was.1
+    a.glide = .Some(Glide { group: g, file: t.file, from: was, to: (t.top, t.left), at: was, since: a.now })
+}
+
+priv fn out_cubic(t: f64) -> f64 { let r = 1.0 - t; 1.0 - r * r * r }
+
+/// Upstream's `_initAnimation`: a long way is cut short in the middle.
+priv fn glide_at(from: f64, to: f64, view: f64, t: f64) -> f64 {
+    if std.f64.abs(to - from) > 2.5 * view && view > 0.0 {
+        let sign = if from < to { 1.0 } else { -1.0 }
+        let (a, b) = (from + sign * 0.75 * view, to - sign * 0.75 * view)
+        if t < 0.33 { from + (a - from) * out_cubic(t / 0.33) } else { b + (to - b) * out_cubic((t - 0.33) / 0.67) }
+    } else { from + (to - from) * out_cubic(t) }
+}
+
+/// Moves whatever is gliding or coasting.
+pub fn App.motion_tick(mut a: App) {
+    if a.caret_motion.until > 0 { a.stale = true; if a.now >= a.caret_motion.until { a.caret_motion.until = 0 } }
+    a.glide_tick()
+    a.coast_tick()
+}
+
+priv fn App.glide_tick(mut a: App) {
+    let .Some(way) = a.glide else { return }
+    let g = way.group
+    let .Some(n) = a.shown_tab(g, way.file) else { a.glide = .None; return }
+    if a.groups[g].tabs[n].top != way.at.0 || a.groups[g].tabs[n].left != way.at.1 { a.glide = .None; return }
+    let passed = (a.now - std.num.min(a.now, way.since)) / MS + GLIDE_AHEAD
+    let done = std.f64.min(passed.to_f64() / (GLIDE_TAKES + GLIDE_AHEAD).to_f64(), 1.0)
+    let area = a.frame().groups[g].text
+    let top = if done >= 1.0 { way.to.0 } else { glide_at(way.from.0, way.to.0, area.h.to_f64(), done) }
+    let left = if done >= 1.0 { way.to.1 } else { glide_at(way.from.1.to_f64(), way.to.1.to_f64(), area.w.to_f64(), done).to_f32() }
+    let to = way.to
+    let from = way.from
+    let file = way.file
+    let since = way.since
+    a.groups[g].tabs[n].top = top
+    a.groups[g].tabs[n].left = left
+    a.stale = true
+    a.glide = if done >= 1.0 { .None } else { .Some(Glide { group: g, file, from, to, at: (top, left), since }) }
+}
+
+priv fn swipe_speed(d: f64) -> f64 {
+    let n = std.f64.abs(d) / 40.0
+    if n == 0.0 { return 0.0 }
+    std.f64.pow(n, 1.02) * if d < 0.0 { -1.0 } else { 1.0 }
+}
+
+/// A swipe of `dx`, `dy` points: upstream takes the speed to be what the browser calls the delta,
+/// a fortieth of them, and each sixtieth of a second scrolls a hundred times that.
+pub fn App.coast(mut a: App, g: u64, dx: f32, dy: f32) {
+    if g >= a.groups.len() || a.groups[g].tabs.is_empty() || (dx == 0.0 && dy == 0.0) { return }
+    let file = a.groups[g].tabs[a.groups[g].at].file
+    a.coasting = .Some(Coast { group: g, file, vx: swipe_speed(dx.to_f64()), vy: swipe_speed(dy.to_f64()), next: a.now + 16 * MS })
+}
+
+priv fn slower(v: f64) -> f64 { if std.f64.abs(v * 0.9) < 0.01 { 0.0 } else { v * 0.9 } }
+
+priv fn App.coast_tick(mut a: App) {
+    let .Some(c) = a.coasting else { return }
+    if a.now < c.next { return }
+    let g = c.group
+    let file = c.file
+    let (vx, vy) = (c.vx, c.vy)
+    let .Some(n) = a.shown_tab(g, file) else { a.coasting = .None; return }
+    a.groups[g].tabs[n].top += vy * 100.0
+    a.groups[g].tabs[n].left += (vx * 100.0).to_f32()
+    a.clamp(g)
+    a.stale = true
+    let (x, y) = (slower(vx), slower(vy))
+    a.coasting = if x == 0.0 && y == 0.0 { .None } else { .Some(Coast { group: g, file, vx: x, vy: y, next: a.now + 16 * MS }) }
+}
+
+/// Something is on the move and wants painting often.
+pub fn App.moving(a: App) -> bool { a.glide.is_some() || a.coasting.is_some() || a.caret_motion.until > 0 }

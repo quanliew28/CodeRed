@@ -1,0 +1,171 @@
+/// Settings in editor_motion.blood.
+namespace codered
+
+priv fn et_open(mut a: App, dir: str, name: str, json: str, text: str) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let path = "$dir/$name"
+    assert (try write(path, text)).is_ok()
+    a.settings = Settings.parse(json)
+    a.focused = true
+    assert a.open(path)
+    // A caret that has just been typed at is lit.
+    a.typed_at = a.now
+    a.paint()
+}
+
+priv fn et_lines(n: u64) -> str { let out = ""; for k in 0..n { out.push("line $k\n") }; out }
+
+priv fn et_later(mut a: App, ms: u64) needs { std.sys.Fs, std.os.Libc, std.sys.Process } { let at = a.now + ms * MS; a.tick(at); a.typed_at = a.now; a.paint() }
+
+priv fn et_wheel(mut a: App, dy: f32, precise: bool) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let t = a.frame().groups[0].text
+    a.input(ui.InputEvent { kind: .Wheel { dx: 0.0, dy, precise }, x: t.x + 20.0, y: t.y + 20.0, rect: rect(0.0, 0.0, 0.0, 0.0), mods: ui.Mods {}, time_ns: 0 })
+}
+
+/// The rectangles painted in `ink`.
+priv fn et_inked(a: App, ink: ui.Color) -> Vec<ui.PaintRect> {
+    let out: Vec<ui.PaintRect> = []
+    for l in a.canvas.layers { for r in l.rects { if r.fill == ink { out.push(r) } } }
+    out
+}
+
+priv fn et_caret(a: App) -> ui.PaintRect {
+    // The theme's caret colour is used elsewhere too: the caret is as tall as a line, in the text.
+    let text = a.frame().groups[0].text
+    let found = [r for r in et_inked(a, a.theme.caret) if r.at.h == a.line_h() && inside(text, r.at.x, r.at.y)]
+    assert found.len() == 1
+    found[0]
+}
+
+test "the settings of motion and shape are read, and odd values are left" {
+    let m = Settings.parse("{ \"editor.cursorShape\": \"rounded\", \"editor.roundedSelection\": false, \"editor.cursorSmoothCaretAnimation\": \"explicit\", \"editor.smoothScrolling\": true, \"editor.inertialScroll\": true }").of("c").motion
+    assert m.round_caret && !m.round_select && m.smooth_caret == "explicit" && m.smooth_scroll && m.inertial
+    let d = Settings.parse("{ \"editor.cursorShape\": \"oval\", \"editor.roundedSelection\": 0, \"editor.cursorSmoothCaretAnimation\": true, \"editor.smoothScrolling\": \"yes\" }").of("c").motion
+    assert !d.round_caret && d.round_select && d.smooth_caret == "off" && !d.smooth_scroll && !d.inertial
+    assert unused_settings("{ \"editor.cursorShape\": \"square\", \"editor.inertialScroll\": false }", false).is_empty()
+}
+
+test "editor.cursorShape rounds a line cursor" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            et_open(mut a, dir, "a.txt", "", "abc\n")
+            assert et_caret(a).radius == 0.0
+            et_open(mut a, dir, "b.txt", "{ \"editor.cursorShape\": \"rounded\" }", "abc\n")
+            let r = et_caret(a)
+            assert r.radius == r.at.w / 2.0 && r.radius > 0.0
+        }?
+    }
+}
+
+test "the corners of a row of a selection go by the rows beside it" {
+    let (l, r) = corners((20.0, 60.0), Option<(f32, f32)>.None, 2.0)
+    assert l is .Out && r is .Out
+    // The row above starts to the left and ends short of this one.
+    let (l2, r2) = corners((20.0, 60.0), .Some((0.0, 40.0)), 2.0)
+    assert l2 is .In && r2 is .Out
+    // Below: a row that starts level, and reaches further.
+    let (l3, r3) = corners_below((20.0, 60.0), .Some((20.0, 90.0)), 2.0)
+    assert l3 is .Flat && r3 is .In
+    let (l4, _) = corners((50.0, 90.0), .Some((0.0, 40.0)), 2.0)
+    assert l4 is .Out
+}
+
+test "selections are rounded unless editor.roundedSelection is off" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            et_open(mut a, dir, "a.txt", "", "abcdef\nabcdef\n")
+            a.files[0].doc.set_sel(1, 4)
+            a.paint()
+            let one = et_inked(a, a.theme.select)
+            assert one.len() == 1 && one[0].radius == 3.0
+            // Over two rows the corners that stick out are drawn a line at a time.
+            a.files[0].doc.set_sel(2, 11)
+            a.paint()
+            assert et_inked(a, a.theme.select).len() > 4
+            et_open(mut a, dir, "b.txt", "{ \"editor.roundedSelection\": false }", "abcdef\nabcdef\n")
+            a.files[1].doc.set_sel(2, 11)
+            a.paint()
+            let flat = et_inked(a, a.theme.select)
+            assert flat.len() == 2 && flat[0].radius == 0.0 && flat[1].radius == 0.0
+        }?
+    }
+}
+
+test "editor.cursorSmoothCaretAnimation glides the caret, but not for typing when explicit" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            for (name, way, moves, types) in [("a.txt", "off", false, false), ("b.txt", "explicit", true, false), ("c.txt", "on", true, true)] {
+                et_open(mut a, dir, name, "{ \"editor.cursorSmoothCaretAnimation\": \"$way\" }", "abcdefgh\nabcdefgh\n")
+                let from = et_caret(a).at
+                a.keys("down")
+                a.typed_at = a.now
+                a.paint()
+                let first = et_caret(a).at.y
+                assert (first == from.y) == moves
+                et_later(mut a, 40)
+                assert (et_caret(a).at.y > from.y && et_caret(a).at.y < from.y + a.line_h()) == moves
+                et_later(mut a, 100)
+                assert et_caret(a).at.y == from.y + a.line_h()
+                let here = et_caret(a).at.x
+                a.types("x")
+            a.typed_at = a.now
+                a.paint()
+                assert (et_caret(a).at.x == here) == types
+                et_later(mut a, 200)
+                assert et_caret(a).at.x == here + a.cell
+            }
+        }?
+    }
+}
+
+test "editor.smoothScrolling glides to where the cursor or the wheel goes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            et_open(mut a, dir, "a.txt", "", et_lines(300))
+            a.keys("cmd+down")
+            let end = a.groups[0].tabs[0].top
+            assert end > 0.0
+            et_open(mut a, dir, "b.txt", "{ \"editor.smoothScrolling\": true }", et_lines(300))
+            a.keys("cmd+down")
+            assert a.groups[0].tabs[a.groups[0].at].top == 0.0
+            et_later(mut a, 40)
+            let part = a.groups[0].tabs[a.groups[0].at].top
+            assert part > 0.0 && part < end
+            et_later(mut a, 200)
+            assert a.groups[0].tabs[a.groups[0].at].top == end && a.glide is .None
+            // A wheel that clicks glides too, and notches add up; a trackpad doesn't.
+            et_open(mut a, dir, "c.txt", "{ \"editor.smoothScrolling\": true }", et_lines(300))
+            let n = a.groups[0].at
+            et_wheel(mut a, 1.0, false)
+            et_wheel(mut a, 1.0, false)
+            assert a.groups[0].tabs[n].top == 0.0
+            et_later(mut a, 200)
+            assert a.groups[0].tabs[n].top == (a.line_h() * 6.0).to_f64()
+            et_wheel(mut a, 30.0, true)
+            assert a.groups[0].tabs[n].top == (a.line_h() * 6.0).to_f64() + 30.0
+        }?
+    }
+}
+
+test "editor.inertialScroll runs on after a swipe" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            et_open(mut a, dir, "a.txt", "", et_lines(900))
+            et_wheel(mut a, 40.0, true)
+            et_later(mut a, 100)
+            assert a.groups[0].tabs[0].top == 40.0
+            et_open(mut a, dir, "b.txt", "{ \"editor.inertialScroll\": true }", et_lines(900))
+            let n = a.groups[0].at
+            et_wheel(mut a, 40.0, true)
+            et_later(mut a, 17)
+            // A delta of one, so a hundred points more.
+            assert std.f64.abs(a.groups[0].tabs[n].top - 140.0) < 0.5
+            et_later(mut a, 17)
+            assert std.f64.abs(a.groups[0].tabs[n].top - 230.0) < 0.5
+            for _ in 0..60 { et_later(mut a, 17) }
+            assert a.coasting is .None && a.groups[0].tabs[n].top > 900.0
+            // A wheel that clicks doesn't coast.
+            et_wheel(mut a, 1.0, false)
+            assert a.coasting is .None
+        }?
+    }
+}
