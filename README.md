@@ -37,7 +37,7 @@ One codebase, with VS Code's own default keys for each system.
 |---|---|---|
 | **macOS** | Works on Apple silicon, with a native menu bar | Signed downloads, Intel Macs |
 | **Linux** | Builds, passes the same tests and draws correctly; nobody has worked in a real window yet | Tried on real desktops, packages |
-| **Windows** | Builds and runs `--version` in CI. Core and protocol tests pass. | Native window testing, app test parity and packaging |
+| **Windows** | Builds and passes the same tests in CI; nobody has worked in a real window yet | Tried on real desktops, packages |
 
 ## What works
 
@@ -46,7 +46,8 @@ Use `build/codered --profile "Work" PATH` to create or reopen a named profile. E
 - Tabs, up to four editors side by side, a file explorer that creates, renames, copies, moves and deletes to the Trash and can undo it, Quick Open (`name:12` goes to a line) and a command palette
 - Multiple cursors, moving and copying lines, comments, bracket pairs, full undo and redo
 - Word wrap, and folding by indentation and region comments
-- Find and replace with case, whole word and regular expressions, and a search through every file in the folder
+- Find and replace with case, whole word and regular expressions, in a file or through the folder, where you see each change beforehand and can undo it all
+- VS Code's colour themes, for the window as well as the text, with matches, problems and changes marked beside the scroll bar
 - Colours for Blood, Rust, C, C++, Python, JavaScript, TypeScript, JSON, Markdown, Shell, HTML, CSS and others
 - Suggestions while you type, problems, hover, definitions, references, renaming and formatting (also on save) from language servers you choose
 - Git: what changed, staging, commits, branches, push and pull, marks beside changed lines, and each change side by side with what it was
@@ -55,8 +56,9 @@ Use `build/codered --profile "Work" PATH` to create or reopen a named profile. E
 - Saving that replaces a file only once the new contents are safely written, notices when another program changed it, and asks before anything is lost
 - VS Code's names and default keys for the commands it has, and its `keybindings.json`, with two-step keys and `when`
 - Unsaved text and open tabs that come back at the next start, after a crash too
-- A menu bar and names for screen readers, on the Mac so far
-- Thirty-seven of VS Code's settings, for all files, one folder or one language, among them auto save, clean-up on save and hidden files
+- A menu bar: the system's on the Mac, in the window on Linux and Windows
+- Names for screen readers, on the Mac so far
+- More than a hundred of VS Code's settings, for all files, one folder or one language, among them auto save, clean-up on save and hidden files
 - **Import Settings and Shortcuts from VS Code** in the command palette, which also lists what CodeRed can't use yet
 
 CodeRed has no network code of its own, and the compiler would refuse any: the app's package doesn't have that permission. Git reaches a server only when you push, pull, fetch or sync.

@@ -206,7 +206,7 @@ PY
 
 | id | P | Status | Description | Limitations |
 |---|---|---|---|---|
-| `platform.macos.app` | P0 | PARTIAL | macOS app bundle and window | Bundle is signed for this Mac only, and has no icon |
+| `platform.macos.app` | P0 | PARTIAL | macOS app bundle and window | Bundle is signed for this Mac only: signing for others needs an Apple Developer ID certificate; Apple silicon only |
 | `platform.macos.menus-dialogs` | P1 | PARTIAL | Native menu bar and file dialogs | Open and save panels are written but weren't tried by hand |
 | `platform.macos.signing` | P2 | NOT STARTED | Signing and notarisation |  |
 | `platform.linux.app` | P1 | PARTIAL | Linux Wayland and X11 | Builds, passes the tests and renders headless on arm64; never used in a real window |
