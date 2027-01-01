@@ -1,10 +1,20 @@
-/// `.gitignore`, `.ignore` and `.git/info/exclude`: which files searching and Quick Open pass over.
+/// `.gitignore`, `.ignore`, `.git/info/exclude` and the global git ignore: which files searching
+/// and Quick Open pass over.
 namespace codered
 
 pub struct IgnoreRule { parts: Vec<str>, keep: bool, dir_only: bool }
 
-/// The rules of one folder. `base` is that folder below the root, and `up` the layer above it.
-pub struct IgnoreLayer { base: str, rules: Vec<IgnoreRule>, up: Option<u64> }
+/// The rules of one ignore source. `dir` is the folder the patterns are relative to; `base` is
+/// for older layers made without an absolute folder. `kind` orders the sources the way ripgrep's
+/// ignore crate does: any `.ignore` beats any `.gitignore`, then `.git/info/exclude`, then the
+/// global git ignore, and within a kind the nearer folder wins.
+pub struct IgnoreLayer {
+    pub base: str = "",
+    pub rules: Vec<IgnoreRule> = []
+    pub up: Option<u64> = .None
+    pub dir: str = ""
+    pub kind: u8 = 1
+}
 
 /// The rules met on a walk through a folder.
 @derive(std.Default)
@@ -40,41 +50,288 @@ pub fn ignore_rules(text: str) -> Vec<IgnoreRule> {
     out
 }
 
-/// Whether `path`, relative to the root, is ignored. Those in an ignored folder aren't asked about:
-/// the walk doesn't go in.
-pub fn Ignores.has(g: Ignores, layer: Option<u64>, path: str, dir: bool) -> bool {
-    let at = layer
-    while at is .Some(k) {
-        let l = g.layers[k]
-        let below = if l.base.is_empty() { path.clone() } else { path[l.base.len() + 1..].clone() }
-        let have = [p.clone() for p in below.split("/")]
-        let i = l.rules.len()
-        // The last rule that fits decides, and the nearest folder's come first.
-        while i > 0 { i -= 1; if (dir || !l.rules[i].dir_only) && fits(l.rules[i].parts, have) { return !l.rules[i].keep } }
-        at = l.up
+priv fn layer_below(l: IgnoreLayer, path: str) -> Option<str> {
+    if !l.dir.is_empty() {
+        if path == l.dir { return .Some("".clone()) }
+        if within(path, l.dir) { return .Some(below_dir(path, l.dir)) }
+        return .None
     }
-    false
+    if l.base.is_empty() { return .Some(path.clone()) }
+    if path.len() > l.base.len() + 1 && path.starts_with(l.base.clone()) && path.byte(l.base.len()) == '/' { return .Some(path[l.base.len() + 1..].clone()) }
+    .None
 }
 
-/// Takes in the rules a folder has, and says which layer now holds for it.
+priv fn layer_match(rules: Vec<IgnoreRule>, below: str, dir: bool) -> Option<bool> {
+    let have = [p.clone() for p in below.split("/") if !p.is_empty()]
+    let i = rules.len()
+    // The last rule in the file that fits decides.
+    while i > 0 {
+        i -= 1
+        if (dir || !rules[i].dir_only) && fits(rules[i].parts, have) { return .Some(!rules[i].keep) }
+    }
+    .None
+}
+
+/// Whether `path` is ignored for the walk that ends in `layer`. Sources have the precedence
+/// ripgrep gives them, not simply the nearest folder: a parent `.ignore` overrides a child
+/// `.gitignore`, while a child `.gitignore` overrides a parent one. Among sources of one kind the
+/// nearer folder decides, and within a file its last matching rule decides.
+pub fn Ignores.has(g: Ignores, layer: Option<u64>, path: str, dir: bool) -> bool {
+    let at = layer
+    let decided = false
+    let best: u8 = 255
+    let result = false
+    while at is .Some(k) {
+        let l = g.layers[k]
+        if !l.rules.is_empty() {
+            if layer_below(l, path) is .Some(below) {
+                if layer_match(l.rules, below, dir) is .Some(hit) {
+                    if !decided || l.kind < best {
+                        decided = true
+                        best = l.kind
+                        result = hit
+                    }
+                }
+            }
+        }
+        at = l.up
+    }
+    result
+}
+
+priv fn ignore_source_rules(dir: str, name: str) -> Vec<IgnoreRule> needs { std.sys.Fs } {
+    ignore_rules((try std.sys.Fs.read_text(join(dir, name))).ok() ?? "")
+}
+
+priv fn add_layer(mut g: Ignores, dir: str, rules: Vec<IgnoreRule>, up: Option<u64>, kind: u8) -> Option<u64> {
+    if rules.is_empty() { return up }
+    g.layers.push(IgnoreLayer { base: "", dir: dir.clone(), kind, rules: rules.clone(), up })
+    .Some(g.layers.len() - 1)
+}
+
+/// `.git/info/exclude`, including the git directory a worktree's `.git` file points at.
+priv fn App.git_exclude_rules(a: App, dir: str) -> Vec<IgnoreRule> needs { std.sys.Fs } {
+    let git = join(dir, ".git")
+    let stat = try std.sys.Fs.stat(git.clone())
+    let .Ok(st) = move stat else { return [] }
+    if st.kind is .Dir { return ignore_source_rules(git.clone(), "info/exclude") }
+    if !(st.kind is .File) { return [] }
+    let text = (try std.sys.Fs.read_text(git)).ok() ?? ""
+    for line in text.lines() {
+        if line.starts_with("gitdir:") {
+            let target = clean(line[7..].trim())
+            let path = if target.starts_with("/") || (target.len() > 1 && target.byte(1) == ':') { target } else { join(dir.clone(), target) }
+            let common_text = (try std.sys.Fs.read_text(join(path.clone(), "commondir"))).ok() ?? ""
+            let rules = ignore_source_rules(path.clone(), "info/exclude")
+            if !common_text.trim().is_empty() {
+                let c = clean(common_text.trim())
+                let common = if c.starts_with("/") || (c.len() > 1 && c.byte(1) == ':') { c } else { join(path, c) }
+                let more = ignore_source_rules(common, "info/exclude")
+                rules.append_move(move more)
+            }
+            return rules
+        }
+    }
+    []
+}
+
+/// The environment CodeRed was started with, for the git config locations. Tests leave it empty
+/// so that a developer's own configuration can't reach them.
+priv fn App.env(a: App, name: str) -> str {
+    for (k, v) in a.environ { if k == name { return v.clone() } }
+    ""
+}
+
+/// The person's home folder, for `~` and the global git config. `user_home` is empty in tests
+/// that don't set it, which keeps the real home out of them.
+pub fn App.user_home_dir(a: App) -> str {
+    if !a.user_home.is_empty() { return a.user_home.clone() }
+    let name = if std.os.target() is .Windows { "USERPROFILE" } else { "HOME" }
+    a.env(name)
+}
+
+priv fn expand_home(home: str, path: str) -> str {
+    if path == "~" { return home.clone() }
+    if path.starts_with("~/") && !home.is_empty() { return join(home.clone(), path[2..].clone()) }
+    path.clone()
+}
+
+priv fn at_byte(s: str, want: u8) -> Option<u64> {
+    let i = 0
+    while i < s.len() {
+        if s.byte(i) == want { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn git_value(raw: str) -> str {
+    let s = raw.trim().clone()
+    if s.starts_with("\"") {
+        let end = s.len()
+        let i = 1
+        while i < s.len() {
+            if s.byte(i) == '"' && s.byte(i - 1) != '\\' { end = i; break }
+            i += 1
+        }
+        return s[1..end].clone().replace("\\\"", "\"").replace("\\\\", "\\")
+    }
+    let i = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if (b == '#' || b == ';') && (i == 0 || s.byte(i - 1) == ' ' || s.byte(i - 1) == '\t') { return s[..i].trim().clone() }
+        i += 1
+    }
+    s
+}
+
+/// `core.excludesFile` from a git config file, lower-case section and key as Git reads them.
+priv fn config_excludes(text: str) -> Option<str> {
+    let section = ""
+    let found: Option<str> = .None
+    for raw in text.split("\n") {
+        let line = raw.trim().clone()
+        if line.is_empty() || line.starts_with("#") || line.starts_with(";") { continue }
+        if line.starts_with("[") {
+            let close = at_byte(line.clone(), ']') ?? line.len()
+            let inside = std.text.ascii_lower_str(line[1..close].trim())
+            section = if inside == "core" { "core" } else { "" }
+            continue
+        }
+        if section != "core" { continue }
+        let eq = at_byte(line.clone(), '=') ?? line.len()
+        if eq >= line.len() { continue }
+        if std.text.ascii_lower_str(line[..eq].trim()) != "excludesfile" { continue }
+        let value = git_value(line[eq + 1..].trim())
+        if !value.is_empty() { found = .Some(value) }
+    }
+    found
+}
+
+priv fn xdg_git_dir(a: App, home: str) -> str {
+    let xdg = a.env("XDG_CONFIG_HOME")
+    if !xdg.is_empty() { return join(clean(xdg), "git") }
+    join(home.clone(), ".config/git")
+}
+
+/// The global git ignore file ripgrep would read: `core.excludesFile` from `GIT_CONFIG_GLOBAL`, or
+/// the XDG git config then `$HOME/.gitconfig`, else `$XDG_CONFIG_HOME/git/ignore` or
+/// `$HOME/.config/git/ignore`.
+/// An empty name means the configured file can't be used.
+priv fn App.global_ignore_file(a: App, home: str) -> str needs { std.sys.Fs } {
+    let xdg = xdg_git_dir(a, home.clone())
+    let default = join(xdg.clone(), "ignore")
+    let global = a.env("GIT_CONFIG_GLOBAL")
+    let configured: Option<str> = .None
+    if !global.is_empty() {
+        let text = (try std.sys.Fs.read_text(expand_home(home.clone(), clean(global)))).ok() ?? ""
+        if config_excludes(text) is .Some(v) { configured = .Some(v) }
+    } else {
+        let text = (try std.sys.Fs.read_text(join(xdg, "config"))).ok() ?? ""
+        if config_excludes(text) is .Some(v) { configured = .Some(v) }
+        let text = (try std.sys.Fs.read_text(join(home.clone(), ".gitconfig"))).ok() ?? ""
+        if config_excludes(text) is .Some(v) { configured = .Some(v) }
+    }
+    match configured {
+        .Some(v) => {
+            let path = expand_home(home, clean(v))
+            if path.starts_with("/") || (path.len() > 1 && path.byte(1) == ':') { path } else { default }
+        }
+        .None => default
+    }
+}
+
+/// The global git ignore's rules, matched relative to each search folder as ripgrep does.
+pub fn App.global_ignore_rules(a: App) -> Vec<IgnoreRule> needs { std.sys.Fs } {
+    let home = a.user_home_dir()
+    if home.is_empty() { return [] }
+    let path = a.global_ignore_file(home)
+    if path.is_empty() { return [] }
+    ignore_rules((try std.sys.Fs.read_text(path)).ok() ?? "")
+}
+
+/// The folders above `path`, nearest first, up to but not past the filesystem root.
+priv fn ancestors(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let d = parent_of(path.clone())
+    while true {
+        if d.is_empty() || d == path || out.contains(d.clone()) { break }
+        out.push(d.clone())
+        if d == "/" || (d.len() >= 2 && d.len() <= 3 && d.byte(1) == ':') { break }
+        let p = parent_of(d.clone())
+        if p == d { break }
+        d = p
+    }
+    out
+}
+
+/// Adds the layers above a search folder: the global git ignore and, when the folder asks for
+/// them, ignore files in parent folders and their repositories' `.git/info/exclude`.
+priv fn App.start_ignores(a: App, mut g: Ignores, root: str, up: Option<u64>) -> Option<u64> needs { std.sys.Fs } {
+    let chain = up
+    if a.heeds_global_ignores(root.clone()) {
+        let rules = a.global_ignore_rules()
+        chain = add_layer(mut g, root.clone(), rules, chain, 3)
+    }
+    if a.heeds_parent_ignores(root.clone()) {
+        let dirs = ancestors(root)
+        let k = dirs.len()
+        while k > 0 {
+            k -= 1
+            let d = dirs[k].clone()
+            chain = add_layer(mut g, d.clone(), a.git_exclude_rules(d.clone()), chain, 2)
+            chain = add_layer(mut g, d.clone(), ignore_source_rules(d.clone(), ".gitignore"), chain, 1)
+            chain = add_layer(mut g, d.clone(), ignore_source_rules(d.clone(), ".ignore"), chain, 0)
+        }
+    }
+    chain
+}
+
+/// Whether an extension API's `workspace.findFiles` call would honour ignore files. Upstream's
+/// extHostWorkspace only opts in when the window setting `search.useIgnoreFilesInFindFiles` is on,
+/// then uses the folder's resource-scoped `search.useIgnoreFiles`; passing `exclude: null` bypasses
+/// ignore files whatever the settings say. CodeRed has no extension host yet, so nothing calls
+/// this, but the policy is kept here for that API.
+pub fn App.find_files_heeds_ignores(a: App, folder: str, exclude_null: bool) -> bool {
+    if exclude_null || !a.settings.use_ignore_in_find_files { return false }
+    a.heeds_ignores(folder)
+}
+
+/// Takes in the rules a folder has, and says which layer now holds for it. At a search folder the
+/// parent and global layers come first; inside it, the folder's own `.ignore`, `.gitignore` and
+/// `.git/info/exclude` join the chain.
 pub fn App.enter(mut a: App, mut g: Ignores, dir: str, names: Vec<str>, up: Option<u64>) -> Option<u64> needs { std.sys.Fs } {
-    if !a.heeds_ignores(dir) { return .None }
-    a.take_rules(mut g, dir, names, up, [".gitignore", ".ignore"])
+    if !a.heeds_ignores(dir.clone()) { return .None }
+    let chain = up
+    if a.is_root(dir.clone()) { chain = a.start_ignores(mut g, dir.clone(), chain) }
+    if names.contains(".ignore") {
+        let rules = ignore_rules((try std.sys.Fs.read_text(join(dir.clone(), ".ignore"))).ok() ?? "")
+        chain = add_layer(mut g, dir.clone(), rules, chain, 0)
+    }
+    if names.contains(".gitignore") {
+        let rules = ignore_rules((try std.sys.Fs.read_text(join(dir.clone(), ".gitignore"))).ok() ?? "")
+        chain = add_layer(mut g, dir.clone(), rules, chain, 1)
+    }
+    if names.contains(".git") {
+        let rules = a.git_exclude_rules(dir.clone())
+        chain = add_layer(mut g, dir.clone(), rules, chain, 2)
+    }
+    chain
 }
 
 /// The same for the explorer, where only what Git ignores counts, and only in a repository.
 pub fn App.git_rules(a: App, mut g: Ignores, dir: str, names: Vec<str>, up: Option<u64>) -> Option<u64> needs { std.sys.Fs } {
     let known = !a.git.root.is_empty() && (g.root == a.git.root || within(g.root, a.git.root))
-    if !known && (try std.sys.Fs.stat(join(g.root, ".git"))).is_err() { return .None }
-    a.take_rules(mut g, dir, names, up, [".gitignore"])
-}
-
-priv fn App.take_rules(a: App, mut g: Ignores, dir: str, names: Vec<str>, up: Option<u64>, from: Vec<str>) -> Option<u64> needs { std.sys.Fs } {
-    let rules: Vec<IgnoreRule> = []
-    for name in from { if names.contains(name) { rules.append_move(ignore_rules((try std.sys.Fs.read_text(join(dir, name))).ok() ?? "")) } }
-    let root = if g.root.is_empty() { a.root_of(dir) } else { g.root.clone() }
-    if dir == root && names.contains(".git") { let own = ignore_rules((try std.sys.Fs.read_text(join(dir, ".git/info/exclude"))).ok() ?? ""); own.append_move(move rules); rules = move own }
-    if rules.is_empty() { return up }
-    g.layers.push(IgnoreLayer { base: below_dir(dir, root), rules: move rules, up })
-    .Some(g.layers.len() - 1)
+    if !known && (try std.sys.Fs.stat(join(g.root.clone(), ".git"))).is_err() { return .None }
+    let root = if g.root.is_empty() { a.root_of(dir.clone()) } else { g.root.clone() }
+    let chain = up
+    if dir == root && names.contains(".git") {
+        let rules = a.git_exclude_rules(dir.clone())
+        chain = add_layer(mut g, dir.clone(), rules, chain, 2)
+    }
+    if names.contains(".gitignore") {
+        let rules = ignore_rules((try std.sys.Fs.read_text(join(dir.clone(), ".gitignore"))).ok() ?? "")
+        chain = add_layer(mut g, dir.clone(), rules, chain, 1)
+    }
+    chain
 }

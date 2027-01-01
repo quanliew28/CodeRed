@@ -2657,3 +2657,178 @@ test "terminal: selecting, colours and several of them" {
         }?
     }
 }
+
+test "Quick Open and search read the global git ignore only when search.useGlobalIgnoreFiles is on" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            let root = parent_of(a.home.clone())
+            let person = "$root/person"
+            a.user_home = person.clone()
+            assert (try std.sys.Fs.make_dir_all("$person/.config/git")).is_ok()
+            assert (try write("$person/.config/git/ignore", "*.glob\n!keep.glob\n/top.only\n")).is_ok()
+            for n in ["drop.glob", "keep.glob", "top.only", "ok.txt"] { assert (try write("$dir/$n", "word\n")).is_ok() }
+            a.look.what = field("word")
+            // The default is off: a real looking ignore file in the user's home isn't read.
+            a.settings = Settings.parse("")
+            a.look_again(false)
+            a.searched()
+            assert a.look.found.len() == 4
+            a.drop_files()
+            a.open_picker("")
+            assert a.lister.files.len() == 4
+            a.close_picker()
+            // On: global patterns and their negations decide, relative to the search folder.
+            a.settings = Settings.parse("{ \"search.useGlobalIgnoreFiles\": true }")
+            a.look_again(false)
+            a.searched()
+            let found = [base_name(f.path) for f in a.look.found]
+            found.sort()
+            assert found == ["keep.glob", "ok.txt"]
+            a.drop_files()
+            a.open_picker("")
+            let listed = [base_name(f) for f in a.lister.files]
+            listed.sort()
+            assert listed == ["keep.glob", "ok.txt"]
+            a.close_picker()
+            // It still needs search.useIgnoreFiles.
+            a.settings = Settings.parse("{ \"search.useGlobalIgnoreFiles\": true, \"search.useIgnoreFiles\": false }")
+            a.look_again(false)
+            a.searched()
+            assert a.look.found.len() == 4
+            // Local .gitignore beats the global file in both directions.
+            assert (try write("$person/.config/git/ignore", "*.log\n!local-wins.log\n")).is_ok()
+            assert (try write("$dir/.gitignore", "local-wins.log\n!global-loses.log\n")).is_ok()
+            for n in ["other.log", "local-wins.log", "global-loses.log"] { assert (try write("$dir/$n", "word\n")).is_ok() }
+            a.settings = Settings.parse("{ \"search.useGlobalIgnoreFiles\": true }")
+            a.look_again(false)
+            a.searched()
+            let local = [base_name(f.path) for f in a.look.found]
+            assert local.contains("ok.txt") && local.contains("drop.glob") && local.contains("keep.glob") && local.contains("top.only")
+            assert !local.contains("other.log") && !local.contains("local-wins.log") && local.contains("global-loses.log")
+            // core.excludesFile in ~/.gitconfig replaces the default global ignore file.
+            assert (try write("$person/.config/git/ignore", "*.glob\n")).is_ok()
+            assert (try write("$person/custom.ignore", "*.custom\n")).is_ok()
+            assert (try write("$person/.gitconfig", "[core]\n\texcludesFile = $person/custom.ignore\n")).is_ok()
+            for n in ["c.glob", "c.custom"] { assert (try write("$dir/$n", "word\n")).is_ok() }
+            a.look_again(false)
+            a.searched()
+            let custom = [base_name(f.path) for f in a.look.found]
+            assert custom.contains("c.glob") && !custom.contains("c.custom")
+            // XDG_CONFIG_HOME moves the default ignore file.
+            assert (try std.sys.Fs.remove("$person/.gitconfig")).is_ok()
+            assert (try std.sys.Fs.make_dir_all("$root/xdg/git")).is_ok()
+            assert (try write("$root/xdg/git/ignore", "*.xdg\n")).is_ok()
+            assert (try write("$dir/x.xdg", "word\n")).is_ok()
+            a.environ = [("XDG_CONFIG_HOME", "$root/xdg")]
+            a.look_again(false)
+            a.searched()
+            let xdg = [base_name(f.path) for f in a.look.found]
+            assert xdg.contains("c.glob") && !xdg.contains("x.xdg")
+            // GIT_CONFIG_GLOBAL picks the git config, and ~ in core.excludesFile is the isolated home.
+            assert (try write("$root/git-global", "[core]\n\texcludesFile = ~/tilde.ignore\n")).is_ok()
+            assert (try write("$person/tilde.ignore", "*.tilde\n")).is_ok()
+            assert (try write("$dir/t.tilde", "word\n")).is_ok()
+            a.environ = [("GIT_CONFIG_GLOBAL", "$root/git-global")]
+            a.look_again(false)
+            a.searched()
+            let tilde = [base_name(f.path) for f in a.look.found]
+            assert !tilde.contains("t.tilde") && tilde.contains("ok.txt")
+        }?
+    }
+}
+
+test "parent ignore files and parent repository excludes are read only when asked" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            let root = parent_of(dir)
+            a.user_home = "$root/person"
+            assert (try write("$root/.gitignore", "*.par\n!keep.par\n")).is_ok()
+            assert (try std.sys.Fs.make_dir_all("$root/.git/info")).is_ok()
+            assert (try write("$root/.git/info/exclude", "*.ex\n")).is_ok()
+            for n in ["a.par", "keep.par", "x.ex", "ok.txt"] { assert (try write("$dir/$n", "word\n")).is_ok() }
+            a.look.what = field("word")
+            // Both settings default to off.
+            a.settings = Settings.parse("")
+            a.look_again(false)
+            a.searched()
+            assert a.look.found.len() == 4
+            // On: parent .gitignore, .ignore and the parent repository's info/exclude count.
+            a.settings = Settings.parse("{ \"search.useParentIgnoreFiles\": true }")
+            a.look_again(false)
+            a.searched()
+            let parent = [base_name(f.path) for f in a.look.found]
+            parent.sort()
+            assert parent == ["keep.par", "ok.txt"]
+            a.drop_files()
+            a.open_picker("")
+            let listed = [base_name(f) for f in a.lister.files]
+            listed.sort()
+            assert listed == ["keep.par", "ok.txt"]
+            a.close_picker()
+            // It still needs search.useIgnoreFiles.
+            a.settings = Settings.parse("{ \"search.useParentIgnoreFiles\": true, \"search.useIgnoreFiles\": false }")
+            a.look_again(false)
+            a.searched()
+            assert a.look.found.len() == 4
+
+            // Any .ignore beats any .gitignore, while a nearer .gitignore beats a farther one.
+            assert (try write("$root/.ignore", "!parent-ignore.foo\n")).is_ok()
+            assert (try write("$dir/.gitignore", "*.foo\n")).is_ok()
+            assert (try write("$dir/parent-ignore.foo", "word\n")).is_ok()
+            a.settings = Settings.parse("{ \"search.useParentIgnoreFiles\": true }")
+            a.look_again(false)
+            a.searched()
+            let one = [base_name(f.path) for f in a.look.found]
+            assert one.contains("parent-ignore.foo")
+            assert (try write("$root/.ignore", "*.bar\n")).is_ok()
+            assert (try write("$dir/.gitignore", "*.foo\n!child-wins.bar\n")).is_ok()
+            assert (try write("$dir/child-wins.bar", "word\n")).is_ok()
+            a.look_again(false)
+            a.searched()
+            let two = [base_name(f.path) for f in a.look.found]
+            assert !two.contains("child-wins.bar")
+            // A local .gitignore beats the parent repository's exclude.
+            assert (try write("$dir/.gitignore", "!x.ex\n")).is_ok()
+            a.look_again(false)
+            a.searched()
+            let three = [base_name(f.path) for f in a.look.found]
+            assert three.contains("x.ex")
+        }?
+    }
+}
+
+test "local git exclude is below gitignore and ignore, and above the global ignore" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            let root = parent_of(a.home.clone())
+            let person = "$root/person"
+            a.user_home = person.clone()
+            assert (try std.sys.Fs.make_dir_all("$dir/.git/info")).is_ok()
+            assert (try std.sys.Fs.make_dir_all("$person/.config/git")).is_ok()
+            assert (try write("$dir/.git/info/exclude", "*.ex\n*.both\n")).is_ok()
+            assert (try write("$person/.config/git/ignore", "!both\n*.glob\n")).is_ok()
+            assert (try write("$dir/.gitignore", "!keep.ex\n")).is_ok()
+            for n in ["drop.ex", "keep.ex", "x.both", "x.glob", "ok.txt"] { assert (try write("$dir/$n", "word\n")).is_ok() }
+            a.settings = Settings.parse("{ \"search.useGlobalIgnoreFiles\": true }")
+            a.look.what = field("word")
+            a.look_again(false)
+            a.searched()
+            let got = [base_name(f.path) for f in a.look.found]
+            got.sort()
+            // .gitignore unignores keep.ex, global ignores x.glob, local info/exclude drops drop.ex.
+            // .git/info/exclude beats the global ignore, so its `*.both` keeps both hidden despite global `!both`.
+            assert got == ["keep.ex", "ok.txt"]
+            // A local .ignore overrides .gitignore.
+            assert (try write("$dir/.ignore", "keep.ex\n")).is_ok()
+            a.look_again(false)
+            a.searched()
+            let after = [base_name(f.path) for f in a.look.found]
+            assert !after.contains("keep.ex") && after.contains("ok.txt")
+            // With search.useIgnoreFiles off, even info/exclude and global are off.
+            a.settings = Settings.parse("{ \"search.useGlobalIgnoreFiles\": true, \"search.useIgnoreFiles\": false }")
+            a.look_again(false)
+            a.searched()
+            assert a.look.found.len() == 5
+        }?
+    }
+}

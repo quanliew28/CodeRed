@@ -16,11 +16,11 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `git` | 10 | 0 | 95 | 0 |
 | `problems` | 2 | 0 | 4 | 0 |
 | `scm` | 1 | 0 | 31 | 0 |
-| `search` | 12 | 0 | 23 | 0 |
+| `search` | 14 | 2 | 19 | 0 |
 | `window` | 10 | 1 | 18 | 4 |
 | `workbench` | 21 | 1 | 164 | 0 |
 | `zenMode` | 8 | 1 | 0 | 0 |
-| All | 263 | 8 | 517 | 39 |
+| All | 265 | 10 | 513 | 39 |
 
 ## Partly
 
@@ -31,6 +31,8 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.suggest.showInlineDetails` | true | There is no separate details pane, so turning inline details off hides details altogether. |
 | `editor.suggest.showStatusBar` | false | Shows the Insert/Select action only; there are no separate insert/replace ranges or resolvable details for Replace and Show More/Less. |
 | `explorer.autoRevealExclude` | an object | Uses the CodeRed glob matcher, which supports a subset of VS Code patterns. |
+| `search.quickAccess.preserveInput` | false | Quick Search (the `%` quick access provider) is not implemented; the name is read and scoped, but there is no Quick Search input to restore |
+| `search.useIgnoreFilesInFindFiles` | false | CodeRed has no extension host or `workspace.findFiles` API; the name is read and scoped and `App.find_files_heeds_ignores` mirrors the policy, but no API call uses it |
 | `window.title` | by platform | `${remoteName}` and `${folderLocation}` are empty |
 | `workbench.tree.indent` | 8 | the explorer only; its folder marks take the room they always did |
 | `zenMode.silentNotifications` | true | Hides non-prompt messages including errors because notifications lack severity. |
@@ -343,7 +345,9 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `search.showLineNumbers` | false |
 | `search.smartCase` | false |
 | `search.sortOrder` | SearchSortOrder.Default |
+| `search.useGlobalIgnoreFiles` | false |
 | `search.useIgnoreFiles` | true |
+| `search.useParentIgnoreFiles` | false |
 
 ### window
 
@@ -760,7 +764,6 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `search.followSymlinks` | true |
 | `search.globalFindClipboard` | false |
 | `search.mode` | view |
-| `search.quickAccess.preserveInput` | false |
 | `search.quickOpen.includeSymbols` | false |
 | `search.ripgrep.maxThreads` | 0 |
 | `search.searchEditor.defaultNumberOfContextLines` | 1 |
@@ -771,9 +774,6 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `search.searchView.keywordSuggestions` | false |
 | `search.searchView.semanticSearchBehavior` | SemanticSearchBehavior.Manual |
 | `search.seedOnFocus` | false |
-| `search.useGlobalIgnoreFiles` | false |
-| `search.useIgnoreFilesInFindFiles` | false |
-| `search.useParentIgnoreFiles` | false |
 | `search.useReplacePreview` | true |
 
 ### window
