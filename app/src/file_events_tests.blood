@@ -1,0 +1,166 @@
+/// Language servers' file operations, against a pretend server.
+namespace codered
+
+priv fn App.watching(mut a: App, folder: str) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    a.pretend("c", [])
+    let filter = "{\"filters\":[{\"scheme\":\"file\",\"pattern\":{\"glob\":\"**/*.c\",\"matches\":\"file\"}}]}"
+    let all = ["{\"id\":\"$m\",\"method\":\"workspace/${m}Files\",\"registerOptions\":$filter}" for m in ["willCreate", "didCreate", "willRename", "didRename", "willDelete", "didDelete"]]
+    a.file_server_says("{\"jsonrpc\":\"2.0\",\"id\":91,\"method\":\"client/registerCapability\",\"params\":{\"registrations\":[${std.text.join(all, ",")}]}}")
+}
+priv fn App.file_server_says(mut a: App, body: str) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    a.talks[0].session.receive(std.bytes.of_str("Content-Length: ${body.len()}\r\n\r\n$body"))
+    a.listen()
+}
+priv fn App.file_server_heard(mut a: App) -> str { let s = std.text.from_utf8_lossy(a.talks[0].session.out); a.talks[0].session.out.clear(); s }
+/// The number of the last question.
+priv fn asked_number(a: App) -> u64 { if a.held_files.is_empty() || a.held_files[0].asked.is_empty() { 0 } else { a.held_files[0].asked[0].1 } }
+priv fn App.answer_files(mut a: App, edit: str) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let id = asked_number(a)
+    a.file_server_says("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$edit}")
+}
+priv fn files_edit(path: str, text: str) -> str { "{\"changes\":{\"${codered.lsp.to_uri(path)}\":[{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":3}},\"newText\":\"$text\"}]}}" }
+priv fn App.rename_in_tree(mut a: App, from: str, to: str) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    a.naming = .Some(NameField { field: codered.core.Doc.from_str(base_name(to)), what: .Rename { path: from.clone() } })
+    a.finish_name()
+}
+priv fn files_read(path: str) -> str needs { std.sys.Fs } { std.text.from_utf8_lossy((try std.sys.Fs.read(path)).ok() ?? Vec.new<u8>()) }
+priv fn at_files(f: (mut App, str) -> ()) needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Process } fails { std.sys.IoError } {
+    let td = std.r#test.TempDir.with_prefix("codered-fileops")?
+    defer std.r#test.TempDir.close_quiet(move td)
+    let root = clean(std.sys.Fs.resolve(std.r#test.TempDir.path(td))?)
+    std.sys.Fs.make_dir_all("$root/work/sub")?
+    std.sys.Fs.write("$root/work/a.c", std.bytes.of_str("one\n"))?
+    std.sys.Fs.write("$root/work/use.c", std.bytes.of_str("old\n"))?
+    let a = App.new("$root/home")
+    a.trust.all = true
+    a.now = 1000 * MS
+    a.set_root("$root/work")
+    f(mut a, "$root/work")
+}
+
+test "a rename waits for the server, makes its changes once agreed to, and tells it afterwards" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_files { mut a, dir =>
+            a.watching(dir)
+            let _ = a.file_server_heard()
+            a.rename_in_tree("$dir/a.c", "$dir/b.c")
+            let said = a.file_server_heard()
+            assert said.contains("workspace/willRenameFiles") && said.contains("a.c") && said.contains("newUri")
+            assert is_there("$dir/a.c") && !is_there("$dir/b.c") && a.held_files.len() == 1
+            a.answer_files(files_edit("$dir/use.c", "new"))
+            // Asked first, and nothing has happened.
+            assert a.question is .Some(_) && is_there("$dir/a.c") && files_read("$dir/use.c") == "old\n"
+            a.answer(0)
+            assert is_there("$dir/b.c") && !is_there("$dir/a.c") && a.held_files.is_empty()
+            assert a.files.len() == 1 && a.files[0].doc.buf.all() == "new\n" && a.files[0].doc.dirty()
+            assert a.file_server_heard().contains("workspace/didRenameFiles")
+        }?
+    }
+}
+
+test "skipping the changes, or not asking again" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_files { mut a, dir =>
+            a.watching(dir)
+            a.rename_in_tree("$dir/a.c", "$dir/b.c")
+            a.answer_files(files_edit("$dir/use.c", "new"))
+            a.answer(1)
+            a.step_files()
+            assert is_there("$dir/b.c") && a.files.is_empty()
+            a.rename_in_tree("$dir/b.c", "$dir/c.c")
+            a.answer_files(files_edit("$dir/use.c", "new"))
+            if a.question is .Some(q) { let t = q.clone(); t.ticked = true; a.question = .Some(move t) }
+            a.answer(0)
+            assert is_there("$dir/c.c") && a.files[0].doc.buf.all() == "new\n"
+            a.rename_in_tree("$dir/c.c", "$dir/d.c")
+            a.answer_files(files_edit("$dir/use.c", "six"))
+            assert a.question is .None && is_there("$dir/d.c") && a.files[0].doc.buf.all() == "six\n"
+            a.run(.ResetFileEditChoice)
+            a.rename_in_tree("$dir/d.c", "$dir/e.c")
+            a.answer_files(files_edit("$dir/use.c", "ten"))
+            assert a.question is .Some(_)
+        }?
+    }
+}
+
+test "a slow, refusing or dead server holds nothing up past files.participants.timeout" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_files { mut a, dir =>
+            a.watching(dir)
+            // By default a minute.
+            a.rename_in_tree("$dir/a.c", "$dir/b.c")
+            a.now += 59_000 * MS; a.step_files()
+            assert is_there("$dir/a.c")
+            let _ = a.file_server_heard()
+            a.now += 1_001 * MS; a.step_files()
+            assert is_there("$dir/b.c") && a.held_files.is_empty() && a.file_server_heard().contains("$/cancelRequest")
+
+            a.settings = Settings.parse("{\"files.participants.timeout\":500}")
+            a.rename_in_tree("$dir/b.c", "$dir/c.c")
+            a.now += 501 * MS; a.step_files()
+            assert is_there("$dir/c.c")
+
+            // Nonsense leaves what was there; 0 asks nothing and still tells.
+            a.settings = Settings.parse("{\"files.participants.timeout\":500}", "{\"files.participants.timeout\":\"soon\"}")
+            assert a.settings.file_wait == 500
+            a.settings = Settings.parse("{\"files.participants.timeout\":0}")
+            let _ = a.file_server_heard()
+            a.rename_in_tree("$dir/c.c", "$dir/d.c")
+            let said = a.file_server_heard()
+            assert is_there("$dir/d.c") && !said.contains("willRename") && said.contains("didRename")
+
+            a.settings = Settings.parse("{\"files.participants.timeout\":9000}")
+            a.rename_in_tree("$dir/d.c", "$dir/e.c")
+            let id = asked_number(a)
+            a.file_server_says("{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":1,\"message\":\"no\"}}")
+            assert is_there("$dir/e.c") && a.held_files.is_empty()
+            a.rename_in_tree("$dir/e.c", "$dir/f.c")
+            a.talks[0].session.fail("gone")
+            a.step_files()
+            assert is_there("$dir/f.c")
+        }?
+    }
+}
+
+test "only what was registered for is asked about, and quitting does what was waiting" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_files { mut a, dir =>
+            a.watching(dir)
+            let _ = a.file_server_heard()
+            assert (try std.sys.Fs.write("$dir/n.txt", std.bytes.of_str("x"))).is_ok()
+            a.rename_in_tree("$dir/n.txt", "$dir/m.txt")
+            assert is_there("$dir/m.txt") && a.file_server_heard() == ""
+            // A folder isn't a "file".
+            a.rename_in_tree("$dir/sub", "$dir/sub.c")
+            assert is_there("$dir/sub.c") && !a.file_server_heard().contains("willRename")
+            a.rename_in_tree("$dir/a.c", "$dir/b.c")
+            a.flush_files()
+            assert is_there("$dir/b.c")
+        }?
+    }
+}
+
+test "new, moved and deleted files are asked about too" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_files { mut a, dir =>
+            a.watching(dir)
+            let _ = a.file_server_heard()
+            a.naming = .Some(NameField { field: codered.core.Doc.from_str("new.c"), what: .File { dir: dir.clone() } })
+            a.finish_name()
+            assert a.file_server_heard().contains("willCreateFiles") && !is_there("$dir/new.c")
+            a.answer_files("null")
+            assert is_there("$dir/new.c") && a.file_server_heard().contains("didCreateFiles")
+
+            a.move_files(["$dir/new.c"], "$dir/sub")
+            assert a.file_server_heard().contains("willRenameFiles") && is_there("$dir/new.c")
+            a.answer_files("null")
+            assert is_there("$dir/sub/new.c") && a.file_server_heard().contains("didRenameFiles")
+
+            a.doomed = ["$dir/sub/new.c"]
+            a.delete_now()
+            assert a.file_server_heard().contains("willDeleteFiles") && is_there("$dir/sub/new.c")
+            a.answer_files("null")
+            assert !is_there("$dir/sub/new.c") && a.file_server_heard().contains("didDeleteFiles")
+        }?
+    }
+}

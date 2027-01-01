@@ -159,6 +159,7 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # Read, but not all of it does what upstream does.
 PARTLY = {
+    'files.participants.timeout': "Servers are asked first about what the explorer does, not about files made by saving an untitled one or by a server's own edit; no progress notification cancels the wait.",
     'scm.graph.showIncomingChanges': 'Its row lists the changed files flat and opens one comparison at a time, not all of them together.',
     'scm.graph.showOutgoingChanges': 'Its row lists the changed files flat and opens one comparison at a time, not all of them together.',
     'debug.toolBarLocation': 'In the command center there is no list to choose the session from.',
