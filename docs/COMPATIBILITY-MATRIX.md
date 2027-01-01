@@ -34,8 +34,8 @@ PY
 | Area | Features | TESTED or VERIFIED | Progress |
 |---|---|---|---|
 | core | 61 | 57 | 93% |
-| ui | 22 | 17 | 77% |
-| workbench | 53 | 46 | 86% |
+| ui | 22 | 18 | 81% |
+| workbench | 53 | 48 | 90% |
 | extensions | 6 | 0 | 0% |
 | platform | 12 | 3 | 25% |
 | performance | 11 | 11 | 100% |
@@ -116,7 +116,7 @@ PY
 | `ui.view.scrollbars` | P1 | TESTED | Scrollbars, smooth and horizontal scrolling | `editor.smoothScrolling` isn't read; The bar along the bottom knows only the lines seen so far; No marks for matches or problems beside the text; `auto` and `visible` look the same |
 | `ui.view.word-wrap` | P1 | TESTED | Word wrap | Not in files over 20 MB or 300,000 lines, as upstream; No break characters or wordBreak settings |
 | `ui.view.current-line` | P2 | TESTED | Current line highlight |  |
-| `ui.view.whitespace` | P3 | PARTIAL | Render whitespace and control characters | Spaces and tabs by editor.renderWhitespace; control characters aren't shown |
+| `ui.view.whitespace` | P3 | TESTED | Render whitespace and control characters | Characters that turn the direction of text are marked with a red line, not by their code; Not marked in the old side of a comparison or in a peek |
 | `ui.view.indent-guides` | P2 | TESTED | Indent guides | No guides for bracket pairs; a block that starts over 1,000 lines out of view isn't highlighted |
 | `ui.view.rulers` | P3 | TESTED | Rulers |  |
 | `ui.view.minimap` | P2 | TESTED | Minimap | Words are bars, not tiny letters: `editor.minimap.renderCharacters` is reported as unused; No section headers from MARK comments or regions; Not shown in comparisons; Toggle Minimap lasts until the app closes and isn't written to settings |
@@ -144,10 +144,10 @@ PY
 | `workbench.tabs.breadcrumbs` | P3 | NOT STARTED | Breadcrumbs |  |
 | `workbench.explorer.tree` | P0 | TESTED | File explorer tree | Folders with one folder in them aren't drawn as one row; No typing to find a row; Ignored files are worked out from .gitignore files, not asked of Git |
 | `workbench.explorer.ops` | P1 | TESTED | Create, rename, delete, move files | Pasting to and from Finder and other programs is written but hasn't been tried by hand; What was replaced can't be brought back by undo, as upstream; Merging folders is offered when moving, not when copying; Windows Reveal supports drive paths only and needs native UI testing; On Windows only fixed drives have a Recycle Bin; elsewhere deleting is refused |
-| `workbench.explorer.decorations` | P3 | PARTIAL | Git and problem badges | Git only: problems aren't shown in the explorer |
+| `workbench.explorer.decorations` | P3 | TESTED | Git and problem badges | Not on tabs, only in the explorer |
 | `workbench.layout.sidebar-panel` | P1 | TESTED | Side bar, activity bar, panel layout | No secondary side bar, and the panel is always centre aligned; Views can't be dragged between the side bar and the panel; Commands that move the side bar or hide the status bar are remembered with the session instead of written to the settings |
 | `workbench.layout.statusbar` | P1 | TESTED | Status bar with position, EOL, encoding, language |  |
-| `workbench.layout.zen-fullscreen` | P3 | IMPLEMENTED | Zen mode and full screen | Full screen only |
+| `workbench.layout.zen-fullscreen` | P3 | TESTED | Zen mode and full screen | Full screen itself was only asked for in tests, not seen in a window; Zen mode isn't restored at the next start; Messages still appear in zen mode |
 | `workbench.palette.commands` | P0 | TESTED | Command palette |  |
 | `workbench.palette.quick-open` | P0 | TESTED | Fuzzy quick open of files | Stops at a million files; Upper and lower case of accented letters are told apart when their UTF-8 differs in length, and names that take apart accents, as some Mac programs write them, aren't found by whole letters; No symbols among the files (search.quickOpen.includeSymbols), no headings between those opened before and the rest, and no opening to the side |
 | `workbench.palette.goto-line` | P1 | TESTED | Go to line |  |
