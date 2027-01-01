@@ -1,0 +1,181 @@
+/// Settings of debugging that need more than a line: which files take breakpoints, values that are
+/// only worked out when asked, breakpoints grouped by file, the word about a slow task, and the
+/// wait for a file to be named before a session.
+namespace codered
+
+/// The languages debuggers are usually offered for. Upstream asks the installed debugger
+/// extensions, and there are none here.
+priv const HALT_LANGUAGES: [str; 17] = ["c", "cpp", "objective-c", "objective-cpp", "rust", "swift", "python", "javascript", "javascriptreact", "typescript", "typescriptreact", "html", "go", "fsharp", "csharp", "java", "blood"]
+
+/// Whether a breakpoint may be set in file `i`: `debug.allowBreakpointsEverywhere`.
+pub fn App.takes_halts(a: App, i: u64) -> bool {
+    let id = language_id(a.files[i].paint.language)
+    if id == "jsonc" || id == "log" { return false }
+    if a.settings.debugging.everywhere { return true }
+    for l in HALT_LANGUAGES { if l == id { return true } }
+    false
+}
+
+// --- values worked out when asked ------------------------------------------------------------------------
+
+/// `debug.autoExpandLazyVariables`. "auto" expands them for screen readers, which we aren't told of.
+pub fn App.expands_lazy(a: App) -> bool { a.settings.debugging.lazy == "on" }
+
+// --- breakpoints by file ---------------------------------------------------------------------------------
+
+/// The rows under BREAKPOINTS, as `debug.breakpointsView.presentation` has them.
+pub fn App.halt_rows(a: App, mut out: Vec<BugRow>) {
+    let tree = a.settings.debugging.halts_view == "tree"
+    for k in 0..a.debug.halts.len() {
+        if tree {
+            // Breakpoints are kept sorted by file, so a file's are together.
+            if k == 0 || a.debug.halts[k - 1].path != a.debug.halts[k].path { out.push(.HaltFile { at: k }) }
+            if a.debug.shut_files.contains(a.debug.halts[k].path) { continue }
+        }
+        out.push(.Halt { at: k })
+    }
+}
+
+/// A file's row in the tree: its name, and the folder it is in.
+pub fn App.halt_file_text(a: App, k: u64) -> (str, str) {
+    let path = a.debug.halts[k].path.clone()
+    let dir = parent_of(path)
+    let shown = match a.root_of(path) { r => if r.is_empty() || dir == r { "" } else if dir.len() > r.len() && dir.starts_with(r) { dir[r.len() + 1..].clone() } else { dir.clone() } }
+    (base_name(path), shown)
+}
+
+/// The text of a breakpoint's line, for the tree.
+pub fn App.halt_words(a: App, k: u64) -> str {
+    let h = a.debug.halts[k]
+    let line = h.real ?? h.line
+    for f in a.files {
+        if f.path != h.path { continue }
+        if line >= f.doc.buf.line_count() { return "(line not found)" }
+        let t = f.doc.buf.text(f.doc.buf.line_start(line), f.doc.buf.line_end(line)).trim().clone()
+        return if t.is_empty() { "(empty line)" } else { t }
+    }
+    for (path, lines) in a.debug.line_cache {
+        if path != h.path { continue }
+        if line >= lines.len() { return "(line not found)" }
+        let t = lines[line].trim().clone()
+        return if t.is_empty() { "(empty line)" } else { t }
+    }
+    "(cannot load line)"
+}
+
+/// Reads the files of breakpoints that no editor has, once until the breakpoints change.
+pub fn App.load_halt_lines(mut a: App) needs { std.sys.Fs } {
+    if a.settings.debugging.halts_view != "tree" { return }
+    for k in 0..a.debug.halts.len() {
+        let path = a.debug.halts[k].path.clone()
+        if a.files.any({ (f: File) -> bool => f.path == path }) || a.debug.line_cache.any({ (c: (str, Vec<str>)) -> bool => c.0 == path }) { continue }
+        let text = small_text(path)
+        if text.is_empty() { continue }
+        a.debug.line_cache.push((path, text.replace("\r\n", "\n").split("\n")))
+    }
+}
+
+/// Closes or opens a file in the tree.
+pub fn App.fold_halt_file(mut a: App, k: u64) {
+    let path = a.debug.halts[k].path.clone()
+    if a.debug.shut_files.contains(path) { a.debug.shut_files = [p.clone() for p in a.debug.shut_files if p != path] } else { a.debug.shut_files.push(path) }
+    a.stale = true
+}
+
+/// Turns a file's breakpoints all on, or all off when every one of them is on.
+pub fn App.flip_halt_file(mut a: App, k: u64) {
+    let path = a.debug.halts[k].path.clone()
+    let on = a.debug.halts.any({ (h: Halt) -> bool => h.path == path && !h.on })
+    for n in 0..a.debug.halts.len() { if a.debug.halts[n].path == path { a.debug.halts[n].on = on } }
+    a.send_halts(path)
+}
+
+pub fn App.drop_halt_file(mut a: App, k: u64) {
+    let path = a.debug.halts[k].path.clone()
+    a.debug.halts = [h.clone() for h in a.debug.halts if h.path != path]
+    a.send_halts(path)
+}
+
+// --- a task that takes long ------------------------------------------------------------------------------
+
+/// How long a preLaunchTask may run before something is said, as upstream's debugTaskRunner.ts.
+priv const SLOW_TASK: u64 = 10_000
+
+/// Says "Waiting for preLaunchTask" once a task has run long, and takes the words away with it.
+pub fn App.warn_slow_tasks(mut a: App) {
+    for k in 0..a.debug.sessions.len() {
+        let s = a.debug.sessions[k]
+        if s.first.is_empty() || s.warned || a.settings.debugging.hide_slow || a.now < s.since + SLOW_TASK * MS { continue }
+        let id = s.id
+        let text = "Waiting for preLaunchTask '${s.first}'..."
+        a.debug.sessions[k].warned = true
+        a.notes.push(Note { text, until: std.u64.MAX, fresh: true, session: id })
+        a.stale = true
+    }
+    if a.notes.any({ (n: Note) -> bool => n.session != 0 && !a.still_waits(n.session) }) {
+        a.notes = [n.clone() for n in a.notes if n.session == 0 || a.still_waits(n.session)]
+        a.stale = true
+    }
+}
+
+priv fn App.still_waits(a: App, id: u64) -> bool { match a.bug_index(id) { .Some(k) => !a.debug.sessions[k].first.is_empty(), .None => false } }
+
+/// The buttons of that message, in upstream's order.
+pub const SLOW_BUTTONS: [str; 3] = ["Debug Anyway", "Configure Task", "Abort"]
+
+pub fn App.slow_task_button(mut a: App, note: u64, button: u64) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    if note >= a.notes.len() { return }
+    let id = a.notes[note].session
+    let .Some(k) = a.bug_index(id) else { return }
+    let task = a.debug.sessions[k].first.clone()
+    a.end_note(note)
+    match button {
+        0 => a.debug_anyway(id)
+        _ => {
+            a.debug_abort(id)
+            a.task_asked = task
+            a.end_task(false)
+            if button == 1 { a.task_do(.TaskSetup) }
+        }
+    }
+}
+
+// --- waiting for a name ----------------------------------------------------------------------------------
+
+/// A start that waits while the untitled editor in front is being named.
+pub struct HeldStart { pub name: str, pub plain: bool }
+
+/// Whether the question of what to call a file is still open.
+pub fn App.naming(a: App) -> bool {
+    if a.question is .Some(_) { return true }
+    for w in a.wants { if w is .SaveAs { .. } { return true } }
+    match a.picker { .Some(p) => match p.browse { .Some(how) => how is .Save { .. }, .None => false }, .None => false }
+}
+
+pub fn App.start_held(mut a: App) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    if a.debug.held is .None || a.naming() { return }
+    let held = std.mem.take(mut a.debug.held)
+    if move held is .Some(h) { a.start_debug(h.name.clone(), h.plain, true) }
+}
+
+// --- "Remember my choice" --------------------------------------------------------------------------------
+
+pub fn App.tick_question(mut a: App) {
+    let held = std.mem.take(mut a.question)
+    if move held is .Some(q) {
+        let now = move q
+        now.ticked = !now.ticked
+        a.question = .Some(move now)
+        a.stale = true
+    }
+}
+
+pub fn App.remember_task_errors(mut a: App, choice: str) needs { std.sys.Fs, std.sys.Process } {
+    if a.set_setting("debug.onTaskErrors", "\"$choice\"") { a.settings.debugging.on_task_errors = choice.clone() }
+}
+
+/// What the status bar calls the place of a configuration: the folder, or "workspace".
+pub fn App.launch_from(a: App, root: str) -> str {
+    if root.is_empty() { return "workspace" }
+    match a.root_at(root) { .Some(k) => a.folders[k].name.clone(), .None => base_name(root) }
+}

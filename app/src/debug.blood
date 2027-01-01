@@ -7,7 +7,7 @@ namespace codered
 pub struct Halt { pub path: str, pub line: u64, pub on: bool = true, pub when: str = "", pub hits: str = "", pub log: str = "", pub good: Option<bool> = .None, pub real: Option<u64> = .None }
 
 /// A line among the variables: a scope, a variable or a part of one.
-pub struct Node { pub depth: u64, pub name: str, pub value: str = "", pub inside: u64 = 0, pub open: bool = false, pub filled: bool = false, pub scope: bool = false, pub path: str = "", pub kind: str = "" }
+pub struct Node { pub depth: u64, pub name: str, pub value: str = "", pub inside: u64 = 0, pub open: bool = false, pub filled: bool = false, pub scope: bool = false, pub path: str = "", pub kind: str = "", pub lazy: bool = false }
 
 pub struct Watch { pub text: str, pub value: str = "", pub asked: u64 = 0, pub bad: bool = false, pub whose: u64 = 0, pub kind: str = "" }
 
@@ -15,7 +15,7 @@ pub struct Watch { pub text: str, pub value: str = "", pub asked: u64 = 0, pub b
 pub enum Part4 { Variables, Watch, Calls, Halts }
 
 @derive(Copy, Eq)
-pub enum BugRow { Head { part: Part4 }, Session { at: u64 }, Node { at: u64 }, Watch { at: u64 }, Thread { at: u64 }, Frame { at: u64 }, Halt { at: u64 }, Hint { part: Part4 } }
+pub enum BugRow { Head { part: Part4 }, Session { at: u64 }, Node { at: u64 }, Watch { at: u64 }, Thread { at: u64 }, Frame { at: u64 }, Halt { at: u64 }, HaltFile { at: u64 }, Hint { part: Part4 } }
 
 /// One running debug session: its own adapter, threads, stack, scopes and variables.
 pub struct BugSession {
@@ -46,6 +46,9 @@ pub struct BugSession {
     /// Which compound started this session, and whether stopping one stops all of it.
     pub compound: u64 = 0
     pub stop_all: bool = false
+    /// When it was started, and whether its slow task has been spoken of.
+    pub since: u64 = 0
+    pub warned: bool = false
 }
 
 /// A compound configuration: several configurations started together.
@@ -59,6 +62,8 @@ pub struct Debug {
     pub active: u64 = 0
     /// Goes up with every session, so the window's loop knows which program belongs to it.
     pub gen: u64 = 0
+    /// Which folder the last launch's configuration is from, as the status bar names it.
+    pub last_from: str = ""
     /// The last launch, for starting again when nothing is running.
     pub plain: bool = false
     pub last: str = ""
@@ -82,6 +87,10 @@ pub struct Debug {
     pub shut: Vec<Part4> = []
     /// A breakpoint for one use, set by Run to Cursor.
     pub once: Option<(str, u64)> = .None
+    /// Files closed in the tree of breakpoints, and lines read for it.
+    pub shut_files: Vec<str> = []
+    pub line_cache: Vec<(str, Vec<str>)> = []
+    pub held: Option<HeldStart> = .None
 }
 
 
@@ -128,7 +137,7 @@ priv fn App.points_at(a: App, path: str) -> Vec<codered.dap.Point> {
 }
 
 /// Tells every debugger about a file's breakpoints again.
-priv fn App.send_halts(mut a: App, path: str) {
+pub fn App.send_halts(mut a: App, path: str) {
     a.stale = true
     for k in 0..a.debug.sessions.len() {
         if a.debug.sessions[k].plain || !a.debug.sessions[k].first.is_empty() { continue }
@@ -139,13 +148,14 @@ priv fn App.send_halts(mut a: App, path: str) {
 }
 
 priv fn App.sort_halts(mut a: App) {
+    a.debug.line_cache = []
     a.debug.halts.sort_by({ (x: Halt, y: Halt) -> Ordering => if x.path != y.path { x.path.cmp(y.path) } else { x.line.cmp(y.line) } })
 }
 
 pub fn App.flip_halt(mut a: App, i: u64, line: u64) {
     let path = a.files[i].path.clone()
     if path.is_empty() { a.say("Save the file before setting a breakpoint."); return }
-    if a.halt_at(path, line) is .Some(k) { let _ = try a.debug.halts.remove(k) } else { a.debug.halts.push(Halt { path: path.clone(), line }) }
+    if a.halt_at(path, line) is .Some(k) { let _ = try a.debug.halts.remove(k) } else if a.takes_halts(i) { a.debug.halts.push(Halt { path: path.clone(), line }) } else { return }
     a.sort_halts()
     a.send_halts(path)
 }
@@ -176,6 +186,7 @@ pub fn App.ask_halt(mut a: App, what: str) {
     let .Some(i) = a.here() else { return }
     if a.files[i].path.is_empty() { a.say("Save the file before setting a breakpoint."); return }
     let path = a.files[i].path.clone()
+    if !a.takes_halts(i) && a.halt_at(path, a.files[i].doc.buf.line_of(a.files[i].doc.cursor().head)) is .None { return }
     a.debug.asked_at = .None
     a.ask_halt_on(path, a.files[i].doc.buf.line_of(a.files[i].doc.cursor().head), what)
 }
@@ -183,7 +194,7 @@ pub fn App.ask_halt(mut a: App, what: str) {
 /// A middle click beside a line without a breakpoint, as `debug.gutterMiddleClickAction` says.
 pub fn App.middle_dot(mut a: App, i: u64, line: u64) {
     let path = a.files[i].path.clone()
-    if path.is_empty() || a.halt_at(path, line) is .Some(_) { return }
+    if path.is_empty() || a.halt_at(path, line) is .Some(_) || !a.takes_halts(i) { return }
     let what = match a.settings.debugging.middle_click { "logpoint" => "log", "conditionalBreakpoint" => "when", _ => return }
     a.debug.asked_at = .Some((path.clone(), line))
     a.ask_halt_on(path, line, what)
@@ -364,7 +375,7 @@ priv fn App.child_config(mut a: App, root: str, child: str) -> Option<(str, std.
 
 /// Starts debugging, or with `plain` only runs the program. Without a name, the one used last or
 /// the only one; else it's asked.
-pub fn App.start_debug(mut a: App, name: str, plain: bool) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+pub fn App.start_debug(mut a: App, name: str, plain: bool, saved: bool = false) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
     if a.root.is_empty() { a.say("Open a folder first."); return }
     if !a.trusted() { a.ask_trust(true); return }
     if name.is_empty() && a.debugging() { return }
@@ -381,15 +392,18 @@ pub fn App.start_debug(mut a: App, name: str, plain: bool) needs { std.sys.Fs, s
             if all.len() == 1 { cfg = .Some(0) } else { cmp = .Some(0) }
         } else { a.pick_launch(plain); return }
     }
-    a.save_before_debug()
+    if !saved { a.save_before_debug() }
+    if !saved && a.naming() { a.debug.held = .Some(HeldStart { name: want.clone(), plain }); return }
     if a.question is .Some(_) { return }
     if cfg is .Some(k) {
         let label = all[k].0.clone()
         let v = all[k].1.clone()
         let root = all[k].2.clone()
+        let root2 = root.clone()
         let (plan, why) = a.plan_debug(label.clone(), v, root, plain)
         let .Some(p) = move plan else { a.say(why); return }
         a.debug.last = label.clone()
+        a.debug.last_from = a.launch_from(root2)
         a.debug.plain = plain
         a.debug.clear_console()
         let _ = a.start_plan(label, p, 0, false)
@@ -425,6 +439,7 @@ priv fn App.start_compound(mut a: App, c: Compound, root: str, plain: bool) need
     a.debug.next_compound += 1
     let cid = a.debug.next_compound
     a.debug.last = c.name.clone()
+    a.debug.last_from = a.launch_from(root.clone())
     a.debug.plain = plain
     a.debug.clear_console()
     let first_id: u64 = 0
@@ -440,9 +455,10 @@ priv fn App.start_compound(mut a: App, c: Compound, root: str, plain: bool) need
 priv fn App.start_plan(mut a: App, name: str, p: Plan, compound: u64, stop_all: bool) -> u64 needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
     a.debug.gen += 1
     let id = a.debug.gen
+    let since = a.now
     let talk = codered.dap.Session.new(p.kind.clone(), p.how.clone(), p.text.clone())
     let first = p.first.clone()
-    a.debug.sessions.push(BugSession { id, talk, command: p.command.clone(), dir: p.dir.clone(), name: name.clone(), kind: p.kind.clone(), plain: p.plain, config: p.text.clone(), how: p.how.clone(), after: p.after.clone(), first: first.clone(), compound, stop_all })
+    a.debug.sessions.push(BugSession { id, talk, command: p.command.clone(), dir: p.dir.clone(), name: name.clone(), kind: p.kind.clone(), plain: p.plain, config: p.text.clone(), how: p.how.clone(), after: p.after.clone(), first: first.clone(), compound, stop_all, since })
     a.debug.active = id
     for w in 0..a.debug.watches.len() { a.debug.watches[w].value = ""; a.debug.watches[w].asked = 0; a.debug.watches[w].bad = false; a.debug.watches[w].whose = 0 }
     // `debug.openDebug`; "openOnDebugBreak" waits for a breakpoint.
@@ -527,6 +543,9 @@ pub fn App.print(mut a: App, kind: str, text: str) {
 
 /// Goes on with whatever is due, and takes in what every debugger said.
 pub fn App.step_debug(mut a: App) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    a.start_held()
+    a.warn_slow_tasks()
+    a.load_halt_lines()
     let waiting: Vec<u64> = []
     for s in a.debug.sessions { if !s.first.is_empty() { waiting.push(s.id) } }
     for id in waiting {
@@ -576,7 +595,7 @@ priv fn App.task_failed(mut a: App, id: u64, task: str) needs { std.sys.Fs, std.
                 code = s.code
             }
             let title = if errors > 1 { "Errors exist after running preLaunchTask '$task'." } else if errors == 1 { "Error exists after running preLaunchTask '$task'." } else if code is .Some(n) { "The preLaunchTask '$task' terminated with exit code $n." } else { "The preLaunchTask '$task' terminated." }
-            a.question = .Some(Question { file: id, title, detail: "", answers: [("Debug Anyway", .DebugAnyway), ("Show Errors", .DebugShowErrors), ("Abort", .DebugAbort)] })
+            a.question = .Some(Question { file: id, title, detail: "", answers: [("Debug Anyway", .DebugAnyway), ("Show Errors", .DebugShowErrors), ("Abort", .DebugAbort)], check: "Remember my choice in user settings" })
             a.stale = true
         }
     }
@@ -838,14 +857,26 @@ priv fn App.take_variables(mut a: App, k: u64, of: u64, all: Vec<codered.dap.Var
     if k >= a.debug.sessions.len() { return }
     for i in 0..a.debug.sessions[k].nodes.len() {
         if a.debug.sessions[k].nodes[i].inside != of || !a.debug.sessions[k].nodes[i].open || a.debug.sessions[k].nodes[i].filled { continue }
+        if a.debug.sessions[k].nodes[i].lazy {
+            // What came is the value itself, which may hold more.
+            a.debug.sessions[k].nodes[i].open = false
+            a.debug.sessions[k].nodes[i].lazy = false
+            if all.len() == 1 {
+                a.debug.sessions[k].nodes[i].value = all[0].value.clone()
+                a.debug.sessions[k].nodes[i].kind = all[0].kind.clone()
+                a.debug.sessions[k].nodes[i].inside = all[0].inside
+            }
+            return
+        }
         a.debug.sessions[k].nodes[i].filled = true
         let path = a.debug.sessions[k].nodes[i].path.clone()
         let depth = a.debug.sessions[k].nodes[i].depth + 1
         let out = a.debug.sessions[k].nodes[..i + 1].to_vec()
         for v in all {
             let p = "$path/${v.name}"
-            let open = v.inside > 0 && a.debug.sessions[k].opened.contains(p)
-            out.push(Node { depth, name: v.name.clone(), value: v.value.clone(), inside: v.inside, open, path: p, kind: v.kind.clone() })
+            let lazy = v.lazy && v.inside > 0
+            let open = v.inside > 0 && if lazy { a.expands_lazy() } else { a.debug.sessions[k].opened.contains(p) }
+            out.push(Node { depth, name: v.name.clone(), value: v.value.clone(), inside: v.inside, open, path: p, kind: v.kind.clone(), lazy })
             if open { let inside = v.inside; a.debug.sessions[k].talk.variables(inside) }
         }
         for n in a.debug.sessions[k].nodes[i + 1..] { out.push(n.clone()) }
@@ -869,7 +900,7 @@ priv fn App.flip_node(mut a: App, k: u64) {
         out[k].filled = false
         a.debug.sessions[si].nodes = move out
     } else {
-        a.debug.sessions[si].opened.push(path)
+        if !a.debug.sessions[si].nodes[k].lazy { a.debug.sessions[si].opened.push(path) }
         a.debug.sessions[si].nodes[k].open = true
         let of = a.debug.sessions[si].nodes[k].inside
         a.debug.sessions[si].talk.variables(of)
@@ -1024,7 +1055,7 @@ pub fn App.bug_rows(a: App) -> Vec<BugRow> {
                     }
                 }
             }
-            .Halts => { for k in 0..a.debug.halts.len() { out.push(.Halt { at: k }) }; if a.debug.halts.is_empty() { out.push(.Hint { part }) } }
+            .Halts => { a.halt_rows(mut out); if a.debug.halts.is_empty() { out.push(.Hint { part }) } }
         }
     }
     out
@@ -1049,7 +1080,13 @@ pub fn App.bug_text(a: App, r: BugRow) -> (str, str) {
         .Watch { at } => (a.typed_name(a.debug.watches[at].text, if a.debug.watches[at].bad { "" } else { a.debug.watches[at].kind }), a.debug.watches[at].value.replace("\n", " "))
         .Thread { at } => match a.bug_active() { .Some(k) => if at < a.debug.sessions[k].threads.len() { (a.debug.sessions[k].threads[at].1.clone(), if a.debug.sessions[k].stopped && a.debug.sessions[k].threads[at].0 == a.debug.sessions[k].thread { "paused" } else if a.debug.sessions[k].stopped { "" } else { "running" }) } else { ("", "") }, .None => ("", "") }
         .Frame { at } => match a.bug_active() { .Some(k) => if at < a.debug.sessions[k].frames.len() { let f = a.debug.sessions[k].frames[at]; (f.name.clone(), if f.path.is_empty() { "" } else { "${base_name(f.path)}:${f.line}" }) } else { ("", "") }, .None => ("", "") }
-        .Halt { at } => { let h = a.debug.halts[at]; ("${base_name(h.path)}:${(h.real ?? h.line) + 1}", if !h.log.is_empty() { h.log.clone() } else { h.when.clone() }) }
+        .HaltFile { at } => a.halt_file_text(at)
+        .Halt { at } => {
+            let h = a.debug.halts[at]
+            let line = (h.real ?? h.line) + 1
+            let what = if !h.log.is_empty() { h.log.clone() } else { h.when.clone() }
+            if a.settings.debugging.halts_view == "tree" { (a.halt_words(at), if what.is_empty() { "$line" } else { "$line  $what" }) } else { ("${base_name(h.path)}:$line", what) }
+        }
     }
 }
 
@@ -1067,7 +1104,7 @@ pub fn App.say_bug(a: App, at: u64) -> str {
     if at >= rows.len() { return "" }
     if rows[at] is .Session { at: k } { return a.say_session(k) }
     let (name, more) = a.bug_text(rows[at])
-    let what = match rows[at] { .Halt { at: k } => "${a.debug.halts[k].say()}, ", .Head { part } => if a.debug.shut.contains(part) { "closed, " } else { "" }, _ => "" }
+    let what = match rows[at] { .Halt { at: k } => "${a.debug.halts[k].say()}, ", .HaltFile { at: k } => if a.debug.shut_files.contains(a.debug.halts[k].path) { "closed, " } else { "" }, .Head { part } => if a.debug.shut.contains(part) { "closed, " } else { "" }, _ => "" }
     "$what$name${if more.is_empty() { "" } else { ", $more" }}"
 }
 
@@ -1090,6 +1127,7 @@ pub fn App.take_bug(mut a: App, at: u64) needs { std.sys.Fs, std.sys.Process } {
         }
         .Frame { at: k } => { a.take_frame(k); a.focus = .Debug }
         .Halt { at: k } => { a.go_halt(k); a.focus = .Debug }
+        .HaltFile { at: k } => a.fold_halt_file(k)
         .Watch { .. } | .Hint { .. } => ()
     }
 }
@@ -1101,6 +1139,7 @@ pub fn App.drop_bug(mut a: App, at: u64) {
     a.stale = true
     match rows[at] {
         .Halt { at: k } => { let path = a.debug.halts[k].path.clone(); let _ = try a.debug.halts.remove(k); a.send_halts(path) }
+        .HaltFile { at: k } => a.drop_halt_file(k)
         .Watch { at: k } => { let _ = try a.debug.watches.remove(k) }
         _ => ()
     }
@@ -1118,12 +1157,14 @@ pub fn App.debug_key(mut a: App, c: str) -> bool needs { std.sys.Fs, std.sys.Pro
         "end" => n - 1
         "enter" => { a.take_bug(at); if rows[at] is .Frame { .. } | .Halt { .. } { a.focus = .Editor }; return true }
         "space" => {
+            if rows[at] is .HaltFile { at: f } { a.flip_halt_file(f); return true }
             if rows[at] is .Halt { at: k } { a.debug.halts[k].on = !a.debug.halts[k].on; let path = a.debug.halts[k].path.clone(); a.send_halts(path) } else { a.take_bug(at) }
             return true
         }
         "right" | "left" => {
             let open = match rows[at] {
                 .Head { part } => !a.debug.shut.contains(part)
+                .HaltFile { at: f } => !a.debug.shut_files.contains(a.debug.halts[f].path)
                 .Node { at: k } => match a.bug_active() { .Some(i) => a.debug.sessions[i].nodes[k].open || a.debug.sessions[i].nodes[k].inside == 0, .None => true }
                 _ => c == "right"
             }
@@ -1185,12 +1226,21 @@ pub fn App.paint_debug(mut a: App, at: ui.Rect) {
             .Session { at: k } => if k < a.debug.sessions.len() { if a.debug.sessions[k].id == a.debug.active { ty = T_BOLD; ink = t.text } else { ink = t.dim } }
             .Node { at: k } => if a.bug_active() is .Some(si) {
                 x += a.debug.sessions[si].nodes[k].depth.to_f32() * 12.0
-                if a.debug.sessions[si].nodes[k].inside > 0 { a.canvas.icon(rect(x - 16.0, r.y, 14.0, ROW_H), if a.debug.sessions[si].nodes[k].open { "chevron.down" } else { "chevron.right" }, 8.0, t.dim) }
+                if a.debug.sessions[si].nodes[k].lazy { a.canvas.icon(rect(x - 16.0, r.y, 14.0, ROW_H), "eye", 9.0, t.dim) }
+                else if a.debug.sessions[si].nodes[k].inside > 0 { a.canvas.icon(rect(x - 16.0, r.y, 14.0, ROW_H), if a.debug.sessions[si].nodes[k].open { "chevron.down" } else { "chevron.right" }, 8.0, t.dim) }
                 if !a.debug.sessions[si].nodes[k].scope { ink = t.function }
             }
             .Watch { .. } => { ink = t.function; gone = true }
             .Frame { at: k } => if a.bug_active() is .Some(si) && k == a.debug.sessions[si].frame { ty = T_BOLD }
-            .Halt { at: k } => { let h = a.debug.halts[k].clone(); a.paint_halt(rect(r.x + 8.0, r.y, 14.0, ROW_H), h); if !a.debug.halts[k].on { ink = t.dim }; gone = true }
+            .Halt { at: k } => {
+                let h = a.debug.halts[k].clone()
+                let inset: f32 = if a.settings.debugging.halts_view == "tree" { 14.0 } else { 0.0 }
+                x += inset
+                a.paint_halt(rect(r.x + 8.0 + inset, r.y, 14.0, ROW_H), h)
+                if !a.debug.halts[k].on { ink = t.dim }
+                gone = true
+            }
+            .HaltFile { at: k } => { a.canvas.icon(rect(r.x + 8.0, r.y, 14.0, ROW_H), if a.debug.shut_files.contains(a.debug.halts[k].path) { "chevron.right" } else { "chevron.down" }, 8.0, t.dim); ty = T_BOLD; gone = true }
             _ => ()
         }
         let edge = r.x + r.w - 8.0
@@ -1346,7 +1396,8 @@ pub fn App.paint_debug_status(mut a: App, at: ui.Rect, left: f32) -> f32 {
     let how = a.settings.debugging.status.clone()
     if how == "never" || (how == "onFirstSessionStart" && !a.debug_ran) { return left }
     let t = a.status_skin()
-    let name = a.debug.last.clone()
+    // As upstream, with the folder or workspace the configuration comes from.
+    let name = if a.debug.last.is_empty() || a.debug.last_from.is_empty() { a.debug.last.clone() } else { "${a.debug.last} (${a.debug.last_from})" }
     let w = std.f32.min(a.canvas.width(name, T_SMALL) + 30.0, 220.0)
     let r = rect(left, at.y + 1.0, w, at.h - 1.0)
     if a.canvas.spot(r, .Run { cmd: .DebugPick }, .Hand) { a.canvas.fill(r, t.active) }

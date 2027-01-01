@@ -159,6 +159,8 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # Read, but not all of it does what upstream does.
 PARTLY = {
+    'debug.allowBreakpointsEverywhere': 'There are no debugger extensions to say which languages take breakpoints; a fixed list of programming languages does.',
+    'debug.autoExpandLazyVariables': '`auto` never expands: CodeRed is not told whether a screen reader is on.',
     'editor.dropIntoEditor.enabled': 'Only files dragged from the explorer can be dropped into text, not ones from other programs.',
     'editor.foldingStrategy': "A server's `workspace/foldingRange/refresh` is not heeded: its ranges are asked for again only after an edit.",
     'editor.foldingImportsByDefault': 'A file closed and opened again has its imports closed again, even if they were left open.',
@@ -203,11 +205,8 @@ PARTLY = {
     'workbench.editor.titleScrollbarSizing': 'Applies to the tab scroll bar; breadcrumbs have no scroll bar.',
     'workbench.editor.titleScrollbarVisibility': 'Applies to the tab scroll bar, which in auto shows while the pointer is over the tabs and does not fade; breadcrumbs have none.',
     'workbench.editor.centeredLayoutFixedWidth': 'The centred column cannot be resized by dragging, so a fixed width is always the initial 900 points.',
-    'debug.saveBeforeStart': 'Saving an untitled editor asks for its name without holding the session back.',
-    'debug.onTaskErrors': 'The question has no "Remember my choice".',
     'debug.toolBarLocation': '`commandCenter` shows the floating toolbar; there is no command center.',
     'debug.gutterMiddleClickAction': '`triggeredBreakpoint` does nothing, and neither does a middle click on a breakpoint.',
-    'debug.showInStatusBar': "The launch configuration's folder isn't named.",
     'debug.console.fontFamily': 'Rows of a proportional font are wrapped by an approximate width.',
     'files.readonlyInclude': 'Remote files are not covered.',
     'files.readonlyExclude': 'Remote files are not covered.',
