@@ -30,6 +30,7 @@ Blood 0.0.28, pinned in `workspace.blood`. `scripts/dev` lists every command; it
 - `app/src/sticky.blood` the lines kept above the text, from a server's symbols or the folds; `App.show_at` keeps the cursor clear of them.
 - `app/src/skins.blood` the palette of each part of the window, from the theme's names for it: a painter starts with `a.skin(.Side)`, not `a.theme`. `palette.blood` reads themes and those they include.
 - `app/src/tint.blood` bracket colours, worked out with the text's own in `highlight.blood`.
+- `app/src/hover.blood` the box for the word pointed at: when it asks, shows and goes; `prose.blood` the Markdown in it.
 - `app/src/finder.blood` the find box; `look.blood` searching the folder, `swap.blood` replacing in it and showing what that will do, and `unswap.blood` undoing it. An expression runs on PCRE in `core/src/doc/search.blood`, with the other engine only to find where to try.
 - `app/src/quick.blood` Quick Open: reading the folder and ranking in slices; `rank.blood` how well a name fits, which has to agree with upstream's fuzzyScorer.ts.
 - `app/src/errand.blood` runs programs to their end without holding up the window; `git.blood` what Git says and the commands on it; `scm.blood` its panel and the marks beside lines; `compare.blood` two texts side by side; `tasks.blood` tasks.json, running it and reading problems from what it prints; `terminal.blood` the terminal: screens are data in `App`, the shells belong to the window's loop; `trust.blood` whether a folder may have programs run on it.

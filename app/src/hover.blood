@@ -1,0 +1,337 @@
+/// What's known about the word pointed at: the problems there and what its language server says.
+/// The timing is upstream's: it asks after half the delay and shows after all of it, and a box that's
+/// open stays a while when the pointer leaves, so that it can be gone into.
+namespace codered
+
+/// The question of what's under the pointer, or at the cursor, and its answer.
+pub struct Over {
+    /// The file, in which half, and the piece of text it's about. `file` is 0 when there's nothing.
+    pub file: u64 = 0
+    pub group: u64 = 0
+    pub from: u64 = 0
+    pub to: u64 = 0
+    /// Where exactly; what servers are asked.
+    pub at: u64 = 0
+    /// How the text was, as an answer about other text is worthless.
+    pub version: u64 = 0
+    /// By a key and not by pointing.
+    pub keyed: bool = false
+    pub since: u64 = 0
+    pub wait: u64 = 0
+    pub asked: u64 = 0
+    pub language: str = ""
+    pub answered: bool = false
+    /// Nothing was found: not asked again until the pointer is elsewhere.
+    pub nothing: bool = false
+    pub text: str = ""
+    pub plain: bool = false
+    /// When to look again at where the pointer is; 0 for never.
+    pub leave: u64 = 0
+    pub top: f32 = 0.0
+    /// As last painted.
+    pub box: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    pub most: f32 = 0.0
+    pub links: Vec<str> = []
+}
+
+pub fn App.hush_tip(mut a: App) { if !a.tip.is_empty() { a.stale = true }; a.tip = ""; a.over = Over {} }
+
+/// The place in the text that a point is on, with the word around it. Just past the end of a line
+/// still counts, as upstream has it.
+priv fn App.pointed(mut a: App, x: f32, y: f32) -> Option<Over> {
+    let .Some(s) = a.canvas.hit(x, y) else { return .None }
+    let .Text { group } = s.act else { return .None }
+    if a.in_diff(group) { return .None }
+    let .Some((i, k)) = a.lay(group) else { return .None }
+    let f = a.frame().groups[group].text
+    let tab = a.groups[group].tabs[a.groups[group].at]
+    let down = (std.f64.max((y - f.y).to_f64() + tab.top, 0.0) / a.line_h().to_f64()).to_u64()
+    let across = std.f32.max((x - f.x + tab.left) / a.cell, 0.0)
+    if down >= a.groups[group].laid[k].rows.count(a.files[i].doc) { return .None }
+    let at = a.files[i].doc.at_place(a.groups[group].laid[k].rows, down, across.to_u64())
+    let (_, col) = a.files[i].doc.place(a.groups[group].laid[k].rows, at)
+    let line = a.files[i].doc.buf.line_of(at)
+    if at == a.files[i].doc.buf.line_end(line) && across > col.to_f32() + 0.5 { return .None }
+    let (from, to) = a.files[i].doc.word_at(at)
+    .Some(Over { file: a.files[i].id, group, from, to, at, version: a.files[i].doc.version })
+}
+
+priv fn App.on_tip(a: App, x: f32, y: f32) -> bool { !a.tip.is_empty() && inside(a.over.box, x, y) }
+
+/// Every move of the pointer that isn't dragging.
+pub fn App.point_over(mut a: App, x: f32, y: f32, m: ui.Mods) {
+    if a.menu is .Some(_) || a.picker is .Some(_) || a.question is .Some(_) { return }
+    let .Some(i) = a.here() else { return }
+    let open = !a.tip.is_empty()
+    let fmt = a.format_of(i)
+    if open && a.over.keyed && fmt.hover_stays { return }
+    if fmt.hover == "off" || (fmt.hover == "onKeyboardModifier" && !(m.ctrl || m.cmd)) { if !open { a.over = Over {} } else if !a.on_tip(x, y) { a.hush_tip() }; return }
+    if open && a.on_tip(x, y) { if fmt.hover_stays { a.over.leave = 0; return } }
+    let new = a.pointed(x, y)
+    if new is .Some(n) && n.file == a.over.file && n.group == a.over.group && n.at >= a.over.from && n.at <= a.over.to && a.over.to > a.over.from { a.over.leave = 0; return }
+    if open && fmt.hover_stays && fmt.hover_hide > 0 {
+        if a.over.leave == 0 { a.over.leave = a.now + fmt.hover_hide * MS }
+        return
+    }
+    a.hush_tip()
+    a.start_over(new, fmt.hover_wait)
+}
+
+priv fn App.start_over(mut a: App, new: Option<Over>, wait: u64) {
+    let .Some(n) = new else { return }
+    a.over = n.clone()
+    a.over.since = a.now
+    a.over.wait = wait
+}
+
+/// The pointer left the window.
+pub fn App.point_away(mut a: App) { if !a.over.keyed { a.hush_tip() } }
+
+/// Show Hover: what's at the cursor, right away.
+pub fn App.hover_here(mut a: App) {
+    let .Some(i) = a.here() else { return }
+    let at = a.files[i].doc.cursor().head
+    let (from, to) = a.files[i].doc.word_at(at)
+    a.hush_tip()
+    a.over = Over { file: a.files[i].id, group: a.group, from, to, at, version: a.files[i].doc.version, keyed: true, since: a.now }
+    if a.over_problems(i).is_empty() {
+        if !a.trusted() { a.over = Over {}; a.ask_trust(true); return }
+        if a.talk_of(i) is .None { a.over = Over {}; a.say("No language server is running for ${a.files[i].paint.language}. Name one in settings.json under \"codered.languageServers\"."); return }
+    }
+    a.ask_over(i)
+    a.show_over(i)
+}
+
+priv fn App.ask_over(mut a: App, i: u64) {
+    let can = a.trusted() && a.talk_of(i) is .Some(t) && (a.over.keyed || (a.talks[t].session.phase is .Ready && a.talks[t].session.can.contains("hoverProvider")))
+    if !can { a.over.answered = true; return }
+    let .Some(t) = a.talk_of(i) else { return }
+    a.send_now()
+    let p = a.files[i].place_of(a.over.at)
+    let path = a.files[i].path.clone()
+    a.over.language = a.talks[t].language.clone()
+    a.over.asked = a.talks[t].session.hover(path, p)
+    a.asked_at = a.now
+}
+
+/// An answer from a server; false when it's to another question.
+pub fn App.take_over(mut a: App, language: str, id: u64, text: str, plain: bool, range: Option<codered.lsp.Range>) -> bool {
+    if id == 0 || id != a.over.asked || language != a.over.language { return false }
+    a.over.asked = 0
+    a.over.answered = true
+    a.over.text = text.trim()
+    a.over.plain = plain
+    let .Some(i) = a.index(a.over.file) else { a.hush_tip(); return true }
+    if a.files[i].doc.version != a.over.version { a.hush_tip(); return true }
+    if range is .Some(r) {
+        let (from, to) = (a.files[i].offset(r.start), a.files[i].offset(r.end))
+        if from <= a.over.at && to >= a.over.at && to > from { a.over.from = from; a.over.to = to }
+    }
+    a.show_over(i)
+    true
+}
+
+/// The problems at the place, the worst first.
+priv fn App.over_problems(a: App, i: u64) -> Vec<codered.lsp.Problem> {
+    let out: Vec<codered.lsp.Problem> = []
+    for kind in [codered.lsp.Severity.Error, codered.lsp.Severity.Warning, codered.lsp.Severity.Info, codered.lsp.Severity.Hint] {
+        for p in a.marked(i) {
+            if p.severity != kind || p.message.is_empty() { continue }
+            let (from, to) = (a.files[i].offset(p.range.start), a.files[i].offset(p.range.end))
+            // One that isn't there still has a mark as wide as a character.
+            if from <= a.over.at && a.over.at <= std.num.max(to, from + 1) { out.push(p.clone()) }
+        }
+    }
+    out
+}
+
+/// Shows what's known by now, when it's time to.
+priv fn App.show_over(mut a: App, i: u64) {
+    if a.now < a.over.since + a.over.wait * MS { return }
+    let words = [p.message.clone() for p in a.over_problems(i)]
+    if !a.over.text.is_empty() { words.push(if a.over.plain { a.over.text.clone() } else { prose_words(prose_of(a.over.text)) }) }
+    if !a.over.answered && a.now >= a.over.since + a.over.wait * 3 * MS && !a.over.keyed { words.push("Loading...") }
+    let text = std.text.join(words, "\n").trim()
+    if text.is_empty() && a.over.answered {
+        if a.over.keyed { a.say("Nothing is known about this.") }
+        a.tip = ""
+        a.over.nothing = true
+    }
+    if text != a.tip { a.tip = text; a.stale = true }
+}
+
+/// Once a turn of the loop.
+pub fn App.hover_tick(mut a: App) {
+    if a.over.file == 0 { return }
+    let .Some(i) = a.index(a.over.file) else { a.hush_tip(); return }
+    // Another tab in front, or other text, and it's about nothing any more.
+    let g = a.over.group
+    let shown = g < a.groups.len() && !a.groups[g].tabs.is_empty() && a.groups[g].tabs[a.groups[g].at].file == a.over.file
+    if !shown || a.files[i].doc.version != a.over.version { a.hush_tip(); return }
+    if a.over.leave > 0 && a.now >= a.over.leave {
+        let (x, y) = (a.canvas.mouse_x, a.canvas.mouse_y)
+        a.over.leave = 0
+        if a.on_tip(x, y) { return }
+        let new = a.pointed(x, y)
+        a.hush_tip()
+        a.start_over(new, a.format_of(i).hover_wait)
+        return
+    }
+    if a.over.nothing || a.over.keyed { return }
+    if a.over.asked == 0 && !a.over.answered && a.now >= a.over.since + a.over.wait * MS / 2 { a.ask_over(i) }
+    if a.tip.is_empty() || !a.over.answered { a.show_over(i) }
+}
+
+/// How soon there's something to do about it, in milliseconds.
+pub fn App.hover_nap(a: App) -> Option<u64> {
+    if a.over.file == 0 { return .None }
+    let next: u64 = 0
+    if a.over.leave > 0 { next = a.over.leave } else if a.over.nothing || a.over.keyed { return .None } else {
+        for t in [a.over.since + a.over.wait * MS / 2, a.over.since + a.over.wait * MS, a.over.since + a.over.wait * 3 * MS] { if next == 0 && t > a.now { next = t } }
+        if next == 0 { return .None }
+    }
+    .Some((next - std.num.min(next, a.now)) / MS + 1)
+}
+
+/// The wheel over the box moves what's in it. False when it's somewhere else.
+pub fn App.wheel_tip(mut a: App, x: f32, y: f32, dy: f32) -> bool {
+    if !a.on_tip(x, y) { a.hush_tip(); return false }
+    let to = std.f32.clamp(a.over.top + dy, 0.0, a.over.most)
+    if to != a.over.top { a.over.top = to; a.stale = true }
+    true
+}
+
+/// Opens what a link in the box leads to. Sites are asked about first, as upstream does.
+pub fn App.take_link(mut a: App, at: u64) needs { std.sys.Fs, std.os.Libc } {
+    if at >= a.over.links.len() { return }
+    let url = a.over.links[at].clone()
+    a.hush_tip()
+    if std.text.ascii_lower_str(url).starts_with("file://") {
+        let parts = url.split("#")
+        let .Some(path) = codered.lsp.from_uri(parts[0]) else { return }
+        if !a.follow(path) || parts.len() < 2 { return }
+        // `#L12`, `#L12,5` or `#12`.
+        let spot = parts[1].replace("L", "").split("-")[0].split(",")
+        let line: Option<u64> = try std.num.parse_u64(spot[0])
+        let col: Option<u64> = if spot.len() > 1 { try std.num.parse_u64(spot[1]) } else { .None }
+        if line is .Some(l) && l > 0 { a.go_to(l - 1, col ?? 1) }
+        return
+    }
+    a.link = url.clone()
+    a.question = .Some(Question { file: 0, title: "Do you want CodeRed to open the external website?", detail: url, answers: [("Open", .LinkOpen), ("Copy", .LinkCopy), ("Cancel", .Cancel)] })
+    a.stale = true
+}
+
+pub fn App.link_answer(mut a: App, n: Answer) {
+    let url = std.mem.take(mut a.link)
+    if url.is_empty() { return }
+    a.wants.push(if n is .LinkOpen { .Link { url } } else { .ClipSet { text: url } })
+}
+
+/// Quick Fix, from the box: what can be done about the problem it's about.
+pub fn App.fix_over(mut a: App) needs { std.sys.Fs, std.os.Libc } {
+    let .Some(i) = a.index(a.over.file) else { return }
+    let all = a.over_problems(i)
+    if all.is_empty() { return }
+    let at = a.files[i].offset(all[0].range.start)
+    a.group = a.over.group
+    a.focus = .Editor
+    a.hush_tip()
+    a.files[i].doc.set_cursor(at)
+    a.run(.QuickFix)
+}
+
+/// The code a problem has with its tool, and the page that explains it.
+priv fn code_of(p: codered.lsp.Problem) -> (str, str) {
+    let .Some(v) = read(p.raw) else { return ("", "") }
+    let code = match v.get_view("code") { .Some(c) => match c.as_str() { .Some(s) => s.clone(), .None => match c.as_u64() { .Some(n) => "$n", .None => "" } }, .None => "" }
+    let link = match v.get_view("codeDescription") { .Some(d) => match d.get_view("href") { .Some(h) => h.as_str() ?? "", .None => "" }, .None => "" }
+    (code, if leads(link) { link.clone() } else { "" })
+}
+
+/// What's in the box.
+priv fn App.over_page(a: App, i: u64, max: f32) -> Page {
+    let p = Page {}
+    let all = a.over_problems(i)
+    for x in all {
+        if p.h > 0.0 { p.h += 4.0 }
+        let (code, link) = code_of(x)
+        let said: Vec<Said> = [Said { text: x.message.trim() }]
+        if !x.source.is_empty() || !code.is_empty() {
+            said.push(Said { text: "  ${x.source}${if code.is_empty() { "" } else { "(" }}" })
+            if !code.is_empty() { said.push(Said { text: code, link }); said.push(Said { text: ")" }) }
+        }
+        a.flow(mut p, said, 0.0, max, false)
+    }
+    if !all.is_empty() && a.talk_of(i) is .Some(t) && a.talks[t].session.can.contains("codeActionProvider") && !a.files[i].doc.read_only { p.h += 4.0; p.add(22.0, .Acts); p.w = std.f32.max(p.w, 90.0) }
+    let more: Vec<Para> = if a.over.text.is_empty() { [] } else if a.over.plain { [Para { kind: .Words, said: [Said { text: a.over.text.clone() }] }] } else { prose_of(a.over.text) }
+    if more.is_empty() && !a.over.answered && a.tip.ends_with("Loading...") { more = [Para { kind: .Words, said: [Said { text: "Loading..." }] }] }
+    if !more.is_empty() {
+        if p.h > 0.0 { p.h += 4.0; p.add(1.0, .Rule); p.h += 4.0 }
+        a.flow_all(mut p, more, max)
+    }
+    p
+}
+
+/// The box, above what it's about when there's room, and below it otherwise.
+pub fn App.paint_over(mut a: App) {
+    let .Some(i) = a.index(a.over.file) else { return }
+    let g = a.over.group
+    let .Some((_, k)) = a.lay(g) else { return }
+    let t = a.skin(.Tip)
+    let fmt = a.format_of(i)
+    let f = a.frame().groups[g]
+    let tab = a.groups[g].tabs[a.groups[g].at]
+    let lh = a.line_h()
+    let (row, col) = a.files[i].doc.place(a.groups[g].laid[k].rows, std.num.min(a.over.from, a.files[i].doc.buf.len()))
+    let x = f.text.x + col.to_f32() * a.cell - tab.left
+    let y = f.text.y + (row.to_f64() * lh.to_f64() - tab.top).to_f32()
+    let max = std.f32.max(std.f32.min(std.f32.max(f.text.w * 0.66, 750.0), a.w - 40.0), 80.0)
+    let page = a.over_page(i, max)
+    if page.rows.is_empty() { return }
+    let w = page.w + 18.0
+    let all = page.h + 10.0
+    let above = y - a.title_h() - 4.0
+    let below = a.h - a.status_h() - y - lh - 4.0
+    let want = std.f32.min(all, std.f32.max(f.text.h / 4.0, 250.0))
+    let up = if fmt.hover_above { want <= above || above >= below } else { want > below && above > below }
+    let h = std.f32.max(std.f32.min(want, if up { above } else { below }), 24.0)
+    let at = rect(std.f32.max(std.f32.min(x, a.w - w - 10.0), 4.0), if up { y - h } else { y + lh }, w, h)
+    a.over.box = at
+    a.over.most = std.f32.max(all - h, 0.0)
+    a.over.top = std.f32.clamp(a.over.top, 0.0, a.over.most)
+    a.canvas.float(at, t.panel)
+    let _ = a.canvas.spot(at, .Tip, .Arrow)
+    let links: Vec<str> = []
+    for (top, high, one) in page.rows {
+        let z = at.y + 5.0 + top - a.over.top
+        if z + high < at.y || z > at.y + at.h { continue }
+        match one {
+            .Rule => a.canvas.fill(rect(at.x, z, at.w, 1.0), t.line)
+            .Acts => {
+                let r = rect(at.x + 9.0, z, a.canvas.width("Quick Fix...", T_UI) + 2.0, high)
+                let hot = a.canvas.spot(r, .TipFix, .Hand)
+                let used = a.canvas.label(r, "Quick Fix...", T_UI, t.accent)
+                if hot { a.canvas.fill(rect(r.x, z + high - 4.0, used, 1.0), t.accent) }
+            }
+            .Code { text, spans, part } => { let ty = Type { face: a.code_face(), pt: a.settings.font_size }; a.paint_line(text, spans, [], part, at.x + 9.0, z + (lh - line_box(ty)) / 2.0, 0, 10_000, 4, ty) }
+            .Inks { all: inks } => for s in inks {
+                let r = rect(at.x + 9.0 + s.x, z, s.w + 1.0, high)
+                if s.said.code { a.canvas.fill(rect(r.x - 1.0, z + 1.0, s.w + 2.0, high - 2.0), t.hover, 3.0) }
+                let c = t.text
+                if !s.said.link.is_empty() {
+                    c = t.accent
+                    let hot = a.canvas.spot(r, .TipLink { at: links.len() }, .Hand)
+                    links.push(s.said.link.clone())
+                    if hot { a.canvas.fill(rect(r.x, z + high - 3.0, s.w, 1.0), c) }
+                }
+                a.canvas.text(r.x, z + (high - line_box(s.ty)) / 2.0, s.said.text, s.ty, c)
+            }
+        }
+    }
+    a.over.links = move links
+    if a.over.most > 0.0 {
+        let long = std.f32.max(at.h * at.h / all, 20.0)
+        a.canvas.fill(rect(at.x + at.w - 7.0, at.y + (at.h - long) * a.over.top / a.over.most, 5.0, long), t.faint, 2.5)
+    }
+}

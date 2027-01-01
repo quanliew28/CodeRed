@@ -50,7 +50,7 @@ Use `build/codered --profile "Work" PATH` to create or reopen a named profile. E
 - Find and replace with case, whole word and regular expressions, in a file or through the folder, where you see each change beforehand and can undo it all
 - VS Code's colour themes, for the window as well as the text, with matches, problems and changes marked beside the scroll bar
 - Colours for Blood, Rust, C, C++, Python, JavaScript, TypeScript, JSON, Markdown, Shell, HTML, CSS and others
-- Suggestions while you type, problems, hover, definitions, references, renaming and formatting (also on save) from language servers you choose
+- Suggestions while you type, problems, documentation and errors when you point at a word, definitions, references, renaming and formatting (also on save) from language servers you choose
 - Git: what changed, staging, commits, branches, push and pull, marks beside changed lines, and each change side by side with what it was
 - Tasks from your `.vscode/tasks.json` and package.json scripts, with their errors listed and marked in the text
 - A terminal: your own shell in the panel, several at once, with colours, scrolling back, selecting and programs that use the mouse

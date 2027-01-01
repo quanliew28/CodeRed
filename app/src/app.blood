@@ -74,11 +74,11 @@ pub enum Then { Close, Quit, Folder { path: str } }
 pub struct Leaving { pub files: Vec<u64>, pub dropped: Vec<u64> = [], pub then: Then, pub space_settled: bool = false }
 
 @derive(Copy, Eq)
-pub enum Answer { Save, Discard, Cancel, Overwrite, Reload, Import, Trash, Replace, Trust, Distrust, GitDiscard, GitSaveAll, GitCommit, GitCommitAll, GitPublish, TermPaste, TermLine, TaskRestart, TaskEnd, TaskSave, TaskSkip, LookSwap, PasteFiles, MoveFiles, ReplaceFiles, MergeFiles, UndoFiles, SpaceSave, SpaceDrop, SpaceStay }
+pub enum Answer { Save, Discard, Cancel, Overwrite, Reload, Import, Trash, Replace, Trust, Distrust, GitDiscard, GitSaveAll, GitCommit, GitCommitAll, GitPublish, TermPaste, TermLine, TaskRestart, TaskEnd, TaskSave, TaskSkip, LookSwap, PasteFiles, MoveFiles, ReplaceFiles, MergeFiles, UndoFiles, SpaceSave, SpaceDrop, SpaceStay, LinkOpen, LinkCopy }
 pub struct Question { pub file: u64, pub title: str, pub detail: str, pub answers: Vec<(str, Answer)> }
 
 /// What only the window can do.
-pub enum Want { ClipSet { text: str }, ClipGet, FilesSet { paths: Vec<str> }, FilesGet, OpenFile, OpenFolder, OpenSpace, AddFolder, SaveSpace, Window { path: str }, SaveAs { file: u64 }, FullScreen, Raise, Font, Trash { path: str }, Reveal { path: str } }
+pub enum Want { ClipSet { text: str }, ClipGet, FilesSet { paths: Vec<str> }, FilesGet, OpenFile, OpenFolder, OpenSpace, AddFolder, SaveSpace, Window { path: str }, SaveAs { file: u64 }, FullScreen, Raise, Font, Trash { path: str }, Reveal { path: str }, Link { url: str } }
 
 @derive(Copy)
 pub enum Grab { None, Text { group: u64, unit: u64, from: u64, to: u64 }, Side, Dock, Thumb { group: u64, by: f32 }, Map { group: u64, y: f32, top: f64 }, Across { group: u64, by: f32 }, Box { group: u64, from: (u64, u64) }, Term { unit: u64, line: u64, from: u64, to: u64 }, TermMouse }
@@ -160,6 +160,10 @@ pub struct App {
     pub asked_at: u64 = 0
     /// What a server said about the thing at the cursor, shown until the next key or click.
     pub tip: str = ""
+    /// What the tip is about; see hover.blood.
+    pub over: Over = Over {}
+    /// Where the link that's asked about leads.
+    pub link: str = ""
     pub quitting: bool = false
     pub list: Option<Suggest> = .None
     pub snippets: Vec<Snippet> = []
@@ -662,6 +666,7 @@ pub fn App.answer(mut a: App, n: u64) needs { std.sys.Fs, std.os.Libc } {
     match q.answers[n].1 {
         .ReplaceFiles | .MergeFiles => { a.place_taken(q.answers[n].1 is .MergeFiles); return }
         .UndoFiles => { a.reverse(false); return }
+        .LinkOpen | .LinkCopy => { a.link_answer(q.answers[n].1); return }
         .SpaceSave | .SpaceDrop | .SpaceStay => { a.space_answer(q.answers[n].1); return }
         .Trust | .Distrust => { a.set_trust(q.answers[n].1 is .Trust); return }
         .LookSwap => { a.start_swap(); return }
@@ -682,7 +687,7 @@ pub fn App.answer(mut a: App, n: u64) needs { std.sys.Fs, std.os.Libc } {
     let .Some(i) = a.index(q.file) else { return }
     match q.answers[n].1 {
         .Replace => { let path = a.going.clone(); a.save_to(q.file, .Some(path)) }
-        .Cancel | .Import | .Trash | .Trust | .Distrust | .GitDiscard | .GitCommit | .GitCommitAll | .GitSaveAll | .GitPublish | .TermPaste | .TermLine | .TaskRestart | .TaskEnd | .TaskSave | .TaskSkip | .LookSwap | .PasteFiles | .MoveFiles | .ReplaceFiles | .MergeFiles | .UndoFiles | .SpaceSave | .SpaceDrop | .SpaceStay => a.leaving = .None
+        .Cancel | .Import | .Trash | .Trust | .Distrust | .GitDiscard | .GitCommit | .GitCommitAll | .GitSaveAll | .GitPublish | .TermPaste | .TermLine | .TaskRestart | .TaskEnd | .TaskSave | .TaskSkip | .LookSwap | .PasteFiles | .MoveFiles | .ReplaceFiles | .MergeFiles | .UndoFiles | .LinkOpen | .LinkCopy | .SpaceSave | .SpaceDrop | .SpaceStay => a.leaving = .None
         // Only an untitled file, or one with a new question, still has a way on from here. Anything
         // else that couldn't be saved calls the leaving off, or it would happen much later.
         .Save => if a.save(i, false) { a.go_on() } else if !a.files[i].path.is_empty() && a.question is .None { a.leaving = .None }
@@ -1398,7 +1403,8 @@ pub fn App.run(mut a: App, cmd: Cmd) needs { std.sys.Fs, std.os.Libc } {
         .RenameSymbol => a.rename_symbol()
         .Format => a.format(false)
         .FormatPart => a.format(true)
-        .Hover | .Definition | .Declaration | .TypeDefinition | .Implementation | .References => a.ask_server(cmd)
+        .Hover => a.hover_here()
+        .Definition | .Declaration | .TypeDefinition | .Implementation | .References => a.ask_server(cmd)
         .Symbol => a.open_picker("@")
         .AllSymbols => a.open_picker("#")
         .Scm => a.open_scm()
@@ -1479,6 +1485,7 @@ pub fn App.tick(mut a: App, now: u64) needs { std.sys.Fs, std.os.Libc } {
     if now >= a.kept.at { a.kept.at = now + 500 * MS; let _ = a.keep(false) }
     a.listen()
     a.hint_tick()
+    a.hover_tick()
     a.step_carry()
     a.drag_opens()
     a.check_work()
@@ -1528,6 +1535,7 @@ pub fn App.nap(a: App) -> u64 {
     if !a.kept.owner.is_empty() || !a.waiting.is_empty() { wait = std.num.min(wait, CALL_WAIT) }
     for i in 0..a.files.len() { wait = std.num.min(wait, (a.rest(i) ?? 2000) + 1) }
     wait = std.num.min(wait, std.num.max(a.keep_wait(), 50))
+    wait = std.num.min(wait, a.hover_nap() ?? 2000)
     if a.lift is .Some(d) && !d.over.is_empty() { wait = std.num.min(wait, 50) }
     if a.git.due > 0 { wait = std.num.min(wait, (a.git.due - std.num.min(a.git.due, a.now)) / MS + 1) }
     if a.look.due > 0 { wait = std.num.min(wait, (a.look.due - std.num.min(a.look.due, a.now)) / MS + 1) }

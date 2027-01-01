@@ -1,0 +1,177 @@
+/// The box with what's known about a word, and the Markdown in it.
+namespace codered
+
+priv fn flat(text: str) -> str {
+    std.text.join(["${match p.kind { .Words => "p", .Head => "h", .Item => "li${p.depth}", .Code => "code:${p.lang}", .Rule => "hr" }}(${p.text}${std.text.join(["${if s.bold { "*" } else { "" }}${if s.code { "`" } else { "" }}${s.text}${if s.link.is_empty() { "" } else { "@${s.link}" }}" for s in p.said], "|")})" for p in prose_of(text)], " ")
+}
+
+test "Markdown comes apart into paragraphs, lists and code" {
+    assert flat("### function `add`\n\n---\n-> `int`  \nParameters:\n- `int a`\n- int b\n  more\n\n```cpp\nint add(int a)\n\n{}\n```") == "h(function |`add) hr() p(-> |`int|\nParameters:) li0(`int a) li0(int b more) code:cpp(int add(int a)\n\n{})"
+    assert flat("a **b** *c* __d__ snake_case_name 2 * 3 * 4") == "p(a |*b| c |*d| snake_case_name 2 * 3 * 4)"
+    assert flat("[docs](https://x.org/a_(b)) and [run](command:evil) <https://y.org> see https://z.org/a.") == "p(docs@https://x.org/a_(b)| and run |https://y.org@https://y.org| see |https://z.org/a@https://z.org/a|.)"
+    assert flat("a\\*b &lt;T&gt; &#65;&nbsp;c <b>bold</b><br>next ``a`b``") == "p(a*b <T> A c bold\nnext |`a`b)"
+    assert flat("Title\n=====\n1. one\n2. two\n> said") == "h(Title) li0(one) li0(two said)"
+    assert flat("| a | b |\n|---|---|\n| 1 | 2 |") == "p(a   b\n1   2)"
+    // What isn't finished is still shown.
+    assert flat("```\nopen") == "code:(open)"
+    assert flat("**open `tick [no") == "p(**open `tick [no)"
+    assert flat("    let x\n    let y") == "code:indented(let x\nlet y)"
+    assert prose_of("").is_empty() && flat("\u{e9}*\u{e9}*") == "p(\u{e9}\u{e9})"
+}
+
+/// The middle of a character in the first group.
+priv fn App.word_spot(a: App, line: u64, col: u64) -> (f32, f32) {
+    let f = a.frame().groups[0].text
+    (f.x + (col.to_f32() + 0.5) * a.cell, f.y + (line.to_f32() + 0.5) * a.line_h())
+}
+priv fn App.rest_on(mut a: App, line: u64, col: u64) needs { std.sys.Fs, std.os.Libc } { let (x, y) = a.word_spot(line, col); a.map_mouse(.Move, x, y) }
+priv fn App.asks(a: App) -> u64 { std.text.from_utf8_lossy(a.talks[0].session.out).split("textDocument/hover").len() - 1 }
+
+priv fn App.hover_file(mut a: App, dir: str) needs { std.sys.Fs, std.os.Libc } {
+    assert (try write("$dir/a.c", "\n\n\n\n\n\n\n\n\n\n\n\nint twice = other;\nshort\n")).is_ok()
+    a.pretend("c", ["hoverProvider"])
+    assert a.open("$dir/a.c")
+    a.tick(a.now + 1000 * MS)
+    a.talks[0].session.out.clear()
+    a.paint()
+}
+
+test "resting on a word shows what its server says about it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.hover_file(dir)
+            a.rest_on(12, 6)
+            a.tick(a.now + 100 * MS)
+            assert a.asks() == 0
+            a.tick(a.now + 60 * MS)
+            assert a.asks() == 1 && a.tip.is_empty()
+            // An answer that's early waits for its time.
+            a.answers("{\"contents\":{\"kind\":\"markdown\",\"value\":\"**int** twice, see [docs](https://x.org)\\n```c\\nint twice\\n```\"},\"range\":{\"start\":{\"line\":12,\"character\":4},\"end\":{\"line\":12,\"character\":9}}}")
+            assert a.tip.is_empty()
+            a.tick(a.now + 150 * MS)
+            assert a.tip == "int twice, see docs\nint twice"
+            a.paint()
+            assert a.canvas.words().contains("docs")
+            // Above the word, and the same for all of it.
+            let (x, y) = a.word_spot(12, 6)
+            assert a.over.box.y + a.over.box.h <= y && a.over.box.x < x
+            a.rest_on(12, 8)
+            a.tick(a.now + 1000 * MS)
+            assert !a.tip.is_empty() && a.asks() == 0
+            // The way into the box isn't the way out of it.
+            a.rest_on(10, 40)
+            a.tick(a.now + 100 * MS)
+            let box = a.over.box
+            a.map_mouse(.Move, box.x + 5.0, box.y + 5.0)
+            a.tick(a.now + 1000 * MS)
+            assert !a.tip.is_empty()
+            // Elsewhere it goes after a while, and what's there now is asked about.
+            a.rest_on(12, 13)
+            a.tick(a.now + 200 * MS)
+            assert !a.tip.is_empty()
+            a.tick(a.now + 110 * MS)
+            assert a.tip.is_empty()
+            a.tick(a.now + 160 * MS)
+            assert a.asks() == 1
+            a.answers("null")
+            a.tick(a.now + 1000 * MS)
+            assert a.tip.is_empty() && a.asks() == 0 && a.toast_until == 0
+            // Beside the text there's nothing to ask about.
+            a.rest_on(13, 30)
+            a.tick(a.now + 1000 * MS)
+            assert a.asks() == 0 && a.over.file == 0
+            // Typing takes the box away, and an answer about other text doesn't count.
+            a.rest_on(12, 6)
+            a.tick(a.now + 400 * MS)
+            assert a.asks() == 1
+            a.put("x")
+            a.answers("{\"contents\":\"old\"}")
+            a.tick(a.now + 1000 * MS)
+            assert a.tip.is_empty()
+        }?
+    }
+}
+
+test "a link in a hover asks before it opens, and a file's goes to its line" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.hover_file(dir)
+            a.files[0].doc.set_cursor(18)
+            a.keys("cmd+k cmd+i")
+            a.answers("{\"contents\":[{\"language\":\"c\",\"value\":\"int twice\"},\"[docs](https://x.org/a)\"]}")
+            assert a.tip == "int twice\ndocs" && a.news().contains("twice")
+            a.paint()
+            a.press_on(.TipLink { at: 0 })
+            assert a.question is .Some(q) && q.detail == "https://x.org/a" && a.wants.is_empty()
+            a.answer(2)
+            assert a.wants.is_empty() && a.question is .None
+            a.keys("cmd+k cmd+i")
+            a.answers("{\"contents\":\"[docs](https://x.org/a) [here](${codered.lsp.to_uri("$dir/a.c")}#L13)\"}")
+            a.paint()
+            a.press_on(.TipLink { at: 0 })
+            a.answer(0)
+            assert a.wants.len() == 1 && a.wants[0] is .Link { url } && url == "https://x.org/a"
+            a.files[0].doc.set_cursor(18)
+            a.keys("cmd+k cmd+i")
+            a.answers("{\"contents\":\"[docs](https://x.org/a) [here](${codered.lsp.to_uri("$dir/a.c")}#L13)\"}")
+            a.paint()
+            a.press_on(.TipLink { at: 1 })
+            assert a.question is .None && a.files[0].doc.cursor().head == 12
+        }?
+    }
+}
+
+test "a hover has the problem first, its settings count, and a long one scrolls" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.hover_file(dir)
+            a.files[0].problems = [codered.lsp.Problem { range: codered.lsp.Range { start: codered.lsp.Pos { line: 12, ch: 12 }, end: codered.lsp.Pos { line: 12, ch: 17 } }, severity: .Error, message: "unknown name", source: "cc", raw: "{\"code\":\"E12\",\"codeDescription\":{\"href\":\"https://x.org/E12\"}}" }]
+            a.talks[0].session.can.push("codeActionProvider")
+            a.rest_on(12, 13)
+            a.tick(a.now + 310 * MS)
+            // It doesn't wait for the server.
+            assert a.tip == "unknown name"
+            a.paint()
+            assert a.canvas.words().contains("E12") && a.canvas.words().contains("Quick Fix...") && a.over.links == ["https://x.org/E12"]
+            a.tick(a.now + 1000 * MS)
+            assert a.tip == "unknown name\nLoading..."
+            let long = ""
+            for n in 0..80 { long.push("line $n\\n\\n") }
+            a.answers("{\"contents\":\"$long\"}")
+            a.paint()
+            assert a.over.most > 0.0 && a.over.box.y >= 0.0
+            let box = a.over.box
+            a.map_mouse(.Wheel { dx: 0.0, dy: 50.0, precise: true }, box.x + 5.0, box.y + 5.0)
+            assert a.over.top == 50.0 && !a.tip.is_empty()
+            a.map_mouse(.Wheel { dx: 0.0, dy: 50.0, precise: true }, box.x + 5.0, box.y + box.h + 60.0)
+            assert a.tip.is_empty()
+            a.groups[0].tabs[0].top = 0.0
+            a.paint()
+            a.rest_on(12, 13)
+            a.tick(a.now + 310 * MS)
+            a.paint()
+            a.press_on(.TipFix)
+            assert a.tip.is_empty() && a.files[0].doc.cursor().head == 24
+            // Off, and with a key held.
+            a.talks[0].session.out.clear()
+            a.settings = Settings.parse("{ \"editor.hover.enabled\": \"off\" }")
+            a.rest_on(12, 6)
+            a.tick(a.now + 1000 * MS)
+            assert a.asks() == 0 && a.tip.is_empty()
+            a.settings = Settings.parse("{ \"editor.hover.enabled\": \"onKeyboardModifier\", \"editor.hover.delay\": 1000, \"[c]\": { \"editor.hover.delay\": 40, \"editor.hover.above\": false } }")
+            a.rest_on(12, 7)
+            a.tick(a.now + 1000 * MS)
+            assert a.asks() == 0
+            let (x, y) = a.word_spot(12, 6)
+            a.input(ui.InputEvent { kind: .Move, x, y, rect: rect(0.0, 0.0, 0.0, 0.0), mods: ui.Mods { cmd: true }, time_ns: 0 })
+            a.tick(a.now + 50 * MS)
+            assert a.asks() == 1
+            a.answers("{\"contents\":\"said\"}")
+            a.paint()
+            assert a.tip == "said" && a.over.box.y > y
+            // Out of the window, it's gone.
+            a.map_mouse(.Leave, -1.0, -1.0)
+            assert a.tip.is_empty()
+        }?
+    }
+}

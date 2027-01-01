@@ -1,0 +1,397 @@
+/// Markdown as servers write it in hovers: taken apart into paragraphs, then broken into rows.
+/// HTML is left out, as upstream does.
+namespace codered
+
+/// Some words that look the same.
+@derive(Eq, Show)
+pub struct Said { pub text: str, pub bold: bool = false, pub code: bool = false, pub link: str = "" }
+
+@derive(Copy, Eq, Show)
+pub enum ParaKind { Words, Head, Item, Code, Rule }
+
+@derive(Eq, Show)
+pub struct Para {
+    pub kind: ParaKind
+    pub said: Vec<Said> = []
+    /// How far in a list is, and what stands before its item.
+    pub depth: u64 = 0
+    pub mark: str = ""
+    /// Code, and what language it says it is.
+    pub text: str = ""
+    pub lang: str = ""
+}
+
+/// More than this isn't read in a box that small.
+priv const PROSE_MAX: u64 = 60_000
+
+priv struct ProseReader { out: Vec<Para> = [], held: str = "", kind: ParaKind = .Words, depth: u64 = 0, mark: str = "" }
+
+priv fn ProseReader.flush(mut r: ProseReader) {
+    let text = std.mem.take(mut r.held)
+    let kind = r.kind
+    r.kind = .Words
+    if text.trim().is_empty() && !(kind is .Item) { return }
+    let said: Vec<Said> = []
+    speak(text.trim(), Said { text: "" }, mut said)
+    r.out.push(Para { kind, said: move said, depth: r.depth, mark: r.mark.clone() })
+}
+
+/// How many of `b` the text starts with.
+priv fn leading(t: str, b: u8) -> u64 {
+    let n: u64 = 0
+    while n < t.len() && t.byte(n) == b { n += 1 }
+    n
+}
+
+/// Three or more of the same mark, and nothing else.
+priv fn is_rule(t: str) -> bool {
+    let tight = t.replace(" ", "")
+    if tight.len() < 3 { return false }
+    let b = tight.byte(0)
+    (b == '-' || b == '*' || b == '_') && leading(tight, b) == tight.len()
+}
+
+/// The mark of a list's item and where its text starts.
+priv fn item_mark(t: str) -> Option<(str, u64)> {
+    if t.len() > 1 && (t.byte(0) == '-' || t.byte(0) == '*' || t.byte(0) == '+') && t.byte(1) == ' ' { return .Some(("\u{2022}", 2)) }
+    let n: u64 = 0
+    while n < t.len() && n < 9 && t.byte(n) >= '0' && t.byte(n) <= '9' { n += 1 }
+    if n > 0 && n + 1 < t.len() && (t.byte(n) == '.' || t.byte(n) == ')') && t.byte(n + 1) == ' ' { return .Some(("${t[..n]}.", n + 2)) }
+    .None
+}
+
+pub fn prose_of(whole: str) -> Vec<Para> {
+    let text = if whole.len() > PROSE_MAX { let n = PROSE_MAX; while n > 0 && !whole.is_char_boundary(n) { n -= 1 }; whole[..n].clone() } else { whole.clone() }
+    let r = ProseReader {}
+    let fence = ""
+    let lang = ""
+    let code: Vec<str> = []
+    let fenced = false
+    for given in text.replace("\r\n", "\n").split("\n") {
+        let body = given.trim()
+        if fenced {
+            if body.starts_with(fence) && leading(body, fence.byte(0)) == body.len() {
+                r.out.push(Para { kind: .Code, text: std.text.join(code, "\n"), lang: lang.clone() })
+                code.clear()
+                fenced = false
+            } else { code.push(given.clone()) }
+            continue
+        }
+        let inset = leading(given, ' ')
+        if body.starts_with("```") || body.starts_with("~~~") {
+            r.flush()
+            fence = body[..leading(body, body.byte(0))].clone()
+            let tag = body[fence.len()..].trim()
+            lang = std.text.ascii_lower_str(tag.split(" ")[0])
+            fenced = true
+            continue
+        }
+        if body.is_empty() { r.flush(); continue }
+        // Under a paragraph it makes a heading of it.
+        if !r.held.is_empty() && r.kind is .Words && (leading(body, '=') == body.len() || leading(body, '-') == body.len()) { r.kind = .Head; r.flush(); continue }
+        if is_rule(body) { r.flush(); r.out.push(Para { kind: .Rule }); continue }
+        let hashes = leading(body, '#')
+        if hashes > 0 && hashes < 7 && (hashes == body.len() || body.byte(hashes) == ' ') {
+            r.flush()
+            r.kind = .Head
+            r.held = body[hashes..].trim()
+            r.flush()
+            continue
+        }
+        if item_mark(body) is .Some((mark, from)) {
+            r.flush()
+            r.kind = .Item
+            r.depth = std.num.min(inset / 2, 6)
+            r.mark = mark.clone()
+            r.held = body[from..].clone()
+            if given.ends_with("  ") { r.held.push("\n") }
+            continue
+        }
+        if inset >= 4 && r.held.is_empty() {
+            // Code by its indentation; lines of it that follow each other are one piece.
+            let line = given[4..].clone()
+            let n = r.out.len()
+            if n > 0 && r.out[n - 1].kind is .Code && r.out[n - 1].lang == "indented" { r.out[n - 1].text.push("\n$line") } else { r.out.push(Para { kind: .Code, text: line, lang: "indented" }) }
+            continue
+        }
+        let line = if body.starts_with(">") { body[1..].trim() } else { body.clone() }
+        if line.starts_with("|") {
+            // A table: a row to a line, without what rules it off.
+            if leading(line.replace("-", "|").replace(":", "|").replace(" ", "|"), '|') == line.len() { continue }
+            let cells = [c.trim() for c in line.split("|") if !c.trim().is_empty()]
+            r.held.push("${std.text.join(cells, "   ")}\n")
+            continue
+        }
+        if !r.held.is_empty() && !r.held.ends_with("\n") { r.held.push(" ") }
+        if line.ends_with("\\") { r.held.push("${line[..line.len() - 1]}\n") } else if given.ends_with("  ") { r.held.push("$line\n") } else { r.held.push(line) }
+    }
+    if fenced && !code.is_empty() { r.out.push(Para { kind: .Code, text: std.text.join(code, "\n"), lang: lang.clone() }) }
+    r.flush()
+    r.out.clone()
+}
+
+priv fn say_so(mut out: Vec<Said>, text: str, how: Said) {
+    if text.is_empty() { return }
+    let n = out.len()
+    if n > 0 && out[n - 1].bold == how.bold && out[n - 1].code == how.code && out[n - 1].link == how.link { out[n - 1].text.push(text) } else { out.push(Said { text: text.clone(), bold: how.bold, code: how.code, link: how.link.clone() }) }
+}
+
+/// Where a link may lead. Anything else, such as a command, is only its words.
+pub fn leads(url: str) -> bool { let u = std.text.ascii_lower_str(url); u.starts_with("https://") || u.starts_with("http://") || u.starts_with("mailto:") || u.starts_with("file://") }
+
+priv fn wordish(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b >= 0x80 }
+
+/// The character an entity stands for and how long it's written.
+priv fn entity(t: str, at: u64) -> Option<(str, u64)> {
+    let .Some(end) = until(t, at, ";") else { return .None }
+    if end - at > 9 { return .None }
+    let name = t[at + 1..end]
+    let c = match name {
+        "nbsp" => " ", "lt" => "<", "gt" => ">", "amp" => "&", "quot" => "\"", "apos" => "'", "emsp" | "ensp" => "  ", "mdash" => "\u{2014}", "ndash" => "\u{2013}", "hellip" => "\u{2026}"
+        _ => {
+            if !name.starts_with("#") || name.len() < 2 { return .None }
+            let n: u32 = 0
+            let hex = name.byte(1) == 'x' || name.byte(1) == 'X'
+            for b in std.bytes.of_str(name[if hex { 2 } else { 1 }..]) {
+                let d = if b >= '0' && b <= '9' { b - '0' } else if hex && b >= 'a' && b <= 'f' { b - 'a' + 10 } else if hex && b >= 'A' && b <= 'F' { b - 'A' + 10 } else { return .None }
+                n = n * (if hex { 16 } else { 10 }) + d.to_u32()
+                if n > 0x10FFFF { return .None }
+            }
+            if n < 32 || (n >= 0xD800 && n < 0xE000) { return .None }
+            std.text.from_scalar(n)
+        }
+    }
+    .Some((c, end + 1 - at))
+}
+
+/// Takes the marks out of a piece of text. `how` is what it's already inside of.
+priv fn speak(t: str, how: Said, mut out: Vec<Said>) {
+    let at: u64 = 0
+    let plain = ""
+    while at < t.len() {
+        let b = t.byte(at)
+        if b == '\\' && at + 1 < t.len() && t.byte(at + 1) < 0x80 && !wordish(t.byte(at + 1)) && t.byte(at + 1) != ' ' && t.byte(at + 1) != '\n' { plain.push(t[at + 1..at + 2]); at += 2; continue }
+        if b == '`' {
+            let n = leading(t[at..], '`')
+            let tick = t[at..at + n].clone()
+            // It ends with as many as it began with.
+            let end = until(t, at + n, tick)
+            while end is .Some(e) && leading(t[e..], '`') != n { end = until(t, e + leading(t[e..], '`'), tick) }
+            if end is .Some(e) {
+                say_so(mut out, plain, how)
+                plain = ""
+                let inner = t[at + n..e].clone().replace("\n", " ")
+                if inner.len() > 2 && inner.starts_with(" ") && inner.ends_with(" ") { inner = inner[1..inner.len() - 1].clone() }
+                say_so(mut out, inner, Said { text: "", bold: how.bold, code: true, link: how.link.clone() })
+                at = e + n
+                continue
+            }
+            plain.push(tick)
+            at += n
+            continue
+        }
+        if b == '&' && entity(t, at) is .Some((c, n)) { plain.push(c); at += n; continue }
+        let picture = b == '!' && at + 1 < t.len() && t.byte(at + 1) == '['
+        if b == '[' || picture {
+            let from = at + if picture { 2 } else { 1 }
+            // The bracket that closes this one.
+            let deep: u64 = 1
+            let k = from
+            while k < t.len() { let c = t.byte(k); if c == '\\' { k += 1 } else if c == '[' { deep += 1 } else if c == ']' { deep -= 1; if deep == 0 { break } }; k += 1 }
+            if k + 1 < t.len() && t.byte(k + 1) == '(' {
+                let z = k + 2
+                let open: u64 = 1
+                while z < t.len() { let c = t.byte(z); if c == '(' { open += 1 } else if c == ')' { open -= 1; if open == 0 { break } }; z += 1 }
+                if z < t.len() {
+                    say_so(mut out, plain, how)
+                    plain = ""
+                    let url = t[k + 2..z].trim().split(" ")[0].replace("<", "").replace(">", "")
+                    speak(t[from..k].clone(), Said { text: "", bold: how.bold, code: how.code, link: if !picture && leads(url) { url } else { how.link.clone() } }, mut out)
+                    at = z + 1
+                    continue
+                }
+            }
+        }
+        if b == '<' && at + 1 < t.len() && until(t, at, ">") is .Some(e) {
+            let inner = t[at + 1..e].clone()
+            if leads(inner) { say_so(mut out, plain, how); plain = ""; say_so(mut out, inner, Said { text: "", bold: how.bold, link: inner.clone() }); at = e + 1; continue }
+            let c = t.byte(at + 1)
+            if c == '/' || c == '!' || (wordish(c) && c < 0x80) {
+                if std.text.ascii_lower_str(inner).starts_with("br") { plain.push("\n") }
+                at = e + 1
+                continue
+            }
+        }
+        if b == 'h' && how.link.is_empty() && (at == 0 || !wordish(t.byte(at - 1))) && (t[at..].starts_with("https://") || t[at..].starts_with("http://")) {
+            let e = at
+            while e < t.len() && t.byte(e) > ' ' && t.byte(e) != '<' && t.byte(e) != '`' { e += 1 }
+            while e > at && (t.byte(e - 1) == '.' || t.byte(e - 1) == ',' || t.byte(e - 1) == ')' || t.byte(e - 1) == ':' || t.byte(e - 1) == ';' || t.byte(e - 1) == '*') { e -= 1 }
+            say_so(mut out, plain, how)
+            plain = ""
+            let url = t[at..e].clone()
+            say_so(mut out, url, Said { text: "", bold: how.bold, link: url.clone() })
+            at = e
+            continue
+        }
+        if b == '*' || b == '_' || b == '~' {
+            let n = std.num.min(leading(t[at..], b), if b == '~' { 2 } else { 3 })
+            let after = if at + n < t.len() { t.byte(at + n) } else { ' ' }
+            let inside_word = b == '_' && at > 0 && wordish(t.byte(at - 1))
+            if after > ' ' && !inside_word && !(b == '~' && n < 2) {
+                let mark = t[at..at + n].clone()
+                let end = until(t, at + n, mark)
+                while end is .Some(e) && (t.byte(e - 1) <= ' ' || (b == '_' && e + n < t.len() && wordish(t.byte(e + n)))) { end = until(t, e + n, mark) }
+                if end is .Some(e) {
+                    say_so(mut out, plain, how)
+                    plain = ""
+                    speak(t[at + n..e].clone(), Said { text: "", bold: how.bold || (n > 1 && b != '~'), code: how.code, link: how.link.clone() }, mut out)
+                    at = e + n
+                    continue
+                }
+            }
+            plain.push(t[at..at + n])
+            at += n
+            continue
+        }
+        let next = std.text.next_grapheme(t, at)
+        plain.push(t[at..next])
+        at = next
+    }
+    say_so(mut out, plain, how)
+}
+
+/// The words alone, for a screen reader.
+pub fn prose_words(all: Vec<Para>) -> str {
+    let out: Vec<str> = []
+    for p in all {
+        if p.kind is .Code { out.push(p.text.clone()) } else if !(p.kind is .Rule) { out.push(std.text.join([s.text.clone() for s in p.said], "")) }
+    }
+    std.text.join(out, "\n")
+}
+
+// --- rows -------------------------------------------------------------------------------------------------
+
+/// Words on a row, where they start and how wide they are.
+pub struct Inked { pub x: f32, pub w: f32, pub said: Said, pub ty: Type }
+
+pub enum PageRow {
+    Inks { all: Vec<Inked> }
+    /// Part of a line of code.
+    Code { text: str, spans: Vec<syntax.Span>, part: Strip }
+    Rule
+    /// What can be done about the problem.
+    Acts
+}
+
+/// What's in a box, ready to be painted: rows with their top and height.
+pub struct Page { pub rows: Vec<(f32, f32, PageRow)> = [], pub w: f32 = 0.0, pub h: f32 = 0.0 }
+
+pub fn Page.add(mut p: Page, h: f32, move row: PageRow) { p.rows.push((p.h, h, move row)); p.h += h }
+
+pub const PROSE_LINE: f32 = 19.0
+
+/// Breaks words into rows no wider than `max`.
+pub fn App.flow(a: App, mut p: Page, said: Vec<Said>, left: f32, max: f32, bold: bool) {
+    let all: Vec<Inked> = []
+    let x = left
+    for s in said {
+        let ty = if s.code { Type { face: a.code_face(), pt: 12.0 } } else if s.bold || bold { T_BOLD } else { T_UI }
+        let at: u64 = 0
+        while at < s.text.len() {
+            if s.text.byte(at) == '\n' { let row = std.mem.take(mut all); p.add(PROSE_LINE, .Inks { all: move row }); x = left; at += 1; continue }
+            let end = at
+            let blank = s.text.byte(at) == ' '
+            while end < s.text.len() && s.text.byte(end) != '\n' && (s.text.byte(end) == ' ') == blank { end += 1 }
+            let w = a.prose_width(s.text[at..end], ty)
+            if x + w > max && !blank && x > left { let row = std.mem.take(mut all); p.add(PROSE_LINE, .Inks { all: move row }); x = left }
+            if x + w > max && !blank {
+                // Longer than a whole row: as much as fits.
+                let some = std.text.next_grapheme(s.text, at)
+                while some < end { let more = std.text.next_grapheme(s.text, some); if x + a.prose_width(s.text[at..more], ty) > max { break }; some = more }
+                end = some
+                w = a.prose_width(s.text[at..end], ty)
+            }
+            // A row doesn't start with the blank it was broken at.
+            if blank && x == left && !s.code { at = end; continue }
+            let n = all.len()
+            if n > 0 && all[n - 1].ty == ty && all[n - 1].said.code == s.code && all[n - 1].said.link == s.link { all[n - 1].said.text.push(s.text[at..end]); all[n - 1].w += w } else {
+                all.push(Inked { x, w, said: Said { text: s.text[at..end].clone(), bold: s.bold, code: s.code, link: s.link.clone() }, ty })
+            }
+            x += w
+            p.w = std.f32.max(p.w, std.f32.min(x, max))
+            at = end
+        }
+    }
+    if !all.is_empty() { p.add(PROSE_LINE, .Inks { all: move all }) }
+}
+
+/// Code isn't measured at every size; its characters are all as wide as each other.
+priv fn App.prose_width(a: App, text: str, ty: Type) -> f32 {
+    if ty.face != a.code_face() { return a.canvas.width(text, ty) }
+    codered.core.visual_len(text, 4).to_f32() * a.cell * ty.pt / std.f32.max(a.settings.font_size, 1.0)
+}
+
+/// Code, coloured, its long lines broken where the box ends.
+pub fn App.flow_code(a: App, mut p: Page, text: str, lang: str, max: f32) {
+    let buf = codered.core.Buffer.from_str(text)
+    let paint = a.painter_of(lang)
+    let (spans, _) = paint.glance(buf, 0, buf.line_count())
+    let most = std.num.max((max / a.cell).to_u64(), 8)
+    for l in 0..buf.line_count() {
+        let line = buf.line(l)
+        let lo: u64 = 0
+        while true {
+            let hi = lo
+            let col: u64 = 0
+            while hi < line.len() {
+                let next = std.text.next_grapheme(line, hi)
+                let wide = if line.byte(hi) == '\t' { 4 - col % 4 } else { std.text.grapheme_width(line[hi..next]) }
+                if col + wide > most && hi > lo { break }
+                col += wide
+                hi = next
+            }
+            p.w = std.f32.max(p.w, std.f32.min(col.to_f32() * a.cell, max))
+            p.add(a.line_h(), .Code { text: line.clone(), spans: if l < spans.len() { spans[l].clone() } else { [] }, part: Strip { line: l, y: 0.0, start: 0, lo, hi, col: 0, indent: 0, first: lo == 0, last: hi >= line.len() } })
+            lo = hi
+            if lo >= line.len() { break }
+        }
+    }
+}
+
+/// What colours code that's marked as being in a language.
+pub fn App.painter_of(a: App, lang: str) -> Highlight {
+    if !lang.is_empty() {
+        for (ext, label, _, _) in LANGUAGES { if language_id(label) == lang || ext.split(" ").contains(lang) { return Highlight.new("x.${ext.split(" ")[0]}") } }
+        for g in a.grammars { if g.language == lang { let h = Highlight.new("x.txt"); h.know(g); return h } }
+    }
+    Highlight.new("x.txt")
+}
+
+/// Adds paragraphs to a page. Upstream keeps words within 500 points, and code only within the box.
+pub fn App.flow_all(a: App, mut p: Page, all: Vec<Para>, max: f32) {
+    let words = std.f32.min(max, 500.0)
+    for i in 0..all.len() {
+        let one = all[i]
+        // Items stand close together.
+        if i > 0 && !(one.kind is .Item && all[i - 1].kind is .Item) { p.h += if one.kind is .Rule || all[i - 1].kind is .Rule { 4.0 } else { 8.0 } }
+        match one.kind {
+            .Rule => p.add(1.0, .Rule)
+            .Code => a.flow_code(mut p, one.text, one.lang, max)
+            .Words => a.flow(mut p, one.said, 0.0, words, false)
+            .Head => a.flow(mut p, one.said, 0.0, words, true)
+            .Item => {
+                let left = 20.0 + one.depth.to_f32() * 16.0
+                let n = p.rows.len()
+                let top = p.h
+                a.flow(mut p, one.said, left, words, false)
+                if p.rows.len() == n { continue }
+                let mark = Inked { x: left - 6.0 - a.canvas.width(one.mark, T_UI), w: 10.0, said: Said { text: one.mark.clone() }, ty: T_UI }
+                // It hangs before the first row of its text.
+                let was = std.mem.take(mut p.rows)
+                for k in 0..was.len() {
+                    if k == n && was[k].2 is .Inks { all: inks } { let more = inks.clone(); more.push(mark.clone()); p.rows.push((top, PROSE_LINE, .Inks { all: move more })) } else { p.rows.push(was[k].clone()) }
+                }
+            }
+        }
+    }
+}
