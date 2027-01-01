@@ -196,7 +196,6 @@ PARTLY = {
     'workbench.editor.splitOnDragAndDrop': 'Applies to tabs and files from the explorer: a whole group cannot be dragged.',
     'workbench.editor.dragToOpenWindow': 'Only a saved file can be dragged out, and it opens in a new window, not where it is dropped or in a window under the pointer.',
     'workbench.editor.newWindowDimensions': 'Maximized windows on macOS only, and only a saved file can be moved or copied into a new window.',
-    'workbench.editor.empty.hint': 'The one-line hint is not in italics, and its "don\'t show" acts at once, without a menu.',
     'workbench.editor.experimental.emptyEditorHintActions': 'The list has no New Chat Editor entry.',
     'workbench.editor.languageDetection': 'A hand-written guesser of sixteen languages stands in for the model upstream uses, and notebook cells are not detected.',
     'workbench.editor.historyBasedLanguageDetection': 'History is the languages open since CodeRed started, and the guesser is not upstream\'s model.',
