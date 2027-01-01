@@ -157,3 +157,133 @@ test "scrolling goes by the settings: how far, how fast, which way, and the whee
         }?
     }
 }
+
+/// A new untitled file with `text`, typed on with the settings in `json`.
+priv fn App.fresh(mut a: App, json: str, text: str) needs { std.sys.Fs, std.os.Libc } {
+    a.settings = Settings.parse(json)
+    a.run(.NewFile)
+    a.pasted(text)
+}
+
+priv fn App.cursors(mut a: App, at: [u64]) { a.with_doc { mut d => d.select([codered.core.Sel.at(x) for x in at], 0) } }
+
+/// The text with plain line feeds: on Windows a new file has `\r\n`.
+priv fn App.plain(a: App) -> str { a.text().replace("\r\n", "\n") }
+
+test "editing is read for a language and from every layer" {
+    let s = Settings.parse("{ \"editor.autoClosingOvertype\": \"always\", \"editor.emptySelectionClipboard\": false, \"[python]\": { \"editor.autoClosingDelete\": \"never\", \"editor.wordSeparators\": \"-\" } }", "{ \"editor.multiCursorPaste\": \"full\", \"editor.comments.insertSpace\": false }", "{ \"editor.multiCursorModifier\": \"ctrlCmd\", \"editor.comments.ignoreEmptyLines\": false }")
+    let f = s.of("python")
+    assert f.manner.overtype == codered.core.Stepping.Always && f.manner.unpair == codered.core.Stepping.Never && !f.manner.bare_copy && !f.manner.spread
+    assert !f.manner.comment_space && !f.manner.comment_past_blanks && f.multi_cmd && f.marks == .Some("-")
+    assert s.of("c").marks is .None && s.of("c").manner.unpair == codered.core.Stepping.Auto
+    let d = Settings.parse("{ \"editor.autoClosingOvertype\": \"nonsense\" }").of("c")
+    assert d.manner.overtype == codered.core.Stepping.Auto && d.manner.bare_copy && d.manner.spread && d.manner.comment_space && d.manner.comment_past_blanks && !d.multi_cmd
+}
+
+test "closers are typed over and pairs deleted as the settings say" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            // By hand typed, so it's typed over only with "always".
+            for (way, want) in [("auto", "x))"), ("always", "x)"), ("never", "x))")] {
+                a.fresh("{ \"editor.autoClosingOvertype\": \"$way\" }", "x)")
+                a.cursors([1])
+                a.put(")")
+                assert a.plain() == want
+            }
+            // Put in by typing: over it unless never.
+            for (way, want) in [("auto", "()"), ("never", "())")] {
+                a.fresh("{ \"editor.autoClosingOvertype\": \"$way\" }", "")
+                a.put("(")
+                a.put(")")
+                assert a.plain() == want
+            }
+            // A pair that wasn't put in goes whole only with "always".
+            for (way, want) in [("auto", ")"), ("always", ""), ("never", ")")] {
+                a.fresh("{ \"editor.autoClosingDelete\": \"$way\" }", "()")
+                a.cursors([1])
+                a.keys("backspace")
+                assert a.plain() == want
+            }
+            for (way, want) in [("auto", ""), ("never", ")")] {
+                a.fresh("{ \"editor.autoClosingDelete\": \"$way\" }", "")
+                a.put("(")
+                a.keys("backspace")
+                assert a.plain() == want
+            }
+        }?
+    }
+}
+
+test "copying, pasting and commenting lines go by the settings" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            // With nothing selected, copying and cutting leave the text and the clipboard alone.
+            a.fresh("{ \"editor.emptySelectionClipboard\": false }", "one\ntwo")
+            a.cursors([0])
+            a.wants.clear()
+            a.run(.Copy)
+            a.run(.Cut)
+            assert a.plain() == "one\ntwo" && !a.wants.any({ (w: Want) -> bool => w is .ClipSet { .. } })
+            a.with_doc { mut d => d.set_sel(0, 2) }
+            a.run(.Cut)
+            assert a.plain().starts_with("e") && a.wants.any({ (w: Want) -> bool => w is .ClipSet { .. } })
+            // Two lines to two cursors, or both to each.
+            for (way, want) in [("spread", "1a\n2b"), ("full", "1\n2a\n1\n2b")] {
+                a.fresh("{ \"editor.multiCursorPaste\": \"$way\" }", "a\nb")
+                a.cursors([0, 2])
+                a.pasted("1\n2\n")
+                let got = a.plain()
+                assert got == if way == "spread" { want.clone() } else { "1\n2\na\n1\n2\nb" }
+            }
+            let ways: Vec<(str, str, str)> = [
+                ("", "a\n\nb", "// a\n\n// b")
+                ("\"editor.comments.insertSpace\": false", "a\n\nb", "//a\n\n//b")
+                ("\"editor.comments.ignoreEmptyLines\": false", "a\n\nb", "// a\n// \n// b")
+            ]
+            for (setting, from, to) in ways {
+                a.fresh("{ $setting }", from)
+                let i = a.here() ?? 9
+                a.files[i].paint = a.highlighter("a.c", "", "")
+                a.with_doc { mut d => d.select_all() }
+                a.run(.Comment)
+                assert a.plain() == to
+                a.run(.Comment)
+                assert a.plain() == from
+            }
+            // Taken off, a space of the writer's own stays when the setting puts none in.
+            a.fresh("{ \"editor.comments.insertSpace\": false }", "// a")
+            let i = a.here() ?? 9
+            a.files[i].paint = a.highlighter("a.c", "", "")
+            a.run(.Comment)
+            assert a.plain() == " a"
+        }?
+    }
+}
+
+test "words end at the separators set, and the key that adds a cursor can be the command key" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            let word = if std.os.target() is .MacOs { "alt+right" } else { "ctrl+right" }
+            for (setting, at) in [("", 3u64), ("\"editor.wordSeparators\": \" \"", 7)] {
+                a.fresh("{ $setting }", "foo-bar baz")
+                a.cursors([0])
+                a.play(word)
+                let i = a.here() ?? 9
+                assert a.files[i].doc.cursor().head == at
+            }
+            for (setting, cmd) in [("", false), ("\"editor.multiCursorModifier\": \"ctrlCmd\"", true)] {
+                a.fresh("{ $setting }", "one two")
+                a.cursors([0])
+                a.paint()
+                let f = a.frame().groups[a.group].text
+                let i = a.here() ?? 9
+                for mods in [ui.Mods { opt: true }, commanding()] {
+                    a.files[i].doc.set_cursor(0)
+                    a.input(ui.InputEvent { kind: .Down { button: .Left, clicks: 1 }, x: f.x + a.cell * 5.0, y: f.y + 3.0, rect: rect(0.0, 0.0, 0.0, 0.0), mods, time_ns: 0 })
+                    a.input(ui.InputEvent { kind: .Up { button: .Left }, x: f.x + a.cell * 5.0, y: f.y + 3.0, rect: rect(0.0, 0.0, 0.0, 0.0), mods, time_ns: 0 })
+                    assert (a.files[i].doc.sels.len() == 2) == ((mods == commanding()) == cmd)
+                }
+            }
+        }?
+    }
+}
