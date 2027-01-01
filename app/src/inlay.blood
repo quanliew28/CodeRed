@@ -1,0 +1,128 @@
+/// `editor.inlayHints.*`: what a server says of places in the text, such as types and parameter
+/// names, shown among the characters. As upstream's inlayHintsController.ts.
+namespace codered
+
+/// The face for `editor.inlayHints.fontFamily`.
+pub const FACE_INLAY: u8 = 20u8
+priv const INLAY_WAIT: u64 = 300
+priv const INLAY_MOST: u64 = 3000
+
+pub struct InlayHint { pub at: u64, pub item: codered.lsp.Hint }
+
+pub struct Inlays {
+    pub file: u64
+    pub version: u64 = 0
+    pub id: u64 = 0
+    pub language: str = ""
+    pub items: Vec<InlayHint> = []
+}
+
+priv fn App.inlay_slot(a: App, file: u64) -> Option<u64> { for k in 0..a.inlays.len() { if a.inlays[k].file == file { return .Some(k) } }; .None }
+
+/// Asks about the files in view, once the text has rested.
+pub fn App.inlay_tick(mut a: App) {
+    for g in 0..a.groups.len() {
+        if a.groups[g].tabs.is_empty() { continue }
+        let .Some(i) = a.index(a.groups[g].tabs[a.groups[g].at].file) else { continue }
+        let file = a.files[i].id
+        if a.format_of(i).lang.inlays == "off" { if a.inlay_slot(file) is .Some(k) { let _ = try a.inlays.remove(k); a.stale = true }; continue }
+        let .Some(t) = a.talk_of(i) else { continue }
+        if !(a.talks[t].session.phase is .Ready) || !a.talks[t].session.can.contains("inlayHintProvider") { continue }
+        let slot = a.inlay_slot(file)
+        if slot is .Some(k) { if a.inlays[k].version == a.files[i].doc.version || a.now < a.typed_at + INLAY_WAIT * MS { continue } }
+        a.send_now()
+        let path = a.files[i].path.clone()
+        let id = a.talks[t].session.inlay_hints(path, a.files[i].doc.buf.line_count())
+        let language = a.talks[t].language.clone()
+        let k = slot ?? a.inlays.len()
+        if slot is .None { a.inlays.push(Inlays { file }) }
+        a.inlays[k].id = id
+        a.inlays[k].language = language
+        a.inlays[k].version = a.files[i].doc.version
+        a.asked_at = a.now
+    }
+}
+
+pub fn App.take_inlays(mut a: App, language: str, id: u64, items: Vec<codered.lsp.Hint>) {
+    for k in 0..a.inlays.len() {
+        if a.inlays[k].id != id || a.inlays[k].language != language { continue }
+        a.inlays[k].id = 0
+        let .Some(i) = a.index(a.inlays[k].file) else { return }
+        // Places in a text that has changed since would be wrong; another answer is coming.
+        if a.inlays[k].version != a.files[i].doc.version { return }
+        let all: Vec<InlayHint> = []
+        for x in items { if all.len() < INLAY_MOST { all.push(InlayHint { at: a.files[i].offset(x.at), item: x.clone() }) } }
+        all.sort_by({ (x: InlayHint, y: InlayHint) -> Ordering => x.at.cmp(y.at) })
+        a.inlays[k].items = move all
+        a.stale = true
+        return
+    }
+}
+
+/// Hints go along with the text until the server says where they are now.
+pub fn App.inlays_edited(mut a: App, i: u64) {
+    let .Some(k) = a.inlay_slot(a.files[i].id) else { return }
+    for m in a.files[i].doc.moved {
+        for n in 0..a.inlays[k].items.len() {
+            let at = a.inlays[k].items[n].at
+            if at >= m.at + m.gone { a.inlays[k].items[n].at = at + m.come - m.gone } else if at > m.at { a.inlays[k].items[n].at = m.at }
+        }
+    }
+}
+
+pub fn App.inlays_again(mut a: App, language: str, gone: bool) {
+    if gone { a.inlays.retain({ (x: Inlays) -> bool => x.language != language }) }
+    for k in 0..a.inlays.len() { if a.inlays[k].language == language { a.inlays[k].version = 0 } }
+    a.stale = true
+}
+
+/// Whether they show, with `onUnlessPressed` and `offUnlessPressed` turned over by Ctrl+Alt.
+pub fn App.inlays_shown(a: App, how: str) -> bool {
+    let held = a.held_mods.ctrl && a.held_mods.opt && !a.held_mods.shift && !a.held_mods.cmd
+    match how { "off" => false, "onUnlessPressed" => !held, "offUnlessPressed" => held, _ => true }
+}
+
+/// The type they're written in: the editor's size unless one from 5 up to it is set.
+pub fn App.inlay_type(a: App, f: Format) -> Type {
+    let size = f.lang.inlay_size.to_f32()
+    let pt = if size < 5.0 || size > a.settings.font_size { a.settings.font_size } else { size }
+    Type { face: if a.settings.base.lang.inlay_family.is_empty() { a.code_face() } else { FACE_INLAY }, pt }
+}
+
+pub fn App.hint_ghosts(a: App, i: u64, lo: u64, hi: u64, mut out: Vec<Ghost>) {
+    let f = a.format_of(i)
+    if !a.inlays_shown(f.lang.inlays) { return }
+    let .Some(k) = a.inlay_slot(a.files[i].id) else { return }
+    let ty = a.inlay_type(f)
+    let space = std.f32.floor(ty.pt / 3.0)
+    let inside = std.f32.max(std.f32.floor(ty.pt / 4.0), 1.0)
+    let most = f.lang.inlay_length
+    let line = std.u64.MAX
+    let so_far: u64 = 0
+    for x in a.inlays[k].items {
+        // The length of a line's hints counts from its first, in view or not.
+        let on = a.files[i].doc.buf.line_of(std.num.min(x.at, a.files[i].doc.buf.len()))
+        if on != line { line = on; so_far = 0 }
+        if x.at > hi { break }
+        if most > 0 && so_far > most { continue }
+        let label = x.item.label.clone()
+        let letters: u64 = 0
+        for _ in label.chars() { letters += 1 }
+        so_far += letters
+        if most > 0 && so_far > most {
+            let keep = letters - std.num.min(letters, so_far - most)
+            let cut: str = ""
+            let n: u64 = 0
+            for ch in label.chars() { if n == keep { break }; cut.push_char(ch); n += 1 }
+            label = "$cut\u{2026}"
+        }
+        if x.at < lo { continue }
+        let words = a.canvas.width(label, ty)
+        out.push(Ghost {
+            at: x.at, lead: if x.item.space_before { space } else { 0.0 }, trail: if x.item.space_after { space } else { 0.0 }
+            wide: words + if f.lang.inlay_padding { inside * 2.0 } else { 0.0 }, text: label.clone(), ty
+            // upstream's editorInlayHint.foreground and background.
+            ink: ui.Color.from_rgb(0x969696, 1.0), back: .Some(ui.Color.from_rgb(0x808080, 0.1))
+        })
+    }
+}

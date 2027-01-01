@@ -433,3 +433,114 @@ test "lenses take a row above their line, in the type the settings give, unless 
         }
     }
 }
+
+/// Where a run of text was drawn, by its first letters.
+priv fn App.lang_drawn(a: App, starts: str) -> Option<(f32, f32)> {
+    for l in a.canvas.layers { for t in l.texts { if t.text.starts_with(starts) { return .Some((t.x, t.ty.pt)) } } }
+    .None
+}
+priv fn App.lang_hints(mut a: App, label: str) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    a.tick(a.now + 1000 * MS)
+    if !a.lang_said().contains("textDocument/inlayHint") { return }
+    a.answers("[{\"position\":{\"line\":0,\"character\":5},\"label\":\"$label\",\"kind\":1}]")
+}
+
+test "inlay hints stand between the letters, as long, large and spaced as the settings say" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        let long = ": abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJ"
+        for (settings, label, shown, pt) in [
+            ("{}", ": i32", ": i32", 13.0f32), ("{\"editor.inlayHints.enabled\":\"off\"}", ": i32", "", 0.0), ("{\"editor.inlayHints.enabled\":false}", ": i32", "", 0.0)
+            ("{\"editor.inlayHints.enabled\":\"bad\"}", ": i32", ": i32", 13.0), ("{\"editor.inlayHints.fontSize\":9,\"editor.inlayHints.padding\":true}", ": i32", ": i32", 9.0), ("{\"editor.inlayHints.fontSize\":40}", ": i32", ": i32", 13.0)
+            ("{}", long.clone(), ": abcdefghijklmnopqrstuvwxyz0123456789ABCDE\u{2026}", 13.0), ("{\"editor.inlayHints.maximumLength\":0}", long.clone(), long.clone(), 13.0), ("{\"editor.inlayHints.maximumLength\":3}", long.clone(), ": a\u{2026}", 13.0)
+        ] {
+            lang_at(settings, "let x = 1;\n", ["inlayHintProvider"]) { mut a, _ =>
+                a.paint()
+                a.lang_hints(label)
+                a.paint()
+                let (before, _) = a.lang_drawn("let") ?? (0.0, 0.0)
+                let (after, _) = a.lang_drawn("=") ?? (0.0, 0.0)
+                if shown.is_empty() {
+                    assert a.lang_drawn(": ") is .None && after == before + 6.0 * a.cell
+                } else {
+                    let (x, size) = a.lang_drawn(": ") ?? (0.0, 0.0)
+                    assert a.canvas.words().contains(shown) && size == pt && x >= before + 5.0 * a.cell && after > before + 6.0 * a.cell + 1.0
+                    // A click on the letters after the hint still finds them.
+                    let mark = a.frame().groups[0].text
+                    assert a.offset_at(0, after + 1.0, mark.y + a.line_h() / 2.0) == 6
+                }
+            }?
+        }
+    }
+}
+
+test "inlay hints follow Ctrl and Alt where the setting says" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        for (how, plain, held) in [("on", true, true), ("onUnlessPressed", true, false), ("offUnlessPressed", false, true)] {
+            lang_at("{\"editor.inlayHints.enabled\":\"$how\"}", "let x = 1;\n", ["inlayHintProvider"]) { mut a, _ =>
+                a.lang_hints(": i32")
+                for (mods, on) in [(ui.Mods {}, plain), (ui.Mods { ctrl: true, opt: true }, held), (ui.Mods {}, plain)] {
+                    a.input(ui.InputEvent { kind: .Mods, x: 0.0, y: 0.0, rect: rect(0.0, 0.0, 0.0, 0.0), mods, time_ns: 0 })
+                    a.paint()
+                    assert a.canvas.words().contains(": i32") == on
+                }
+            }?
+        }
+    }
+}
+
+test "colours are found in the text as upstream finds them" {
+    let found = colors_in("a '#fff' #12 b:#abc \"#11223380\" rgb(1, 2, 3) rgba(0 0 0 / .5) hsl(120,100%,50%) rgb(300,0,0) xrgb(1,1,1)", 100)
+    assert std.text.join(["${x.at}:${x.rgb}" for x in found], " ") == "3:16777215 21:1122867 32:66051 45:0 62:65280"
+    assert found[1].alpha > 0.5 && found[1].alpha < 0.51 && found[3].alpha == 0.5
+    assert colors_in("#fff\n#000", 1).len() == 1
+}
+
+test "colour squares follow colorDecorators, its limit and the default provider setting" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        for (settings, server, squares) in [
+            ("{}", false, 2u64), ("{\"editor.colorDecorators\":false}", false, 0), ("{\"editor.colorDecoratorsLimit\":1}", false, 1), ("{\"editor.defaultColorDecorators\":\"never\"}", false, 0)
+            ("{}", true, 1), ("{\"editor.defaultColorDecorators\":\"always\"}", true, 3), ("{\"editor.defaultColorDecorators\":\"never\"}", true, 1), ("{\"editor.colorDecorators\":\"no\"}", false, 2)
+        ] {
+            let can: Vec<str> = []
+            if server { can.push("colorProvider") }
+            lang_at(settings, "x '#ff0000' '#00ff00' red\n", can) { mut a, _ =>
+                a.tick(a.now + 1000 * MS)
+                if a.lang_said().contains("textDocument/documentColor") {
+                    a.answers("[{\"range\":{\"start\":{\"line\":0,\"character\":22},\"end\":{\"line\":0,\"character\":25}},\"color\":{\"red\":1,\"green\":0,\"blue\":0,\"alpha\":1}}]")
+                }
+                a.paint()
+                let side = a.settings.font_size * 0.8
+                let n: u64 = 0
+                for l in a.canvas.layers { for r in l.rects { if r.at.w == side && r.at.h == side { n += 1 } } }
+                assert n >= squares && (squares > 0 || n == 0) && n <= squares * 2
+                assert a.swatches_of(0).len() == squares || squares == 0
+            }?
+        }
+    }
+}
+
+test "the focused suggestion is shown ahead only with suggest.preview" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        for (settings, on) in [("{}", false), ("{\"editor.suggest.preview\":true}", true)] {
+            lang_at(settings, "\n", ["completionProvider"]) { mut a, _ =>
+                a.lang_complete("cons", lang_items(["console"]))
+                a.paint()
+                assert (a.lang_drawn("ole") is .Some(_)) == on
+            }?
+        }
+    }
+}
+
+test "inlay hints take the family the settings name" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        for (settings, own) in [("{}", false), ("{\"editor.inlayHints.fontFamily\":\"Menlo\"}", true), ("{\"editor.inlayHints.fontFamily\":7}", false)] {
+            lang_at(settings, "let x = 1;\n", ["inlayHintProvider"]) { mut a, _ =>
+                a.lang_hints(": i32")
+                a.paint()
+                let faces: Vec<u8> = []
+                for l in a.canvas.layers { for t in l.texts { if t.text == ": i32" { faces.push(t.ty.face) } } }
+                assert faces.len() == 1 && (faces[0] == FACE_INLAY) == own
+            }?
+        }
+    }
+}

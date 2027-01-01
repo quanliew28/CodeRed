@@ -1,0 +1,187 @@
+/// `editor.colorDecorators`: a square of the colour before each one written in the text, from the
+/// server or, by `editor.defaultColorDecorators`, as upstream's defaultDocumentColorsComputer.ts
+/// finds them.
+namespace codered
+
+/// Files larger than this aren't searched for colours.
+priv const SWATCH_BYTES: u64 = 2_000_000
+
+@derive(Copy, Show)
+pub struct Swatch { pub at: u64, pub rgb: u32, pub alpha: f32 }
+
+pub struct Swatches {
+    pub file: u64
+    /// The version the colours in the text were found in, and the most of them that were wanted.
+    pub version: u64 = 0
+    pub most: u64 = 0
+    pub found: Vec<Swatch> = []
+    /// What the server said, and of which version.
+    pub told: Vec<Swatch> = []
+    pub asked: u64 = 0
+    pub id: u64 = 0
+    pub language: str = ""
+}
+
+priv fn App.swatch_slot(a: App, file: u64) -> Option<u64> { for k in 0..a.swatches.len() { if a.swatches[k].file == file { return .Some(k) } }; .None }
+
+/// Finds the colours of the files in view, and asks their servers.
+pub fn App.swatch_tick(mut a: App) {
+    for g in 0..a.groups.len() {
+        if a.groups[g].tabs.is_empty() { continue }
+        let .Some(i) = a.index(a.groups[g].tabs[a.groups[g].at].file) else { continue }
+        let file = a.files[i].id
+        let f = a.format_of(i)
+        if !f.lang.colors { if a.swatch_slot(file) is .Some(k) { let _ = try a.swatches.remove(k); a.stale = true }; continue }
+        let k = match a.swatch_slot(file) { .Some(k) => k, .None => { a.swatches.push(Swatches { file }); a.swatches.len() - 1 } }
+        let version = a.files[i].doc.version
+        if a.swatches[k].version != version || a.swatches[k].most != f.lang.color_limit {
+            a.swatches[k].version = version
+            a.swatches[k].most = f.lang.color_limit
+            a.swatches[k].found = if a.files[i].doc.buf.len() > SWATCH_BYTES { [] } else { colors_in(a.files[i].doc.buf.text(0, a.files[i].doc.buf.len()), f.lang.color_limit) }
+            a.stale = true
+        }
+        let .Some(t) = a.talk_of(i) else { continue }
+        if !(a.talks[t].session.phase is .Ready) || !a.talks[t].session.can.contains("colorProvider") { continue }
+        if a.swatches[k].asked == version || (a.swatches[k].asked > 0 && a.now < a.typed_at + 300 * MS) { continue }
+        a.send_now()
+        let path = a.files[i].path.clone()
+        a.swatches[k].id = a.talks[t].session.colors(path)
+        a.swatches[k].language = a.talks[t].language.clone()
+        a.swatches[k].asked = version
+        a.asked_at = a.now
+    }
+}
+
+pub fn App.take_colors(mut a: App, language: str, id: u64, items: Vec<codered.lsp.Colored>) {
+    for k in 0..a.swatches.len() {
+        if a.swatches[k].id != id || a.swatches[k].language != language { continue }
+        a.swatches[k].id = 0
+        let .Some(i) = a.index(a.swatches[k].file) else { return }
+        if a.swatches[k].asked != a.files[i].doc.version { return }
+        let all: Vec<Swatch> = [Swatch { at: a.files[i].offset(x.at), rgb: x.rgb, alpha: x.alpha.to_f32() / 1000.0 } for x in items]
+        all.sort_by({ (x: Swatch, y: Swatch) -> Ordering => x.at.cmp(y.at) })
+        a.swatches[k].told = move all
+        a.stale = true
+        return
+    }
+}
+
+pub fn App.swatches_edited(mut a: App, i: u64) {
+    let .Some(k) = a.swatch_slot(a.files[i].id) else { return }
+    for m in a.files[i].doc.moved {
+        for n in 0..a.swatches[k].told.len() {
+            let at = a.swatches[k].told[n].at
+            if at >= m.at + m.gone { a.swatches[k].told[n].at = at + m.come - m.gone } else if at > m.at { a.swatches[k].told[n].at = m.at }
+        }
+    }
+}
+
+pub fn App.swatches_gone(mut a: App, language: str) {
+    for k in 0..a.swatches.len() { if a.swatches[k].language == language { a.swatches[k].told = []; a.swatches[k].asked = 0; a.swatches[k].language = "" } }
+}
+
+/// The colours to mark: the server's, with those found in the text as `editor.defaultColorDecorators`
+/// has it, no more than `editor.colorDecoratorsLimit` of them.
+pub fn App.swatches_of(a: App, i: u64) -> Vec<Swatch> {
+    let .Some(k) = a.swatch_slot(a.files[i].id) else { return [] }
+    let f = a.format_of(i)
+    let all = a.swatches[k].told.clone()
+    let own = f.lang.default_colors == "always" || (f.lang.default_colors == "auto" && all.is_empty())
+    if own && a.swatches[k].version == a.files[i].doc.version {
+        for x in a.swatches[k].found { if !a.swatches[k].told.any({ (t: Swatch) -> bool => t.at == x.at }) { all.push(x) } }
+        all.sort_by({ (x: Swatch, y: Swatch) -> Ordering => x.at.cmp(y.at) })
+    }
+    while all.len() > f.lang.color_limit { let _ = try all.pop() }
+    all
+}
+
+pub fn App.color_ghosts(a: App, i: u64, lo: u64, hi: u64, mut out: Vec<Ghost>) {
+    if !a.format_of(i).lang.colors { return }
+    // A square of 0.8em with 0.2em each side.
+    let em = a.settings.font_size
+    for x in a.swatches_of(i) {
+        if x.at < lo || x.at > hi { continue }
+        out.push(Ghost { at: x.at, lead: em * 0.2, trail: em * 0.2, wide: em * 0.8, ty: Type { face: a.code_face(), pt: em }, ink: ui.Color.from_rgb(0xeeeeee, 1.0), back: .Some(ui.Color.from_rgb(x.rgb, x.alpha)), swatch: true })
+    }
+}
+
+priv fn swatch_digit(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' { .Some((b - '0').to_u32()) } else if b >= 'a' && b <= 'f' { .Some((b - 'a').to_u32() + 10) } else if b >= 'A' && b <= 'F' { .Some((b - 'A').to_u32() + 10) } else { .None }
+}
+
+priv fn after_ends(d: [u8], at: u64) -> bool { at >= d.len() || (d[at] is ' ' | '\t' | '\n' | '\r' | '\'' | '"' | ';' | ',' | ')') }
+
+/// `#rgb`, `#rgba`, `#rrggbb` and `#rrggbbaa`: at a line's start or after a quote or a blank.
+priv fn hex_at(d: [u8], at: u64) -> Option<Swatch> {
+    if !(at == 0 || (d[at - 1] is '\'' | '"' | ' ' | '\t' | '\n' | '\r')) { return .None }
+    let digits: Vec<u32> = []
+    let k = at + 1
+    while k < d.len() && digits.len() < 9 { let .Some(v) = swatch_digit(d[k]) else { break }; digits.push(v); k += 1 }
+    let n = digits.len()
+    if !(n == 3 || n == 4 || n == 6 || n == 8) || !after_ends(d, k) { return .None }
+    let pairs: Vec<u32> = if n < 6 { [digits[c] * 17 for c in 0..n] } else { [digits[c * 2] * 16 + digits[c * 2 + 1] for c in 0..n / 2] }
+    let alpha: f32 = if pairs.len() == 4 { pairs[3].to_f32() / 255.0 } else { 1.0 }
+    .Some(Swatch { at, rgb: pairs[0] * 65536 + pairs[1] * 256 + pairs[2], alpha })
+}
+
+/// The numbers between the brackets of `rgb(..)` and the like, and whether each had a `%`.
+priv fn numbers(text: str) -> Option<(Vec<f64>, Vec<bool>)> {
+    let values: Vec<f64> = []
+    let percent: Vec<bool> = []
+    for part in text.replace(",", " ").replace("/", " / ").split(" ") {
+        let p = part.trim()
+        if p.is_empty() || p == "/" { continue }
+        let bare = if p.ends_with("%") { p[..p.len() - 1] } else { p[..] }
+        let plain = if bare.starts_with(".") { "0${bare[..]}" } else if bare.ends_with(".") { "${bare[..]}0" } else { "${bare[..]}" }
+        let .Some(v) = (try std.num.parse_f64(plain)).ok() else { return .None }
+        values.push(v)
+        percent.push(p.ends_with("%"))
+    }
+    .Some((move values, move percent))
+}
+
+priv fn channel(v: f64) -> u32 { std.f64.clamp(v * 255.0 + 0.5, 0.0, 255.0).to_u64().to_u32() }
+
+priv fn from_hsl(h: f64, s: f64, l: f64) -> u32 {
+    let c = (1.0 - std.f64.abs(2.0 * l - 1.0)) * s
+    let six = if h >= 360.0 { 0.0 } else { h / 60.0 }
+    let sector = six.to_u64()
+    let odd = six - (sector / 2 * 2).to_f64()
+    let x = c * (1.0 - std.f64.abs(odd - 1.0))
+    let none: f64 = 0.0
+    let (r, g, b) = match sector { 0 => (c, x, none), 1 => (x, c, none), 2 => (none, c, x), 3 => (none, x, c), 4 => (x, none, c), _ => (c, none, x) }
+    let m = l - c / 2.0
+    channel(r + m) * 65536 + channel(g + m) * 256 + channel(b + m)
+}
+
+/// The first `most` colours written in `text`.
+pub fn colors_in(text: str, most: u64) -> Vec<Swatch> {
+    let out: Vec<Swatch> = []
+    let d = std.bytes.of_str(text)
+    let k: u64 = 0
+    while k < d.len() && out.len() < most {
+        let b = d[k]
+        if b == '#' { if hex_at(d, k) is .Some(x) { out.push(x) }; k += 1; continue }
+        if !(b == 'r' || b == 'h') || (k > 0 && (d[k - 1] == '_' || (d[k - 1] >= '0' && d[k - 1] <= '9') || (d[k - 1] >= 'a' && d[k - 1] <= 'z') || (d[k - 1] >= 'A' && d[k - 1] <= 'Z'))) { k += 1; continue }
+        let head = if k + 5 <= d.len() { std.text.from_utf8_lossy(d[k..k + 5]) } else { std.text.from_utf8_lossy(d[k..]) }
+        let (name, hsl, through) = if head.starts_with("rgba(") { (4u64, false, true) } else if head.starts_with("rgb(") { (3u64, false, false) } else if head.starts_with("hsla(") { (4u64, true, true) } else if head.starts_with("hsl(") { (3u64, true, false) } else { k += 1; continue }
+        let open = k + name
+        let shut = open + 1
+        while shut < d.len() && shut < open + 80 && (d[shut] is ' ' | '\t' | ',' | '.' | '%' | '/' | '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9') { shut += 1 }
+        if shut >= d.len() || d[shut] != ')' { k += 1; continue }
+        if numbers(std.text.from_utf8_lossy(d[open + 1..shut])) is .Some(found) {
+            let (v, pc) = (found.0.clone(), found.1.clone())
+            if v.len() == (if through { 4u64 } else { 3 }) {
+                let alpha: f32 = if through { v[3].to_f32() } else { 1.0 }
+                let fine = alpha <= 1.0 && !(through && pc[3])
+                if !hsl && fine && !pc[0] && !pc[1] && !pc[2] && [v[0], v[1], v[2]].all({ (n: f64) -> bool => n <= 255.0 && n == n.to_u64().to_f64() }) {
+                    out.push(Swatch { at: k, rgb: v[0].to_u64().to_u32() * 65536 + v[1].to_u64().to_u32() * 256 + v[2].to_u64().to_u32(), alpha })
+                } else if hsl && fine && !pc[0] && pc[1] && pc[2] && v[0] <= 360.0 && v[1] <= 100.0 && v[2] <= 100.0 {
+                    out.push(Swatch { at: k, rgb: from_hsl(v[0], v[1] / 100.0, v[2] / 100.0), alpha })
+                }
+            }
+        }
+        k = shut
+    }
+    out
+}

@@ -1,0 +1,142 @@
+/// Things drawn between the characters of a line that aren't in the file: a server's inlay hints,
+/// the squares before colours, and the suggestion shown ahead. Each takes room, so what follows it
+/// on its row moves over.
+namespace codered
+
+pub struct Ghost {
+    /// The byte it stands before.
+    pub at: u64
+    /// Room before and after what's drawn.
+    pub lead: f32 = 0.0
+    pub trail: f32 = 0.0
+    /// What's drawn: words on a ground, or a square of a colour.
+    pub wide: f32
+    pub text: str = ""
+    pub ty: Type
+    pub ink: ui.Color
+    pub back: Option<ui.Color> = .None
+    pub swatch: bool = false
+}
+
+/// The room taken between the row's start and `at`, without what stands at `at` itself.
+pub fn App.ghosts_before(a: App, start: u64, at: u64) -> f32 { a.ghost_room(start, at) }
+/// And with it, which is where the character at `at` goes.
+pub fn App.ghosts_through(a: App, start: u64, at: u64) -> f32 { a.ghost_room(start, at + 1) }
+
+priv fn App.ghost_room(a: App, start: u64, until: u64) -> f32 {
+    let sum: f32 = 0.0
+    for g in a.ghosts { if g.at >= start && g.at < until { sum += g.lead + g.wide + g.trail } }
+    sum
+}
+
+/// The first of them after `at`, which is where a run of text has to stop.
+pub fn App.next_ghost(a: App, at: u64) -> u64 {
+    for g in a.ghosts { if g.at > at { return g.at } }
+    std.u64.MAX
+}
+
+/// Fills `a.ghosts` with what stands in file `i` from byte `lo` to `hi`, in the order of the text.
+pub fn App.gather_ghosts(mut a: App, g: u64, i: u64, lo: u64, hi: u64) {
+    let out: Vec<Ghost> = []
+    a.hint_ghosts(i, lo, hi, mut out)
+    a.color_ghosts(i, lo, hi, mut out)
+    a.preview_ghost(g, i, lo, hi, mut out)
+    // A stable order, so that those at one place stay as they came.
+    let keys: Vec<(u64, u64)> = [(out[n].at, n) for n in 0..out.len()]
+    keys.sort_by({ (x: (u64, u64), y: (u64, u64)) -> Ordering => match x.0.cmp(y.0) { .Equal => x.1.cmp(y.1), o => o } })
+    a.ghosts = [copy_ghost(out[n]) for (_, n) in keys]
+}
+
+priv fn copy_ghost(g: Ghost) -> Ghost { Ghost { at: g.at, lead: g.lead, trail: g.trail, wide: g.wide, text: g.text.clone(), ty: g.ty, ink: g.ink, back: g.back, swatch: g.swatch } }
+
+/// Draws those of one row. `x0` is where column 0 of the line would be.
+pub fn App.paint_ghosts(mut a: App, text: str, r: Strip, x0: f32, y: f32, drop: f32, size: u64) {
+    let start = r.start + r.lo
+    let end = r.start + r.hi
+    let lh = a.line_h()
+    let moved: f32 = 0.0
+    for n in 0..a.ghosts.len() {
+        let g = copy_ghost(a.ghosts[n])
+        if g.at < start || g.at > end || (g.at == end && !r.last) { continue }
+        let x = x0 + codered.core.visual_len(text[..g.at - r.start], size).to_f32() * a.cell + moved + g.lead
+        moved += g.lead + g.wide + g.trail
+        if g.swatch {
+            let side = g.wide
+            a.canvas.outline(rect(x, y + (lh - side) / 2.0, side, side), g.back ?? g.ink, g.ink, 1.0)
+        } else {
+            if g.back is .Some(ground) { a.canvas.fill(rect(x, y + 1.0, g.wide, lh - 2.0), ground, std.f32.floor(g.ty.pt / 4.0)) }
+            let pad = std.f32.max((g.wide - a.canvas.width(g.text, g.ty)) / 2.0, 0.0)
+            a.canvas.text(x + pad, y + (lh - line_box(g.ty)) / 2.0, g.text, g.ty, g.ink)
+        }
+    }
+}
+
+/// `editor.suggest.preview`: what taking the focused suggestion would add, ahead of the cursor.
+pub fn App.preview_ghost(a: App, g: u64, i: u64, lo: u64, hi: u64, mut out: Vec<Ghost>) {
+    if g != a.group || !(a.focus is .Editor) || !a.format_of(i).lang.preview { return }
+    let .Some(l) = a.list else { return }
+    if l.file != a.files[i].id || l.at >= l.shown.len() { return }
+    let head = a.files[i].doc.cursor().head
+    if head < lo || head > hi || l.from > head { return }
+    let c = l.all[l.shown[l.at]]
+    let whole = if c.snippet { bare_snippet(c.insert) } else { c.insert.clone() }
+    let typed = a.files[i].doc.buf.text(l.from, head)
+    // Only what carries straight on from what's typed can be shown ahead.
+    if !std.text.ascii_lower_str(whole.clone()).starts_with(std.text.ascii_lower_str(typed.clone())) || whole.len() <= typed.len() { return }
+    let after = whole[typed.len()..].clone()
+    let rest = after.split("\n")[0].replace("\t", "    ")
+    if rest.is_empty() { return }
+    let ty = Type { face: a.code_face(), pt: a.settings.font_size }
+    // upstream's editorGhostText.foreground.
+    out.push(Ghost { at: head, wide: a.canvas.width(rest, ty), text: rest.clone(), ty, ink: a.theme.text.with_alpha(0.34) })
+}
+
+/// A snippet as it would first read: its stops' own words, and nothing for bare stops.
+priv fn bare_snippet(s: str) -> str {
+    let d = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    let k: u64 = 0
+    let depth: u64 = 0
+    while k < d.len() {
+        if d[k] == '\\' && k + 1 < d.len() { out.push(d[k + 1]); k += 2 }
+        else if d[k] == '$' && k + 1 < d.len() && d[k + 1] == '{' {
+            k += 2
+            while k < d.len() && d[k] != ':' && d[k] != '}' && d[k] != '|' { k += 1 }
+            if k < d.len() && d[k] == ':' { depth += 1; k += 1 }
+            else if k < d.len() && d[k] == '|' { k += 1; while k < d.len() && d[k] != ',' && d[k] != '|' { out.push(d[k]); k += 1 }; while k < d.len() && d[k] != '}' { k += 1 }; k += 1 }
+            else { k += 1 }
+        }
+        else if d[k] == '$' { k += 1; while k < d.len() && ((d[k] >= '0' && d[k] <= '9') || d[k] == '_' || (d[k] >= 'A' && d[k] <= 'Z')) { k += 1 } }
+        else if d[k] == '}' && depth > 0 { depth -= 1; k += 1 }
+        else { out.push(d[k]); k += 1 }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// `x` in the text of group `g`, less what ghosts before it take, so that it counts in columns.
+pub fn App.unghosted(mut a: App, g: u64, x: f32, y: f32) -> f32 {
+    let .Some((i, k)) = a.lay(g) else { return x }
+    let (row, _) = a.place_at(g, x, y)
+    let rows = a.groups[g].laid[k].rows
+    let start = a.files[i].doc.at_place(rows, row, 0)
+    let end = a.files[i].doc.at_place(rows, row, std.u32.MAX.to_u64())
+    a.gather_ghosts(g, i, start, end)
+    if a.ghosts.is_empty() { return x }
+    let (_, first) = a.files[i].doc.place(rows, start)
+    let f = a.frame().groups[g]
+    let tab = a.groups[g].tabs[a.groups[g].at]
+    let moved: f32 = 0.0
+    let out = x
+    for n in 0..a.ghosts.len() {
+        let at = a.ghosts[n].at
+        let wide = a.ghosts[n].lead + a.ghosts[n].wide + a.ghosts[n].trail
+        let (_, col) = a.files[i].doc.place(rows, at)
+        let from = f.text.x - tab.left + col.to_f32() * a.cell + moved
+        if x <= from { break }
+        // On the thing itself it's the place it stands at.
+        out = if x < from + wide { from - moved } else { x - moved - wide }
+        moved += wide
+    }
+    a.ghosts = []
+    out
+}
