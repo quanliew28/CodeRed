@@ -18,9 +18,9 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `scm` | 22 | 8 | 2 | 0 |
 | `search` | 28 | 3 | 4 | 0 |
 | `window` | 14 | 10 | 5 | 4 |
-| `workbench` | 74 | 53 | 59 | 0 |
+| `workbench` | 75 | 52 | 59 | 0 |
 | `zenMode` | 8 | 1 | 0 | 0 |
-| All | 534 | 150 | 104 | 39 |
+| All | 535 | 149 | 104 | 39 |
 
 ## Partly
 
@@ -129,7 +129,6 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `workbench.editor.defaultBinaryEditor` | "" | Only `default` and `jupyter-notebook` open a binary file without asking, and the question is a dialog, not a page in the editor. |
 | `workbench.editor.dragToOpenWindow` | true | Only a saved file can be dragged out, and it opens in a new window, not where it is dropped or in a window under the pointer. |
 | `workbench.editor.editorActionsLocation` | default | The actions are Split, Unlock and a More Actions menu (Close All, Close Saved, Lock Group), and in the title bar they are missing where no title bar shows. |
-| `workbench.editor.empty.hint` | text | The one-line hint is not in italics, and its "don't show" acts at once, without a menu. |
 | `workbench.editor.experimental.emptyEditorHintActions` | true | The list has no New Chat Editor entry. |
 | `workbench.editor.historyBasedLanguageDetection` | true | History is the languages open since CodeRed started, and the guesser is not upstream's model. |
 | `workbench.editor.languageDetection` | true | A hand-written guesser of sixteen languages stands in for the model upstream uses, and notebook cells are not detected. |
@@ -743,6 +742,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `workbench.editor.closeEmptyGroups` | true |
 | `workbench.editor.closeOnFileDelete` | false |
 | `workbench.editor.doubleClickTabToToggleEditorGroupSizes` | expand |
+| `workbench.editor.empty.hint` | text |
 | `workbench.editor.enablePreview` | true |
 | `workbench.editor.enablePreviewFromCodeNavigation` | false |
 | `workbench.editor.enablePreviewFromQuickOpen` | false |
