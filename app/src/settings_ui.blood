@@ -4,6 +4,7 @@
 namespace codered
 
 const PREF_ROW: f32 = 50.0
+const PREF_ITEM: f32 = 22.0
 const PREF_APPLY: str = "workbench.settings.applyToAllProfiles"
 
 /// A row of `CATALOG`.
@@ -11,7 +12,7 @@ pub struct PrefRow { pub name: str, pub kind: str, pub value: str, pub choices: 
 
 /// What can be pressed in the settings editor.
 @derive(Copy, Eq)
-pub enum PrefHit { Close, Inside, Json, User, Folder, Group { at: u64 }, Row { at: u64 } }
+pub enum PrefHit { Close, Inside, Json, User, Workspace, Folder, Group { at: u64 }, Row { at: u64 }, Gear { at: u64 }, Item { at: u64 }, Drop { at: u64 }, AddItem }
 
 pub struct PrefsView {
     pub search: codered.core.Doc
@@ -25,12 +26,20 @@ pub struct PrefsView {
     pub top: u64 = 0
     /// Rows that fit the box, as last painted.
     pub fit: u64 = 10
-    pub folder: bool = false
+    pub target: PrefTarget = .User
+    /// The language of an `@lang:` filter, whose "[language]" blocks are shown and written.
+    pub lang: str = ""
+    /// The row whose list or object is open in place, and what's being typed in a row.
+    pub open: str = ""
+    pub typing: Option<PrefTyping> = .None
+    pub input: codered.core.Doc = codered.core.Doc.from_str("")
     /// The table of contents has the keys: arrows and typed letters go through its groups.
     pub toc_keys: bool = false
     /// The settings files as they are, to show each setting's value.
     pub user: str = ""
     pub here: str = ""
+    /// The workspace file's settings, above a folder of a workspace.
+    pub mid: str = ""
 }
 
 pub fn catalog_rows() -> Vec<PrefRow> {
@@ -87,8 +96,17 @@ priv fn bare_value(v: str) -> str {
 /// What a setting is now, as the settings editor's target sees it, and whether that was set there.
 pub fn PrefsView.value_of(p: PrefsView, r: u64) -> (str, bool) {
     let name = p.rows[r].name.clone()
-    if p.folder { if value_in(p.here, name) is .Some(v) { return (v, true) } }
-    if value_in(p.user, name) is .Some(v) { return (v, !p.folder) }
+    let there = !(p.target is .User)
+    // A language's block counts over every plain value.
+    let tries = if p.lang.is_empty() { 1u64 } else { 2 }
+    for n in 0..tries {
+        let block = if n == 0 && !p.lang.is_empty() { "[${p.lang}]" } else { "" }
+        let layers = [if there { p.here.clone() } else { "" }, if there { p.mid.clone() } else { "" }, p.user.clone()]
+        for k in 0..3 {
+            let text = if block.is_empty() { layers[k].clone() } else { value_in(layers[k], block) ?? "" }
+            if value_in(text, name) is .Some(v) { return (v, k == 0 || (!there && k == 2)) }
+        }
+    }
     (p.rows[r].value.clone(), false)
 }
 
@@ -100,27 +118,25 @@ pub fn App.prefs_filter(mut a: App) {
     let .Some(old) = move held else { return }
     let p = move old
     let all = a.prefs_always_advanced()
-    let words: Vec<str> = []
-    let modified = false
-    let advanced = false
-    let ids: Vec<str> = []
     let query = std.text.ascii_lower_str(p.search.buf.all())
-    for w in query.split(" ") {
-        if w.is_empty() { continue }
-        if w == "@modified" { modified = true } else if w == "@tag:advanced" { advanced = true } else if w.starts_with("@id:") { ids.push(w[4..].clone()) } else { words.push(w.clone()) }
-    }
+    let q = pref_query(query)
+    p.lang = q.lang.clone()
+    let strange = !q.lang.is_empty() && !a.pref_language_known(q.lang)
     let fit: Vec<u64> = []
     let leaves: Vec<str> = []
     for r in 0..p.rows.len() {
+        if q.nothing || strange { break }
         let name = std.text.ascii_lower_str(p.rows[r].name)
-        if !ids.is_empty() && !ids.any({ (x: str) -> bool => x == name }) { continue }
-        if advanced && !p.rows[r].advanced { continue }
+        if !q.ids.is_empty() && !pref_id_fits(q.ids, name) { continue }
+        if !q.features.is_empty() && !pref_feature_fits(q.features, p.rows[r].name) { continue }
+        if !q.lang.is_empty() && !pref_per_language(p.rows[r].name) { continue }
+        if q.advanced && !p.rows[r].advanced { continue }
         // Advanced settings stay out unless asked for, by the filter or by their whole name.
-        if p.rows[r].advanced && !all && !advanced && ids.is_empty() && !query.contains(name) { continue }
-        if modified { let (_, set) = p.value_of(r); if !set { continue } }
+        if p.rows[r].advanced && !all && !q.advanced && q.ids.is_empty() && !query.contains(name) { continue }
+        if q.modified { let (_, set) = p.value_of(r); if !set { continue } }
         let (place, label) = pref_title(p.rows[r].name)
         let text = std.text.ascii_lower_str("${p.rows[r].name} $place $label ${p.rows[r].about}")
-        if !words.all({ (w: str) -> bool => text.contains(w) }) { continue }
+        if !q.words.all({ (w: str) -> bool => text.contains(w) }) { continue }
         fit.push(r)
         leaves.push(pref_group(p.rows[r].name))
     }
@@ -159,12 +175,13 @@ pub fn App.prefs_filter(mut a: App) {
 
 pub fn App.prefs_read(mut a: App) needs { std.sys.Fs } {
     let user = (try std.sys.Fs.read_text(a.config("settings.json"))).ok() ?? ""
-    let here = a.folder_settings()
+    let (here, mid) = match a.prefs { .Some(p) => a.pref_texts(p.target), .None => return }
     let held = std.mem.take(mut a.prefs)
     let .Some(old) = move held else { return }
     let p = move old
     p.user = user
     p.here = here
+    p.mid = mid
     a.prefs = .Some(move p)
 }
 
@@ -194,7 +211,7 @@ pub fn App.close_prefs(mut a: App) {
 /// The keys belong to the search box while nothing is over the settings editor.
 pub fn App.follow_prefs(mut a: App) {
     if a.prefs_tabbed() { a.follow_page(); return }
-    if a.prefs is .Some(_) && a.picker is .None && a.question is .None && a.menu is .None { a.focus = .In { field: .Prefs } }
+    if a.prefs is .Some(p) && a.picker is .None && a.question is .None && a.menu is .None { a.focus = .In { field: if p.typing is .Some(_) { Field.PrefItem } else { Field.Prefs } } }
 }
 
 pub fn App.prefs_edit(mut a: App, f: (mut codered.core.Doc) -> ()) {
@@ -204,7 +221,7 @@ pub fn App.prefs_edit(mut a: App, f: (mut codered.core.Doc) -> ()) {
     let v = p.search.version
     f(mut p.search)
     let changed = p.search.version != v
-    if changed { p.at = 0; p.top = 0 }
+    if changed { p.at = 0; p.top = 0; p.typing = .None }
     a.prefs = .Some(move p)
     if changed { a.prefs_filter() }
 }
@@ -224,6 +241,11 @@ priv fn App.prefs_move(mut a: App, at: u64) {
 pub fn App.prefs_key(mut a: App, c: str) -> bool needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
     let (at, page) = match a.prefs { .Some(p) => (p.at, p.fit), .None => return false }
     let tab = a.prefs_tabbed()
+    if a.focus == (Focus.In { field: .PrefItem }) {
+        if c == "enter" { a.pref_commit(); return true }
+        if c == "escape" { a.pref_stop_typing(); return true }
+        return false
+    }
     if tab && a.focus != (Focus.In { field: .Prefs }) { return false }
     if a.toc_has_keys() && (c == "up" || c == "down") {
         let (on, last) = a.toc_at()
@@ -268,19 +290,30 @@ pub fn App.prefs_click(mut a: App, hit: PrefHit) needs { std.sys.Fs, std.os.Libc
         .Close => a.close_prefs()
         .Inside => ()
         .Json => {
-            let folder = a.prefs is .Some(p) && p.folder
+            let target = match a.prefs { .Some(p) => p.target, .None => return }
+            let (path, under) = a.pref_target_file(target)
             a.close_prefs()
             a.focus = .Editor
-            if folder { let path = join(a.root, ".vscode/settings.json"); a.start_folder_settings(); let _ = a.open(path) } else { a.run(.Settings) }
+            if target is .User { a.run(.Settings) } else { if under.is_empty() { start_settings_file(path) }; let _ = a.open(path) }
         }
-        .User | .Folder => {
-            let held = std.mem.take(mut a.prefs)
-            let .Some(old) = move held else { return }
-            let p = move old
-            p.folder = hit is .Folder
-            a.prefs = .Some(move p)
-            a.prefs_filter()
+        .User => a.pref_aim(.User)
+        .Workspace => a.pref_aim(.Workspace)
+        .Folder => {
+            // One folder of several is picked from their names.
+            let given = [Pick { label: a.folders[k].name.clone(), detail: a.folders[k].path.clone(), choice: .Typed { what: "pref:@folder", text: "$k" } } for k in 0..a.folders.len()]
+            a.picker = .Some(Picker { field: field(""), given, fixed: true, hint: "Select workspace folder" })
+            a.focus = .In { field: .Palette }
+            a.refill()
         }
+        .Gear { at } => {
+            let x = a.w / 2.0
+            let y = a.title_h() + 130.0
+            for s in a.canvas.spots { if s.act is .Pref { hit: h } && h == hit { x = s.at.x; y = s.at.y + s.at.h } }
+            a.toc_leave()
+            a.prefs_move(at)
+            a.open_pref_menu(x, y, at)
+        }
+        .Item { .. } | .Drop { .. } | .AddItem => a.pref_item_click(hit)
         .Group { at } => {
             let held = std.mem.take(mut a.prefs)
             let .Some(old) = move held else { return }
@@ -292,36 +325,24 @@ pub fn App.prefs_click(mut a: App, hit: PrefHit) needs { std.sys.Fs, std.os.Libc
             a.prefs = .Some(move p)
             a.prefs_filter()
         }
-        .Row { at } => { a.toc_leave(); a.prefs_move(at); a.prefs_change(at) }
+        .Row { at } => { a.pref_stop_typing(); a.toc_leave(); a.prefs_move(at); a.prefs_change(at) }
     }
 }
 
-priv fn App.start_folder_settings(mut a: App) needs { std.sys.Fs } {
-    let path = join(a.root, ".vscode/settings.json")
+priv fn start_settings_file(path: str) needs { std.sys.Fs } {
     if (try std.sys.Fs.stat(path)).is_ok() { return }
-    let _ = try std.sys.Fs.make_dir_all(join(a.root, ".vscode"))
+    let _ = try std.sys.Fs.make_dir_all(parent_of(path))
     let _ = try std.sys.Fs.write_atomic(path, std.bytes.of_str("{\n}\n"))
 }
 
-/// Writes one setting to the target the editor shows.
-priv fn App.prefs_write(mut a: App, name: str, value: str) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
-    let folder = a.prefs is .Some(p) && p.folder
-    if !folder {
-        let _ = a.set_setting(name, value)
-    } else {
-        let path = join(a.root, ".vscode/settings.json")
-        for f in a.files { if real_path(f.path) == real_path(path) && f.doc.dirty() { a.say("Save settings.json first, so that nothing in it is lost."); return } }
-        let had = if (try std.sys.Fs.stat(path)).is_ok() {
-            let got: Option<str> = try std.sys.Fs.read_text(path)
-            let .Some(text) = got else { a.say_error("Couldn't read the folder's settings.json."); return }
-            text
-        } else { "" }
-        let .Some(text) = with_setting(had, name, value) else { a.say_error("The folder's settings.json has errors. Put them right, and then try again."); return }
-        let _ = try std.sys.Fs.make_dir_all(join(a.root, ".vscode"))
-        if (try std.sys.Fs.write_atomic(path, std.bytes.of_str(text))) is .Err(e) { a.say_error("Couldn't write the folder's settings.json. ${explain(e)}"); return }
-        a.check_disk()
-        a.load_config()
-    }
+/// Shows and writes another settings.json.
+pub fn App.pref_aim(mut a: App, target: PrefTarget) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let held = std.mem.take(mut a.prefs)
+    let .Some(old) = move held else { return }
+    let p = move old
+    p.target = target
+    p.typing = .None
+    a.prefs = .Some(move p)
     a.prefs_read()
     a.prefs_filter()
 }
@@ -332,33 +353,44 @@ pub fn App.prefs_change(mut a: App, at: u64) needs { std.sys.Fs, std.os.Libc, st
     let .Some(p) = a.prefs else { return }
     if at >= p.shown.len() { return }
     let r = p.shown[at]
-    let (name, kind, folder) = (p.rows[r].name.clone(), p.rows[r].kind.clone(), p.folder)
+    let (name, kind, there) = (p.rows[r].name.clone(), p.rows[r].kind.clone(), !(p.target is .User))
     let (now, _) = p.value_of(r)
     let choices = [c.clone() for c in p.rows[r].choices]
-    if folder && p.rows[r].user_only { a.say("$name can only be set in your own settings."); return }
-    if kind == "boolean" && choices.is_empty() { a.prefs_write(name, if now == "true" { "false" } else { "true" }); return }
+    if there && p.rows[r].user_only { a.say("$name can only be set in your own settings."); return }
+    if kind == "boolean" && choices.is_empty() { let path = p.path_of(name); let _ = a.pref_store(path, .Some(if now == "true" { "false" } else { "true" })); return }
     if !choices.is_empty() {
         let given = [Pick { label: c.clone(), detail: "", choice: .Typed { what: "pref:$name", text: c.clone() } } for c in choices]
         a.picker = .Some(Picker { field: field(""), given, fixed: true, hint: name })
+        a.focus = .In { field: .Palette }
+        a.refill()
     } else if kind == "string" || kind == "number" || kind == "integer" {
-        a.picker = .Some(Picker { field: field(bare_value(now)), given: [], fixed: true, asking: "pref:$name", hint: name })
+        a.pref_type(PrefTyping { name }, bare_value(now))
+    } else if pref_has_parts(kind) {
+        let held = std.mem.take(mut a.prefs)
+        let .Some(old) = move held else { return }
+        let p = move old
+        p.open = if p.open == name { "" } else { name }
+        a.prefs = .Some(move p)
+        a.stale = true
     } else {
         a.prefs_click(.Json)
-        return
     }
-    a.focus = .In { field: .Palette }
-    a.refill()
 }
 
-/// What was chosen or typed for a setting.
+/// What was chosen from a list.
 pub fn App.prefs_typed(mut a: App, what: str, text: str) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
     let name = what[5..].clone()
+    if name == "@folder" {
+        let picked: Option<u64> = try std.num.parse_u64(text)
+        if picked is .Some(k) { a.pref_aim(.Folder { at: k }) }
+        a.follow_prefs()
+        return
+    }
     let .Some(p) = a.prefs else { return }
     let kind = ""
     for r in p.rows { if r.name == name { kind = r.kind.clone() } }
-    let number = kind == "number" || kind == "integer"
-    if number && (try std.num.parse_f64(text)).is_err() { a.say("$name takes a number."); a.follow_prefs(); return }
-    a.prefs_write(name, if number || (kind == "boolean" && (text == "true" || text == "false")) { text.clone() } else { json_text(text) })
+    let path = p.path_of(name)
+    let _ = a.pref_store(path, .Some(if kind == "boolean" && (text == "true" || text == "false") { text.clone() } else { json_text(text) }))
     a.follow_prefs()
 }
 
@@ -393,8 +425,12 @@ pub fn App.paint_prefs(mut a: App, page: Option<ui.Rect> = .None) {
     let _ = a.canvas.spot(at, .Pref { hit: .Inside }, .Arrow)
     let _ = a.canvas.label(rect(at.x + 16.0, at.y + 10.0, 120.0, 22.0), "Settings", T_BOLD, t.text)
     let x = at.x + 12.0
-    x += a.pref_button(x, at.y + 74.0, "User", .User, !p.folder)
-    if !a.root.is_empty() && a.space.is_empty() { x += a.pref_button(x, at.y + 74.0, "Folder", .Folder, p.folder) }
+    x += a.pref_button(x, at.y + 74.0, "User", .User, p.target is .User)
+    if !a.bare() { x += a.pref_button(x, at.y + 74.0, "Workspace", .Workspace, p.target is .Workspace) }
+    if !a.space.is_empty() && !a.folders.is_empty() {
+        let label = match p.target { .Folder { at } => if at < a.folders.len() { "${a.folders[at].name} ▾" } else { "Folder ▾" }, _ => "Folder ▾" }
+        x += a.pref_button(x, at.y + 74.0, label, .Folder, p.target is .Folder)
+    }
     let json_w = a.canvas.width("Open Settings (JSON)", T_UI) + 16.0
     let _ = a.pref_button(at.x + at.w - json_w - 12.0, at.y + 74.0, "Open Settings (JSON)", .Json, false)
     let close = rect(at.x + at.w - 34.0, at.y + 8.0, 26.0, 26.0)
@@ -426,42 +462,113 @@ pub fn App.paint_prefs(mut a: App, page: Option<ui.Rect> = .None) {
             let _ = a.canvas.label(rect(r.x + inset, y, r.w - inset - 4.0, 22.0), shown, T_UI, if on { t.on_select ?? t.text } else { t.dim })
         }
     }
-    p.fit = std.num.max(std.f32.max((at.y + at.h - y0 - 4.0) / PREF_ROW, 1.0).to_u64(), 1)
-    if p.at >= p.top + p.fit { p.top = p.at + 1 - p.fit }
     let x = at.x + left + 14.0
     let wide = at.w - left - 28.0
-    if p.shown.is_empty() { let _ = a.canvas.label(rect(x, y0 + 8.0, wide, 22.0), "No Settings Found", T_UI, t.dim) }
-    for n in p.top..std.num.min(p.top + p.fit, p.shown.len()) {
-        let row = p.shown[n]
-        let y = y0 + 4.0 + (n - p.top).to_f32() * PREF_ROW
-        let r = rect(x - 8.0, y, wide + 16.0, PREF_ROW - 4.0)
-        let hot = a.canvas.spot(r, .Pref { hit: .Row { at: n } }, .Hand)
-        if n == p.at { a.canvas.fill(r, t.select, 4.0) } else if hot { a.canvas.fill(r, t.hover, 4.0) }
-        let (value, set) = p.value_of(row)
-        let shown = if p.rows[row].kind == "boolean" && p.rows[row].choices.is_empty() { (if value == "true" { "☑ on" } else { "☐ off" }).clone() } else if value.is_empty() { "default" } else { bare_value(value) }
-        let vw = std.f32.min(a.canvas.width(shown, T_UI), wide * 0.35)
-        let (place, label) = pref_title(p.rows[row].name)
-        let main = if n == p.at { t.on_select ?? t.text } else { t.text }
-        let soft = if n == p.at { t.on_select ?? t.dim } else { t.dim }
-        let head = "$place: $label${if set { "  (modified)" } else { "" }}"
-        let _ = a.canvas.label(rect(x, y + 2.0, wide - vw - 16.0, 22.0), head, T_BOLD, main)
-        let _ = a.canvas.label(rect(x, y + 23.0, wide - vw - 16.0, 20.0), p.rows[row].about, T_SMALL, soft)
-        let _ = a.canvas.label(rect(x + wide - vw, y + 2.0, vw + 1.0, 22.0), shown, T_UI, main)
-    }
+    a.paint_pref_rows(mut p, rect(x, y0, wide, at.y + at.h - y0))
     a.prefs = .Some(move p)
     a.paint_field(rect(at.x + 12.0, at.y + 40.0, at.w - 24.0, 28.0), .Prefs, "Search settings")
 }
 
 /// Upstream's default settings as a file: each with its description above it.
+/// The height of a row: a list or object that is open has its items below it.
+priv fn PrefsView.row_high(p: PrefsView, row: u64) -> f32 {
+    if p.rows[row].name != p.open || !pref_has_parts(p.rows[row].kind) { return PREF_ROW }
+    PREF_ROW + (p.items_of(row).len() + 1).to_f32() * PREF_ITEM + (if p.typing is .Some(t) && t.new_item { PREF_ITEM } else { 0.0 })
+}
+
+priv fn App.paint_pref_rows(mut a: App, mut p: PrefsView, area: ui.Rect) {
+    let t = a.skin(.Quick)
+    let (x, y0, wide) = (area.x, area.y, area.w)
+    let room = area.h - 4.0
+    // The marked row stays in view, whatever the rows above it hold.
+    while p.top < p.at && p.at < p.shown.len() {
+        let high: f32 = 0.0
+        for n in p.top..(p.at + 1) { high += p.row_high(p.shown[n]) }
+        if high <= room { break }
+        p.top += 1
+    }
+    if p.shown.is_empty() { let _ = a.canvas.label(rect(x, y0 + 8.0, wide, 22.0), "No Settings Found", T_UI, t.dim) }
+    let y = y0 + 4.0
+    let n = p.top
+    let whole: u64 = 0
+    while n < p.shown.len() && y + 20.0 < y0 + area.h {
+        let row = p.shown[n]
+        let high = p.row_high(row)
+        if y + high <= y0 + area.h { whole += 1 }
+        let r = rect(x - 8.0, y, wide + 16.0, PREF_ROW - 4.0)
+        let hot = a.canvas.spot(r, .Pref { hit: .Row { at: n } }, .Hand)
+        if n == p.at { a.canvas.fill(r, t.select, 4.0) } else if hot { a.canvas.fill(r, t.hover, 4.0) }
+        let (value, set) = p.value_of(row)
+        let parts = pref_has_parts(p.rows[row].kind)
+        let shown = if parts { (if p.rows[row].name == p.open { "▾ " } else { "▸ " }).concat("${p.items_of(row).len()} items") } else if p.rows[row].kind == "boolean" && p.rows[row].choices.is_empty() { (if value == "true" { "☑ on" } else { "☐ off" }).clone() } else if value.is_empty() { "default" } else { bare_value(value) }
+        let vw = std.f32.min(a.canvas.width(shown, T_UI), wide * 0.35)
+        let (place, label) = pref_title(p.rows[row].name)
+        let main = if n == p.at { t.on_select ?? t.text } else { t.text }
+        let soft = if n == p.at { t.on_select ?? t.dim } else { t.dim }
+        let head = "$place: $label${if set { "  (modified)" } else { "" }}"
+        // The gear stands at the left of the row that is marked or pointed at.
+        let gear = rect(x - 4.0, y + 4.0, 18.0, 18.0)
+        if n == p.at || hot {
+            if a.canvas.spot(gear, .Pref { hit: .Gear { at: n } }, .Hand) { a.canvas.fill(gear, t.hover, 4.0) }
+            a.canvas.icon(gear, "gearshape", 12.0, soft)
+        }
+        let tx = x + 18.0
+        let _ = a.canvas.label(rect(tx, y + 2.0, wide - 18.0 - vw - 16.0, 22.0), head, T_BOLD, main)
+        let _ = a.canvas.label(rect(tx, y + 23.0, wide - 18.0 - vw - 16.0, 20.0), p.rows[row].about, T_SMALL, soft)
+        let typing = p.typing is .Some(ty) && ty.name == p.rows[row].name && !parts
+        if typing { a.paint_field(rect(x + wide - std.f32.max(wide * 0.35, 120.0), y + 2.0, std.f32.max(wide * 0.35, 120.0), 22.0), .PrefItem, "Value") } else { let _ = a.canvas.label(rect(x + wide - vw, y + 2.0, vw + 1.0, 22.0), shown, T_UI, main) }
+        if parts && p.rows[row].name == p.open { a.paint_pref_items(p, row, rect(x + 18.0, y + PREF_ROW - 2.0, wide - 18.0, high - PREF_ROW)) }
+        y += high
+        n += 1
+    }
+    p.fit = std.num.max(whole, 1)
+}
+
+priv fn App.paint_pref_items(mut a: App, p: PrefsView, row: u64, at: ui.Rect) {
+    let t = a.skin(.Quick)
+    let items = p.items_of(row)
+    let array = p.rows[row].kind == "array"
+    let y = at.y
+    let typing: Option<PrefTyping> = match p.typing { .Some(ty) => if ty.name == p.rows[row].name { .Some(ty.clone()) } else { .None }, .None => .None }
+    for k in 0..items.len() {
+        let r = rect(at.x, y, at.w - 30.0, PREF_ITEM)
+        let editing = typing is .Some(ty) && !ty.new_item && (if array { ty.item == Option<u64>.Some(k) } else { ty.key == items[k].key })
+        let word = if array { items[k].value.clone() } else { "${items[k].key}: ${items[k].value}" }
+        if editing {
+            let shift = if array { 0.0f32 } else { std.f32.min(a.canvas.width("${items[k].key}: ", T_UI), r.w * 0.5) }
+            if !array { let _ = a.canvas.label(rect(r.x + 4.0, y, shift, PREF_ITEM), "${items[k].key}: ", T_UI, t.dim) }
+            a.paint_field(rect(r.x + shift, y, r.w - shift, PREF_ITEM - 2.0), .PrefItem, "Value")
+        } else {
+            if a.canvas.spot(r, .Pref { hit: .Item { at: k } }, .Hand) { a.canvas.fill(r, t.hover, 4.0) }
+            let _ = a.canvas.label(rect(r.x + 4.0, y, r.w - 8.0, PREF_ITEM), word, T_UI, if items[k].here { t.text } else { t.dim })
+        }
+        let drop = rect(at.x + at.w - 24.0, y + 2.0, 18.0, 18.0)
+        if a.canvas.spot(drop, .Pref { hit: .Drop { at: k } }, .Hand) { a.canvas.fill(drop, t.hover, 4.0) }
+        a.canvas.icon(drop, "xmark", 10.0, t.dim)
+        y += PREF_ITEM
+    }
+    if typing is .Some(ty) && ty.new_item {
+        let label = if ty.asks_key || array { "" } else { "${ty.key}: " }
+        let shift = if label.is_empty() { 0.0f32 } else { std.f32.min(a.canvas.width(label, T_UI), at.w * 0.5) }
+        if !label.is_empty() { let _ = a.canvas.label(rect(at.x + 4.0, y, shift, PREF_ITEM), label, T_UI, t.dim) }
+        a.paint_field(rect(at.x + shift, y, at.w - 30.0 - shift, PREF_ITEM - 2.0), .PrefItem, if ty.asks_key { "Key" } else { "Value" })
+        y += PREF_ITEM
+    }
+    let add = rect(at.x, y, a.canvas.width("Add Item", T_UI) + 16.0, PREF_ITEM - 2.0)
+    if a.canvas.spot(add, .Pref { hit: .AddItem }, .Hand) { a.canvas.fill(add, t.hover, 4.0) }
+    let _ = a.canvas.label(rect(add.x + 8.0, add.y, add.w, add.h), "Add Item", T_UI, t.accent)
+}
+
 pub fn default_settings_text() -> str {
     let out = "{\n"
     let last = ""
     for r in catalog_rows() {
-        if r.value.is_empty() { continue }
+        let value = made_by_code(r.name, r.value)
+        if value.is_empty() { continue }
         let g = pref_group(r.name)
         if g != last { out.push("\n    // $g\n\n"); last = g }
         if !r.about.is_empty() { out.push("    // ${r.about}\n") }
-        out.push("    \"${r.name}\": ${r.value},\n")
+        out.push("    \"${r.name}\": $value,\n")
     }
     out.push("}\n")
     out
@@ -473,6 +580,12 @@ pub fn App.default_keys_text(a: App) -> str {
         for k in c.defaults() { out.push("    { \"key\": ${json_text(k)}, \"command\": ${json_text(c.id)} },\n") }
     }
     out.push("]\n")
+    // As upstream's file ends: what has no key of its own.
+    let unbound = [c.id.clone() for c in a.commands if c.defaults().is_empty()]
+    if !unbound.is_empty() {
+        out.push("\n// Here are other available commands:\n")
+        for id in unbound { out.push("// - $id\n") }
+    }
     out
 }
 
@@ -576,7 +689,12 @@ pub fn App.say_pref(a: App, hit: PrefHit) -> str {
         .Inside => ""
         .Json => "Open Settings (JSON)"
         .User => "User settings"
+        .Workspace => "Workspace settings"
         .Folder => "Folder settings"
+        .Gear { at } => if at < p.shown.len() { "More actions for ${p.rows[p.shown[at]].name}" } else { "" }
+        .Item { at } => "Item ${at + 1}"
+        .Drop { at } => "Remove item ${at + 1}"
+        .AddItem => "Add Item"
         .Group { at } => if at == 0 || at > p.groups.len() { "All Settings" } else { p.groups[at - 1].0.clone() }
         .Row { at } => {
             if at >= p.shown.len() { return "" }
