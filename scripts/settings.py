@@ -159,6 +159,7 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # Read, but not all of it does what upstream does.
 PARTLY = {
+    'debug.inlineValues': 'Pointing at a value that was cut short does not show it whole.',
     'debug.allowBreakpointsEverywhere': 'There are no debugger extensions to say which languages take breakpoints; a fixed list of programming languages does.',
     'debug.autoExpandLazyVariables': '`auto` never expands: CodeRed is not told whether a screen reader is on.',
     'editor.dropIntoEditor.enabled': 'Only files dragged from the explorer can be dropped into text, not ones from other programs.',
@@ -210,7 +211,6 @@ PARTLY = {
     'files.readonlyInclude': 'Remote files are not covered.',
     'files.readonlyExclude': 'Remote files are not covered.',
     'files.readonlyFromPermissions': 'Remote files are not covered.',
-    'files.trimTrailingWhitespaceInRegexAndStrings': "Goes by what's coloured as a string; regular expressions coloured otherwise are trimmed.",
     'editor.snippets.codeActions.enabled': 'The light bulb does not show where snippets are all there is.',
     'editor.rename.enablePreview': 'The preview is a list to tick off, not the Refactor Preview view, and file operations cannot be left out of it.',
     'editor.inlayHints.enabled': 'Wrapping does not count the room hints take, and they cannot be clicked or hovered.',

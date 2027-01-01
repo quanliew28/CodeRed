@@ -1366,3 +1366,68 @@ test "debug settings: showInlineBreakpointCandidates draws where a line can be s
         }?
     }
 }
+
+/// Starts session "A" on `dir`/a.c and stops it on line `line`, with one scope holding `vars`.
+priv fn App.debug_stand(mut a: App, dir: str, line: u64, vars: str) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    a.start_debug("A", false)
+    a.debug_reply("initialize", "{}")
+    a.feed_stop(0, "step")
+    a.debug_reply("stackTrace", "{\"stackFrames\":[{\"id\":5,\"name\":\"f\",\"line\":$line,\"column\":30,\"source\":{\"path\":\"$dir/a.c\"}}]}")
+    a.debug_reply("scopes", "{\"scopes\":[{\"name\":\"Locals\",\"variablesReference\":7,\"expensive\":false}]}")
+    a.debug_reply("variables", "{\"variables\":[$vars]}")
+}
+
+test "debug settings: inlineValues writes what variables hold after their lines" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.fake_ready(dir)
+            let _ = try write("$dir/a.c", "int x = 1; // y\nchar *s = \"x\";\nf(x, y);\ny = 3;\n")
+            assert a.open("$dir/a.c")
+            a.w = 1000.0
+            a.h = 700.0
+            let vars = "{\"name\":\"x\",\"value\":\"41\",\"variablesReference\":0},{\"name\":\"y\",\"value\":\"7\",\"variablesReference\":0}"
+            // Without a server that says where values go, "auto" shows none.
+            for (json, on) in [("{}", false), ("{\"debug.inlineValues\": \"auto\"}", false), ("{\"debug.inlineValues\": \"on\"}", true), ("{\"debug.inlineValues\": true}", true), ("{\"debug.inlineValues\": \"off\"}", false), ("{\"debug.inlineValues\": \"yes\"}", false)] {
+                a.with(json)
+                a.debug_stand(dir, 3, vars)
+                a.paint()
+                let words = a.canvas.words()
+                assert words.contains("x = 41, y = 7") == on && words.contains("\nx = 41\n") == on
+                // Names in comments and strings don't count, nor lines past where it stands.
+                assert !words.contains("y = 7, x = 41") && words.count("x = 41") == if on { 2 } else { 0 }
+                a.feed_end()
+                a.step_debug()
+                a.paint()
+                assert !a.canvas.words().contains("x = 41")
+            }
+        }?
+    }
+}
+
+test "debug settings: inlineValues asks the language server where values go" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        for (settings, shown) in [("{}", true), ("{\"debug.inlineValues\": \"on\"}", true), ("{\"debug.inlineValues\": \"off\"}", false)] {
+            lang_at(settings, "total = price;\nnext();\n", ["inlineValueProvider"]) { mut a, dir =>
+                let _ = try std.sys.Fs.make_dir_all("$dir/.vscode")
+                let _ = try write("$dir/.vscode/launch.json", fake_launch(dir))
+                a.settings.debuggers = [("fake", ["no-such-program"])]
+                a.w = 1000.0
+                a.h = 700.0
+                a.debug_stand(dir, 2, "{\"name\":\"Price\",\"value\":\"9\",\"variablesReference\":0}")
+                let asked = a.inline_said().contains("textDocument/inlineValue")
+                assert asked == shown
+                if shown {
+                    assert a.inline_said().contains("\"frameId\":5")
+                    a.answers("[{\"range\":{\"start\":{\"line\":0,\"character\":8},\"end\":{\"line\":0,\"character\":13}},\"caseSensitiveLookup\":false},{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":5}},\"text\":\"first\"},{\"range\":{\"start\":{\"line\":1,\"character\":0},\"end\":{\"line\":1,\"character\":4}},\"expression\":\"n+1\"}]")
+                    a.debug_reply("evaluate", "{\"result\":\"2\",\"variablesReference\":0}")
+                    a.paint()
+                    let words = a.canvas.words()
+                    assert words.contains("first, price = 9") && words.contains("n+1 = 2")
+                }
+                a.feed_end()
+            }?
+        }
+    }
+}
+
+priv fn App.inline_said(a: App) -> str { std.text.from_utf8_lossy(a.talks[0].session.out) }
