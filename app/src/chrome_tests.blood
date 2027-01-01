@@ -1,0 +1,134 @@
+/// The window's looks and the settings about them.
+namespace codered
+
+/// Writes the user's settings and reads them, as saving settings.json does.
+priv fn App.chrome_set(mut a: App, json: str) needs { std.sys.Fs, std.sys.Process } {
+    let _ = try std.sys.Fs.make_dir_all(a.home)
+    assert (try std.sys.Fs.write_atomic(join(a.home, "settings.json"), std.bytes.of_str(json))).is_ok()
+    a.load_config()
+}
+
+test "the themes that follow the system: defaults, detection, high contrast and bad values" {
+    let plain = Settings.parse("{}")
+    let c = plain.chrome
+    assert !c.detect_scheme && c.detect_contrast && c.system_theme == "default" && c.reduce_motion == "auto" && c.reduce_transparency == "off"
+    let light = SystemLook { known: true, dark: false }
+    let dark = SystemLook { known: true, dark: true }
+    // Nothing follows until it's asked for, but high contrast does by default.
+    assert c.theme_for("Mine", light) == "Mine" && c.theme_for("Mine", dark) == "Mine"
+    assert c.theme_for("Mine", SystemLook { known: true, dark: true, contrast: true }) == "CodeRed High Contrast"
+    assert c.theme_for("Mine", SystemLook { known: true, dark: false, contrast: true }) == "CodeRed High Contrast Light"
+    let on = Settings.parse("{\"window.autoDetectColorScheme\": true, \"workbench.preferredDarkColorTheme\": \"D\", \"workbench.preferredLightColorTheme\": \"L\", \"workbench.preferredHighContrastColorTheme\": \"HD\", \"workbench.preferredHighContrastLightColorTheme\": \"HL\"}").chrome
+    assert on.theme_for("Mine", dark) == "D" && on.theme_for("Mine", light) == "L" && on.theme_for("Mine", SystemLook {}) == "Mine"
+    assert on.theme_for("Mine", SystemLook { known: true, dark: true, contrast: true }) == "HD" && on.theme_for("Mine", SystemLook { known: true, dark: false, contrast: true }) == "HL"
+    let off = Settings.parse("{\"window.autoDetectHighContrast\": false}").chrome
+    assert off.theme_for("Mine", SystemLook { known: true, dark: true, contrast: true }) == "Mine"
+    let bad = Settings.parse("{\"window.autoDetectColorScheme\": \"yes\", \"window.autoDetectHighContrast\": 0, \"window.systemColorTheme\": \"blue\", \"workbench.preferredDarkColorTheme\": \"  \", \"workbench.reduceMotion\": true, \"workbench.reduceTransparency\": \"sometimes\"}").chrome
+    assert !bad.detect_scheme && bad.detect_contrast && bad.system_theme == "default" && bad.dark_theme == "CodeRed Dark" && bad.reduce_motion == "auto" && bad.reduce_transparency == "off"
+    // A folder's settings don't say what only the user's may.
+    let folder = Settings.parse("{}", "{\"window.autoDetectHighContrast\": false, \"window.systemColorTheme\": \"light\"}").chrome
+    assert folder.detect_contrast && folder.system_theme == "default"
+    assert !built_theme("CodeRed High Contrast Light").dark && built_theme("CodeRed High Contrast").dark && built_theme("Default High Contrast").dark
+}
+
+test "the colours change with the system, and the theme list writes the setting that's in force" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.chrome_set("{\"window.autoDetectColorScheme\": true}")
+            assert a.settings.theme == "CodeRed Dark" && a.theme.dark && a.theme_key() == "workbench.colorTheme"
+            a.system_is(SystemLook { known: true, dark: false })
+            assert a.settings.theme == "CodeRed Light" && !a.theme.dark && a.theme_key() == "workbench.preferredLightColorTheme"
+            // Reading the settings again keeps to the system.
+            a.load_config()
+            assert !a.theme.dark
+            a.take_look_of(.Theme { name: "CodeRed High Contrast Light" })
+            let written = (try got(join(a.home, "settings.json"))).ok() ?? ""
+            assert written.contains("workbench.preferredLightColorTheme") && !written.contains("workbench.colorTheme")
+            assert a.settings.theme == "CodeRed High Contrast Light"
+            a.system_is(SystemLook { known: true, dark: true })
+            assert a.settings.theme == "CodeRed Dark" && a.theme.dark
+            a.system_is(SystemLook { known: true, dark: true, contrast: true })
+            assert a.settings.theme == "CodeRed High Contrast" && a.theme_key() == "workbench.preferredHighContrastColorTheme"
+            // Without the settings the system changes nothing but the contrast.
+            a.chrome_set("{\"window.autoDetectHighContrast\": false}")
+            assert a.settings.theme == "CodeRed Dark" && a.theme_key() == "workbench.colorTheme"
+            // What was seen is there at the next start.
+            a.keep_look()
+            let b = App.new(a.home)
+            b.recall_look()
+            assert b.look_watch.seen == a.look_watch.seen
+        }?
+    }
+}
+
+test "the system's widgets and motion follow the settings or the system" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.look_watch.seen = SystemLook { known: true, dark: false, still: true, solid: true }
+            a.chrome_set("{}")
+            // "default" is the system's, though the theme is dark.
+            assert a.theme.dark && !a.widgets_dark() && a.motion_reduced() && !a.transparency_reduced()
+            a.chrome_set("{\"window.systemColorTheme\": \"auto\", \"workbench.reduceMotion\": \"off\", \"workbench.reduceTransparency\": \"auto\"}")
+            assert a.widgets_dark() == !(std.os.target() is .Linux) && !a.motion_reduced() && a.transparency_reduced()
+            a.chrome_set("{\"window.systemColorTheme\": \"light\", \"workbench.reduceMotion\": \"on\", \"workbench.reduceTransparency\": \"on\"}")
+            a.look_watch.seen = SystemLook { known: true, dark: true }
+            assert a.widgets_dark() == (std.os.target() is .Linux) && a.motion_reduced() && a.transparency_reduced()
+        }?
+    }
+}
+
+test "what the system's programs print is understood on each system" {
+    let mac = SystemLook {}
+    mac.answer(.MacOs, .Scheme, false, "")
+    assert mac.known && !mac.dark
+    mac.answer(.MacOs, .Scheme, true, "Dark\n")
+    mac.answer(.MacOs, .Contrast, true, "0\n")
+    mac.answer(.MacOs, .Invert, true, "1\n")
+    mac.answer(.MacOs, .Motion, true, "1\n")
+    mac.answer(.MacOs, .Transparency, false, "")
+    assert mac.dark && mac.contrast && mac.still && !mac.solid
+    let win = SystemLook {}
+    win.answer(.Windows, .Scheme, true, "\r\nHKEY_CURRENT_USER\\x\r\n    AppsUseLightTheme    REG_DWORD    0x0\r\n")
+    win.answer(.Windows, .Contrast, true, "    Flags    REG_SZ    127\r\n")
+    win.answer(.Windows, .Transparency, true, "    EnableTransparency    REG_DWORD    0x0\r\n")
+    assert win.known && win.dark && win.contrast && win.solid
+    let bad = SystemLook {}
+    bad.answer(.Windows, .Scheme, true, "ERROR")
+    bad.answer(.Windows, .Scheme, false, "0x0")
+    assert !bad.known
+    let linux = SystemLook {}
+    linux.answer(.Linux, .Scheme, true, "'prefer-dark'\n")
+    linux.answer(.Linux, .Motion, true, "false\n")
+    linux.answer(.Linux, .Contrast, true, "true\n")
+    assert linux.known && linux.dark && linux.still && linux.contrast
+    for (_, argv) in look_questions(std.os.target()) { assert argv[0].starts_with("/") || argv[0].starts_with("C:/") }
+}
+
+test "the system is asked now and then, and its answers change the colours" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.chrome_set("{\"window.autoDetectColorScheme\": true}")
+            // Git's questions are not these.
+            a.errands.clear()
+            a.ask_system_look()
+            let n = look_questions(std.os.target()).len()
+            assert a.errands.len() == n && a.look_watch.asked.len() == n
+            // Not again while one round is out, nor right after it.
+            a.ask_system_look()
+            assert a.errands.len() == n
+            let light = match std.os.target() { .MacOs => "", .Windows => "0x1", _ => "'default'" }
+            let first = !(std.os.target() is .MacOs)
+            for (id, ask) in a.look_watch.asked.clone() {
+                let scheme = ask is .Scheme
+                a.errand_done(Done { id, code: if scheme && first { 0u8 } else { 1u8 }, out: std.bytes.of_str(if scheme { light } else { "" }), err: "" })
+            }
+            a.errands.clear()
+            assert a.look_watch.asked.is_empty() && !a.theme.dark
+            a.ask_system_look()
+            assert a.errands.is_empty()
+            a.ask_look_soon()
+            a.ask_system_look()
+            assert a.errands.len() == n
+        }?
+    }
+}

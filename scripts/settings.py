@@ -159,6 +159,10 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # Read, but not all of it does what upstream does.
 PARTLY = {
+    'window.autoDetectColorScheme': "A change of the system's colours is noticed when the window gets the keyboard or within 30 seconds, not at once.",
+    'window.autoDetectHighContrast': "A change is noticed when the window gets the keyboard or within 30 seconds; on Windows, light or dark goes by the apps' theme.",
+    'window.systemColorTheme': "What the system is set to is looked up when the window gets the keyboard or within 30 seconds of a change.",
+    'workbench.reduceMotion': "On Windows the system's choice is not read, and a change elsewhere takes up to 30 seconds to be noticed.",
     'editor.dropIntoEditor.enabled': 'Only files dragged from the explorer can be dropped into text, not ones from other programs.',
     'editor.foldingStrategy': "A server's `workspace/foldingRange/refresh` is not heeded: its ranges are asked for again only after an edit.",
     'editor.foldingImportsByDefault': 'A file closed and opened again has its imports closed again, even if they were left open.',
