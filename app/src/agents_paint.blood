@@ -1,0 +1,492 @@
+/// Painting the Chat view: the conversation, what's asked, what changed, and the box to type in.
+namespace codered
+
+@derive(Copy, Eq)
+pub enum Tone { Said, Dim, Bold, Bad, Added, Removed, You }
+
+/// Rows that look the same. With `flip`, a click on them opens or shuts what belongs to them.
+pub struct ChatBlock { pub tone: Tone, pub page: Page, pub flip: bool = false }
+
+/// An item laid out, kept until what it was made from changes.
+pub struct ChatLaid { pub key: str = "", pub blocks: Vec<ChatBlock> = [], pub h: f32 = 0.0 }
+
+priv const PAD: f32 = 12.0
+priv const GAP: f32 = 10.0
+priv const INPUT_LINE: f32 = 18.0
+priv const INPUT_ROWS: u64 = 8
+
+pub fn App.chat_w(a: App) -> f32 { if a.chat.open { std.f32.clamp(a.chat.w, 260.0, std.f32.max(a.w * 0.5, 260.0)) } else { 0.0 } }
+
+pub fn App.size_chat(mut a: App, x: f32) {
+    a.chat.w = std.f32.clamp(if a.side_is_right() { x } else { a.w - x }, 260.0, std.f32.max(a.w * 0.5, 260.0))
+    a.stale = true
+}
+
+/// Lines no longer than can be laid out quickly, and tabs as blanks.
+priv fn broken(text: str) -> str {
+    let out = ""
+    let run: u64 = 0
+    for ch in text.replace("\r", "").chars() {
+        if ch == '\n' { out.push("\n"); run = 0; continue }
+        if run >= 300 { out.push("\n"); run = 0 }
+        if ch == '\t' { out.push("    "); run += 4 } else { out.push(std.text.from_scalar(ch)); run += 1 }
+    }
+    out
+}
+
+priv fn App.words(a: App, text: str, w: f32, tone: Tone, code: bool = false) -> ChatBlock {
+    let p = Page {}
+    a.flow(mut p, [Said { text: broken(text), code }], 0.0, w, tone is .Bold)
+    ChatBlock { tone, page: move p }
+}
+
+/// An answer in Markdown. Links are written out in full, and nothing is there to press.
+priv fn App.markdown(a: App, text: str, w: f32, tone: Tone) -> Vec<ChatBlock> {
+    let out: Vec<ChatBlock> = []
+    let from: u64 = 0
+    // Read in parts, each one small enough to be read whole.
+    while from < text.len() {
+        let to = text.len()
+        if to - from > 50_000 {
+            to = std.text.floor_char_boundary(text, from + 50_000)
+            let cut = to
+            while cut > from + 25_000 && text.byte(cut - 1) != '\n' { cut -= 1 }
+            if text.byte(cut - 1) == '\n' { to = cut }
+        }
+        let paras = prose_of(text[from..to].clone())
+        for i in 0..paras.len() {
+            let said = paras[i].said.clone()
+            paras[i].said = []
+            for s in said {
+                let link = s.link.clone()
+                let label = s.text.clone()
+                paras[i].said.push(Said { text: s.text.clone(), bold: s.bold, code: s.code })
+                if !link.is_empty() && link != label { paras[i].said.push(Said { text: " <${codered.acp.shown(link)}>" }) }
+            }
+        }
+        let p = Page {}
+        a.flow_all(mut p, paras, w)
+        out.push(ChatBlock { tone, page: move p })
+        from = to
+    }
+    out
+}
+
+/// What's different, with three lines of what isn't around it.
+priv fn App.differences(a: App, old: str, new: str, w: f32, mut out: Vec<ChatBlock>) {
+    let was = old.split("\n")
+    let now = new.split("\n")
+    let edits = diff.diff_lines(std.bytes.of_str(old), std.bytes.of_str(new))
+    for k in 0..edits.len() {
+        let e = edits[k]
+        let lines: Vec<str> = []
+        match e.op {
+            .Equal => {
+                let end = std.num.min(e.a_start + e.a_len, was.len())
+                let start = std.num.min(e.a_start, end)
+                let head = if k > 0 { std.num.min(3, end - start) } else { 0 }
+                let tail = if k + 1 < edits.len() { std.num.min(3, end - start - head) } else { 0 }
+                for i in start..start + head { lines.push("  ${was[i]}") }
+                if end - start > head + tail { lines.push("  …") }
+                for i in end - tail..end { lines.push("  ${was[i]}") }
+            }
+            .Delete => for i in e.a_start..std.num.min(e.a_start + e.a_len, was.len()) { lines.push("- ${was[i]}") }
+            .Insert => for i in e.b_start..std.num.min(e.b_start + e.b_len, now.len()) { lines.push("+ ${now[i]}") }
+        }
+        if lines.is_empty() { continue }
+        let tone: Tone = match e.op { .Equal => .Dim, .Delete => .Removed, .Insert => .Added }
+        out.push(a.words(codered.acp.shown(std.text.join(lines, "\n")), w, tone, true))
+    }
+}
+
+/// Everything about a tool call: nothing is left out, since somebody may be deciding on it.
+priv fn App.call_blocks(a: App, c: codered.acp.Call, w: f32, mut out: Vec<ChatBlock>) {
+    out.push(a.words("Kind: ${codered.acp.shown(c.kind)}", w, .Dim))
+    for p in c.places { out.push(a.words(codered.acp.shown(p), w, .Dim, true)) }
+    if !c.input.is_empty() { out.push(a.words(codered.acp.shown(c.input), w, .Said, true)) }
+    for part in c.content {
+        match part {
+            .Words { text } => if !text.is_empty() { out.push(a.words(codered.acp.shown(text), w, .Said, true)) }
+            .Diff { path, old, new, made } => {
+                out.push(a.words("${codered.acp.shown(path)}${if made { " (new file)" } else { "" }}", w, .Bold))
+                a.differences(old, new, w, mut out)
+            }
+            .Other { what } => out.push(a.words("[${codered.acp.shown(what)}]", w, .Dim))
+        }
+    }
+}
+
+priv fn mark_of(status: str) -> str { match status { "completed" => "✓", "failed" => "✗", "cancelled" => "–", "in_progress" => "◐", _ => "○" } }
+
+priv fn App.lay_item(a: App, i: u64, w: f32) -> Vec<ChatBlock> {
+    let item = a.chat.talk[0].session.items[i]
+    let open = a.chat.flipped.contains(i)
+    let out: Vec<ChatBlock> = []
+    match item.who {
+        .You => out.push(a.words(item.text, w - 16.0, .You))
+        .Agent => return a.markdown(item.text, w, .Said)
+        .Thought => {
+            let head = a.words("${if open { "▾" } else { "▸" }} Thinking", w, .Dim)
+            head.flip = true
+            out.push(move head)
+            if open { for b in a.markdown(item.text, w, .Dim) { out.push(b.clone()) } }
+        }
+        .Tool => {
+            let c = item.call
+            let title = if c.title.is_empty() { c.kind.clone() } else { c.title.clone() }
+            let head = a.words("${if open { "▾" } else { "▸" }} ${mark_of(c.status)} ${codered.acp.shown(title)}${if c.status == "cancelled" { " (cancelled)" } else if c.status == "failed" { " (failed)" } else { "" }}", w, if c.status == "failed" { .Bad } else { .Said })
+            head.flip = true
+            out.push(move head)
+            if open { a.call_blocks(c, w, mut out) } else {
+                let files: Vec<str> = []
+                for part in c.content { if part is .Diff { path, .. } { files.push(a.inside(path)) } }
+                if !files.is_empty() { out.push(a.words(codered.acp.shown(std.text.join(files, ", ")), w, .Dim)) }
+            }
+        }
+        .Note => out.push(a.words(codered.acp.shown(item.text), w, .Dim))
+        .Wrong => out.push(a.words(codered.acp.shown(item.text), w, .Bad))
+    }
+    out
+}
+
+priv fn height_of(blocks: Vec<ChatBlock>) -> f32 { let h: f32 = 0.0; for b in blocks { h += b.page.h + if b.tone is .You { 14.0 } else { 2.0 } }; h }
+
+/// Paints blocks from `y` down, those rows that show between `top` and `bottom`.
+priv fn App.paint_blocks(mut a: App, blocks: Vec<ChatBlock>, x: f32, y: f32, w: f32, top: f32, bottom: f32, flip: Option<u64>) {
+    let t = a.skin(.Side)
+    let at = y
+    for b in blocks {
+        let you = b.tone is .You
+        let high = b.page.h + if you { 14.0 } else { 2.0 }
+        if at + high >= top && at < bottom {
+            let left = if you { x + 8.0 } else { x }
+            let first = if you { at + 6.0 } else { at }
+            if you { a.canvas.fill(rect(x, at, w, high - 2.0), t.active, 6.0) }
+            if b.flip && flip is .Some(i) { if a.canvas.spot(rect(x, at, w, high), .Chat { act: .Flip { at: i } }, .Hand) { a.canvas.fill(rect(x, at, w, high), t.hover, 3.0) } }
+            let ink = match b.tone { .Said | .Bold => t.text, .Dim => t.dim, .Bad => a.theme.bad, .Added => a.theme.git_new, .Removed => a.theme.git_gone, .You => if t.on_active is .Some(c) { c } else { t.text } }
+            for (down, tall, row) in b.page.rows {
+                let z = first + down
+                if z + tall < top || z > bottom { continue }
+                match row {
+                    .Rule => a.canvas.fill(rect(left, z, w, 1.0), t.line)
+                    .Acts => ()
+                    .Code { text, spans, part } => {
+                        let ty = Type { face: a.code_face(), pt: a.settings.font_size }
+                        a.paint_line(text, spans, [], part, left, z + (tall - line_box(ty)) / 2.0, 0, 10_000, 4, ty)
+                    }
+                    .Inks { all } => for s in all {
+                        if s.said.code && (b.tone is .Said) { a.canvas.fill(rect(left + s.x - 1.0, z + 1.0, s.w + 2.0, tall - 2.0), t.hover, 3.0) }
+                        a.canvas.text(left + s.x, z + (tall - line_box(s.ty)) / 2.0, s.said.text, s.ty, ink)
+                    }
+                }
+            }
+        }
+        at += high
+    }
+}
+
+pub fn App.paint_chat(mut a: App, at: ui.Rect) {
+    let t = a.skin(.Side)
+    let right = !a.side_is_right()
+    a.canvas.sheet(at, .Some(t.side))
+    let edge = if right { at.x } else { at.x + at.w - 1.0 }
+    a.canvas.fill(rect(edge, at.y, 1.0, at.h), if a.grab is .Chat { t.accent } else { t.line })
+    let _ = a.canvas.spot(rect(edge - 3.0, at.y, 7.0, at.h), .Chat { act: .Edge }, .Across)
+    let _ = a.canvas.label(rect(at.x + 14.0, at.y, 80.0, TABS_H), "CHAT", T_HEAD, t.dim)
+    let x = at.x + at.w - 30.0
+    let heads: Vec<(str, ChatAct)> = [("xmark", .Close), ("plus", .New)]
+    if a.chat_running() { heads.push(("stop.circle", .Stop)) }
+    for (icon, act) in heads {
+        let r = rect(x, at.y + 6.0, 22.0, 22.0)
+        let hot = a.canvas.spot(r, .Chat { act }, .Hand)
+        if hot { a.canvas.fill(r, t.active, 4.0) }
+        a.canvas.icon(r, if icon == "stop.circle" && !(std.os.target() is .MacOs) { "stop" } else { icon }, 12.0, if hot { t.text } else { t.dim })
+        x -= 24.0
+    }
+    // From the bottom up: what's typed, what has to be answered, what changed, the plan.
+    let y = a.paint_chat_input(at)
+    if !a.chat.talk.is_empty() && !a.chat.talk[0].session.asking.is_empty() { y = a.paint_asking(at, y) } else if !a.chat.talk.is_empty() && a.chat.talk[0].session.phase is .SignIn { y = a.paint_sign_in(at, y) }
+    if !a.chat.edits.is_empty() { y = a.paint_edited(at, y) }
+    if !a.chat.talk.is_empty() && !a.chat.talk[0].session.plan.is_empty() { y = a.paint_plan(at, y) }
+    let list = rect(at.x + 1.0, at.y + TABS_H, at.w - 2.0, std.f32.max(y - at.y - TABS_H - 4.0, 0.0))
+    if a.chat.talk.is_empty() || a.chat.talk[0].session.items.is_empty() { a.paint_chat_welcome(list) } else { a.paint_talk(list) }
+}
+
+priv fn App.paint_chat_welcome(mut a: App, at: ui.Rect) {
+    let t = a.skin(.Side)
+    a.canvas.sheet(at, .None)
+    let w = at.w - PAD * 2.0
+    let y = at.y + std.f32.max(at.h * 0.25, 10.0)
+    let (line, button, cmd): (str, str, Cmd) = if a.roots().is_empty() { ("Open a folder to chat with an agent.", "Open Folder", .OpenFolder) } else if !a.trusted() { ("Agents are off: this folder isn't trusted.", "Manage Trust", .Trust) } else if a.settings.agents.is_empty() { ("No agent is set up. Name one under codered.agents in your settings.", "Open Settings", .Settings) } else { ("AI responses may be inaccurate", "", .Settings) }
+    let blocks: Vec<ChatBlock> = [a.words("Build with Agent", w, .Bold), a.words(line, w, .Dim)]
+    let h = height_of(blocks)
+    a.paint_blocks(blocks, at.x + PAD, y, w, at.y, at.y + at.h, .None)
+    if !button.is_empty() { a.button(rect(at.x + PAD, y + h + 10.0, std.f32.min(w, 200.0), 28.0), button, .Run { cmd }, true) }
+}
+
+priv fn App.paint_talk(mut a: App, at: ui.Rect) {
+    let t = a.skin(.Side)
+    a.canvas.sheet(at, .None)
+    let w = at.w - PAD * 2.0
+    let n = a.chat.talk[0].session.items.len()
+    a.chat.laid.truncate(n)
+    let total: f32 = 0.0
+    for i in 0..n {
+        let item = a.chat.talk[0].session.items[i]
+        let c = item.call
+        let size: u64 = 0
+        for p in c.content { match p { .Words { text } => size += text.len(), .Diff { old, new, .. } => size += old.len() + new.len() + 1, .Other { .. } => size += 1 } }
+        let key = "$w ${a.cell} ${a.chat.talk[0].session.dropped} ${a.chat.flipped.contains(i)} ${item.who is .Tool} ${item.text.len()} ${c.title.len()} ${c.kind} ${c.status} ${c.input.len()} ${c.places.len()} ${c.content.len()} $size"
+        if i == a.chat.laid.len() { a.chat.laid.push(ChatLaid {}) }
+        if a.chat.laid[i].key != key {
+            let blocks = a.lay_item(i, w)
+            a.chat.laid[i] = ChatLaid { key, h: height_of(blocks), blocks: move blocks }
+        }
+        total += a.chat.laid[i].h + GAP
+    }
+    let s = a.chat.talk[0].session.phase
+    let waiting = if s is .Starting | .Opening { "Starting ${a.chat.agent}..." } else if s is .Working && a.chat.talk[0].session.asking.is_empty() { if a.chat.talk[0].session.cancelling { "Cancelling..." } else { "Working..." } } else { "" }
+    if !waiting.is_empty() { total += 22.0 }
+    let most = std.f32.max(total + GAP - at.h, 0.0)
+    a.chat.back = std.f32.clamp(a.chat.back, 0.0, most)
+    let y = at.y + GAP / 2.0 - (most - a.chat.back)
+    for i in 0..n {
+        let h = a.chat.laid[i].h
+        if y + h >= at.y && y < at.y + at.h {
+            let blocks = std.mem.take(mut a.chat.laid[i].blocks)
+            a.paint_blocks(blocks, at.x + PAD, y, w, at.y, at.y + at.h, .Some(i))
+            a.chat.laid[i].blocks = move blocks
+        }
+        y += h + GAP
+    }
+    if !waiting.is_empty() { let _ = a.canvas.label(rect(at.x + PAD, y, w, 20.0), waiting, T_UI, t.dim) }
+}
+
+priv fn kind_words(kind: str) -> str { match kind { "allow_once" => "allows this once", "allow_always" => "allows, and the agent remembers", "reject_once" => "rejects this once", "reject_always" => "rejects, and the agent remembers", _ => "" } }
+
+/// The question about a tool call. All of it can be read, and no answer stands out.
+priv fn App.paint_asking(mut a: App, whole: ui.Rect, bottom: f32) -> f32 {
+    let t = a.skin(.Side)
+    let c = a.chat.talk[0].session.asking[0].call.clone()
+    let choices = a.chat.talk[0].session.asking[0].choices.clone()
+    let w = whole.w - PAD * 2.0 - 16.0
+    let blocks: Vec<ChatBlock> = [a.words(codered.acp.shown(if c.title.is_empty() { c.kind } else { c.title }), w, .Said)]
+    a.call_blocks(c, w, mut blocks)
+    let all = height_of(blocks)
+    let buttons: Vec<(ChatBlock, ChatBlock, f32)> = []
+    let under: f32 = 0.0
+    for x in choices {
+        let name = a.words(codered.acp.shown(x.name), w - 12.0, .Said)
+        let kind = a.words(kind_words(x.kind), w - 12.0, .Dim)
+        let h = name.page.h + kind.page.h + 10.0
+        under += h + 6.0
+        buttons.push((move name, move kind, h))
+    }
+    let room = std.f32.max(bottom - whole.y - TABS_H - 40.0, 120.0)
+    let view = std.f32.clamp(all, 20.0, std.f32.max(std.f32.min(room - under - 44.0, whole.h * 0.45), 60.0))
+    let cut = all > view + 1.0
+    let h = 30.0 + view + (if cut { 18.0 } else { 0.0 }) + under + 8.0
+    let at = rect(whole.x + PAD - 4.0, bottom - h - 6.0, whole.w - PAD * 2.0 + 8.0, h)
+    a.canvas.sheet(at, .Some(t.bg))
+    a.canvas.outline(at, t.bg, a.theme.warn, 6.0)
+    let _ = a.canvas.label(rect(at.x + 12.0, at.y + 4.0, at.w - 24.0, 22.0), "${a.chat.agent} asks for permission", T_BOLD, t.text)
+    let body = rect(at.x + 4.0, at.y + 28.0, at.w - 8.0, view)
+    a.chat.ask_top = std.f32.clamp(a.chat.ask_top, 0.0, std.f32.max(all - view, 0.0))
+    a.canvas.sheet(body, .None)
+    a.paint_blocks(blocks, at.x + 12.0, body.y - a.chat.ask_top, w, body.y, body.y + body.h, .None)
+    a.canvas.sheet(at, .None)
+    let y = body.y + view
+    if cut {
+        let more = if a.chat.ask_top + view + 1.0 < all { "Scroll to read the rest before you answer ↓" } else { "That's all of it." }
+        let _ = a.canvas.label(rect(at.x + 12.0, y, at.w - 24.0, 18.0), more, T_SMALL, a.theme.warn)
+        y += 18.0
+    }
+    y += 4.0
+    for k in 0..buttons.len() {
+        let r = rect(at.x + 8.0, y, at.w - 16.0, buttons[k].2)
+        let hot = a.canvas.spot(r, .Chat { act: .Choose { at: k } }, .Hand)
+        a.canvas.outline(r, if hot { t.hover } else { t.bg }, t.line, 4.0)
+        let pair: Vec<ChatBlock> = [ChatBlock { tone: .Said, page: buttons[k].0.page_copy() }, ChatBlock { tone: .Dim, page: buttons[k].1.page_copy() }]
+        a.paint_blocks(pair, r.x + 8.0, r.y + 3.0, w - 12.0, r.y, r.y + r.h, .None)
+        y += buttons[k].2 + 6.0
+    }
+    a.chat.ask_at = body
+    at.y - 6.0
+}
+
+priv fn ChatBlock.page_copy(b: ChatBlock) -> Page { Page { rows: [(r.0, r.1, r.2.clone()) for r in b.page.rows], w: b.page.w, h: b.page.h } }
+
+priv fn App.paint_sign_in(mut a: App, whole: ui.Rect, bottom: f32) -> f32 {
+    let t = a.skin(.Side)
+    let all = a.chat.talk[0].session.methods.clone()
+    let h = all.len().to_f32() * 32.0 + 6.0
+    let y = bottom - h
+    a.canvas.sheet(rect(whole.x + 1.0, y, whole.w - 2.0, h), .Some(t.side))
+    for k in 0..all.len() { a.button(rect(whole.x + PAD, y + k.to_f32() * 32.0, whole.w - PAD * 2.0, 28.0), codered.acp.shown(all[k].name), .Chat { act: .SignIn { at: k } }, false) }
+    y
+}
+
+priv fn App.paint_edited(mut a: App, whole: ui.Rect, bottom: f32) -> f32 {
+    let t = a.skin(.Side)
+    let n = a.chat.edits.len()
+    let shown = std.num.min(n, 5)
+    let h = (shown + 1 + if n > shown { 1 } else { 0 }).to_f32() * 22.0 + 8.0
+    let y = bottom - h
+    a.canvas.sheet(rect(whole.x + 1.0, y, whole.w - 2.0, h), .Some(t.side))
+    a.canvas.fill(rect(whole.x + PAD, y, whole.w - PAD * 2.0, 1.0), t.line)
+    let _ = a.canvas.label(rect(whole.x + PAD, y + 4.0, whole.w - PAD * 2.0, 20.0), if n == 1 { "1 file changed" } else { "$n files changed" }, T_BOLD, t.text)
+    for k in 0..shown {
+        let r = rect(whole.x + PAD, y + 4.0 + (k + 1).to_f32() * 22.0, whole.w - PAD * 2.0, 20.0)
+        let undo = rect(r.x + r.w - 44.0, r.y, 44.0, 20.0)
+        let keep = rect(undo.x - 48.0, r.y, 44.0, 20.0)
+        let name = rect(r.x, r.y, std.f32.max(keep.x - r.x - 6.0, 10.0), r.h)
+        let hot = a.canvas.spot(name, .Chat { act: .Show { at: k } }, .Hand)
+        let _ = a.canvas.label(name, "${codered.acp.shown(a.inside(a.chat.edits[k].path))}${if a.chat.edits[k].made { " (new)" } else { "" }}", T_UI, if hot { t.accent } else { t.text })
+        a.button(keep, "Keep", .Chat { act: .Keep { at: k } }, false)
+        a.button(undo, "Undo", .Chat { act: .Undo { at: k } }, false)
+    }
+    if n > shown { let _ = a.canvas.label(rect(whole.x + PAD, y + 4.0 + (shown + 1).to_f32() * 22.0, whole.w - PAD * 2.0, 20.0), "and ${n - shown} more", T_SMALL, t.dim) }
+    y
+}
+
+priv fn App.paint_plan(mut a: App, whole: ui.Rect, bottom: f32) -> f32 {
+    let t = a.skin(.Side)
+    let all = a.chat.talk[0].session.plan.clone()
+    let done: u64 = 0
+    let now: u64 = 0
+    for k in 0..all.len() { if all[k].status == "completed" { done += 1 } }
+    for k in 0..all.len() { let j = all.len() - 1 - k; if all[j].status != "completed" { now = j } }
+    // A window of it around the step that's being done.
+    let shown = std.num.min(all.len(), 6)
+    let first = std.num.min(if now > 1 { now - 1 } else { 0 }, all.len() - shown)
+    let h = (shown + 1).to_f32() * 20.0 + 8.0
+    let y = bottom - h
+    a.canvas.sheet(rect(whole.x + 1.0, y, whole.w - 2.0, h), .Some(t.side))
+    a.canvas.fill(rect(whole.x + PAD, y, whole.w - PAD * 2.0, 1.0), t.line)
+    let _ = a.canvas.label(rect(whole.x + PAD, y + 4.0, whole.w - PAD * 2.0, 20.0), "Todos ($done/${all.len()})", T_BOLD, t.text)
+    for k in 0..shown {
+        let s = all[first + k]
+        let _ = a.canvas.label(rect(whole.x + PAD, y + 4.0 + (k + 1).to_f32() * 20.0, whole.w - PAD * 2.0, 20.0), "${mark_of(s.status)} ${codered.acp.shown(s.text).replace("\n", " ")}", T_UI, if s.status == "completed" { t.dim } else { t.text })
+    }
+    y
+}
+
+/// What's typed, broken into rows no wider than the box: where each starts and ends.
+priv fn App.input_rows(a: App, text: str, w: f32) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    let used: f32 = 0.0
+    let at: u64 = 0
+    while at < text.len() {
+        if text.byte(at) == '\n' { out.push((from, at)); at += 1; from = at; used = 0.0; continue }
+        let next = std.text.next_grapheme(text, at)
+        let one = a.canvas.width(text[at..next], T_UI)
+        if used + one > w && at > from { out.push((from, at)); from = at; used = 0.0 }
+        used += one
+        at = next
+    }
+    out.push((from, text.len()))
+    out
+}
+
+priv fn App.paint_chat_input(mut a: App, whole: ui.Rect) -> f32 {
+    let t = a.skin(.Input)
+    let side = a.skin(.Side)
+    let text = a.chat.typed.buf.all()
+    let s = a.chat.typed.cursor()
+    let on = a.focus == (Focus.In { field: .Chat })
+    let w = whole.w - PAD * 2.0 - 16.0
+    let rows = a.input_rows(text, w)
+    let at_row: u64 = 0
+    for k in 0..rows.len() { if rows[k].0 <= s.head { at_row = k } }
+    let shown = std.num.clamp(rows.len(), 2, INPUT_ROWS)
+    let first = if at_row + 1 > shown { at_row + 1 - shown } else { 0 }
+    let h = shown.to_f32() * INPUT_LINE + 40.0
+    let at = rect(whole.x + PAD, whole.y + whole.h - h - 8.0, whole.w - PAD * 2.0, h)
+    a.canvas.sheet(rect(whole.x + 1.0, at.y - 6.0, whole.w - 2.0, h + 14.0), .Some(side.side))
+    a.canvas.outline(at, t.bg, if on { t.accent } else { t.line }, 6.0)
+    let _ = a.canvas.spot(at, .Field { field: .Chat }, .Beam)
+    a.chat.rows.clear()
+    let x = at.x + 8.0
+    if text.is_empty() && a.preedit.is_empty() { let _ = a.canvas.label(rect(x, at.y + 6.0, w, INPUT_LINE), "Describe what to build", T_UI, t.faint) }
+    for k in first..std.num.min(rows.len(), first + shown) {
+        let (from, to) = rows[k]
+        let r = rect(x, at.y + 6.0 + (k - first).to_f32() * INPUT_LINE, w, INPUT_LINE)
+        a.chat.rows.push((from, to, r))
+        if on && !s.is_empty() && s.to() > from && s.from() <= to {
+            let lo = std.num.clamp(s.from(), from, to)
+            let hi = std.num.clamp(s.to(), from, to)
+            a.canvas.fill(rect(x + a.canvas.width(text[from..lo], T_UI), r.y, a.canvas.width(text[lo..hi], T_UI) + if s.to() > to { 4.0 } else { 0.0 }, r.h), t.select, 2.0)
+        }
+        a.canvas.text(x, r.y + (r.h - line_box(T_UI)) / 2.0, text[from..to].clone(), T_UI, t.text)
+        if on && k == at_row {
+            let cx = x + a.canvas.width(text[from..std.num.min(s.head, to)], T_UI)
+            a.canvas.caret = rect(cx, r.y, 1.0, r.h)
+            if !a.preedit.is_empty() {
+                let making = a.preedit.clone()
+                a.canvas.outline(rect(cx, r.y, a.canvas.width(making, T_UI) + 4.0, r.h), t.panel, t.accent, 2.0)
+                a.canvas.text(cx + 2.0, r.y + (r.h - line_box(T_UI)) / 2.0, making, T_UI, t.text)
+            } else if a.caret_on() { a.canvas.fill(rect(cx, r.y + 2.0, 1.5, r.h - 4.0), t.accent) }
+        }
+    }
+    let foot = at.y + at.h - 28.0
+    let name = match a.chat_agent() { .Some(x) => x.name.clone(), .None => "No agent" }
+    let label = if a.chat_running() { a.chat.agent.clone() } else if a.settings.agents.len() > 1 { "$name ▾" } else { name }
+    let lw = std.f32.min(a.canvas.width(label, T_SMALL) + 12.0, at.w - 60.0)
+    let pick = rect(at.x + 6.0, foot, lw, 22.0)
+    if a.canvas.spot(pick, .Chat { act: .Agent }, .Hand) && !a.chat_running() { a.canvas.fill(pick, t.hover, 4.0) }
+    let _ = a.canvas.label(rect(pick.x + 6.0, pick.y, lw - 6.0, pick.h), label, T_SMALL, side.dim)
+    let go = rect(at.x + at.w - 30.0, foot, 24.0, 22.0)
+    let busy = a.chat_busy()
+    let hot = a.canvas.spot(go, .Chat { act: if busy { .Cancel } else { .Send } }, .Hand)
+    if hot { a.canvas.fill(go, t.hover, 4.0) }
+    a.canvas.icon(go, if busy { "stop" } else { "arrow.up" }, 13.0, if busy || !text.trim().is_empty() { t.accent } else { side.dim })
+    at.y - 6.0
+}
+
+/// Puts the cursor where the box was pressed.
+pub fn App.point_in_chat(mut a: App) {
+    let (x, y) = (a.canvas.mouse_x, a.canvas.mouse_y)
+    let text = a.chat.typed.buf.all()
+    for (from, to, r) in a.chat.rows {
+        if y < r.y || y >= r.y + r.h { continue }
+        let at = from
+        while at < to {
+            let next = std.text.next_grapheme(text, at)
+            if r.x + a.canvas.width(text[from..next], T_UI) - a.canvas.width(text[at..next], T_UI) / 2.0 > x { break }
+            at = next
+        }
+        if to <= text.len() { a.chat.typed.set_cursor(at) }
+        return
+    }
+}
+
+pub fn App.wheel_chat(mut a: App, x: f32, y: f32, dy: f32) {
+    if !a.chat.talk.is_empty() && !a.chat.talk[0].session.asking.is_empty() && inside(a.chat.ask_at, x, y) { a.chat.ask_top = std.f32.max(a.chat.ask_top + dy, 0.0) } else { a.chat.back = std.f32.max(a.chat.back - dy, 0.0) }
+    a.stale = true
+}
+
+/// What a screen reader calls what can be pressed here.
+pub fn App.chat_name(a: App, act: ChatAct) -> str {
+    match act {
+        .Close => "Close Chat"
+        .New => "New Chat"
+        .Stop => "Stop Agent Session"
+        .Cancel => "Cancel"
+        .Send => "Send"
+        .Agent => "Agent, ${match a.chat_agent() { .Some(x) => x.name.clone(), .None => "none" }}"
+        .Flip { at } => if !a.chat.talk.is_empty() && at < a.chat.talk[0].session.items.len() { if a.chat.talk[0].session.items[at].who is .Tool { "Tool call, ${a.chat.talk[0].session.items[at].call.title}, ${a.chat.talk[0].session.items[at].call.status}" } else { "Thinking" } } else { "" }
+        .Choose { at } => if !a.chat.talk.is_empty() && !a.chat.talk[0].session.asking.is_empty() && at < a.chat.talk[0].session.asking[0].choices.len() { codered.acp.shown(a.chat.talk[0].session.asking[0].choices[at].name) } else { "" }
+        .SignIn { at } => if !a.chat.talk.is_empty() && at < a.chat.talk[0].session.methods.len() { codered.acp.shown(a.chat.talk[0].session.methods[at].name) } else { "" }
+        .Show { at } => if at < a.chat.edits.len() { "Show changes to ${a.inside(a.chat.edits[at].path)}" } else { "" }
+        .Keep { at } => if at < a.chat.edits.len() { "Keep changes to ${a.inside(a.chat.edits[at].path)}" } else { "" }
+        .Undo { at } => if at < a.chat.edits.len() { "Undo changes to ${a.inside(a.chat.edits[at].path)}" } else { "" }
+        .Settings | .Edge => ""
+    }
+}
+
+/// What has to be said aloud: a question that has come up.
+pub fn App.chat_news(a: App) -> str {
+    if a.chat.talk.is_empty() || a.chat.talk[0].session.asking.is_empty() { return "" }
+    "${a.chat.agent} asks for permission: ${codered.acp.shown(a.chat.talk[0].session.asking[0].call.title)}"
+}
