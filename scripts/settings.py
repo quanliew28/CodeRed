@@ -163,7 +163,6 @@ PARTLY = {
     'workbench.navigationControl.enabled': 'Where Linux and Windows have no painted menu strip (a compact or hidden menu bar) there are no arrows.',
     'window.commandCenter': 'No hover; where Linux and Windows have no painted menu strip (a compact or hidden menu bar) there is no command center.',
     'window.newWindowDimensions': 'Only the Mac tells where a window is, so elsewhere "inherit" and "offset" give the size alone; "maximized" sizes the window to the free screen rather than maximizing it.',
-    'window.restoreFullscreen': 'One choice for all windows, that of the last one closed, and not kept when the window is killed.',
     'window.clickThroughInactive': 'The click is told apart by coming within 100 ms of the window getting the keyboard; not tried on a real window.',
     'window.autoDetectColorScheme': "A change of the system's colours is noticed when the window gets the keyboard or within 30 seconds, not at once.",
     'window.autoDetectHighContrast': "A change is noticed when the window gets the keyboard or within 30 seconds; on Windows, light or dark goes by the apps' theme.",
