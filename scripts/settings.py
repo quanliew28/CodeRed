@@ -159,6 +159,9 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # Read, but not all of it does what upstream does.
 PARTLY = {
+    'scm.graph.showIncomingChanges': 'Its row lists the changed files flat and opens one comparison at a time, not all of them together.',
+    'scm.graph.showOutgoingChanges': 'Its row lists the changed files flat and opens one comparison at a time, not all of them together.',
+    'debug.toolBarLocation': 'In the command center there is no list to choose the session from.',
     'workbench.shadows': 'Shadows fall from the title bar and the activity bar only, not from tabs or the panel onto the editor.',
     'window.commandCenter': 'No back and forward arrows beside it and no hover; where Linux and Windows have no painted menu strip (a compact or hidden menu bar) there is no command center.',
     'window.confirmBeforeClose': 'The question has no "Do not ask me again" box.',
