@@ -10,7 +10,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 |---|---|---|---|---|
 | `breadcrumbs` | 33 | 1 | 0 | 0 |
 | `debug` | 31 | 4 | 0 | 0 |
-| `editor` | 226 | 17 | 18 | 35 |
+| `editor` | 228 | 17 | 16 | 35 |
 | `explorer` | 25 | 1 | 1 | 0 |
 | `files` | 25 | 4 | 0 | 0 |
 | `git` | 87 | 13 | 5 | 0 |
@@ -20,7 +20,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `window` | 17 | 7 | 5 | 4 |
 | `workbench` | 101 | 29 | 56 | 0 |
 | `zenMode` | 9 | 0 | 0 | 0 |
-| All | 614 | 83 | 91 | 39 |
+| All | 616 | 83 | 89 | 39 |
 
 ## Partly
 
@@ -38,15 +38,15 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.fontLigatures` | EditorFontLigatures.OFF | Only macOS turns ligatures and other font features on or off, and one setting holds for every language. |
 | `editor.fontWeight` | normal | Only four weights (regular, medium, semibold and bold), so lighter ones are drawn regular, and one weight for every language. |
 | `editor.fullwidthCharacterWidth` | font | `font` still gives a full-width character two columns, and `twoCells` centres it as if its glyph were one em wide. |
-| `editor.guides.bracketPairs` | false | Pairs that open more than 500 lines above the view aren't drawn, and a theme's `editorBracketPairGuide` colours aren't read. |
-| `editor.inlayHints.enabled` | on | Hints cannot be clicked or hovered. |
+| `editor.guides.bracketPairs` | false | In files over 5 MB only pairs that open within 500 lines above the view are drawn. |
+| `editor.inlayHints.enabled` | on | A hint's tooltip shows at once, not after `editor.hover.delay`, as plain text; hints are not resolved lazily and have no context menu. |
 | `editor.letterSpacing` | 0 on macOS, else 0 | One value for every language. |
 | `editor.minimap.markSectionHeaderRegex` | see source | The expression is run by PCRE, which refuses a lookbehind of no fixed length. |
 | `editor.peekWidgetDefaultFocus` | tree | The code in a peek has no cursor of its own: with "editor" the arrows scroll it. |
-| `editor.rename.enablePreview` | true | The preview is a list to tick off, not the Refactor Preview view, and file operations cannot be left out of it. |
+| `editor.rename.enablePreview` | true | The Refactor Preview opens the file at a change instead of showing the difference, and has no folding or grouping of its list. |
 | `editor.scrollOnMiddleClick` | false | The pointer doesn't change shape to show the direction. |
 | `editor.selectionClipboard` | true | On Linux, as upstream, but what's selected is kept within CodeRed's window rather than in the system's primary selection. |
-| `editor.suggest.preview` | false | Only a suggestion that carries straight on from what is typed is shown ahead, and only its first line. |
+| `editor.suggest.preview` | false | Where text follows the cursor on its line, only the first line of a suggestion is shown ahead; upstream takes the text down with the rest. |
 | `editor.tabFocusMode` | false | Tab only goes to the side bar or the panel, not through every control. |
 | `explorer.compactFolders` | true | Folders merged into one row cannot be chosen one by one, and they stay merged when a screen reader is in use. |
 | `files.autoGuessEncoding` | false | CodeRed guesses with its own detector, not upstream's jschardet, so the two can differ on short or unusual text. |
@@ -324,6 +324,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.inlayHints.maximumLength` | 43 |
 | `editor.inlayHints.padding` | false |
 | `editor.insertSpaces` | true |
+| `editor.language.brackets` | null |
 | `editor.language.colorizedBracketPairs` | null |
 | `editor.largeFileOptimizations` | true |
 | `editor.lightbulb.enabled` | ShowLightbulbIconMode.OnCode |
@@ -337,6 +338,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.minimap.autohide` | none |
 | `editor.minimap.enabled` | true |
 | `editor.minimap.maxColumn` | 120 |
+| `editor.minimap.renderCharacters` | true |
 | `editor.minimap.scale` | 1 |
 | `editor.minimap.sectionHeaderFontSize` | 9 |
 | `editor.minimap.sectionHeaderLetterSpacing` | 1 |
@@ -843,8 +845,6 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.dropIntoEditor.showDropSelector` | afterDrop |
 | `editor.fontVariations` | EditorFontVariations.OFF |
 | `editor.inlineCompletionsAccessibilityVerbose` | false |
-| `editor.language.brackets` | null |
-| `editor.minimap.renderCharacters` | true |
 | `editor.pasteAs.enabled` | true |
 | `editor.pasteAs.preferences` | [] |
 | `editor.pasteAs.showPasteSelector` | afterPaste |

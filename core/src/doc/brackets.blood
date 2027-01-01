@@ -1,0 +1,120 @@
+/// Brackets of `editor.language.brackets` and of a language configuration, which may be several
+/// characters long. Without any, lines.blood matches `()[]{}` by the byte.
+namespace codered.core
+
+/// A bracket in the text: where, how long, and whether it opens.
+@derive(Copy, Eq, Show)
+priv struct Token { at: u64, len: u64, pair: u64, opens: bool }
+
+priv fn wordy(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' }
+
+/// Whether `s` stands at `at`, as a word of its own where it begins or ends in a letter.
+priv fn stands_at(t: [u8], at: u64, s: str) -> bool {
+    let end = at + s.len()
+    if s.is_empty() || end > t.len() || t[at] != s.byte(0) { return false }
+    for k in 1..s.len() { if t[at + k] != s.byte(k) { return false } }
+    if wordy(s.byte(0)) && at > 0 && wordy(t[at - 1]) { return false }
+    !(wordy(s.byte(s.len() - 1)) && end < t.len() && wordy(t[end]))
+}
+
+/// The brackets among the bytes from `from` to `to`, in order, the longest where two start together.
+priv fn Doc.tokens(d: Doc, set: Vec<(str, str)>, from: u64, to: u64) -> Vec<Token> {
+    let out: Vec<Token> = []
+    let first: [bool; 256] = [false; 256]
+    for (a, z) in set { if !a.is_empty() { first[a.byte(0).to_u64()] = true }; if !z.is_empty() { first[z.byte(0).to_u64()] = true } }
+    // A little more on each side, for where words begin and end.
+    let lo = if from > 64 { from - 64 } else { 0 }
+    let t = d.buf.read(lo, std.num.min(d.buf.len(), to + 64))
+    let at: u64 = 0
+    let end = std.num.min(to, d.buf.len())
+    while at < t.len() && lo + at < end {
+        if !first[t[at].to_u64()] { at += 1; continue }
+        let found: Option<Token> = .None
+        let long: u64 = 0
+        for k in 0..std.num.min(set.len(), 200) {
+            if set[k].0.len() > long && stands_at(t[..], at, set[k].0) { long = set[k].0.len(); found = .Some(Token { at: lo + at, len: long, pair: k, opens: true }) }
+            if set[k].1.len() > long && stands_at(t[..], at, set[k].1) { long = set[k].1.len(); found = .Some(Token { at: lo + at, len: long, pair: k, opens: false }) }
+        }
+        match found {
+            .Some(x) => { if x.at + x.len > from { out.push(x) }; at += x.len }
+            .None => at += 1
+        }
+    }
+    out
+}
+
+/// Whether the opener of pair `o` is closed by the closer of pair `c`: the same words may open or
+/// close several pairs.
+priv fn fits(set: Vec<(str, str)>, o: u64, c: u64) -> bool {
+    for (a, z) in set { if a == set[o].0 && z == set[c].1 { return true } }
+    false
+}
+
+/// The partner of `x`, no further than `reach` bytes away.
+priv fn Doc.partner_of(d: Doc, set: Vec<(str, str)>, x: Token, reach: u64) -> Option<u64> {
+    let depth: u64 = 0
+    if x.opens {
+        for y in d.tokens(set, x.at + x.len, std.num.min(d.buf.len(), x.at + reach)) {
+            if y.opens { if alike_open(set, y.pair, x.pair) { depth += 1 } }
+            else if fits(set, x.pair, y.pair) { if depth == 0 { return .Some(y.at) }; depth -= 1 }
+        }
+    } else {
+        let all = d.tokens(set, if x.at > reach { x.at - reach } else { 0 }, x.at)
+        let i = all.len()
+        while i > 0 {
+            i -= 1
+            let y = all[i]
+            if !y.opens { if alike_close(set, y.pair, x.pair) { depth += 1 } }
+            else if fits(set, y.pair, x.pair) { if depth == 0 { return .Some(y.at) }; depth -= 1 }
+        }
+    }
+    .None
+}
+
+priv fn alike_open(set: Vec<(str, str)>, a: u64, b: u64) -> bool { set[a].0 == set[b].0 || set[a].1 == set[b].1 }
+priv fn alike_close(set: Vec<(str, str)>, a: u64, b: u64) -> bool { alike_open(set, a, b) }
+
+/// The bracket at or beside `at`: it and its partner.
+fn Doc.match_words(d: Doc, set: Vec<(str, str)>, at: u64, reach: u64) -> Option<(u64, u64)> {
+    let near = d.tokens(set, if at > 64 { at - 64 } else { 0 }, std.num.min(d.buf.len(), at + 1))
+    // One that holds the cursor or starts there, else one that ends there.
+    for ended in [false, true] {
+        for x in near {
+            let touches = if ended { x.at + x.len == at } else { x.at <= at && at < x.at + x.len }
+            if touches && d.partner_of(set, x, reach) is .Some(other) { return .Some((x.at, other)) }
+        }
+    }
+    .None
+}
+
+/// The brackets around `at`, or with none around it those of the next one. (opening, closing)
+fn Doc.words_near(d: Doc, set: Vec<(str, str)>, at: u64, reach: u64, ahead: bool) -> Option<(u64, u64)> {
+    if d.match_words(set, at, reach) is .Some((a, z)) { return .Some((std.num.min(a, z), std.num.max(a, z))) }
+    let back = d.tokens(set, if at > reach { at - reach } else { 0 }, at)
+    // Closing brackets passed on the way back, which still want their opening ones.
+    let owed: Vec<u64> = []
+    // Each opener tried reads up to `reach` again, so only so many are.
+    let tries: u64 = 0
+    let i = back.len()
+    while i > 0 {
+        i -= 1
+        let x = back[i]
+        if !x.opens { owed.push(x.pair); continue }
+        if owed.len() > 0 { if fits(set, x.pair, owed[owed.len() - 1]) { owed.truncate(owed.len() - 1) }; continue }
+        tries += 1
+        if tries > 32 { break }
+        if d.partner_of(set, x, reach + at - x.at) is .Some(z) && z >= at { return .Some((x.at, z)) }
+    }
+    if !ahead { return .None }
+    for x in d.tokens(set, at, std.num.min(d.buf.len(), at + reach)) {
+        return match d.partner_of(set, x, reach) { .Some(z) => .Some((std.num.min(x.at, z), std.num.max(x.at, z))), .None => .Some((x.at, x.at)) }
+    }
+    .None
+}
+
+/// How long the bracket that starts at `at` is.
+pub fn Doc.bracket_len(d: Doc, at: u64) -> u64 {
+    let .Some(set) = d.pairs else { return 1 }
+    for x in d.tokens(set, at, std.num.min(d.buf.len(), at + 1)) { if x.at == at { return x.len } }
+    1
+}

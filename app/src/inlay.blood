@@ -99,7 +99,8 @@ pub fn App.hint_ghosts(a: App, i: u64, lo: u64, hi: u64, mut out: Vec<Ghost>) {
     let most = f.lang.inlay_length
     let line = std.u64.MAX
     let so_far: u64 = 0
-    for x in a.inlays[k].items {
+    for n in 0..a.inlays[k].items.len() {
+        let x = a.inlays[k].items[n]
         // The length of a line's hints counts from its first, in view or not.
         let on = a.files[i].doc.buf.line_of(std.num.min(x.at, a.files[i].doc.buf.len()))
         if on != line { line = on; so_far = 0 }
@@ -119,10 +120,86 @@ pub fn App.hint_ghosts(a: App, i: u64, lo: u64, hi: u64, mut out: Vec<Ghost>) {
         if x.at < lo { continue }
         let words = a.canvas.width(label, ty)
         out.push(Ghost {
+            hint: .Some((a.files[i].id, n))
             at: x.at, lead: if x.item.space_before { space } else { 0.0 }, trail: if x.item.space_after { space } else { 0.0 }
             wide: words + if f.lang.inlay_padding { inside * 2.0 } else { 0.0 }, text: label.clone(), ty
             // upstream's editorInlayHint.foreground and background.
             ink: ui.Color.from_rgb(0x969696, 1.0), back: .Some(ui.Color.from_rgb(0x808080, 0.1))
         })
     }
+}
+
+/// Each part of a hint's label can be pointed at and pressed. What's shown is what upstream's
+/// inlayHintsHover.ts says of it, and a part that leads somewhere is underlined while the key that
+/// follows links is held.
+pub fn App.hint_spots(mut a: App, file: u64, n: u64, shown: str, ty: Type, at: ui.Rect, words_at: f32) {
+    let .Some(k) = a.inlay_slot(file) else { return }
+    if n >= a.inlays[k].items.len() { return }
+    let hint = a.inlays[k].items[n].item.clone()
+    let parts = hint.parts.len()
+    let linking = if std.os.target() is .MacOs { a.held_mods.cmd } else { a.held_mods.ctrl }
+    let x = words_at
+    let before: u64 = 0
+    for p in 0..std.num.max(parts, 1) {
+        // Without parts the whole of it is one. A label cut short has parts that aren't there.
+        let wide = if parts == 0 { at.w } else {
+            let end = before + hint.parts[p].label.len()
+            let upto = if end < shown.len() && hint.label.starts_with(shown[..end]) { a.canvas.width(shown[..end], ty) } else { a.canvas.width(shown, ty) }
+            before = end
+            std.f32.max(words_at + upto - x, 0.0)
+        }
+        let r = if parts == 0 { at } else { rect(x, at.y, wide, at.h) }
+        x += wide
+        if r.w <= 0.0 { continue }
+        let leads = parts > 0 && (!hint.parts[p].places.is_empty() || !hint.parts[p].command.is_empty())
+        let over = a.canvas.spot(r, .InlayPart { file, at: n, part: p }, if leads && linking { .Hand } else { .Arrow })
+        if !over { continue }
+        if leads && linking { a.canvas.fill(rect(r.x, r.y + r.h - 3.0, r.w, 1.0), a.theme.accent) }
+        let says: Vec<str> = []
+        if !hint.edits.is_empty() { says.push("Double-click to insert") }
+        let own = if parts > 0 { hint.parts[p].tip.clone() } else { "" }
+        if !hint.tip.is_empty() { says.push(hint.tip.clone()) }
+        if !own.is_empty() { says.push(own) }
+        if parts > 0 {
+            let key = if std.os.target() is .MacOs { "cmd + click" } else { "ctrl + click" }
+            if !hint.parts[p].places.is_empty() { says.push("Go to Definition ($key)") } else if !hint.parts[p].command.is_empty() { says.push("${hint.parts[p].title} ($key)") }
+        }
+        if !says.is_empty() { a.debug.value_tip = .Some((std.text.join(says, "\n"), r.x, r.y)) }
+    }
+}
+
+/// A press on a part. With the link key it goes where the part leads or else runs its command, as a
+/// click does upstream; twice without it puts the hint's text in; once puts the cursor there.
+pub fn App.press_hint(mut a: App, file: u64, n: u64, part: u64, follow: bool, clicks: u64) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let .Some(k) = a.inlay_slot(file) else { return }
+    let .Some(i) = a.index(file) else { return }
+    if n >= a.inlays[k].items.len() { return }
+    let hint = a.inlays[k].items[n].item.clone()
+    let at = a.inlays[k].items[n].at
+    a.focus = .Editor
+    a.stale = true
+    if follow {
+        if part >= hint.parts.len() { return }
+        let x = hint.parts[part].clone()
+        if !x.places.is_empty() {
+            if a.peek(x.places[0].path) { a.go_to(x.places[0].range.start.line, x.places[0].range.start.ch + 1) }
+        } else if !x.command.is_empty() {
+            let .Some(t) = a.talk_of(i) else { return }
+            if !a.trusted() { a.ask_trust(true); return }
+            if !a.talks[t].session.commands.contains(x.command) { a.say("\"${x.title}\" needs an extension's own command, ${x.command}, which CodeRed doesn't have."); return }
+            a.send_now()
+            let id = a.talks[t].session.execute(x.command, x.arguments)
+            a.begin(t, id, .Fix, file, 0)
+        }
+        return
+    }
+    a.files[i].doc.set_cursor(std.num.min(at, a.files[i].doc.buf.len()))
+    if clicks != 2 || hint.edits.is_empty() { return }
+    // The edits' places are those of the text the server was asked about.
+    if a.inlays[k].version != a.files[i].doc.version || a.files[i].doc.read_only || a.files[i].damaged { return }
+    let changes = a.files[i].changes(hint.edits)
+    for c in 1..changes.len() { if changes[c].from < changes[c - 1].to { return } }
+    a.files[i].doc.seal()
+    if a.files[i].doc.apply_keeping(changes, .Other) { a.edited(i) }
+    a.files[i].doc.seal()
 }
