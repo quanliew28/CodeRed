@@ -159,6 +159,10 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # Read, but not all of it does what upstream does.
 PARTLY = {
+    'git.blame.editorDecoration.enabled': "Only the focused editor's working file; staged and compared texts have no blame, and the hover has no avatar, statistics actions or links.",
+    'git.blame.editorDecoration.template': 'Emoji shortcodes in a subject are left as written, and dates are written year-month-day rather than by locale.',
+    'git.blame.statusBarItem.enabled': "Clicking the item doesn't open the commit.",
+    'git.blame.statusBarItem.template': 'Emoji shortcodes in a subject are left as written, and dates are written year-month-day rather than by locale.',
     'scm.repositories.selectionMode': 'There is one message box and commit button, for the chosen repository; a line of another one switches to it.',
     'scm.repositories.visible': '0 shows every repository rather than letting the list be resized.',
     'scm.repositories.explorer': 'Lists branches, tags and the latest stash of the chosen repository; no worktrees or remote branches, and only checkout and pop act on them.',
