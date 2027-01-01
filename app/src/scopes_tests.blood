@@ -1,0 +1,291 @@
+namespace codered
+
+/// The parts of `lines` with their stacks of scopes, the grammar's own left off.
+priv fn scoped_by(dir: str, grammar: str, lines: Vec<str>, others: Vec<(str, str)> = [], injectors: Vec<(str, str)> = []) -> str needs { std.sys.Fs } {
+    let files: Vec<(str, str)> = []
+    for (scope, text) in others {
+        let path = "$dir/${files.len()}.other.json"
+        assert (try write(path, text)).is_ok()
+        files.push((scope.clone(), path))
+    }
+    assert (try write("$dir/main.json", grammar)).is_ok()
+    let made = Machine.load("$dir/main.json", files, injectors)
+    let .Some(kept) = move made else { return "no grammar" }
+    let m = move kept
+    let stack = m.start()
+    let out: Vec<str> = []
+    for k in 0..lines.len() {
+        let spans: Vec<syntax.Span> = []
+        m.line(lines[k], k == 0, mut stack, mut spans)
+        let parts: Vec<str> = []
+        for s in m.scoped {
+            let path = m.scopes.path(s.scope)
+            if path.len() < 2 { continue }
+            parts.push("${lines[k][s.start..s.end]}[${std.text.join([p.clone() for p in path[1..]], " ")}]")
+        }
+        out.push(std.text.join(parts, " "))
+    }
+    std.text.join(out, " / ")
+}
+
+priv fn picked(selector: str, path: str) -> str {
+    let names = path.split(" ")
+    std.text.join(["${s.rank}:${if s.picks(names) { "y" } else { "n" }}" for s in selectors(selector)], " ")
+}
+
+test "scope selectors pick stacks as upstream's matcher does" {
+    assert picked("source.js", "source.js meta.x") == "1:y" && picked("source", "source.js") == "1:y" && picked("source.j", "source.js") == "1:n"
+    // One after another further in, not side by side.
+    assert picked("source string", "source.js meta string.quoted") == "1:y" && picked("string source", "source.js string") == "1:n" && picked("string string", "string") == "1:n"
+    assert picked("L:source - comment - string", "source.js meta") == "0:y" && picked("L:source - comment - string", "source.js comment.line") == "0:n"
+    assert picked("R:text.html - (comment.block, text.html.basic source)", "text.html.derivative") == "2:y"
+    assert picked("R:text.html - (comment.block | text.html source)", "text.html.basic source.js") == "2:n"
+    assert picked("L:source.js, R:source.ts", "source.ts") == "0:n 2:y"
+    assert picked("a - (b c) | d", "a d") == "1:y" && picked("(b | c) a", "c a") == "1:y"
+    // Nothing at all picks everything, and nonsense doesn't run on.
+    assert selectors("").is_empty() && picked("L:", "x") == "0:y"
+    let deep = ""
+    for _ in 0..500 { deep.push("-(") }
+    assert selectors(deep).len() == 1
+}
+
+test "injections: a grammar's own, by selector and priority" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            let _ = a.now
+            let g = """
+                {"scopeName":"source.t","patterns":[{"name":"string","begin":"\\"","end":"\\""},{"name":"comment","begin":"#","end":"$$"},{"name":"keyword","match":"TODO"}],
+                 "injections":{
+                   "L:source.t string":{"patterns":[{"name":"variable","match":"\\\\$$\\\\w+"},{"name":"constant.quote","match":"\\""}]},
+                   "comment":{"patterns":[{"name":"keyword.note","match":"NOTE"}]},
+                   "R:source.t - string":{"patterns":[{"name":"keyword.late","match":"TODO"},{"name":"constant.numeric","match":"\\\\d+"}]}
+                 }}
+                """
+            // `L:` wins a tie with the end of the string, so the quote doesn't close it.
+            assert scoped_by(dir, g, ["\"a $$b\" c"]) == "\"a [string] $$b[string variable] \"[string constant.quote]  c[string]"
+            // Without `L:` the rule around wins a tie; elsewhere an injection that comes first does.
+            assert scoped_by(dir, g, ["TODO 12 # NOTE 3"]) == "TODO[keyword] 12[constant.numeric] # [comment] NOTE[comment keyword.note]  [comment] 3[comment constant.numeric]"
+        }?
+    }
+}
+
+test "injections: other grammars that aim at a scope or one above it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            let _ = a.now
+            let g = "{\"scopeName\":\"source.t.x\",\"patterns\":[{\"name\":\"comment\",\"begin\":\"//\",\"end\":\"$$\"}]}"
+            let first = "{\"scopeName\":\"inject.one\",\"injectionSelector\":\"L:comment\",\"patterns\":[{\"name\":\"keyword.todo\",\"match\":\"TODO\"},{\"include\":\"#none\"},{\"include\":\"#two\"}],\"repository\":{\"two\":{\"name\":\"meta.block\",\"begin\":\"\\\\{\",\"end\":\"\\\\}\",\"patterns\":[{\"include\":\"$$self\"}]}}}"
+            let second = "{\"scopeName\":\"inject.two\",\"injectionSelector\":\"source.t\",\"patterns\":[{\"name\":\"constant.numeric\",\"match\":\"\\\\d\"}]}"
+            let others: Vec<(str, str)> = [("inject.one", first), ("inject.two", second)]
+            let aimed: Vec<(str, str)> = [("source.t", "inject.one"), ("source", "inject.two"), ("source.other", "inject.two"), ("source.t.x", "inject.gone")]
+            assert scoped_by(dir, g, ["1 // TODO {2", "TODO} TODO"], others, aimed)
+                == "1[constant.numeric] // [comment] TODO[comment keyword.todo]  [comment] {[comment meta.block] 2[comment meta.block constant.numeric] / TODO[comment meta.block keyword.todo] }[comment meta.block]  [comment] TODO[comment keyword.todo]"
+            assert scoped_by(dir, g, ["1 // TODO"], others, []) == "// TODO[comment]"
+        }?
+    }
+}
+
+test "grammars: names take words from the match, and captures hold further rules" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            let _ = a.now
+            let g = """
+                {"scopeName":"source.t","patterns":[
+                  {"match":"<(\\\\w+)>","name":"meta.tag.$$1 entity.$${1:/upcase}","captures":{"1":{"name":"name.$${1:/downcase}"}}},
+                  {"begin":"\\\\[","end":"\\\\]","name":"meta.list","contentName":"meta.inside","beginCaptures":{"0":{"name":"open"}},"endCaptures":{"0":{"name":"close"}},"patterns":[{"match":"x","name":"x"}]},
+                  {"match":"(a(b)c)","captures":{"1":{"name":"outer"},"2":{"name":"inner"}}},
+                  {"match":"\\\\((.*)\\\\)","name":"meta.call","captures":{"1":{"name":"args","contentName":"more","patterns":[{"match":"y","name":"y"}]}}}
+                ]}
+                """
+            assert scoped_by(dir, g, ["<Ab>"]) == "<[meta.tag.Ab entity.AB] Ab[meta.tag.Ab entity.AB name.ab] >[meta.tag.Ab entity.AB]"
+            // The content's name holds neither bracket.
+            assert scoped_by(dir, g, ["[ x ]"]) == "[[meta.list open]  [meta.list meta.inside] x[meta.list meta.inside x]  [meta.list meta.inside] ][meta.list close]"
+            assert scoped_by(dir, g, ["abc"]) == "a[outer] b[outer inner] c[outer]"
+            assert scoped_by(dir, g, ["(zy)"]) == "([meta.call] z[meta.call args more] y[meta.call args more y] )[meta.call]"
+        }?
+    }
+}
+
+// --- themes -----------------------------------------------------------------------------------------------
+
+priv fn theme_of(json: str) -> TokenTheme {
+    let rules: Vec<TokenRule> = []
+    if read(json) is .Some(v) { token_rules(v, mut rules) }
+    TokenTheme.new(rules, TokenLook { color: .Some(ui.Color.from_rgb(0, 1.0)), style: .Some(0) })
+}
+
+priv fn looked(t: TokenTheme, path: str) -> str {
+    let s = Scopes {}
+    let stack = s.push_all(0, path)
+    let known: Vec<Option<TokenLook>> = []
+    let look = t.look(s, stack, mut known)
+    let colour = match look.color { .Some(c) => "${ui.linear_to_srgb_u8(c.b)}", .None => "-" }
+    "$colour/${look.style ?? 0}"
+}
+
+priv fn theme_rule(scope: str, n: u64, style: str = "") -> str {
+    "{\"scope\":\"$scope\",\"settings\":{\"foreground\":\"#0000${if n < 16 { "0" } else { "" }}${hex(n)}\"${if style.is_empty() { "" } else { ",\"fontStyle\":\"$style\"" }}}}"
+}
+
+priv fn hex(n: u64) -> str {
+    let digits = "0123456789abcdef"
+    if n < 16 { digits[n..n + 1].clone() } else { "${hex(n / 16)}${digits[n % 16..n % 16 + 1]}" }
+}
+
+test "themes: the more particular rule, then the parents around it" {
+    let t = theme_of("[${theme_rule("string", 1)},${theme_rule("string.quoted", 2)},${theme_rule("source.js string", 3)},${theme_rule("meta.tag string", 4)},${theme_rule("source meta.tag string", 5)},${theme_rule("text > string.quoted", 6)},${theme_rule("constant, comment", 7, "italic bold")},${theme_rule("comment", 8)}]")
+    assert looked(t, "x string") == "1/0" && looked(t, "x string.other") == "1/0" && looked(t, "x stringy") == "0/0"
+    // A deeper name beats any parents.
+    assert looked(t, "source.js string.quoted") == "2/0" && looked(t, "source.js string") == "3/0"
+    // The longer parent, as upstream has it, then more of them.
+    assert looked(t, "source.js meta.tag string") == "3/0" && looked(t, "source.ts meta.tag string") == "5/0" && looked(t, "other meta.tag string") == "4/0"
+    // `>` asks for the very next scope out.
+    assert looked(t, "text string.quoted.double") == "6/0" && looked(t, "text meta string.quoted") == "2/0"
+    // A later rule for the same name changes what it says and keeps the rest.
+    assert looked(t, "comment") == "8/3" && looked(t, "constant.numeric") == "7/3"
+    // What a rule leaves out comes from the scopes outside.
+    let u = theme_of("[{\"scope\":\"markup.bold\",\"settings\":{\"fontStyle\":\"bold\"}},{\"scope\":\"markup.link\",\"settings\":{\"foreground\":\"#000009\"}},{\"scope\":\"markup.plain\",\"settings\":{\"fontStyle\":\"\"}},{\"scope\":[\"a, b\"],\"settings\":{\"foreground\":\"#000001\"}},{\"settings\":{\"foreground\":\"#000005\"}}]")
+    assert looked(u, "markup.bold markup.link") == "9/2" && looked(u, "markup.link markup.bold") == "9/2" && looked(u, "markup.bold markup.plain") == "0/0"
+    // In a list the commas aren't split at, and a rule without a scope says nothing.
+    assert looked(u, "a") == "0/0" && looked(u, "b") == "0/0"
+    // A rule with parents takes what the name said before it for what it leaves out.
+    let w = theme_of("[${theme_rule("k", 1, "underline")},${theme_rule("p k", 2)}]")
+    assert looked(w, "p k") == "2/4" && looked(w, "k") == "1/4"
+}
+
+// --- in the window ----------------------------------------------------------------------------------------
+
+/// An extension with a language, its grammar, one that goes into it and a theme, all made up.
+priv fn demo_extension(home: str) needs { std.sys.Fs } {
+    let root = "$home/extensions/me.demo"
+    assert (try std.sys.Fs.make_dir_all(root)).is_ok()
+    for (file, text) in [
+        ("package.json", """
+            {"contributes":{"languages":[{"id":"demo","extensions":[".demo"]}],
+             "grammars":[{"language":"demo","scopeName":"source.demo","path":"g.json","embeddedLanguages":{"meta.embedded.sh":"shellscript"}},
+                         {"scopeName":"demo.todo","path":"todo.json","injectTo":["source.demo"],"embeddedLanguages":{"meta.embedded.py":"python"}}],
+             "themes":[{"label":"Demo","uiTheme":"vs-dark","path":"t.json"}]}}
+            """)
+        ("g.json", """
+            {"scopeName":"source.demo","patterns":[
+              {"name":"comment.line.demo","begin":"//","end":"$$"},{"name":"string.quoted.demo","begin":"\\"","end":"\\""},
+              {"name":"keyword.control.demo","match":"\\\\b(let|if)\\\\b"},{"name":"entity.name.function.demo","match":"\\\\w+(?=\\\\()"},
+              {"name":"meta.embedded.sh","begin":"^sh$$","end":"^end$$","patterns":[{"name":"keyword.control.sh","match":"\\\\bfi\\\\b"}]},
+              {"name":"meta.embedded.py","begin":"^py$$","end":"^end$$"}
+            ]}
+            """)
+        ("todo.json", "{\"scopeName\":\"demo.todo\",\"injectionSelector\":\"L:comment\",\"patterns\":[{\"name\":\"keyword.todo.demo\",\"match\":\"TODO\"}]}")
+        ("t.json", """
+            {"type":"dark","colors":{"editor.foreground":"#e0e0e0"},"tokenColors":[
+              {"settings":{"foreground":"#123123"}},
+              {"scope":"comment","settings":{"foreground":"#111111","fontStyle":"italic"}},
+              {"scope":"keyword","settings":{"foreground":"#222222","fontStyle":"bold"}},
+              {"scope":"comment keyword.todo","settings":{"foreground":"#333333","fontStyle":"underline strikethrough"}},
+              {"scope":"entity.name.function","settings":{"foreground":"#444444"}},
+              {"scope":"string","settings":{"foreground":"#555555"}}]}
+            """)
+    ] { assert (try write("$root/$file", text)).is_ok() }
+}
+
+/// The colour, as `rrggbb`, and the face of the first text painted that's `what`.
+priv fn painted_as(a: App, what: str) -> str {
+    for l in a.canvas.layers {
+        for t in l.texts {
+            if t.text != what { continue }
+            let (r, g, b) = (ui.linear_to_srgb_u8(t.color.r), ui.linear_to_srgb_u8(t.color.g), ui.linear_to_srgb_u8(t.color.b))
+            return "${hex(r.to_u64() * 65536 + g.to_u64() * 256 + b.to_u64())}/${t.ty.face}"
+        }
+    }
+    "not there"
+}
+
+priv fn lines_under(a: App) -> u64 {
+    let n: u64 = 0
+    for l in a.canvas.layers { for r in l.rects { if r.at.h == 1.0 && r.fill == ui.Color.from_rgb(0x333333, 1.0) { n += 1 } } }
+    n
+}
+
+test "a theme's rules paint the scopes of an extension's grammar, with their font styles" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            demo_extension(a.home)
+            assert (try write("${a.home}/settings.json", "{\"workbench.colorTheme\":\"Demo\"}")).is_ok()
+            a.load_config()
+            assert (try write("$dir/a.demo", "x\nlet go(\"s\") other // a TODO\n")).is_ok()
+            assert a.open("$dir/a.demo")
+            a.faces = (1u8 << BOLD) | (1u8 << ITALIC)
+            a.paint()
+            let mono = a.code_face()
+            assert painted_as(a, "let") == "222222/${ui.FACE_USER + BOLD}"
+            assert painted_as(a, "go") == "444444/$mono"
+            assert painted_as(a, "\"s\"") == "555555/$mono"
+            // What no rule speaks of is the editor's foreground, not the rule without a scope.
+            assert painted_as(a, "other ") == "e0e0e0/$mono"
+            assert painted_as(a, "// a ") == "111111/${ui.FACE_USER + ITALIC}"
+            // The injected rule, in a scope the theme asks for by its parents.
+            assert painted_as(a, "TODO") == "333333/$mono" && lines_under(a) == 2
+            // Without faces of its own a style is drawn as the rest.
+            a.faces = 0
+            a.paint()
+            assert painted_as(a, "let") == "222222/$mono"
+
+            // What the settings say goes over the theme, the theme's own block last.
+            assert (try write("${a.home}/settings.json", """
+                {"workbench.colorTheme":"Demo","editor.tokenColorCustomizations":{"functions":"#666666","comments":{"fontStyle":""},
+                  "textMateRules":[{"scope":"string","settings":{"foreground":"#777777"}}],
+                  "[Demo]":{"textMateRules":[{"scope":"keyword.control.demo","settings":{"foreground":"#888888"}}]}}}
+                """)).is_ok()
+            a.load_config()
+            a.faces = (1u8 << BOLD) | (1u8 << ITALIC)
+            a.paint()
+            assert painted_as(a, "go") == "666666/$mono" && painted_as(a, "\"s\"") == "777777/$mono"
+            // A rule for a deeper name says only its colour, so the style stays.
+            assert painted_as(a, "let") == "888888/${ui.FACE_USER + BOLD}"
+            assert painted_as(a, "// a ") == "111111/$mono"
+
+            // With a theme of ours, what no rule names keeps the colour it had.
+            assert (try write("${a.home}/settings.json", "{\"editor.tokenColorCustomizations\":{\"textMateRules\":[{\"scope\":\"string\",\"settings\":{\"foreground\":\"#777777\"}}]}}")).is_ok()
+            a.load_config()
+            a.paint()
+            assert painted_as(a, "\"s\"") == "777777/$mono"
+            assert painted_as(a, "let") == "${hex(0xFF7484)}/$mono"
+        }?
+    }
+}
+
+test "meanings lie over the scopes' colours, and brackets over those" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            demo_extension(a.home)
+            assert (try write("${a.home}/settings.json", "{\"workbench.colorTheme\":\"Demo\"}")).is_ok()
+            a.load_config()
+            assert (try write("$dir/a.demo", "x\nlet go(\"s\")\n")).is_ok()
+            assert a.open("$dir/a.demo")
+            a.files[0].meant.version = a.files[0].doc.version
+            a.files[0].meant.seen = a.files[0].doc.version
+            a.files[0].meant.marks = [Tinge { from: 6, to: 8, word: 0 }]
+            a.files[0].meant.inks = [.Some(ui.Color.from_rgb(0x999999, 1.0))]
+            a.meanings.on = true
+            a.paint()
+            assert painted_as(a, "go") == "999999/${a.code_face()}"
+            let bracket = a.theme.brackets[0]
+            assert a.canvas.layers.any({ (l: Layer) -> bool => l.texts.any({ (t: TextOp) -> bool => t.text == "(" && t.color == bracket }) })
+        }?
+    }
+}
+
+test "commenting a line out takes the mark of the language a scope is in" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            demo_extension(a.home)
+            a.load_config()
+            assert (try write("$dir/a.demo", "sh\necho\nend\npy\npass\nend\nlet\n")).is_ok()
+            assert a.open("$dir/a.demo")
+            // What the grammar says, and what one injected into it says.
+            for (line, want) in [(1u64, "#"), (4, "#"), (6, "")] {
+                a.files[0].doc.set_cursor(a.files[0].doc.buf.line_start(line))
+                assert "$line ${a.comment_mark_here(0)}" == "$line $want"
+            }
+        }?
+    }
+}
