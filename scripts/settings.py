@@ -159,6 +159,7 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # Read, but not all of it does what upstream does.
 PARTLY = {
+    'files.simpleDialog.enable': 'The picker has no OK button, and saving does not start with the file name selected.',
     'files.autoGuessEncoding': 'CodeRed guesses with its own detector, not upstream\'s jschardet, so the two can differ on short or unusual text.',
     'files.candidateGuessEncodings': 'CodeRed guesses with its own detector, not upstream\'s jschardet, so the two can differ on short or unusual text.',
     'files.simpleDialog.selectInitialPath': '`auto` never selects: CodeRed is not told whether a screen reader is on.',
