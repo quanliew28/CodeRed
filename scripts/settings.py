@@ -197,7 +197,7 @@ PARTLY = {
     'editor.unusualLineTerminators': 'Looked for when a file is opened and after a paste, not after other edits.',
     'git.branchProtection': 'Patterns are matched by the CodeRed glob matcher, which has no extglobs, and no extension can add protected branches.',
     'explorer.autoRevealExclude': 'A [set] in a pattern matches ASCII characters only, and braces expand to at most 64 patterns.',
-    'zenMode.silentNotifications': 'Hides non-prompt messages including errors because notifications lack severity.',
+    'zenMode.silentNotifications': 'Errors still show, but they are told from other messages by their wording, so some may be misjudged.',
     'breadcrumbs.showEditorType': 'The picker covers built-in editors only and lacks default and open-to-side choices.',
     'editor.suggest.showInlineDetails': 'There is no separate details pane, so turning inline details off hides details altogether.',
     'editor.suggest.showStatusBar': 'Shows the Insert, Replace or Select action only; there is no details pane, so no Show More or Show Less.',
