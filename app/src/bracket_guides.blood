@@ -1,6 +1,6 @@
 /// Lines joining a pair of brackets: `editor.guides.bracketPairs`, `bracketPairsHorizontal` and
-/// `highlightActiveBracketPair`. As upstream's `getLinesBracketGuides`, but only pairs that open
-/// near the view are looked for, so nothing reads the whole file.
+/// `highlightActiveBracketPair`. As upstream's `getLinesBracketGuides`; the pairs that open above
+/// the view come from the colouring's marks, so nothing reads the whole file in a frame.
 namespace codered
 
 /// What `Format.guide_pairs` holds.
@@ -39,10 +39,12 @@ pub struct Joined {
     /// There's text before the closing bracket, so the line goes down beside it and turns under it.
     pub below: bool
     pub closed: bool
+    /// How long the opening bracket is.
+    pub len: u64 = 1
 }
 
 @derive(Copy)
-priv struct Opened { closer: u8, line: u64, at: u64, col: u64, least: u64, deep: u64, same: u64 }
+priv struct Opened { closer: u8, line: u64, at: u64, col: u64, least: u64, deep: u64, same: u64, len: u64 }
 
 priv const PAIR_NONE: u64 = 1_000_000_000
 
@@ -51,8 +53,16 @@ priv fn col_of(text: str, at: u64, tab: u64) -> u64 { codered.core.visual_len(te
 
 /// The pairs among `texts`, which are the lines from `first` on, with their colours in `spans` so
 /// that brackets in strings and comments are passed over.
-pub fn joined_pairs(texts: Vec<str>, spans: Vec<Vec<syntax.Span>>, first: u64, tab: u64) -> Vec<Joined> {
+///
+/// `set` are the pairs when they're not `()[]{}`, and `held` those open before the first line, with
+/// the column of each.
+pub fn joined_pairs(texts: Vec<str>, spans: Vec<Vec<syntax.Span>>, first: u64, tab: u64, set: Option<Vec<(str, str)>> = .None, held: Vec<(Unshut, u64)> = []) -> Vec<Joined> {
     let open: Vec<Opened> = []
+    for (u, col) in held {
+        let same: u64 = 0
+        for o in open { if o.closer == u.closer { same += 1 } }
+        open.push(Opened { closer: u.closer, line: u.line, at: u.at, col, least: if u.least_spaces == LEAD_NONE { PAIR_NONE } else { u.least_tabs * tab + u.least_spaces }, deep: open.len(), same, len: u.len })
+    }
     let out: Vec<Joined> = []
     for n in 0..texts.len() {
         let text = texts[n].clone()
@@ -67,18 +77,20 @@ pub fn joined_pairs(texts: Vec<str>, spans: Vec<Vec<syntax.Span>>, first: u64, t
         let s: u64 = 0
         let at: u64 = 0
         while at < text.len() {
-            let b = text.byte(at)
-            let closer: u8 = match b { '(' => ')', '[' => ']', '{' => '}', ')' | ']' | '}' => b, _ => 0 }
+            let (closer, opens, len): (u8, bool, u64) = match set {
+                .None => match text.byte(at) { '(' => (')', true, 1), '[' => (']', true, 1), '{' => ('}', true, 1), ')' => (')', false, 1), ']' => (']', false, 1), '}' => ('}', false, 1), _ => (0, false, 1) }
+                .Some(pairs) => bracket_at(text, at, pairs)
+            }
             if closer == 0 { at += 1; continue }
             if n < spans.len() {
                 while s < spans[n].len() && spans[n][s].end <= at { s += 1 }
                 if s < spans[n].len() && spans[n][s].start <= at && spans[n][s].tone is .StringLit | .Comment { at = spans[n][s].end; continue }
             }
-            if closer != b {
+            if opens {
                 if open.len() < 300 {
                     let same: u64 = 0
                     for o in open { if o.closer == closer { same += 1 } }
-                    open.push(Opened { closer, line, at, col: col_of(text, at, tab), least: PAIR_NONE, deep: open.len(), same })
+                    open.push(Opened { closer, line, at, col: col_of(text, at, tab), least: PAIR_NONE, deep: open.len(), same, len })
                 }
             } else {
                 let found: Option<u64> = .None
@@ -89,14 +101,14 @@ pub fn joined_pairs(texts: Vec<str>, spans: Vec<Vec<syntax.Span>>, first: u64, t
                     // Whatever was opened since then never got closed.
                     open.truncate(k)
                     let col = col_of(text, at, tab)
-                    out.push(Joined { from: o.line, from_at: o.at, to: line, to_at: at, deep: o.deep, same: o.same, col: std.num.min(std.num.min(o.col, col), o.least), from_col: o.col, to_col: col, below: lead < at, closed: true })
+                    out.push(Joined { from: o.line, from_at: o.at, to: line, to_at: at, deep: o.deep, same: o.same, col: std.num.min(std.num.min(o.col, col), o.least), from_col: o.col, to_col: col, below: lead < at, closed: true, len: o.len })
                 }
             }
-            at += 1
+            at += len
         }
     }
     let past = first + texts.len()
-    for o in open { out.push(Joined { from: o.line, from_at: o.at, to: past, to_at: 0, deep: o.deep, same: o.same, col: std.num.min(o.col, o.least), from_col: o.col, to_col: o.col, below: false, closed: false }) }
+    for o in open { out.push(Joined { from: o.line, from_at: o.at, to: past, to_at: 0, deep: o.deep, same: o.same, col: std.num.min(o.col, o.least), from_col: o.col, to_col: o.col, below: false, closed: false, len: o.len }) }
     out
 }
 
@@ -120,20 +132,33 @@ pub struct PairGuides {
     pub on: Option<u64> = .None
 }
 
-/// Lines looked through above and below the view.
+/// Lines looked through below the view, and above it where there are no marks.
 priv const PAIR_REACH: u64 = 500
 priv const PAIR_BYTES: u64 = 400_000
 
 pub fn App.pair_guides(mut a: App, i: u64, first: u64, last: u64, how: EditorGuides) -> PairGuides {
     if how.pairs == "false" || a.files[i].big() { return PairGuides {} }
     let count = a.files[i].doc.buf.line_count()
-    let from = if first > PAIR_REACH { first - PAIR_REACH } else { 0 }
+    let tab = a.files[i].doc.indent.size
     let to = std.num.min(last + PAIR_REACH, count)
-    if a.files[i].doc.buf.line_start(std.num.min(to, count - 1)) - a.files[i].doc.buf.line_start(from) > PAIR_BYTES { from = first; to = std.num.min(last + 1, count) }
+    // From the mark before the view, which knows what's open there however far above it was opened.
+    let seed = a.files[i].open_before(first)
+    let from = match seed { .Some(x) => x.0, .None => if first > PAIR_REACH { first - PAIR_REACH } else { 0 } }
+    if a.files[i].doc.buf.line_start(std.num.min(to, count - 1)) - a.files[i].doc.buf.line_start(from) > PAIR_BYTES { to = std.num.min(last + 1, count) }
+    // A few lines as long as that are more than a frame has time for.
+    if a.files[i].doc.buf.line_start(std.num.min(to, count - 1)) - a.files[i].doc.buf.line_start(from) > PAIR_BYTES { from = first }
     let texts: Vec<str> = []
     for line in from..to { texts.push(a.files[i].doc.row_text(line)) }
+    let held: Vec<(Unshut, u64)> = []
+    let set: Option<Vec<(str, str)>> = .None
+    if seed is .Some(x) {
+        set = x.2.clone()
+        if from == x.0 { for u in x.1 { held.push((u, col_of(a.files[i].doc.row_text(u.line), u.at, tab))) } }
+    }
     let spans = a.files[i].colours(from, to)
-    let all = joined_pairs(texts, spans, from, a.files[i].doc.indent.size)
+    let all = joined_pairs(texts, spans, from, tab, set, held)
+    // Lines that weren't read may well close what's still open.
+    if to < count { for k in 0..all.len() { if !all[k].closed { all[k].closed = true } } }
     let head = a.files[i].doc.cursor().head
     let line = a.files[i].doc.buf.line_of(head)
     let on = innermost(all, line, head - a.files[i].doc.buf.line_start(line))
@@ -158,12 +183,19 @@ pub fn PairGuides.uprights(g: PairGuides, line: u64) -> Vec<u64> {
 /// Whether any of the lines is on `line`.
 pub fn PairGuides.touches(g: PairGuides, line: u64) -> bool { g.all.any({ (p: Joined) -> bool => p.from <= line && line <= p.to }) }
 
+/// upstream's: a theme's `editorBracketPairGuide` colours, and where it has none the bracket's own,
+/// faint unless it's the active pair's. Levels it has no colour for at all don't count.
 priv fn Theme.pair_ink(t: Theme, level: u64, lit: bool) -> Option<ui.Color> {
-    // Those a theme leaves see-through don't count.
-    let some = [c for c in t.brackets if c.a > 0.0]
+    let some: Vec<ui.Color> = []
+    let on: Vec<ui.Color> = []
+    for k in 0..6 {
+        let bracket = t.brackets[k]
+        let faint = if t.pair_back[k].a > 0.0 { t.pair_back[k] } else { bracket.with_alpha(bracket.a * 0.3) }
+        let full = if t.pair_lit[k].a > 0.0 { t.pair_lit[k] } else { bracket }
+        if faint.a > 0.0 && full.a > 0.0 { some.push(faint); on.push(full) }
+    }
     if some.is_empty() { return .None }
-    let c = some[level % some.len()]
-    .Some(if lit { c } else { c.with_alpha(c.a * 0.3) })
+    .Some(if lit { on[level % on.len()] } else { some[level % some.len()] })
 }
 
 /// Where byte `at` of the file is drawn, if it's on row `r`.
@@ -189,10 +221,12 @@ pub fn App.paint_pairs(mut a: App, g: PairGuides, how: EditorGuides, apart: bool
         if !across || !p.closed { continue }
         if p.from == p.to {
             if r.line != p.from { continue }
-            if a.place_in(r, text, x0, begin + p.from_at + 1, tab) is .Some(s) && a.place_in(r, text, x0, begin + p.to_at, tab) is .Some(e) { a.canvas.fill(rect(s, y + lh - 1.0, e - s, 1.0), ink) }
+            if a.place_in(r, text, x0, begin + p.from_at + p.len, tab) is .Some(s) && a.place_in(r, text, x0, begin + p.to_at, tab) is .Some(e) { a.canvas.fill(rect(s, y + lh - 1.0, e - s, 1.0), ink) }
             continue
         }
         if r.line == p.from && p.from_col > p.col && a.place_in(r, text, x0, begin + p.from_at, tab) is .Some(e) { a.canvas.fill(rect(left, y + lh - 1.0, e - left, 1.0), ink) }
         if r.line == p.to && p.to_col > p.col && a.place_in(r, text, x0, begin + p.to_at, tab) is .Some(e) { a.canvas.fill(rect(left, if p.below { y + lh - 1.0 } else { y }, e - left, 1.0), ink) }
     }
 }
+
+priv fn File.open_before(mut f: File, line: u64) -> Option<(u64, Vec<Unshut>, Option<Vec<(str, str)>>)> { f.paint.open_before(f.doc.buf, line) }
