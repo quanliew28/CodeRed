@@ -1,0 +1,121 @@
+/// The links a language server finds in a file, by `editor.links`: underlined, followed as the
+/// addresses written in the text are, and resolved when clicked if the server left that for later.
+/// As upstream's links.ts and getLinks.ts.
+namespace codered
+
+/// How long typing rests, in ms, before they are asked for again.
+priv const DOC_LINK_WAIT: u64 = 300
+
+/// A link from byte to byte. Without a target it's resolved from `raw`.
+pub struct ServerLink { pub from: u64, pub to: u64, pub target: str, pub tooltip: str, pub raw: str }
+
+/// What a server said of a file.
+pub struct DocLinks {
+    pub file: u64
+    pub asked: u64 = 0
+    pub id: u64 = 0
+    pub language: str = ""
+    pub all: Vec<ServerLink> = []
+}
+
+priv fn App.doc_link_slot(a: App, file: u64) -> Option<u64> { for k in 0..a.doc_links.len() { if a.doc_links[k].file == file { return .Some(k) } }; .None }
+
+/// Asks about the files in view.
+pub fn App.doc_link_tick(mut a: App) {
+    for g in 0..a.groups.len() {
+        if a.groups[g].tabs.is_empty() { continue }
+        let .Some(i) = a.index(a.groups[g].tabs[a.groups[g].at].file) else { continue }
+        let file = a.files[i].id
+        if !a.format_of(i).lang.links { if a.doc_link_slot(file) is .Some(k) { let _ = try a.doc_links.remove(k); a.stale = true }; continue }
+        let .Some(t) = a.talk_of(i) else { continue }
+        if !(a.talks[t].session.phase is .Ready) || !a.talks[t].session.can.contains("documentLinkProvider") { continue }
+        let k = match a.doc_link_slot(file) { .Some(k) => k, .None => { a.doc_links.push(DocLinks { file }); a.doc_links.len() - 1 } }
+        let version = a.files[i].doc.version
+        if a.doc_links[k].asked == version || (a.doc_links[k].asked > 0 && a.now < a.typed_at + DOC_LINK_WAIT * MS) { continue }
+        a.send_now()
+        let path = a.files[i].path.clone()
+        a.doc_links[k].id = a.talks[t].session.links(path)
+        a.doc_links[k].language = a.talks[t].language.clone()
+        a.doc_links[k].asked = version
+        a.asked_at = a.now
+    }
+}
+
+pub fn App.take_doc_links(mut a: App, language: str, id: u64, items: Vec<codered.lsp.DocLink>) {
+    for k in 0..a.doc_links.len() {
+        if a.doc_links[k].id != id || a.doc_links[k].language != language { continue }
+        a.doc_links[k].id = 0
+        let .Some(i) = a.index(a.doc_links[k].file) else { return }
+        if a.doc_links[k].asked != a.files[i].doc.version { return }
+        a.doc_links[k].all = [ServerLink { from: a.files[i].offset(x.range.start), to: a.files[i].offset(x.range.end), target: x.target.clone(), tooltip: x.tooltip.clone(), raw: x.raw.clone() } for x in items]
+        a.stale = true
+        return
+    }
+}
+
+/// An edit takes the links it touches, and moves those after it.
+pub fn App.doc_links_edited(mut a: App, i: u64) {
+    let .Some(k) = a.doc_link_slot(a.files[i].id) else { return }
+    for m in a.files[i].doc.moved {
+        a.doc_links[k].all.retain({ (l: ServerLink) -> bool => l.to <= m.at || l.from >= m.at + m.gone })
+        for n in 0..a.doc_links[k].all.len() {
+            if a.doc_links[k].all[n].from >= m.at + m.gone {
+                a.doc_links[k].all[n].from = a.doc_links[k].all[n].from + m.come - m.gone
+                a.doc_links[k].all[n].to = a.doc_links[k].all[n].to + m.come - m.gone
+            }
+        }
+    }
+}
+
+/// The server's link at byte `at` of file `i`.
+pub fn App.server_link(a: App, i: u64, at: u64) -> Option<ServerLink> {
+    if !a.format_of(i).lang.links { return .None }
+    let .Some(k) = a.doc_link_slot(a.files[i].id) else { return .None }
+    for l in a.doc_links[k].all { if at >= l.from && at < l.to { return .Some(ServerLink { from: l.from, to: l.to, target: l.target.clone(), tooltip: l.tooltip.clone(), raw: l.raw.clone() }) } }
+    .None
+}
+
+/// Asks the server where a link without a target leads. False when there's no such link here.
+pub fn App.resolve_link_at(mut a: App, i: u64, at: u64, confirm: bool) -> bool {
+    let .Some(l) = a.server_link(i, at) else { return false }
+    if !l.target.is_empty() { return false }
+    let .Some(t) = a.talk_of(i) else { return false }
+    a.send_now()
+    let id = a.talks[t].session.resolve_link(l.raw)
+    a.link_asked = id
+    a.link_language = a.talks[t].language.clone()
+    a.link_confirm = confirm
+    a.asked_at = a.now
+    true
+}
+
+pub fn App.take_doc_link(mut a: App, language: str, id: u64, item: codered.lsp.DocLink) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    if a.link_asked != id || a.link_language != language { return }
+    let confirm = a.link_confirm
+    a.link_asked = 0
+    if item.target.is_empty() { return }
+    if confirm { a.ask_link(item.target) } else { a.follow_url(item.target, true) }
+}
+
+/// What the box over a link says of it, empty where there's none.
+pub fn App.link_words(a: App, i: u64, at: u64) -> str {
+    if !a.format_of(i).lang.links { return "" }
+    let what = match a.server_link(i, at) {
+        .Some(l) => if l.tooltip.is_empty() { "Follow link" } else { l.tooltip.clone() }
+        .None => { if a.link_at(i, at) is .None { return "" }; "Follow link" }
+    }
+    let key = if a.format_of(i).multi_cmd { if std.os.target() is .MacOs { "option" } else { "alt" } } else if std.os.target() is .MacOs { "cmd" } else { "ctrl" }
+    "$what ($key + click)"
+}
+
+pub fn App.paint_doc_links(mut a: App, i: u64, text: str, r: Strip, x0: f32, y: f32, size: u64, ink: ui.Color) {
+    let .Some(k) = a.doc_link_slot(a.files[i].id) else { return }
+    let (first, last) = (r.start + r.lo, r.start + r.hi)
+    for n in 0..a.doc_links[k].all.len() {
+        let lo = std.num.max(a.doc_links[k].all[n].from, first)
+        let hi = std.num.min(a.doc_links[k].all[n].to, last)
+        if lo >= hi { continue }
+        let (x, w) = a.stretch(text, r, lo, hi, size)
+        a.canvas.fill(rect(x0 + x, y + a.line_h() - 3.0, w, 1.0), ink)
+    }
+}

@@ -9,18 +9,18 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | Namespace | Supported | Partly | Not yet | Doesn't apply |
 |---|---|---|---|---|
 | `breadcrumbs` | 33 | 1 | 0 | 0 |
-| `debug` | 24 | 6 | 5 | 0 |
-| `editor` | 194 | 46 | 21 | 35 |
+| `debug` | 26 | 5 | 4 | 0 |
+| `editor` | 215 | 26 | 20 | 35 |
 | `explorer` | 24 | 2 | 1 | 0 |
-| `files` | 24 | 4 | 1 | 0 |
-| `git` | 84 | 15 | 6 | 0 |
+| `files` | 25 | 3 | 1 | 0 |
+| `git` | 87 | 12 | 6 | 0 |
 | `problems` | 5 | 1 | 0 | 0 |
-| `scm` | 22 | 8 | 2 | 0 |
+| `scm` | 23 | 7 | 2 | 0 |
 | `search` | 28 | 3 | 4 | 0 |
 | `window` | 14 | 10 | 5 | 4 |
 | `workbench` | 75 | 52 | 59 | 0 |
 | `zenMode` | 8 | 1 | 0 | 0 |
-| All | 535 | 149 | 104 | 39 |
+| All | 563 | 123 | 102 | 39 |
 
 ## Partly
 
@@ -29,82 +29,56 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `breadcrumbs.showEditorType` | true | The picker covers built-in editors only, and a comparison has no Set Default (Diff Only). |
 | `debug.allowBreakpointsEverywhere` | false | There are no debugger extensions to say which languages take breakpoints; a fixed list of programming languages does. |
 | `debug.autoExpandLazyVariables` | auto | `auto` never expands: CodeRed is not told whether a screen reader is on. |
-| `debug.console.filters` | {} | A preset matches text with `*`, but not by camel-case initials. |
 | `debug.console.fontFamily` | default | Rows with characters outside ASCII in a font of your own are wrapped by an estimate. |
 | `debug.inlineValues` | auto | Pointing at a value that was cut short does not show it whole. |
-| `debug.toolBarLocation` | floating | `commandCenter` shows the floating toolbar, not one beside the command center. |
+| `debug.toolBarLocation` | floating | In the command center there is no list to choose the session from. |
 | `editor.accessibilityPageSize` | 500 | A page of more than 20,000 bytes is cut round the cursor. |
-| `editor.autoClosingComments` | languageDefined | Only the `/*` and `/**` pairs of C, C++, Java, JavaScript, TypeScript, PHP and Dart, and typing one inside a string or comment closes it too. |
-| `editor.autoIndentOnPasteWithinString` | true | A string is recognised by the colouring of the line the paste starts or ends on. |
 | `editor.codeLens` | true | A lens takes a whole line of its own; only server commands and showing references can be run from one. |
 | `editor.codeLensFontFamily` | "" | One family for the window, not one per language. |
 | `editor.codeLensFontSize` | 0 | The row stays a line high, so large letters overlap the text. |
 | `editor.colorDecorators` | true | The squares open no colour picker, wrapping does not count their room, and they keep their own border whatever the theme says. |
 | `editor.cursorBlinking` | blink | `smooth`, `phase` and `expand` blink as `blink` does |
-| `editor.cursorSmoothCaretAnimation` | off | `explicit` glides for every move that leaves the text as it was, not only those the keyboard or mouse made. |
-| `editor.definitionLinkOpensInPeek` | false | The word is not underlined while the key is held, and the click has no variant that opens to the side. |
-| `editor.doubleClickSelectsBlock` | true | Brackets in strings and comments count, and a string is recognised by its colouring. |
+| `editor.definitionLinkOpensInPeek` | false | The word is not underlined while the key is held. |
 | `editor.dropIntoEditor.enabled` | true | Only files dragged from the explorer can be dropped into text, not ones from other programs. |
-| `editor.foldingImportsByDefault` | false | A file closed and opened again has its imports closed again, even if they were left open. |
 | `editor.foldingMaximumRegions` | 5000 | Nothing says that the limit was reached. |
-| `editor.foldingStrategy` | auto | A server's `workspace/foldingRange/refresh` is not heeded: its ranges are asked for again only after an edit. |
 | `editor.fontLigatures` | EditorFontLigatures.OFF | Only macOS turns ligatures and other font features on or off, and one setting holds for every language. |
 | `editor.fontWeight` | normal | Only four weights (regular, medium, semibold and bold), so lighter ones are drawn regular, and one weight for every language. |
 | `editor.fullwidthCharacterWidth` | font | `font` still gives a full-width character two columns, and `twoCells` centres it as if its glyph were one em wide. |
-| `editor.gotoLocation.alternativeDefinitionCommand` | editor.action.goToReferences | `editor.action.revealDefinitionAside` opens in the same group. |
 | `editor.guides.bracketPairs` | false | Pairs that open more than 500 lines above the view aren't drawn, and a theme's `editorBracketPairGuide` colours aren't read. |
 | `editor.inlayHints.enabled` | on | Wrapping does not count the room hints take, and they cannot be clicked or hovered. |
 | `editor.inlayHints.fontFamily` | "" | One family for the window, not one per language. |
 | `editor.language.colorizedBracketPairs` | null | Pairs of more than one character, such as `begin` and `end`, are left out. |
-| `editor.largeFileOptimizations` | true | CodeRed's limits for large files turn off wrapping, folding, sticky lines and symbols, not colouring. |
 | `editor.letterSpacing` | 0 on macOS, else 0 | One value for every language. |
-| `editor.linkedEditing` | false | Only a language server gives the ranges; there is no Start Linked Editing command and the mark keeps its own red whatever the theme says. |
-| `editor.links` | true | Only web and file addresses written in the text; servers' document links are not asked for, and nothing says so on hover. |
 | `editor.minimap.markSectionHeaderRegex` | see source | The expression is run by PCRE, whose syntax differs from JavaScript's in places. |
-| `editor.minimap.showMarkSectionHeaders` | true | Whether a `MARK:` is in a comment goes by the quick colouring, which may miss a block comment opened far above. |
-| `editor.mouseMiddleClickAction` | default | `openLink` and `ctrlLeftClick` know web addresses and definitions only, with no links from language servers. |
 | `editor.peekWidgetDefaultFocus` | tree | The code in a peek has no cursor of its own: with "editor" the arrows scroll it. |
 | `editor.rename.enablePreview` | true | The preview is a list to tick off, not the Refactor Preview view, and file operations cannot be left out of it. |
-| `editor.renameOnType` | false | As editor.linkedEditing. |
-| `editor.roundedSelection` | true | High-contrast themes round selections too, and the first row in view is taken as a selection's first. |
 | `editor.scrollOnMiddleClick` | false | The pointer doesn't change shape to show the direction. |
 | `editor.selectionClipboard` | true | On Linux, as upstream, but what's selected is kept within CodeRed's window rather than in the system's primary selection. |
-| `editor.smoothScrolling` | false | Only the wheel and scrolling that follows the cursor glide; jumps by scroll bar, minimap and folding do not. |
-| `editor.snippets.codeActions.enabled` | true | The light bulb does not show where snippets are all there is. |
-| `editor.suggest.insertMode` | insert | No Shift+Enter or Shift+Tab to accept the other way once. |
-| `editor.suggest.localityBonus` | false | Brackets in strings and comments count. |
 | `editor.suggest.preview` | false | Only a suggestion that carries straight on from what is typed is shown ahead, and only its first line. |
 | `editor.suggest.showInlineDetails` | true | There is no separate details pane, so turning inline details off hides details altogether. |
 | `editor.suggest.showStatusBar` | false | Shows the Insert, Replace or Select action only; there is no details pane, so no Show More or Show Less. |
 | `editor.tabFocusMode` | false | Tab only goes to the side bar or the panel, not through every control. |
-| `editor.unusualLineTerminators` | prompt | Looked for when a file is opened and after a paste, not after other edits. |
-| `editor.wordWrapIndicator` | false | The theme's `editorWordWrapIndicator.foreground` is not read: the arrow has the colour of blanks. |
 | `explorer.autoRevealExclude` | an object | A [set] in a pattern matches ASCII characters only, and braces expand to at most 64 patterns. |
 | `explorer.compactFolders` | true | Folders merged into one row cannot be chosen one by one, and they stay merged when a screen reader is in use. |
 | `files.autoGuessEncoding` | false | CodeRed guesses with its own detector, not upstream's jschardet, so the two can differ on short or unusual text. |
 | `files.candidateGuessEncodings` | [] | CodeRed guesses with its own detector, not upstream's jschardet, so the two can differ on short or unusual text. |
-| `files.simpleDialog.enable` | false | The picker has no OK button, and saving does not start with the file name selected. |
 | `files.simpleDialog.selectInitialPath` | auto | `auto` never selects: CodeRed is not told whether a screen reader is on. |
 | `git.blame.editorDecoration.enabled` | false | Only the focused editor's working file; staged and compared texts have no blame, and the hover has no avatar, statistics actions or links. |
 | `git.blame.editorDecoration.template` | see source | Emoji shortcodes in a subject are left as written, and dates are written year-month-day rather than by locale. |
 | `git.blame.statusBarItem.enabled` | true | Clicking the item doesn't open the commit. |
 | `git.blame.statusBarItem.template` | ${authorName} (${authorDateAgo}) | Emoji shortcodes in a subject are left as written, and dates are written year-month-day rather than by locale. |
-| `git.branchProtection` | [] | Patterns are matched by the CodeRed glob matcher, which has no extglobs, and no extension can add protected branches. |
 | `git.branchRandomName.dictionary` | ["adjectives", "animals"] | The word lists are CodeRed's own, and shorter. |
 | `git.branchRandomName.enable` | false | The word lists are CodeRed's own, and shorter; a new name is asked for with a row of the list. |
-| `git.closeDiffOnOperation` | false | A comparison with the file itself on the right turns back into the file rather than closing. |
 | `git.defaultCloneDirectory` | null | Fills in the folder typed in a box; there is no folder dialog. |
 | `git.detectWorktrees` | false | A worktree outside the window's folders is listed only if its folder is trusted. |
 | `git.openRepositoryInParentFolders` | prompt | A parent repository whose folder is not trusted is not offered; open and trust that folder instead. |
-| `git.showActionButton` | an object | The button has no Continue form during a merge or rebase, and its menu has no Commit (Amend). |
 | `git.supportCancellation` | false | Cancel is in the Source Control view and the command palette, not in a notification. |
 | `git.useEditorAsCommitInput` | true | Git fills the editor and CodeRed commits the file once it is closed, so a pre-commit hook runs then and prepare-commit-msg runs twice. |
 | `git.worktreeSymlinkFolders` | [] | On Windows a symbolic link is made, not a junction, so it needs the right to make one. |
 | `problems.defaultViewMode` | tree | The table has no quick-fix light bulb, code links or column resizing, and does not interleave two servers problems for one file by place. |
-| `scm.diffDecorationsGutterAction` | diff | The change shows as a box over the text with no buttons to revert, stage or go to the next one. |
 | `scm.graph.badges` | filter | The graph has no picker of refs and no base branch, so "filter" shows the checked out branch and the one it follows. |
-| `scm.graph.showIncomingChanges` | true | A row that marks where they are; it doesn't open to show the changed files. |
-| `scm.graph.showOutgoingChanges` | true | A row that marks where they are; it doesn't open to show the changed files. |
+| `scm.graph.showIncomingChanges` | true | Its row lists the changed files flat and opens one comparison at a time, not all of them together. |
+| `scm.graph.showOutgoingChanges` | true | Its row lists the changed files flat and opens one comparison at a time, not all of them together. |
 | `scm.repositories.explorer` | false | Lists branches, tags and the latest stash of the chosen repository; no worktrees or remote branches, and only checkout and pop act on them. |
 | `scm.repositories.selectionMode` | multiple | There is one message box and commit button, for the chosen repository; a line of another one switches to it. |
 | `scm.repositories.visible` | 10 | 0 shows every repository rather than letting the list be resized. |
@@ -269,6 +243,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `debug.console.acceptSuggestionOnEnter` | off |
 | `debug.console.closeOnEnd` | false |
 | `debug.console.collapseIdenticalLines` | true |
+| `debug.console.filters` | {} |
 | `debug.console.fontSize` | isMacintosh ? 12: 14 |
 | `debug.console.historySuggestions` | true |
 | `debug.console.lineHeight` | 0 |
@@ -288,6 +263,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `debug.showInStatusBar` | onFirstSessionStart |
 | `debug.showInlineBreakpointCandidates` | true |
 | `debug.showVariableTypes` | false |
+| `debug.terminal.clearBeforeReusing` | false |
 
 ### editor
 
@@ -296,11 +272,13 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.acceptSuggestionOnCommitCharacter` | true |
 | `editor.acceptSuggestionOnEnter` | on |
 | `editor.autoClosingBrackets` | languageDefined |
+| `editor.autoClosingComments` | languageDefined |
 | `editor.autoClosingDelete` | auto |
 | `editor.autoClosingOvertype` | auto |
 | `editor.autoClosingQuotes` | languageDefined |
 | `editor.autoIndent` | EditorAutoIndentStrategy.Full |
 | `editor.autoIndentOnPaste` | false |
+| `editor.autoIndentOnPasteWithinString` | true |
 | `editor.autoSurround` | languageDefined |
 | `editor.bracketPairColorization.enabled` | true |
 | `editor.bracketPairColorization.independentColorPoolPerBracketType` | false |
@@ -314,12 +292,14 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.comments.insertSpace` | true |
 | `editor.cursorHeight` | 0 |
 | `editor.cursorShape` | square |
+| `editor.cursorSmoothCaretAnimation` | off |
 | `editor.cursorStyle` | TextEditorCursorStyle.Line |
 | `editor.cursorSurroundingLines` | 0 |
 | `editor.cursorSurroundingLinesStyle` | default |
 | `editor.cursorWidth` | 0 |
 | `editor.defaultColorDecorators` | auto |
 | `editor.detectIndentation` | true |
+| `editor.doubleClickSelectsBlock` | true |
 | `editor.dragAndDrop` | true |
 | `editor.dropIntoEditor.preferences` | [] |
 | `editor.emptySelectionClipboard` | true |
@@ -329,12 +309,15 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.find.closeOnResult` | false |
 | `editor.find.cursorMoveOnType` | true |
 | `editor.find.findOnType` | true |
+| `editor.find.globalFindClipboard` | false |
 | `editor.find.history` | workspace |
 | `editor.find.loop` | true |
 | `editor.find.replaceHistory` | workspace |
 | `editor.find.seedSearchStringFromSelection` | always |
 | `editor.folding` | true |
 | `editor.foldingHighlight` | true |
+| `editor.foldingImportsByDefault` | false |
+| `editor.foldingStrategy` | auto |
 | `editor.fontFamily` | by platform |
 | `editor.fontSize` | 12 on macOS, else 14 |
 | `editor.formatOnPaste` | false |
@@ -343,6 +326,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.formatOnType` | false |
 | `editor.glyphMargin` | true |
 | `editor.gotoLocation.alternativeDeclarationCommand` | editor.action.goToReferences |
+| `editor.gotoLocation.alternativeDefinitionCommand` | editor.action.goToReferences |
 | `editor.gotoLocation.alternativeImplementationCommand` | "" |
 | `editor.gotoLocation.alternativeReferenceCommand` | "" |
 | `editor.gotoLocation.alternativeTypeDefinitionCommand` | editor.action.goToReferences |
@@ -368,10 +352,13 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.inlayHints.maximumLength` | 43 |
 | `editor.inlayHints.padding` | false |
 | `editor.insertSpaces` | true |
+| `editor.largeFileOptimizations` | true |
 | `editor.lightbulb.enabled` | ShowLightbulbIconMode.OnCode |
 | `editor.lineHeight` | 0 |
 | `editor.lineNumbers` | on |
 | `editor.lineNumbersMinChars` | 5 |
+| `editor.linkedEditing` | false |
+| `editor.links` | true |
 | `editor.matchBrackets` | always |
 | `editor.maxTokenizationLineLength` | 20_000 |
 | `editor.minimap.autohide` | none |
@@ -380,10 +367,12 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.minimap.scale` | 1 |
 | `editor.minimap.sectionHeaderFontSize` | 9 |
 | `editor.minimap.sectionHeaderLetterSpacing` | 1 |
+| `editor.minimap.showMarkSectionHeaders` | true |
 | `editor.minimap.showRegionSectionHeaders` | true |
 | `editor.minimap.showSlider` | mouseover |
 | `editor.minimap.side` | right |
 | `editor.minimap.size` | proportional |
+| `editor.mouseMiddleClickAction` | default |
 | `editor.mouseWheelScrollSensitivity` | 1 |
 | `editor.mouseWheelZoom` | false |
 | `editor.multiCursorLimit` | 10000 |
@@ -402,11 +391,13 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.parameterHints.enabled` | true |
 | `editor.quickSuggestions` | defaults |
 | `editor.quickSuggestionsDelay` | 10 |
+| `editor.renameOnType` | false |
 | `editor.renderControlCharacters` | true |
 | `editor.renderFinalNewline` | dimmed on Linux, else on |
 | `editor.renderLineHighlight` | line |
 | `editor.renderLineHighlightOnlyWhenFocus` | false |
 | `editor.renderWhitespace` | selection |
+| `editor.roundedSelection` | true |
 | `editor.rulers` | defaults |
 | `editor.scrollBeyondLastColumn` | 4 |
 | `editor.scrollBeyondLastLine` | true |
@@ -428,7 +419,9 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.showUnused` | true |
 | `editor.smartSelect.selectLeadingAndTrailingWhitespace` | true |
 | `editor.smartSelect.selectSubwords` | true |
+| `editor.smoothScrolling` | false |
 | `editor.snippetSuggestions` | inline |
+| `editor.snippets.codeActions.enabled` | true |
 | `editor.stablePeek` | false |
 | `editor.stickyScroll.defaultModel` | outlineModel |
 | `editor.stickyScroll.enabled` | true |
@@ -437,6 +430,8 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.stickyTabStops` | false |
 | `editor.suggest.filterGraceful` | true |
 | `editor.suggest.filteredTypes` |  |
+| `editor.suggest.insertMode` | insert |
+| `editor.suggest.localityBonus` | false |
 | `editor.suggest.matchOnWordStartOnly` | true |
 | `editor.suggest.reopenOnDelete` | false |
 | `editor.suggest.selectionMode` | always |
@@ -479,12 +474,14 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.trimAutoWhitespace` | true |
 | `editor.trimWhitespaceOnDelete` | false |
 | `editor.unfoldOnClickAfterEndOfLine` | false |
+| `editor.unusualLineTerminators` | prompt |
 | `editor.useTabStops` | true |
 | `editor.wordBasedSuggestions` | offWithInlineSuggestions |
 | `editor.wordBreak` | normal |
 | `editor.wordSeparators` | the usual separators |
 | `editor.wordWrap` | off |
 | `editor.wordWrapColumn` | 80 |
+| `editor.wordWrapIndicator` | false |
 | `editor.wrapOnEscapedLineFeeds` | false |
 | `editor.wrappingIndent` | same |
 
@@ -540,6 +537,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `files.refactoring.autoSave` | true |
 | `files.restoreUndoStack` | true |
 | `files.saveConflictResolution` | askUser |
+| `files.simpleDialog.enable` | false |
 | `files.trimFinalNewlines` | false |
 | `files.trimTrailingWhitespace` | false |
 | `files.trimTrailingWhitespaceInRegexAndStrings` | true |
@@ -562,11 +560,13 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `git.blame.editorDecoration.disableHover` | false |
 | `git.blame.ignoreWhitespace` | false |
 | `git.branchPrefix` | "" |
+| `git.branchProtection` | [] |
 | `git.branchProtectionPrompt` | alwaysPrompt |
 | `git.branchSortOrder` | committerdate |
 | `git.branchValidationRegex` | "" |
 | `git.branchWhitespaceChar` | - |
 | `git.checkoutType` | ["local", "remote", "tags"] |
+| `git.closeDiffOnOperation` | false |
 | `git.commandsToLog` | [] |
 | `git.commitShortHashLength` | 7 |
 | `git.confirmEmptyCommits` | true |
@@ -615,6 +615,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `git.repositoryScanMaxDepth` | 1 |
 | `git.requireGitUserConfig` | true |
 | `git.scanRepositories` | [] |
+| `git.showActionButton` | an object |
 | `git.showCommitInput` | true |
 | `git.showInlineOpenFileAction` | true |
 | `git.showProgress` | true |
@@ -657,6 +658,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `scm.defaultViewMode` | list |
 | `scm.defaultViewSortKey` | path |
 | `scm.diffDecorations` | all |
+| `scm.diffDecorationsGutterAction` | diff |
 | `scm.diffDecorationsGutterPattern` | {'added': false, 'modified': true} |
 | `scm.diffDecorationsGutterVisibility` | always |
 | `scm.diffDecorationsGutterWidth` | 3 |
@@ -827,7 +829,6 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `debug.disassemblyView.closeOnEnd` | true |
 | `debug.disassemblyView.showSourceCode` | true |
 | `debug.showSubSessionsInToolBar` | false |
-| `debug.terminal.clearBeforeReusing` | false |
 
 ### editor
 
@@ -839,7 +840,6 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.colorDecoratorsActivatedOn` | clickAndHover |
 | `editor.copyWithSyntaxHighlighting` | true |
 | `editor.dropIntoEditor.showDropSelector` | afterDrop |
-| `editor.find.globalFindClipboard` | false |
 | `editor.fontVariations` | EditorFontVariations.OFF |
 | `editor.inlineCompletionsAccessibilityVerbose` | false |
 | `editor.language.brackets` | null |

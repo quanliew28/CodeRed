@@ -39,7 +39,8 @@ PY
 | extensions | 6 | 0 | 0% |
 | platform | 12 | 3 | 25% |
 | performance | 11 | 11 | 100% |
-| editor | 13 | 12 | 92% |
+| editor | 14 | 13 | 92% |
+| scm | 3 | 3 | 100% |
 
 ## core
 
@@ -309,3 +310,12 @@ PY
 | `editor.settings.suggest-behavior` | P1 | TESTED | editor.quickSuggestionsDelay, editor.acceptSuggestionOnCommitCharacter, editor.suggest.selectionMode and editor.suggest.reopenOnDelete | Quick suggestions still use CodeRed's word-start and code-only heuristic from editor.quickSuggestions rather than upstream's full token model; Reopened lists use CodeRed's server and word-suggestion fallback rather than filtering to the original providers; There are no inline completions, so editor.quickSuggestionsDelay applies only to CodeRed's completions |
 | `editor.settings.find` | P2 | TESTED | editor.find.findOnType, cursorMoveOnType and closeOnResult |  |
 | `editor.settings.language-features` | P1 | PARTIAL | The editor.* settings of language features: going to definitions and peeks, code actions, the suggestion list, links, linked editing, code lenses, inlay hints, colour decorators, rename preview, occurrences and the long line warning | Where it differs from upstream is said per setting in docs/SETTINGS.md (PARTLY in scripts/settings.py); colorDecoratorsActivatedOn, suggest.showCustomcolors, showIssues, showUsers and the inline suggestion accessibility settings are not read |
+| `editor.settings.gaps-language-aware` | P2 | TESTED | Editor settings that go by token types (auto closing comments, paste, double click, locality, MARK headers), server document links, folding range refresh, unusual line terminators, huge files, find pasteboard | The find pasteboard is macOS only, as upstream |
+
+## scm
+
+| id | P | Status | Description | Limitations |
+|---|---|---|---|---|
+| `scm.change-box-actions` | P2 | TESTED | Stage or revert one change from its box and step between changes |  |
+| `scm.graph-row-files` | P2 | TESTED | A row of the graph opens to its changed files and their comparisons | Files are listed flat, one comparison at a time |
+| `scm.continue-amend` | P2 | TESTED | Continue for a merge or rebase, and Commit (Amend) |  |
