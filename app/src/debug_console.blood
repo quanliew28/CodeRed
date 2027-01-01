@@ -1,0 +1,236 @@
+/// The debug console's helpers: what it suggests while an expression is typed (the debugger's
+/// completions and what was typed before), its filter with the named presets, and the wrapping of
+/// rows in a font of one's own. As upstream's repl.ts, replCompletions.ts and replFilter.ts.
+namespace codered
+
+priv const CONSOLE_SHOWN: u64 = 8
+
+/// A suggestion: what is listed, what goes into the box, the stretch of the box it replaces, and
+/// what of it is then selected.
+pub struct ConsoleItem { pub label: str, pub insert: str, pub from: u64, pub to: u64, pub detail: str = "", pub sel: u64, pub sel_len: u64 = 0, pub order: str = "" }
+
+pub struct ConsoleSuggest {
+    pub items: Vec<ConsoleItem> = []
+    pub at: u64 = 0
+    /// The debugger's question that is still out, and the text it was asked about.
+    pub asked: u64 = 0
+    pub session: u64 = 0
+    pub text: str = ""
+    pub cursor: u64 = 0
+}
+
+/// Whether every letter of `typed` stands in `label` in that order, as the suggestion box finds.
+priv fn console_fits(typed: str, label: str) -> bool {
+    let want = std.bytes.of_str(std.text.ascii_lower_str(typed))
+    let have = std.bytes.of_str(std.text.ascii_lower_str(label))
+    let k: u64 = 0
+    for i in 0..have.len() { if k < want.len() && have[i] == want[k] { k += 1 } }
+    k == want.len()
+}
+
+priv fn console_word(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b >= 128u8 }
+
+/// After the box has changed: asks the debugger for suggestions, where it can give them.
+pub fn App.console_typed(mut a: App, was: str) {
+    let text = a.debug.typed.buf.all()
+    if text == was { return }
+    let cursor = a.debug.typed.cursor().head
+    let .Some(k) = a.bug_active() else { a.debug.suggest = .None; return }
+    if !a.debug.sessions[k].talk.able("supportsCompletionsRequest") || cursor == 0 || cursor > text.len() { a.debug.suggest = .None; return }
+    let last = text.byte(cursor - 1)
+    let trigger = a.debug.sessions[k].talk.triggers.contains(text[cursor - 1..cursor].clone()) || (a.debug.sessions[k].talk.triggers.is_empty() && last == '.')
+    // It opens on a word or a trigger character, and stays open while it has something.
+    if !console_word(last) && !trigger && a.debug.suggest is .None { return }
+    if !console_word(last) && !trigger { a.debug.suggest = .None; return }
+    let frame: Option<u64> = if a.debug.sessions[k].stopped && a.debug.sessions[k].frame < a.debug.sessions[k].frames.len() { .Some(a.debug.sessions[k].frames[a.debug.sessions[k].frame].id) } else { .None }
+    let column = codered.core.utf16_len(text[..cursor]) + 1
+    let asked = a.debug.sessions[k].talk.completions(text, frame, column)
+    let session = a.debug.sessions[k].id
+    let kept = match a.debug.suggest { .Some(s) => s.items.clone(), .None => Vec.new<ConsoleItem>() }
+    a.debug.suggest = .Some(ConsoleSuggest { items: move kept, asked, session, text, cursor })
+}
+
+/// The debugger's answer, with what was typed before added after it.
+pub fn App.console_offer(mut a: App, k: u64, asked: u64, targets: Vec<codered.dap.Completion>) {
+    let held = std.mem.take(mut a.debug.suggest)
+    let .Some(s) = move held else { return }
+    if s.asked != asked || s.session != a.debug.sessions[k].id || s.text != a.debug.typed.buf.all() { a.debug.suggest = .Some(move s); return }
+    let items: Vec<ConsoleItem> = []
+    for t in targets {
+        if t.label.is_empty() { continue }
+        let insert = if t.text.is_empty() { t.label.clone() } else { t.text.clone() }
+        // `start` and `length` count UTF-16 units from the start of the box.
+        let from = match t.start { .Some(n) => codered.core.utf16_to_byte(s.text, n), .None => { let head = codered.core.utf16_len(s.text[..s.cursor]); codered.core.utf16_to_byte(s.text, head - std.num.min(head, t.length)) } }
+        if from > s.cursor { continue }
+        let to = match t.start { .Some(n) => std.num.max(codered.core.utf16_to_byte(s.text, n + t.length), s.cursor), .None => s.cursor }
+        if !console_fits(s.text[from..s.cursor].clone(), t.label.clone()) { continue }
+        let sel = match t.select { .Some(n) => codered.core.utf16_to_byte(insert, n), .None => insert.len() }
+        let sel_len = match t.select { .Some(n) => codered.core.utf16_to_byte(insert, n + t.select_length) - sel, .None => 0 }
+        items.push(ConsoleItem { label: t.label.clone(), insert, from, to, detail: t.detail.clone(), sel, sel_len, order: if t.sort.is_empty() { t.label.clone() } else { t.sort.clone() } })
+    }
+    items.sort_by({ (x: ConsoleItem, y: ConsoleItem) -> Ordering => x.order.cmp(y.order) })
+    if a.settings.debugging.history_suggestions {
+        let typed = s.text[..s.cursor].clone()
+        let n = a.debug.past.len()
+        for i in 0..n {
+            let h = a.debug.past[n - 1 - i].clone()
+            if !console_fits(typed, h) || h == typed || items.any({ (x: ConsoleItem) -> bool => x.label == h && x.from == 0 }) { continue }
+            items.push(ConsoleItem { label: h.clone(), insert: h.clone(), from: 0, to: s.cursor, sel: h.len() })
+        }
+    }
+    if items.is_empty() { a.debug.suggest = .None } else { a.debug.suggest = .Some(ConsoleSuggest { items: move items, asked: 0, session: s.session, text: s.text.clone(), cursor: s.cursor }) }
+    a.stale = true
+}
+
+/// Puts suggestion `n` into the box.
+pub fn App.console_accept(mut a: App, n: u64) {
+    let held = std.mem.take(mut a.debug.suggest)
+    let .Some(s) = move held else { return }
+    if n >= s.items.len() { return }
+    let x = s.items[n].clone()
+    let text = a.debug.typed.buf.all()
+    if x.from > text.len() || x.to > text.len() { return }
+    let now = "${text[..x.from]}${x.insert}${text[x.to..]}"
+    a.debug.typed = codered.core.Doc.from_str(now)
+    a.debug.typed.set_cursor(x.from + x.sel)
+    if x.sel_len > 0 { a.debug.typed.set_sel(x.from + x.sel, x.from + x.sel + x.sel_len) }
+    a.stale = true
+}
+
+/// Keys while the box of suggestions is open. True when it was one of its own.
+pub fn App.console_suggest_key(mut a: App, c: str) -> bool {
+    let held = std.mem.take(mut a.debug.suggest)
+    let .Some(s) = move held else { return false }
+    if s.items.is_empty() { a.debug.suggest = .Some(move s); return false }
+    let w = move s
+    let n = w.items.len()
+    let used = true
+    match c {
+        "down" => w.at = (w.at + 1) % n
+        "up" => w.at = (w.at + n - 1) % n
+        "escape" => { a.stale = true; return true }
+        "tab" => { let at = w.at; a.debug.suggest = .Some(move w); a.console_accept(at); return true }
+        // `debug.console.acceptSuggestionOnEnter` "off": Enter runs what's in the box.
+        "enter" => {
+            if a.settings.debugging.enter_accepts { let at = w.at; a.debug.suggest = .Some(move w); a.console_accept(at); return true }
+            return false
+        }
+        _ => used = false
+    }
+    a.debug.suggest = .Some(move w)
+    if used { a.stale = true }
+    used
+}
+
+/// The box of suggestions, its bottom edge at `bottom`.
+pub fn App.paint_console_suggest(mut a: App, left: f32, bottom: f32) {
+    let t = a.skin(.List)
+    let .Some(s) = a.debug.suggest else { return }
+    if s.items.is_empty() { return }
+    let n = std.num.min(s.items.len(), CONSOLE_SHOWN)
+    let top = if s.at >= CONSOLE_SHOWN { s.at + 1 - CONSOLE_SHOWN } else { 0 }
+    let labels = [s.items[i].label.replace("\n", " ") for i in top..top + n]
+    let details = [s.items[i].detail.clone() for i in top..top + n]
+    let at = s.at
+    let w: f32 = 220.0
+    for i in 0..n { w = std.f32.max(w, a.canvas.width(labels[i], T_UI) + a.canvas.width(details[i], T_SMALL) + 36.0) }
+    w = std.f32.min(w, 520.0)
+    let box = rect(left, bottom - n.to_f32() * ROW_H - 4.0, w, n.to_f32() * ROW_H + 4.0)
+    a.canvas.float(box, t.panel)
+    for i in 0..n {
+        let r = rect(box.x + 2.0, box.y + 2.0 + i.to_f32() * ROW_H, box.w - 4.0, ROW_H)
+        let hot = a.canvas.spot(r, .ConsolePick { at: top + i }, .Hand)
+        if top + i == at { a.canvas.fill(r, t.select, 3.0) } else if hot { a.canvas.fill(r, t.hover, 3.0) }
+        let used = a.canvas.label(rect(r.x + 10.0, r.y, r.w - 20.0, r.h), labels[i].clone(), T_UI, t.text)
+        if !details[i].is_empty() { let _ = a.canvas.label(rect(r.x + 24.0 + used, r.y, std.f32.max(r.w - 34.0 - used, 0.0), r.h), details[i].clone(), T_SMALL, t.dim) }
+    }
+}
+
+// --- the filter ------------------------------------------------------------------------------------------
+
+/// upstream's matchesFuzzy without its camel-case rule: `*` stands for anything, and the case
+/// doesn't count.
+priv fn console_matches(query: str, text: str) -> bool {
+    let hay = std.text.ascii_lower_str(text)
+    let at: u64 = 0
+    for part in std.text.ascii_lower_str(query).split("*") {
+        if part.is_empty() { continue }
+        let rest = hay[at..].clone()
+        let .Ok(k) = try rest.find(part) else { return false }
+        at += k + part.len()
+    }
+    true
+}
+
+/// The parts of a filter: split at commas that aren't inside braces.
+priv fn filter_parts(query: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let (depth, from) = (0u64, 0u64)
+    for i in 0..query.len() {
+        let b = query.byte(i)
+        if b == '{' { depth += 1 } else if b == '}' && depth > 0 { depth -= 1 }
+        else if b == ',' && depth == 0 { out.push(query[from..i].trim().clone()); from = i + 1 }
+    }
+    out.push(query[from..].trim().clone())
+    [p.clone() for p in out if !p.is_empty()]
+}
+
+/// Whether a line of output shows under the filter: "text" to keep, "!text" to leave out, and "\"
+/// before either to take it as it stands.
+pub fn console_shows(query: str, text: str) -> bool {
+    let (wanted, found) = (false, false)
+    for p in filter_parts(query.trim().clone()) {
+        if p.starts_with("\\") { wanted = true; if console_matches(p[1..].clone(), text) { found = true } }
+        else if p.starts_with("!") { if console_matches(p[1..].clone(), text) { return false } }
+        else { wanted = true; if console_matches(p, text) { found = true } }
+    }
+    !wanted || found
+}
+
+/// Which lines the console lists. Only output is filtered, not what was typed or what came of it.
+pub fn App.console_kept(a: App) -> Vec<u64> {
+    let query = a.debug.filter.buf.all()
+    let all = query.trim().is_empty()
+    let out: Vec<u64> = []
+    for i in 0..a.debug.lines.len() {
+        let kind = a.debug.lines[i].0.clone()
+        if all || kind == "asked" || kind == "result" || console_shows(query, a.debug.lines[i].1) { out.push(i) }
+    }
+    out
+}
+
+/// The presets of `debug.console.filters`, to pick one.
+pub fn App.pick_console_filter(mut a: App) {
+    if a.settings.debugging.console_filters.is_empty() { a.say("No filters are named in the debug.console.filters setting."); return }
+    let picks = [Pick { label: name.clone(), detail: query.clone(), choice: .ConsoleFilter { query: query.clone() } } for (name, query) in a.settings.debugging.console_filters]
+    a.picker = .Some(Picker { field: field(""), given: move picks, fixed: true, hint: "Filter the Debug Console" })
+    a.focus = .In { field: .Palette }
+    a.refill()
+}
+
+pub fn App.take_console_filter(mut a: App, query: str) {
+    a.debug.filter = codered.core.Doc.from_str(query)
+    let end = a.debug.filter.buf.len()
+    a.debug.filter.set_cursor(end)
+    a.debug.back = 0.0
+    a.focus = .In { field: .ConsoleFilter }
+    a.stale = true
+}
+
+// --- a font of one's own ---------------------------------------------------------------------------------
+
+/// A console line cut into rows no wider than `room`, by the widths of its characters.
+pub fn App.wrap_wide(a: App, text: str, ty: Type, room: f32) -> Vec<str> {
+    let out: Vec<str> = []
+    let (from, at) = (0u64, 0u64)
+    let used: f32 = 0.0
+    while at < text.len() {
+        let next = std.text.next_grapheme(text, at)
+        let w = a.canvas.width(text[at..next], ty)
+        if used + w > room && at > from { out.push(text[from..at].clone()); from = at; used = 0.0 }
+        used += w
+        at = next
+    }
+    out.push(text[from..].clone())
+    out
+}

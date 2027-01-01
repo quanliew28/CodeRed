@@ -1014,6 +1014,12 @@ test "debug settings: the console counts repeats, keeps so many lines and wraps"
             a.with("{\"debug.console.fontSize\": 20, \"debug.console.lineHeight\": 40, \"debug.console.fontFamily\": \"Courier\"}")
             let now = a.long_type()
             assert now.pt == 20.0 && now.face == FACE_CONSOLE && a.console_row() == 40.0
+            // A font of one's own is wrapped by the widths of its characters, not by a count.
+            let narrow: Vec<f32> = []
+            for _ in 0..95 { narrow.push(1.0) }
+            a.canvas.learn(now, move narrow)
+            assert a.wrap_wide(long, now, 500.0).len() == 1 && a.wrap_wide(long, now, 100.0).len() == 4
+            assert a.long_rows() == 1
         }?
     }
 }
@@ -1431,3 +1437,79 @@ test "debug settings: inlineValues asks the language server where values go" {
 }
 
 priv fn App.inline_said(a: App) -> str { std.text.from_utf8_lossy(a.talks[0].session.out) }
+
+/// Starts session "A" with an adapter that gives completions, and types `text` in the console.
+priv fn App.debug_typing(mut a: App, text: str) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    a.start_debug("A", false)
+    a.debug_reply("initialize", "{\"supportsCompletionsRequest\":true,\"completionTriggerCharacters\":[\".\"]}")
+    a.open_dock(.Console)
+    a.focus = .In { field: .Console }
+    a.types(text)
+}
+
+priv const DEBUG_OFFER: str = "{\"targets\":[{\"label\":\"value\",\"length\":2},{\"label\":\"vast\",\"length\":2,\"detail\":\"int\"},{\"label\":\"other\",\"length\":2}]}"
+
+test "debug settings: console.acceptSuggestionOnEnter and historySuggestions" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.fake_ready(dir)
+            a.w = 1000.0
+            a.h = 700.0
+            for (json, takes, history) in [("{}", false, true), ("{\"debug.console.acceptSuggestionOnEnter\": \"on\", \"debug.console.historySuggestions\": false}", true, false), ("{\"debug.console.acceptSuggestionOnEnter\": \"off\"}", false, true), ("{\"debug.console.acceptSuggestionOnEnter\": \"maybe\"}", false, true)] {
+                a.with(json)
+                a.debug.past = ["vacant + 1", "zzz"]
+                a.debug_typing("va")
+                assert a.debug_asked(0, "completions") > 0
+                a.debug_reply("completions", DEBUG_OFFER)
+                let .Some(s) = a.debug.suggest else { assert false; return }
+                let labels = [x.label.clone() for x in s.items]
+                assert labels == if history { ["value", "vast", "vacant + 1"] } else { ["value", "vast"] }
+                a.paint()
+                assert a.canvas.words().contains("vast")
+                a.keys("down up down")
+                a.keys("enter")
+                if takes {
+                    // The suggestion goes into the box and nothing is run.
+                    assert a.debug.typed.buf.all() == "vast" && a.debug_asked(0, "evaluate") == 0 && a.debug.suggest is .None
+                } else {
+                    assert a.debug.typed.buf.all() == "" && a.debug_asked(0, "evaluate") > 0
+                }
+                // Tab takes one whatever Enter does.
+                a.debug.typed = codered.core.Doc.from_str("")
+                a.types("va")
+                a.debug_reply("completions", DEBUG_OFFER)
+                a.keys("tab")
+                assert a.debug.typed.buf.all() == "value"
+                a.debug.typed = codered.core.Doc.from_str("")
+                a.feed_end()
+            }
+        }?
+    }
+}
+
+test "debug settings: console.filters names what the filter box can be set to" {
+    assert console_shows("", "hello") && console_shows("ell", "hello") && console_shows("h*o", "HELLO") && !console_shows("world", "hello")
+    assert !console_shows("!ell", "hello") && console_shows("!ell", "world") && console_shows("zzz, hel", "hello") && !console_shows("hel,!lo", "hello")
+    assert console_shows("\\!x", "a!x") && !console_shows("\\!x", "ax")
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.fake_ready(dir)
+            a.w = 1000.0
+            a.h = 700.0
+            a.open_dock(.Console)
+            a.paint()
+            assert !a.canvas.spots.any({ (s: Spot) -> bool => s.act is .ConsoleMore })
+            a.with("{\"debug.console.filters\": {\"Errors only\": \"error,!ignored\", \"bad\": 4}}")
+            a.debug.lines = [("out", "error: one"), ("out", "all well"), ("asked", "x+1"), ("out", "error ignored")]
+            a.open_dock(.Console)
+            a.paint()
+            assert a.canvas.words().contains("all well") && a.settings.debugging.console_filters == [("Errors only", "error,!ignored")]
+            assert a.press_on(.ConsoleMore)
+            a.keys("enter")
+            assert a.debug.filter.buf.all() == "error,!ignored"
+            a.paint()
+            let words = a.canvas.words()
+            assert words.contains("error: one") && words.contains("x+1") && !words.contains("all well") && !words.contains("error ignored")
+        }?
+    }
+}

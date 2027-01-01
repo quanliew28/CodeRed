@@ -159,6 +159,8 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # Read, but not all of it does what upstream does.
 PARTLY = {
+    'debug.console.filters': 'A preset matches text with `*`, but not by camel-case initials.',
+    'debug.console.fontFamily': 'Rows with characters outside ASCII in a font of your own are wrapped by an estimate.',
     'debug.inlineValues': 'Pointing at a value that was cut short does not show it whole.',
     'debug.allowBreakpointsEverywhere': 'There are no debugger extensions to say which languages take breakpoints; a fixed list of programming languages does.',
     'debug.autoExpandLazyVariables': '`auto` never expands: CodeRed is not told whether a screen reader is on.',
@@ -207,7 +209,6 @@ PARTLY = {
     'workbench.editor.titleScrollbarVisibility': 'Applies to the tab scroll bar, which in auto shows while the pointer is over the tabs and does not fade; breadcrumbs have none.',
     'workbench.editor.centeredLayoutFixedWidth': 'The centred column cannot be resized by dragging, so a fixed width is always the initial 900 points.',
     'debug.toolBarLocation': '`commandCenter` shows the floating toolbar; there is no command center.',
-    'debug.console.fontFamily': 'Rows of a proportional font are wrapped by an approximate width.',
     'files.readonlyInclude': 'Remote files are not covered.',
     'files.readonlyExclude': 'Remote files are not covered.',
     'files.readonlyFromPermissions': 'Remote files are not covered.',

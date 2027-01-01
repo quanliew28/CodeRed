@@ -15,6 +15,11 @@ pub struct Scope { pub name: str, pub inside: u64, pub costly: bool = false, pub
 /// `lazy` is a value the debugger only works out when asked, by asking what's inside it.
 pub struct Variable { pub name: str, pub value: str, pub kind: str = "", pub inside: u64 = 0, pub lazy: bool = false }
 
+/// A suggestion for an expression being typed. `start` and `length`, in UTF-16 units, say what it
+/// replaces; `select` and `select_length` what of it is selected afterwards.
+@derive(Eq, Show)
+pub struct Completion { pub label: str, pub text: str = "", pub detail: str = "", pub sort: str = "", pub start: Option<u64> = .None, pub length: u64 = 0, pub select: Option<u64> = .None, pub select_length: u64 = 0 }
+
 @derive(Eq, Show)
 pub enum Event {
     /// The adapter wants the breakpoints now. `Session.go` has to follow them.
@@ -31,6 +36,7 @@ pub enum Event {
     Variables { of: u64, variables: Vec<Variable> }
     /// The columns of a line that a breakpoint can stand at; `id` says which asking.
     Locations { id: u64, cols: Vec<u64> }
+    Completions { id: u64, targets: Vec<Completion> }
     /// What an expression came to.
     Value { id: u64, text: str, inside: u64 }
     Output { kind: str, text: str }
@@ -45,7 +51,7 @@ pub enum Event {
 pub enum Phase { Starting, Running, Closing, Down }
 
 @derive(Eq)
-priv enum Ask { Start, Launch, Points { path: str }, Go, Threads, Frames { thread: u64 }, Scopes { frame: u64 }, Variables { of: u64 }, Locations, Value, Move, Stop, Leave, Other }
+priv enum Ask { Start, Launch, Points { path: str }, Go, Threads, Frames { thread: u64 }, Scopes { frame: u64 }, Variables { of: u64 }, Locations, Completions, Value, Move, Stop, Leave, Other }
 
 /// Larger messages than this end the conversation, since the length can't be trusted.
 priv const MESSAGE_MAX: u64 = 64_000_000
@@ -59,6 +65,8 @@ pub struct Session {
     pub can: Vec<str> = []
     /// The adapter's kinds of exceptions to stop at, those it stops at unless told otherwise.
     priv filters: Vec<str> = []
+    /// The characters after which the adapter would be asked for completions.
+    pub triggers: Vec<str> = []
     /// The protocol's word for why it last stopped, and the types of values evaluated.
     pub reason: str = ""
     priv kinds: Vec<(u64, str)> = []
@@ -116,6 +124,12 @@ pub fn Session.threads(mut s: Session) { let _ = s.ask(.Threads, "threads", "{}"
 pub fn Session.frames(mut s: Session, thread: u64) { let _ = s.ask(.Frames { thread }, "stackTrace", "{\"threadId\":$thread,\"startFrame\":0,\"levels\":50}") }
 pub fn Session.scopes(mut s: Session, frame: u64) { let _ = s.ask(.Scopes { frame }, "scopes", "{\"frameId\":$frame}") }
 pub fn Session.variables(mut s: Session, of: u64) { let _ = s.ask(.Variables { of }, "variables", "{\"variablesReference\":$of}") }
+
+/// What could come at `column`, in UTF-16 units from 1, of the text being typed.
+pub fn Session.completions(mut s: Session, text: str, frame: Option<u64>, column: u64) -> u64 {
+    let at = match frame { .Some(f) => ",\"frameId\":$f", .None => "" }
+    s.ask(.Completions, "completions", "{\"text\":${quote(text)},\"column\":$column,\"line\":1$at}")
+}
 
 /// Where in a line a breakpoint can be.
 pub fn Session.locations(mut s: Session, path: str, line: u64) -> u64 { s.ask(.Locations, "breakpointLocations", "{\"source\":{\"path\":${quote(path)}},\"line\":$line}") }
@@ -230,6 +244,7 @@ priv fn Session.heard(mut s: Session, event: str, b: std.json.Value) {
 }
 
 priv fn Session.learn(mut s: Session, c: std.json.Value) {
+    for t in list_of(c, "completionTriggerCharacters") { if t.as_str() is .Some(x) && !s.triggers.contains(x) { s.triggers.push(x.clone()) } }
     for k in names_of(c) { if yes_of(c, k) && !s.can.contains(k) { s.can.push(k.clone()) } }
     for f in list_of(c, "exceptionBreakpointFilters") { if yes_of(f, "default") { s.filters.push(text_of(f, "filter")) } }
 }
@@ -277,7 +292,7 @@ priv fn Session.answered(mut s: Session, n: u64, v: std.json.Value, b: std.json.
             .Leave => { s.phase = .Closing; s.fail("") }
             .Threads | .Other => ()
             // The lists asked for may be out of date by the time they're answered.
-            .Frames { .. } | .Scopes { .. } | .Variables { .. } | .Points { .. } | .Locations => ()
+            .Frames { .. } | .Scopes { .. } | .Variables { .. } | .Points { .. } | .Locations | .Completions => ()
             .Go | .Move | .Value => s.events.push(.Refused { id: n, why })
         }
         return
@@ -296,6 +311,7 @@ priv fn Session.answered(mut s: Session, n: u64, v: std.json.Value, b: std.json.
         .Frames { thread } => s.events.push(.Frames { thread, frames: [Frame { id: num_of(x, "id"), name: text_of(x, "name"), path: match x.get_view("source") { .Some(q) => if num_of(q, "sourceReference") > 0 { "" } else { text_of(q, "path") }, .None => "" }, line: num_of(x, "line"), col: num_of(x, "column") } for x in list_of(b, "stackFrames")] })
         .Scopes { frame } => s.events.push(.Scopes { frame, scopes: [Scope { name: text_of(x, "name"), inside: num_of(x, "variablesReference"), costly: yes_of(x, "expensive"), line: num_of(x, "line"), column: num_of(x, "column"), end_line: num_of(x, "endLine"), end_column: num_of(x, "endColumn") } for x in list_of(b, "scopes")] })
         .Variables { of } => s.events.push(.Variables { of, variables: [Variable { name: text_of(x, "name"), value: text_of(x, "value"), kind: text_of(x, "type"), inside: num_of(x, "variablesReference"), lazy: match x.get_view("presentationHint") { .Some(h) => yes_of(h, "lazy"), .None => false } } for x in list_of(b, "variables")] })
+        .Completions => s.events.push(.Completions { id: n, targets: [Completion { label: text_of(x, "label"), text: text_of(x, "text"), detail: text_of(x, "detail"), sort: text_of(x, "sortText"), start: if x.get_view("start") is .Some(_) { .Some(num_of(x, "start")) } else { .None }, length: num_of(x, "length"), select: if x.get_view("selectionStart") is .Some(_) { .Some(num_of(x, "selectionStart")) } else { .None }, select_length: num_of(x, "selectionLength") } for x in list_of(b, "targets")] })
         .Locations => {
             let cols: Vec<u64> = []
             for x in list_of(b, "breakpoints") { let c = std.num.max(num_of(x, "column"), 1); if !cols.contains(c) { cols.push(c) } }
