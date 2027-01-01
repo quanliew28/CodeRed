@@ -1,0 +1,177 @@
+/// The small menus above the Chat view's box: a session setting's values, and what can complete the
+/// word being typed.
+namespace codered
+
+/// A line of a menu. `put` is what accepting it writes.
+pub struct ChatChoice { pub label: str, pub detail: str, pub group: str = "", pub checked: bool = false, pub put: str = "", pub file: str = "" }
+
+priv const ROWS: u64 = 8
+priv const ROW: f32 = 22.0
+
+priv fn App.chat_settings(a: App) -> u64 { if a.chat_running() { a.chat.talk[0].session.settings.len() } else { 0 } }
+
+/// What a setting's chip says.
+pub fn App.setting_label(a: App, k: u64) -> str {
+    if k >= a.chat_settings() { return "" }
+    let s = a.chat.talk[0].session.settings[k]
+    if s.boolean { return "${one_line(s.name)}: ${if s.current == "true" { "On" } else { "Off" }}" }
+    for v in s.values { if v.value == s.current { return "${one_line(v.name)} ▾" } }
+    "${one_line(s.name)} ▾"
+}
+
+pub fn one_line(text: str) -> str { codered.acp.shown(text).replace("\n", " ") }
+
+/// The values of the setting whose menu is open.
+priv fn App.picks(a: App) -> Vec<ChatChoice> {
+    let .Some(k) = a.chat.picking else { return [] }
+    if k >= a.chat_settings() { return [] }
+    let s = a.chat.talk[0].session.settings[k]
+    [ChatChoice { label: one_line(v.name), detail: one_line(v.about), group: one_line(v.group), checked: v.value == s.current, put: v.value.clone() } for v in s.values]
+}
+
+/// What could complete what's typed: the agent's commands after a `/` that starts the message.
+pub fn App.chat_completions(a: App) -> Vec<ChatChoice> {
+    let out: Vec<ChatChoice> = []
+    let text = a.chat.typed.buf.all()
+    if !a.chat.locked.is_empty() || text == a.chat.shut { return out }
+    if a.hash_word() is .Some(_) {
+        for path in a.chat.found { out.push(ChatChoice { label: one_line(base_name(path)), detail: one_line(a.dir_label(parent_of(path))), file: path.clone() }) }
+        return out
+    }
+    if a.chat.typed.cursor().head != text.len() { return out }
+    if text.starts_with("/") && !text.contains(" ") && !text.contains("\n") && a.chat_running() {
+        let want = text[1..].lower()
+        for early in [true, false] {
+            for c in a.chat.talk[0].session.slashes {
+                let name = c.name.lower()
+                if name.starts_with(want) == early && name.contains(want) { out.push(ChatChoice { label: "/${one_line(c.name)}", detail: one_line(c.about), put: "/${c.name} " }) }
+            }
+        }
+    }
+    out
+}
+
+/// What a command takes, shown behind it until something is typed there.
+pub fn App.chat_hint(a: App) -> str {
+    if !a.chat_running() { return "" }
+    let text = a.chat.typed.buf.all()
+    for c in a.chat.talk[0].session.slashes { if !c.hint.is_empty() && text == "/${c.name} " { return one_line(c.hint) } }
+    ""
+}
+
+/// The menu that shows, and which of its lines is chosen.
+pub fn App.chat_menu(a: App) -> (Vec<ChatChoice>, u64) {
+    if a.focus != (Focus.In { field: .Chat }) { return ([], 0) }
+    let picks = a.picks()
+    let (all, at) = if picks.is_empty() { (a.chat_completions(), a.chat.suggest_at) } else { (picks, a.chat.pick_at) }
+    let at = if all.is_empty() { 0 } else { std.num.min(at, all.len() - 1) }
+    (all, at)
+}
+
+/// Opens the menu of a setting, or turns an on-off one over.
+pub fn App.open_setting(mut a: App, k: u64) {
+    if k >= a.chat_settings() { return }
+    a.focus = .In { field: .Chat }
+    let s = a.chat.talk[0].session.settings[k]
+    if s.boolean {
+        let (id, to) = (s.id.clone(), if s.current == "true" { "false" } else { "true" })
+        let _ = a.chat.talk[0].session.set(id, to)
+        a.chat.picking = .None
+    } else if a.chat.picking == Option<u64>.Some(k) { a.chat.picking = .None } else {
+        let at: u64 = 0
+        for i in 0..s.values.len() { if s.values[i].value == s.current { at = i } }
+        a.chat.picking = .Some(k)
+        a.chat.pick_at = at
+    }
+    a.stale = true
+}
+
+/// For the commands: the menu of the agent's modes or models, which are told apart by category.
+pub fn App.open_category(mut a: App, category: str, none: str) {
+    a.show_chat()
+    for k in 0..a.chat_settings() {
+        if a.chat.talk[0].session.settings[k].category == category { a.chat.picking = .None; a.open_setting(k); return }
+    }
+    a.say(if a.chat_running() { none } else { "Start an agent session first." })
+}
+
+/// Takes the line at `at` of the menu that shows.
+pub fn App.take_choice(mut a: App, at: u64) needs { std.sys.Fs } {
+    a.find_attachable()
+    let (all, _) = a.chat_menu()
+    if at >= all.len() { return }
+    if a.chat.picking is .Some(k) && k < a.chat_settings() {
+        let id = a.chat.talk[0].session.settings[k].id.clone()
+        let _ = a.chat.talk[0].session.set(id, all[at].put)
+        a.chat.picking = .None
+    } else if !all[at].file.is_empty() {
+        a.take_attachable(all[at].file)
+    } else {
+        // The cursor goes behind it, ready for what follows.
+        let d = codered.core.Doc.from_str(all[at].put)
+        d.set_cursor(all[at].put.len())
+        a.chat.typed = move d
+        a.chat.suggest_at = 0
+    }
+    a.stale = true
+}
+
+/// The keys of the menu. True when the key is used up.
+pub fn App.menu_keys(mut a: App, c: str) -> bool needs { std.sys.Fs } {
+    a.find_attachable()
+    let (all, at) = a.chat_menu()
+    if all.is_empty() { return false }
+    let picking = a.chat.picking is .Some(_)
+    let n = all.len()
+    let to = match c {
+        "up" => (at + n - 1) % n
+        "down" => (at + 1) % n
+        "enter" | "tab" => {
+            // A command that's typed whole and takes nothing is sent at once.
+            if !picking && c == "enter" && all[at].put == "${a.chat.typed.buf.all()} " && !a.takes_input(all[at].put) { return false }
+            a.take_choice(at)
+            return true
+        }
+        "escape" => {
+            if picking { a.chat.picking = .None } else { a.chat.shut = a.chat.typed.buf.all() }
+            a.stale = true
+            return true
+        }
+        _ => return false
+    }
+    if picking { a.chat.pick_at = to } else { a.chat.suggest_at = to }
+    a.stale = true
+    true
+}
+
+priv fn App.takes_input(a: App, put: str) -> bool { a.chat_running() && a.chat.talk[0].session.slashes.any({ (c: codered.acp.Slash) -> bool => "/${c.name} " == put && !c.hint.is_empty() }) }
+
+/// Painted last, over the conversation, ending at `bottom`.
+pub fn App.paint_chat_menu(mut a: App, whole: ui.Rect, bottom: f32) {
+    let (all, at) = a.chat_menu()
+    if all.is_empty() { return }
+    let t = a.skin(.Side)
+    let rows = std.num.min(all.len(), ROWS)
+    let first = if at + 1 > rows { at + 1 - rows } else { 0 }
+    // The chosen one's description, when there's no room for it beside its name.
+    let about = all[at].detail.clone()
+    let heads = [k for k in first..first + rows if !all[k].group.is_empty() && (k == first || all[k].group != all[k - 1].group)]
+    let h = rows.to_f32() * ROW + heads.len().to_f32() * 18.0 + (if about.is_empty() { 8.0 } else { 28.0 })
+    let box = rect(whole.x + 8.0, std.f32.max(bottom - h, whole.y), whole.w - 16.0, h)
+    a.canvas.sheet(box, .Some(t.bg))
+    a.canvas.outline(box, t.bg, t.line, 6.0)
+    let y = box.y + 4.0
+    for k in first..first + rows {
+        if heads.contains(k) { let _ = a.canvas.label(rect(box.x + 10.0, y, box.w - 20.0, 18.0), all[k].group.clone(), T_SMALL, t.dim); y += 18.0 }
+        let r = rect(box.x + 4.0, y, box.w - 8.0, ROW)
+        if a.canvas.spot(r, .Chat { act: .Take { at: k } }, .Hand) || k == at { a.canvas.fill(r, if k == at { t.active } else { t.hover }, 4.0) }
+        if all[k].checked { let _ = a.canvas.label(rect(r.x + 4.0, r.y, 14.0, r.h), "✓", T_UI, t.text) }
+        let label = all[k].label.clone()
+        let w = std.f32.min(a.canvas.width(label, T_UI), r.w - 28.0)
+        let _ = a.canvas.label(rect(r.x + 20.0, r.y, r.w - 24.0, r.h), label, T_UI, t.text)
+        let left = r.w - 36.0 - w
+        if left > 60.0 && !all[k].detail.is_empty() { let _ = a.canvas.label(rect(r.x + 30.0 + w, r.y, left, r.h), all[k].detail.clone(), T_SMALL, t.dim) }
+        y += ROW
+    }
+    if !about.is_empty() { let _ = a.canvas.label(rect(box.x + 10.0, y + 2.0, box.w - 20.0, 20.0), about, T_SMALL, t.dim) }
+}

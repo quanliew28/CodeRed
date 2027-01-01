@@ -105,7 +105,7 @@ The Chat view (Ctrl+Cmd+I, or Ctrl+Alt+I off the Mac) talks to an agent you have
 "codered.agents": { "My Agent": { "command": "/path/to/agent", "args": [], "env": {} } }
 ```
 
-An agent starts only in a folder you trust. What it asks to run is shown in full and waits for your answer, and files it writes through CodeRed are listed with what changed, to keep or undo. It is a program of its own, so it can also do things without asking CodeRed: its own settings decide that. This is new and has only been tried with test agents. Conversations aren't saved.
+An agent starts only in a folder you trust, and ending it ends the processes it started. What it asks to run is shown in full and waits for your answer, and files it writes through CodeRed are listed with what changed, to keep or undo. Conversations are saved per folder outside the workspace so you can list, reopen, resume (when the agent supports it) or delete them. You can choose an agent's modes, models, config options and slash commands, attach files or the editor's selection with `#` or from the command palette, select and copy from the conversation, and copy or insert code blocks at the cursor. An agent is a program of its own, so it can also do things without asking CodeRed: its own settings decide that. This is new and has only been tried with test agents.
 
 ## From a terminal
 

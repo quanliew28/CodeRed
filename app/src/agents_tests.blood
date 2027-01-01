@@ -274,7 +274,7 @@ test "chat: undoing the agent's changes asks when more would be lost" {
     }
 }
 
-test "chat: a new chat asks before dropping the conversation, and stopping keeps it" {
+test "chat: a new chat keeps the conversation, and asks before it stops a request" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
         at_work { mut a, dir =>
             a.asked_something()
@@ -283,16 +283,16 @@ test "chat: a new chat asks before dropping the conversation, and stopping keeps
             a.paint()
             let words = a.canvas.words()
             assert words.contains("Hello") && words.contains("Todos (1/2)") && words.contains("Working...")
-            a.run(.ChatStop)
-            assert !a.chat_running() && a.chat.talk[0].session.items.len() >= 3
             a.chat.typed = field("half a thought")
             a.run(.ChatNew)
-            assert a.question is .Some(_) && !a.chat.talk.is_empty()
+            assert a.question is .Some(q) && q.detail.contains("running") && !a.chat.talk.is_empty()
             a.keys("escape")
-            assert !a.chat.talk.is_empty()
+            assert !a.chat.talk.is_empty() && a.chat_busy()
+            a.run(.ChatStop)
+            assert !a.chat_running() && a.chat.talk[0].session.items.len() >= 3
             a.run(.ChatNew)
-            a.keys("enter")
-            assert a.chat.talk.is_empty() && a.chat.typed.buf.all() == "half a thought"
+            assert a.question is .None && a.chat.talk.is_empty() && a.chat.typed.buf.all() == "half a thought"
+            assert a.past_chats().len() == 1
         }?
     }
 }
@@ -379,6 +379,781 @@ test "chat: a whole turn with a program, from start to stop" {
             a.pump_chat(mut live)
             assert live.is_empty() && !a.chat_running()
             end_agents(move live)
+        }?
+    }
+}
+
+/// An agent that is a wrapper, as `npx` is: it starts something that goes on by itself, ignores
+/// its input, and keeps the agent's output open. `$HOW` says what the wrapper does then.
+priv const WRAPPER: str = r#"#!/bin/sh
+( trap '' HUP INT TERM; while :; do echo . >> "$BEAT"; sleep 0.02; done ) &
+while IFS= read -r line; do
+    case "$line" in
+        *'"method":"initialize"'*) printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}' ;;
+        *'"method":"session/new"'*)
+            printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}'
+            [ "$HOW" = leave ] && exit 3 ;;
+    esac
+done
+[ "$HOW" = stay ] && while :; do sleep 1; done
+"#
+
+/// Whether what the wrapper started is still at work.
+priv fn beating(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let before = read_file(path)
+    std.sys.Clock.sleep(std.time.millis(200))
+    read_file(path) != before
+}
+
+test "chat: ending an agent ends what it started, and nothing else" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        if std.os.target() is .Windows { return }
+        at_work { mut a, dir =>
+            assert (try write("$dir/../wrap.sh", WRAPPER)).is_ok()
+            // Somebody else's process, which has to outlive all of this.
+            let started = try std.sys.spawn_io(std.sys.argv_command(["/bin/sh", "-c", "sleep 30"]), std.sys.SpawnOptions.piped())
+            let .Ok(other) = move started else { assert false; return }
+            a.trust.all = false
+            let ways = ["stop", "trust", "close", "leave", "stay"]
+            for k in 0..ways.len() {
+                let way = ways[k].clone()
+                let beat = "$dir/../beat-$way"
+                a.settings.agents = [AgentSpec { name: "Fake", command: ["/bin/sh", "$dir/../wrap.sh"], env: [("HOW", way.clone()), ("BEAT", beat.clone())] }]
+                a.set_trust(true)
+                a.question = .None
+                assert a.start_agent()
+                let live: Vec<LiveAgent> = []
+                if way == "leave" {
+                    // It goes by itself, which is noticed though its output stays open.
+                    assert a.wait_chat(mut live) { x => !x.chat_running() }
+                } else {
+                    assert a.wait_chat(mut live) { x => x.chat.talk[0].session.phase is .Ready }
+                    assert beating(beat)
+                }
+                if way == "stop" || way == "stay" { a.run(.ChatStop); a.pump_chat(mut live); assert live.is_empty() }
+                if way == "trust" { a.set_trust(false); a.pump_chat(mut live); assert live.is_empty() }
+                // As when the window closes: nothing was stopped first.
+                end_agents(move live)
+                assert !beating(beat)
+                assert (try other.try_wait()).ok() is .Some(.None)
+                a.stop_agent()
+            }
+            std.sys.IoChild.abort(move other)
+        }?
+    }
+}
+
+// --- conversations that are kept ----------------------------------------------------------------------
+
+/// A session whose agent says it can do `can`, which are fields of `agentCapabilities`.
+priv fn App.ready_with(mut a: App, can: str) needs { std.sys.Fs, std.os.Libc } {
+    a.with_agents()
+    assert a.start_agent()
+    a.agent_says("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{$can}}}")
+    a.agent_says("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s1\"}}")
+    let _ = a.to_agent()
+}
+
+priv fn App.agent_tells(mut a: App, update: str) needs { std.sys.Fs, std.os.Libc } {
+    a.agent_says("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":$update}}")
+}
+
+priv fn chunk(who: str, text: str) -> str {
+    let w = std.json.Writer.new()
+    w.str(text)
+    "{\"sessionUpdate\":\"${who}_message_chunk\",\"content\":{\"type\":\"text\",\"text\":${std.json.Writer.finish(move w)}}}"
+}
+
+/// A whole turn: `ask` is typed and `answer` comes back.
+priv fn App.chat_turn(mut a: App, ask: str, answer: str, id: u64) needs { std.sys.Fs, std.os.Libc } {
+    a.show_chat()
+    a.types(ask)
+    a.keys("enter")
+    a.agent_tells(chunk("agent", answer))
+    a.agent_says("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"stopReason\":\"end_turn\"}}")
+    let _ = a.to_agent()
+}
+
+priv fn kept_in(a: App) -> Vec<str> needs { std.sys.Fs } {
+    let all = (try std.sys.Fs.list(join(a.shared(), "chats"))).ok() ?? []
+    [e.name.clone() for e in all if e.name.ends_with(".json")]
+}
+
+/// Opens the list and then the one at `k`.
+priv fn App.reopen(mut a: App, k: u64) needs { std.sys.Fs, std.os.Libc } {
+    a.run(.ChatHistory)
+    a.paint()
+    assert a.press_on(.Chat { act: .Past { at: k } })
+}
+
+test "chat: a conversation is kept for the user alone, outside the workspace" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            let before = (try std.sys.Fs.list(dir)).ok() ?? []
+            a.ready_with("")
+            a.chat_turn("first question", "the answer", 3)
+            let all = kept_in(a)
+            assert all.len() == 1
+            let file = join(join(a.shared(), "chats"), all[0])
+            let text = read_file(file)
+            assert text.contains("first question") && text.contains("the answer") && !dir.starts_with(a.shared())
+            if !(std.os.target() is .Windows) {
+                assert (try std.sys.Fs.stat(file)).ok() is .Some(s) && s.mode % 512 == 384
+                assert (try std.sys.Fs.stat(join(a.shared(), "chats"))).ok() is .Some(d) && d.mode % 512 == 448
+            }
+            assert ((try std.sys.Fs.list(dir)).ok() ?? []).len() == before.len()
+            // The same one is written again, not another.
+            a.chat_turn("second question", "more", 4)
+            assert kept_in(a).len() == 1 && read_file(file).contains("second question")
+        }?
+    }
+}
+
+test "chat: a kept conversation is listed and read, and only read when the agent can't go on" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.ready_with("")
+            a.chat_turn("first question", "the answer", 3)
+            a.agent_tells("{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"t\",\"title\":\"Edit it\",\"kind\":\"edit\",\"status\":\"pending\",\"content\":[{\"type\":\"diff\",\"path\":\"/w/a\",\"oldText\":\"o\",\"newText\":\"n\"}]}")
+            a.run(.ChatStop)
+            a.run(.ChatNew)
+            assert a.chat.talk.is_empty()
+            a.run(.ChatHistory)
+            a.paint()
+            assert a.canvas.words().contains("first question") && a.canvas.words().contains("Fake · ")
+            assert a.chat_name(.Past { at: 0 }).contains("Open chat, first question")
+            assert a.press_on(.Chat { act: .Past { at: 0 } })
+            assert a.chat.history is .None && !a.chat_running()
+            let items = a.chat.talk[0].session.items.len()
+            assert a.chat.talk[0].session.items[0].text == "first question" && a.chat.talk[0].session.items[2].call.status == "cancelled"
+            assert a.chat.talk[0].session.items[2].call.content == [codered.acp.Part.Diff { path: "/w/a", old: "o", new: "n", made: false }]
+            a.paint()
+            assert a.canvas.words().contains("only be read")
+            a.types("go on")
+            a.keys("enter")
+            assert !a.chat_running() && a.chat.typed.buf.all() == "go on" && a.chat.talk[0].session.items.len() == items
+            // Another folder doesn't list it.
+            a.set_root("$dir/sub")
+            assert a.past_chats().is_empty() && a.chat.talk.is_empty()
+            a.set_root(dir)
+            assert a.past_chats().len() == 1
+        }?
+    }
+}
+
+test "chat: an agent that can resume goes on with the kept conversation" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.ready_with("\"loadSession\":true,\"sessionCapabilities\":{\"resume\":{}}")
+            a.chat_turn("first question", "the answer", 3)
+            a.run(.ChatNew)
+            a.reopen(0)
+            assert a.chat.locked.is_empty()
+            // Nothing starts for a look.
+            assert !a.chat_running()
+            a.types("go on")
+            a.keys("enter")
+            assert a.chat_running()
+            a.agent_says("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true,\"sessionCapabilities\":{\"resume\":{}}}}}")
+            let out = a.to_agent()
+            assert out.contains("\"method\":\"session/resume\",\"params\":{\"sessionId\":\"s1\",\"cwd\":") && !out.contains("session/new")
+            a.agent_says("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}")
+            assert a.to_agent().contains("\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"s1\"")
+            assert !a.chat.talk[0].session.items.any({ (i: codered.acp.Item) -> bool => i.text == "New session" })
+            assert kept_in(a).len() == 1
+        }?
+    }
+}
+
+test "chat: loading says the conversation again, which is neither shown twice nor done again" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.ready_with("\"loadSession\":true")
+            a.chat_turn("first question", "the answer", 3)
+            a.run(.ChatNew)
+            a.reopen(0)
+            let items = a.chat.talk[0].session.items.len()
+            a.types("go on")
+            a.keys("enter")
+            a.agent_says("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true}}}")
+            assert a.to_agent().contains("\"method\":\"session/load\"")
+            a.agent_tells(chunk("user", "first question"))
+            a.agent_tells(chunk("agent", "the answer"))
+            a.agent_asks(9, "fs/write_text_file", write_params("$dir/x.txt", "again\n"))
+            a.agent_asks(10, "session/request_permission", "\"toolCall\":{\"toolCallId\":\"t\"},\"options\":[{\"optionId\":\"y\",\"name\":\"Allow\",\"kind\":\"allow_once\"}]")
+            let out = a.to_agent()
+            assert out.contains("\"id\":9,\"error\"") && out.contains("\"id\":10,\"result\":{\"outcome\":{\"outcome\":\"cancelled\"}}")
+            assert read_file("$dir/x.txt") == "(none)" && a.chat.talk[0].session.items.len() == items + 1
+            a.agent_says("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":null}")
+            assert a.to_agent().contains("session/prompt") && a.chat_busy()
+        }?
+    }
+}
+
+test "chat: when the agent won't take a conversation up, it can only be read" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.ready_with("\"loadSession\":true")
+            a.chat_turn("first question", "the answer", 3)
+            a.run(.ChatNew)
+            a.reopen(0)
+            a.types("go on")
+            a.keys("enter")
+            a.agent_says("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true}}}")
+            a.agent_says("{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32002,\"message\":\"gone\"}}")
+            assert !a.chat_running() && a.chat.locked.contains("only be read")
+            assert a.chat.talk[0].session.items.any({ (i: codered.acp.Item) -> bool => i.text.contains("gone") })
+            a.chat.typed = field("still here")
+            a.keys("enter")
+            assert !a.chat_running() && a.chat.typed.buf.all() == "still here"
+        }?
+    }
+}
+
+test "chat: a conversation is deleted only after asking" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.ready_with("")
+            a.chat_turn("first question", "the answer", 3)
+            a.run(.ChatNew)
+            a.run(.ChatHistory)
+            a.paint()
+            assert a.press_on(.Chat { act: .Forget { at: 0 } })
+            assert a.question is .Some(q) && q.title.contains("delete") && kept_in(a).len() == 1
+            a.keys("escape")
+            assert kept_in(a).len() == 1
+            // By the keys too.
+            a.focus = .In { field: .Chat }
+            a.keys("cmd+backspace")
+            assert a.question is .Some(_)
+            a.keys("enter")
+            assert kept_in(a).is_empty() && a.chat.history is .Some(h) && h.list.is_empty()
+            a.paint()
+            assert a.canvas.words().contains("No chats yet.")
+        }?
+    }
+}
+
+test "chat: what is kept is bounded in size and number" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            let chats = join(a.shared(), "chats")
+            let _ = try std.sys.Fs.make_dir_all(chats)
+            for k in 0..105 { assert (try write("$chats/old$k.json", "{\"place\":\"$dir\",\"title\":\"old\",\"items\":[]}")).is_ok() }
+            assert a.past_chats().len() == 105
+            a.ready_with("")
+            a.show_chat()
+            a.types("first question")
+            a.keys("enter")
+            for _ in 0..40 { a.agent_tells(chunk("agent", "x".repeat(39_000))) }
+            a.agent_says("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"stopReason\":\"end_turn\"}}")
+            let all = kept_in(a)
+            assert all.len() == 100
+            let mine = read_file(join(chats, "${a.chat.file}.json"))
+            // What was said first went, and the title stayed.
+            assert mine.len() < 1_100_000 && mine.len() > 500_000 && mine.contains("\"title\":\"first question\"")
+        }?
+    }
+}
+
+test "chat: conversations are listed by how long ago" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            let day: u64 = 86_400_000
+            a.wall = std.time.Timestamp { ns: 20_000 * 86_400_000_000_000 + 3_600_000_000_000 }
+            let now: u64 = 20_000 * day + 3_600_000
+            assert a.chat_age(now) == "Today" && a.chat_age(now - day) == "Yesterday" && a.chat_age(now - 3 * day) == "Last 7 days" && a.chat_age(now - 30 * day) == "Older"
+            // The time zone decides where a day ends.
+            assert a.chat_age(now - 2 * 3_600_000) == "Yesterday"
+            a.zone = 3 * 3600
+            assert a.chat_age(now - 2 * 3_600_000) == "Today"
+        }?
+    }
+}
+
+// --- what can be chosen, and the agent's commands -----------------------------------------------------
+
+priv fn values(id: str, now: str) -> str { "{\"type\":\"select\",\"id\":\"$id\",\"name\":\"${id.upper()}\",\"category\":\"$id\",\"currentValue\":\"$now\",\"options\":[{\"value\":\"a\",\"name\":\"Alpha $id\"},{\"value\":\"b\",\"name\":\"Beta $id\",\"description\":\"the second\"}]}" }
+
+test "chat: config options are chosen from menus, and stand instead of modes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.with_agents()
+            assert a.start_agent()
+            a.agent_says("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}")
+            assert a.to_agent().contains("\"configOptions\":{\"boolean\":true}")
+            let fast = "{\"type\":\"boolean\",\"id\":\"fast\",\"name\":\"Fast\",\"category\":\"speed\",\"currentValue\":false}"
+            a.agent_says("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s1\",\"configOptions\":[${values("mode", "a")},${values("model", "b")},$fast],\"modes\":{\"currentModeId\":\"z\",\"availableModes\":[{\"id\":\"z\",\"name\":\"Old\"}]}}}")
+            let _ = a.to_agent()
+            a.show_chat()
+            a.paint()
+            let words = a.canvas.words()
+            assert words.contains("Alpha mode ▾") && words.contains("Beta model ▾") && words.contains("Fast: Off") && !words.contains("Old")
+            assert a.chat_name(.Setting { at: 0 }) == "MODE, Alpha mode"
+            assert a.press_on(.Chat { act: .Setting { at: 0 } })
+            a.paint()
+            assert a.canvas.words().contains("Beta mode") && a.chat_name(.Take { at: 0 }).contains("checked")
+            // The keys move and choose, and nothing is shown as chosen until the agent says so.
+            a.keys("down")
+            a.keys("enter")
+            assert a.chat.picking is .None
+            assert a.to_agent().contains("\"method\":\"session/set_config_option\",\"params\":{\"sessionId\":\"s1\",\"configId\":\"mode\",\"value\":\"b\"}")
+            assert a.setting_label(0) == "Alpha mode ▾"
+            a.agent_says("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"configOptions\":[${values("mode", "b")}]}}")
+            assert a.setting_label(0) == "Beta mode ▾" && a.chat.talk[0].session.settings.len() == 1
+            a.agent_tells("{\"sessionUpdate\":\"config_option_update\",\"configOptions\":[$fast]}")
+            assert a.press_on(.Chat { act: .Setting { at: 0 } })
+            assert a.to_agent().contains("\"configId\":\"fast\",\"type\":\"boolean\",\"value\":true")
+            // A menu is put away by Escape, and nothing is sent.
+            a.agent_tells("{\"sessionUpdate\":\"config_option_update\",\"configOptions\":[${values("model", "a")}]}")
+            a.run(.ChatModel)
+            assert a.chat.picking is .Some(_)
+            a.keys("escape")
+            assert a.chat.picking is .None && a.to_agent().is_empty() && a.focus == (Focus.In { field: .Chat })
+        }?
+    }
+}
+
+test "chat: an agent with the older modes has them set their own way" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.with_agents()
+            assert a.start_agent()
+            a.agent_says("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}")
+            a.agent_says("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s1\",\"modes\":{\"currentModeId\":\"ask\",\"availableModes\":[{\"id\":\"ask\",\"name\":\"Ask\"},{\"id\":\"code\",\"name\":\"Code\",\"description\":\"writes\"}]}}}")
+            let _ = a.to_agent()
+            a.run(.ChatMode)
+            a.keys("down")
+            a.keys("enter")
+            assert a.to_agent().contains("\"method\":\"session/set_mode\",\"params\":{\"sessionId\":\"s1\",\"modeId\":\"code\"}")
+            a.agent_says("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{}}")
+            assert a.setting_label(0) == "Code ▾"
+            a.agent_tells("{\"sessionUpdate\":\"current_mode_update\",\"currentModeId\":\"ask\"}")
+            assert a.setting_label(0) == "Ask ▾"
+            assert !a.chat.talk[0].session.set("mode", "other") && a.to_agent().is_empty()
+        }?
+    }
+}
+
+test "chat: the agent's commands are completed after a slash" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.ready()
+            a.agent_tells("{\"sessionUpdate\":\"available_commands_update\",\"availableCommands\":[{\"name\":\"clear\",\"description\":\"Forget it\"},{\"name\":\"plan\",\"description\":\"Make a plan\",\"input\":{\"hint\":\"what to plan\"}}]}")
+            a.show_chat()
+            a.types("/")
+            a.paint()
+            assert a.canvas.words().contains("/clear") && a.canvas.words().contains("Make a plan")
+            a.types("pl")
+            assert a.chat_completions().len() == 1
+            a.keys("enter")
+            assert a.chat.typed.buf.all() == "/plan " && a.to_agent().is_empty()
+            a.paint()
+            assert a.canvas.words().contains("what to plan")
+            a.types("it")
+            a.keys("enter")
+            assert a.to_agent().contains("\"text\":\"/plan it\"")
+            a.agent_says("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"stopReason\":\"end_turn\"}}")
+            // One that's typed whole and takes nothing goes with one Enter.
+            a.types("/clear")
+            a.keys("enter")
+            assert a.to_agent().contains("\"text\":\"/clear\"")
+            a.agent_says("{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"stopReason\":\"end_turn\"}}")
+            a.types("/c")
+            a.keys("escape")
+            assert a.chat_completions().is_empty() && a.focus == (Focus.In { field: .Chat })
+        }?
+    }
+}
+
+// --- what goes with a message -------------------------------------------------------------------------
+
+/// A folder with two files, the first open.
+priv fn App.two_files(mut a: App, dir: str) needs { std.sys.Fs, std.os.Libc } {
+    assert (try write("$dir/a.txt", "one\ntwo\nthree\n")).is_ok()
+    assert (try write("$dir/sub/other.md", "# Other\n")).is_ok()
+    assert a.open("$dir/a.txt")
+}
+
+priv fn App.finds(mut a: App) needs { std.sys.Fs } { a.paint(); a.lister.due = true; a.list_some(100); a.paint() }
+
+test "chat: the editor's file is offered, and goes only when added" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.two_files(dir)
+            a.ready()
+            a.show_chat()
+            a.paint()
+            assert a.canvas.words().contains("+ a.txt") && a.chat.attached.is_empty()
+            a.types("go")
+            a.keys("enter")
+            let out = a.to_agent()
+            assert out.contains("\"prompt\":[{\"type\":\"text\",\"text\":\"go\"}]") && !out.contains("resource")
+            a.agent_says("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"stopReason\":\"end_turn\"}}")
+            assert a.press_on(.Chat { act: .Suggested })
+            assert a.chat.attached == [Attached { path: "$dir/a.txt" }] && a.chat_name(.Attached { at: 0 }) == "Attached file, a.txt"
+            a.paint()
+            assert a.press_on(.Chat { act: .Detach { at: 0 } }) && a.chat.attached.is_empty()
+            assert a.press_on(.Chat { act: .Suggested })
+            // This agent takes no text with a message, so it gets a link.
+            a.types("again")
+            a.keys("enter")
+            let sent = a.to_agent()
+            assert sent.contains("\"type\":\"resource_link\",\"uri\":\"${codered.lsp.to_uri("$dir/a.txt")}\",\"name\":\"a.txt\"") && !sent.contains("three")
+            assert a.chat.attached.is_empty()
+            a.paint()
+            assert a.canvas.words().contains("Attached: a.txt")
+        }?
+    }
+}
+
+test "chat: a selection goes as it is now, embedded where the agent takes that" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.two_files(dir)
+            let i = a.here() ?? 0
+            a.files[i].doc.set_cursor(4)
+            let _ = a.files[i].doc.insert("unsaved ")
+            a.files[i].doc.set_sel(4, 16)
+            a.ready_with("\"promptCapabilities\":{\"embeddedContext\":true}")
+            a.show_chat()
+            a.paint()
+            assert a.canvas.words().contains("+ a.txt:2")
+            a.run(.ChatAttachSelection)
+            assert a.chat_name(.Attached { at: 0 }) == "Attached file, a.txt, line 2 to line 2"
+            a.types("why")
+            a.keys("enter")
+            let out = a.to_agent()
+            assert out.contains("\"type\":\"resource\",\"resource\":{\"uri\":\"${codered.lsp.to_uri("$dir/a.txt")}#L2-L2\",\"mimeType\":\"text/plain\",\"text\":\"unsaved two\"}")
+            assert !out.contains("three")
+            // Saved with what was attached.
+            a.agent_says("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"stopReason\":\"end_turn\"}}")
+            a.run(.ChatNew)
+            a.reopen(0)
+            assert a.chat.talk[0].session.items[0].attached == ["a.txt:2"]
+        }?
+    }
+}
+
+test "chat: a selection for an agent without embedded context goes as a link and lines" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.two_files(dir)
+            let i = a.here() ?? 0
+            a.files[i].doc.set_sel(4, 7)
+            a.ready()
+            a.run(.ChatAttachSelection)
+            a.types("look")
+            a.keys("enter")
+            let out = a.to_agent()
+            assert out.contains("\"type\":\"resource_link\",\"uri\":\"${codered.lsp.to_uri("$dir/a.txt")}#L2-L2\"") && out.contains("a.txt:2:\\n```\\ntwo\\n```")
+        }?
+    }
+}
+
+test "chat: a # names a file of the folder, and one leading outside isn't taken" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.two_files(dir)
+            a.ready()
+            a.show_chat()
+            a.types("see #oth")
+            a.finds()
+            assert a.canvas.words().contains("other.md") && a.chat_completions().len() == 1
+            a.keys("enter")
+            assert a.chat.typed.buf.all() == "see #other.md " && a.chat.attached == [Attached { path: "$dir/sub/other.md" }]
+            assert a.to_agent().is_empty()
+            // Backspace takes it off only from an empty box.
+            a.chat.typed = codered.core.Doc.from_str("")
+            a.keys("backspace")
+            assert a.chat.attached.is_empty()
+            assert (try write("$dir/../secret", "no\n")).is_ok()
+            if (try std.sys.Fs.symlink("$dir/../secret", "$dir/out")).is_ok() {
+                a.chat.typed = codered.core.Doc.from_str("#out")
+                a.chat.typed.set_cursor(4)
+                a.take_attachable("$dir/out")
+                assert a.chat.attached.is_empty()
+                // Nor is it offered by itself when it's open.
+                assert a.open("$dir/out")
+                a.show_chat()
+                a.attach_suggested()
+                assert a.chat.attached.is_empty()
+            }
+            // Nor is a file from elsewhere offered.
+            assert a.open("$dir/../secret")
+            a.show_chat()
+            assert a.suggested() is .None
+            // Asked for by the command, it's shown with its whole path.
+            a.run(.ChatAttachFile)
+            assert a.chat.attached.len() == 1 && a.attached_label(a.chat.attached[0]).ends_with("/secret") && a.chat.attached[0].outside
+        }?
+    }
+}
+
+test "chat: nothing is sent when what's attached can't be read" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.two_files(dir)
+            a.ready()
+            a.show_chat()
+            a.chat.attached = [Attached { path: "$dir/gone.txt" }]
+            a.types("go")
+            a.keys("enter")
+            assert a.to_agent().is_empty() && a.chat.typed.buf.all() == "go" && a.chat.attached.len() == 1
+        }?
+    }
+}
+
+// --- selecting, copying and inserting code blocks -----------------------------------------------------
+
+priv fn last_clip(a: App) -> str {
+    let out = ""
+    for w in a.wants { if w is .ClipSet { text } { out = text.clone() } }
+    out
+}
+
+test "chat: text in the conversation can be dragged, selected and copied" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.ready()
+            a.chat_turn("ask one", "Hello brave world\n\nSecond paragraph here", 3)
+            a.paint()
+            // Find the painted row containing "Hello brave world".
+            let hit: Option<ChatRowHit> = .None
+            for h in a.chat.hits { if h.text.contains("Hello brave world") { hit = .Some(h.clone()); break } }
+            let .Some(r) = hit else { assert false; return }
+            let mid_y = r.y + r.h * 0.5
+            // Drag from start of row across "Hello brave".
+            let x1 = r.x + 1.0
+            let x2 = r.x + a.chat_x_at(r.text, r.code, r.runs, 11)
+            a.input(ui.InputEvent { kind: .Down { button: .Left, clicks: 1 }, x: x1, y: mid_y, rect: rect(0.0, 0.0, a.w, a.h), mods: ui.Mods {}, time_ns: 0 })
+            a.input(ui.InputEvent { kind: .Move, x: x2, y: mid_y, rect: rect(0.0, 0.0, a.w, a.h), mods: ui.Mods {}, time_ns: 0 })
+            a.input(ui.InputEvent { kind: .Up { button: .Left }, x: x2, y: mid_y, rect: rect(0.0, 0.0, a.w, a.h), mods: ui.Mods {}, time_ns: 0 })
+            assert a.chat_selected_text() == "Hello brave"
+            a.wants.clear()
+            a.keys("cmd+c")
+            assert last_clip(a) == "Hello brave"
+            // Escape clears the selection while keeping focus in Chat; a second Escape leaves Chat.
+            a.keys("escape")
+            assert a.chat.sel is .None && a.focus == (Focus.In { field: .Chat })
+            a.keys("escape")
+            assert a.focus is .Editor
+            // Double-clicking a word selects it.
+            let x_brave = r.x + a.chat_x_at(r.text, r.code, r.runs, 8)
+            a.input(ui.InputEvent { kind: .Down { button: .Left, clicks: 2 }, x: x_brave, y: mid_y, rect: rect(0.0, 0.0, a.w, a.h), mods: ui.Mods {}, time_ns: 0 })
+            a.input(ui.InputEvent { kind: .Up { button: .Left }, x: x_brave, y: mid_y, rect: rect(0.0, 0.0, a.w, a.h), mods: ui.Mods {}, time_ns: 0 })
+            assert a.chat_selected_text() == "brave"
+            // Cmd+A in the conversation selects all items.
+            a.keys("cmd+a")
+            let all = a.chat_selected_text()
+            assert all.contains("ask one") && all.contains("Hello brave world") && all.contains("Second paragraph here")
+            a.wants.clear()
+            a.keys("cmd+c")
+            assert last_clip(a) == all
+            // Typing in the input box clears conversation selection, and Cmd+A/Cmd+C act on the input.
+            a.types("draft")
+            assert a.chat.sel is .None
+            a.keys("cmd+a")
+            a.wants.clear()
+            a.keys("cmd+c")
+            assert last_clip(a) == "draft"
+            // Right-click menu offers Copy, Copy All and Select All.
+            a.open_menu(x_brave, mid_y, .Chat { act: .Talk })
+            assert a.menu is .Some(m) && m.items.len() == 3 && m.items[0].0 == "Copy" && m.items[1].0 == "Copy All"
+            a.wants.clear()
+            a.take_item(0)
+            assert last_clip(a) == "Hello brave world\n\nSecond paragraph here"
+            a.wants.clear()
+            a.run(.ChatCopyAll)
+            assert last_clip(a) == "ask one\n\nHello brave world\n\nSecond paragraph here"
+        }?
+    }
+}
+
+test "chat: code blocks have Copy and Insert at Cursor through Doc.apply" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.rs", "fn main() {\n    \n}\n")).is_ok()
+            assert a.open("$dir/a.rs")
+            let i = a.here() ?? 0
+            a.files[i].doc.set_cursor(16)
+            a.ready()
+            a.chat_turn("write code", "Try this:\n```rust\nlet x = 1;\nlet y = 2;\n```\nDone.", 3)
+            a.paint()
+            let words = a.canvas.words()
+            assert words.contains("rust") && words.contains("Copy") && words.contains("Insert")
+            // Find the code block in item 1 (the agent's reply).
+            let code_block: Option<u64> = .None
+            for b in 0..a.chat.laid[1].blocks.len() { if a.chat.laid[1].blocks[b].is_code { code_block = .Some(b) } }
+            let .Some(bi) = code_block else { assert false; return }
+            assert a.chat_name(.CopyCode { item: 1, block: bi }) == "Copy rust code"
+            assert a.chat_name(.InsertCode { item: 1, block: bi }) == "Insert rust code at Cursor"
+            // Dragging inside a code block selects exact code lines.
+            let c1: Option<ChatRowHit> = .None
+            let c2: Option<ChatRowHit> = .None
+            for h in a.chat.hits {
+                if h.code && h.text.contains("let x = 1;") { c1 = .Some(h.clone()) }
+                if h.code && h.text.contains("let y = 2;") { c2 = .Some(h.clone()) }
+            }
+            if c1 is .Some(r1) && c2 is .Some(r2) {
+                let sx = r1.x + a.chat_x_at(r1.text, true, [], 4)
+                let ex = r2.x + a.chat_x_at(r2.text, true, [], 5)
+                a.input(ui.InputEvent { kind: .Down { button: .Left, clicks: 1 }, x: sx, y: r1.y + r1.h * 0.5, rect: rect(0.0, 0.0, a.w, a.h), mods: ui.Mods {}, time_ns: 0 })
+                a.input(ui.InputEvent { kind: .Move, x: ex, y: r2.y + r2.h * 0.5, rect: rect(0.0, 0.0, a.w, a.h), mods: ui.Mods {}, time_ns: 0 })
+                a.input(ui.InputEvent { kind: .Up { button: .Left }, x: ex, y: r2.y + r2.h * 0.5, rect: rect(0.0, 0.0, a.w, a.h), mods: ui.Mods {}, time_ns: 0 })
+                assert a.chat_selected_text() == "x = 1;\nlet y"
+            } else { assert false }
+            // Copy button puts exact code on clipboard.
+            a.wants.clear()
+            assert a.press_on(.Chat { act: .CopyCode { item: 1, block: bi } })
+            assert last_clip(a) == "let x = 1;\nlet y = 2;"
+            // Insert button inserts at cursor through Doc.apply, undoable in one step.
+            assert a.press_on(.Chat { act: .InsertCode { item: 1, block: bi } })
+            assert a.focus is .Editor && a.files[i].doc.buf.all() == "fn main() {\n    let x = 1;\nlet y = 2;\n}\n" && a.files[i].doc.dirty()
+            a.keys("cmd+z")
+            assert a.files[i].doc.buf.all() == "fn main() {\n    \n}\n"
+            a.keys("cmd+shift+z")
+            assert a.files[i].doc.buf.all() == "fn main() {\n    let x = 1;\nlet y = 2;\n}\n"
+            // Refuses cleanly on a read-only editor.
+            a.files[i].doc.read_only = true
+            a.insert_chat_code(1, bi)
+            assert a.files[i].doc.buf.all() == "fn main() {\n    let x = 1;\nlet y = 2;\n}\n"
+            // And when no editor is open.
+            a.files[i].doc.read_only = false
+            a.close_tab(0, 0)
+            a.question = .None
+            a.groups[0].tabs.clear()
+            a.insert_chat_code(1, bi)
+            assert a.toast.contains("Open a file")
+        }?
+    }
+}
+
+// --- screen readers -----------------------------------------------------------------------------------
+
+priv fn find_named(all: Vec<Named>, act: Act) -> Option<Named> {
+    for n in all { if n.act == act { return .Some(n.clone()) } }
+    .None
+}
+
+priv fn has_note(all: Vec<Named>, part: str) -> bool {
+    all.any({ (n: Named) -> bool => (n.kind is .Note) && n.label.contains(part) })
+}
+
+priv fn check_chat_spots_named(a: App) {
+    let all = a.names()
+    for s in a.canvas.spots {
+        if !(s.act is .Chat { .. }) { continue }
+        if s.act is .Chat { act: .Edge | .Talk } { continue }
+        assert find_named(all, s.act) is .Some(_)
+    }
+}
+
+test "chat: screen reader names and states cover messages, chips, diffs, permissions and sessions" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.two_files(dir)
+            a.with_agents()
+            a.show_chat()
+            a.paint()
+            // Welcome, multiline input, and header/attachment spots.
+            let n0 = a.names()
+            check_chat_spots_named(a)
+            assert has_note(n0, "Build with Agent")
+            assert find_named(n0, .Chat { act: .History }) is .Some(h) && (h.kind is .Switch) && !h.on
+            assert find_named(n0, .Chat { act: .Agent }) is .Some(ag) && ag.label.contains("switch agent")
+            assert find_named(n0, .Chat { act: .Suggested }) is .Some(su) && su.label == "Add a.txt to context"
+            assert a.typing().label == "Chat input" && a.typing().lines
+            // Attaching via screen-reader press.
+            a.press_act(.Chat { act: .Suggested })
+            a.paint()
+            let n1 = a.names()
+            check_chat_spots_named(a)
+            assert find_named(n1, .Chat { act: .Attached { at: 0 } }) is .Some(at) && at.label == "Attached file, a.txt"
+            assert find_named(n1, .Chat { act: .Detach { at: 0 } }) is .Some(dt) && dt.label == "Remove from context, a.txt"
+            // Start agent with config options (select + boolean).
+            assert a.start_agent()
+            a.agent_says("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}")
+            let fast = "{\"type\":\"boolean\",\"id\":\"fast\",\"name\":\"Fast\",\"category\":\"speed\",\"currentValue\":true}"
+            a.agent_says("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s1\",\"configOptions\":[${values("mode", "a")},$fast]}}")
+            let _ = a.to_agent()
+            a.paint()
+            let n2 = a.names()
+            check_chat_spots_named(a)
+            assert find_named(n2, .Chat { act: .Setting { at: 0 } }) is .Some(m) && (m.kind is .Button) && !m.on && m.label == "MODE, Alpha mode"
+            assert find_named(n2, .Chat { act: .Setting { at: 1 } }) is .Some(b) && (b.kind is .Switch) && b.on && b.label == "Fast"
+            // Opening the mode picker marks the chip on and announces the highlighted choice.
+            a.press_act(.Chat { act: .Setting { at: 0 } })
+            a.paint()
+            let n3 = a.names()
+            check_chat_spots_named(a)
+            assert find_named(n3, .Chat { act: .Setting { at: 0 } }) is .Some(m2) && m2.on
+            assert find_named(n3, .Chat { act: .Take { at: 0 } }) is .Some(t0) && t0.on && t0.label.contains("checked")
+            assert a.news().contains("Alpha mode, checked")
+            a.keys("down")
+            assert a.news().contains("Beta mode")
+            a.keys("escape")
+            // Conversation with message, code block, thought, tool call with diff, plan, changed file and permission card.
+            a.types("fix it")
+            a.keys("enter")
+            a.agent_tells(chunk("agent", "Fixed:\n```rust\nfn ok() {}\n```"))
+            a.agent_tells("{\"sessionUpdate\":\"agent_thought_chunk\",\"content\":{\"type\":\"text\",\"text\":\"Checking file\"}}")
+            a.agent_tells("{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"t1\",\"title\":\"Edit a.txt\",\"kind\":\"edit\",\"status\":\"completed\",\"content\":[{\"type\":\"diff\",\"path\":\"$dir/a.txt\",\"oldText\":\"one\\n\",\"newText\":\"two\\n\"}]}")
+            a.agent_tells("{\"sessionUpdate\":\"plan\",\"entries\":[{\"content\":\"Check\",\"priority\":\"high\",\"status\":\"completed\"},{\"content\":\"Patch\",\"priority\":\"low\",\"status\":\"in_progress\"}]}")
+            a.agent_asks(5, "fs/write_text_file", write_params("$dir/a.txt", "two\n"))
+            a.agent_asks(7, "session/request_permission", "\"toolCall\":{\"toolCallId\":\"t2\",\"title\":\"Run tests\",\"kind\":\"execute\",\"rawInput\":{\"command\":\"cargo test\"}},\"options\":[{\"optionId\":\"y\",\"name\":\"Allow Once\",\"kind\":\"allow_once\"},{\"optionId\":\"n\",\"name\":\"Reject\",\"kind\":\"reject_once\"}]")
+            a.paint()
+            let n4 = a.names()
+            check_chat_spots_named(a)
+            assert has_note(n4, "You: fix it") && has_note(n4, "Attached: a.txt")
+            assert has_note(n4, "Fake: Fixed:")
+            assert has_note(n4, "Todos (1/2): Check, completed; Patch, in progress")
+            assert has_note(n4, "1 file changed")
+            assert has_note(n4, "Fake asks for permission: Run tests") && has_note(n4, "cargo test")
+            assert find_named(n4, .Chat { act: .Choose { at: 0 } }) is .Some(c0) && c0.label == "Allow Once, allows this once"
+            assert find_named(n4, .Chat { act: .Choose { at: 1 } }) is .Some(c1) && c1.label == "Reject, rejects this once"
+            assert find_named(n4, .Chat { act: .Show { at: 0 } }) is .Some(sh) && sh.label == "Show changes to a.txt"
+            assert find_named(n4, .Chat { act: .Keep { at: 0 } }) is .Some(kp) && kp.label == "Keep changes to a.txt"
+            assert find_named(n4, .Chat { act: .Undo { at: 0 } }) is .Some(un) && un.label == "Undo changes to a.txt"
+            assert a.news() == "Fake asks for permission: Run tests"
+            // Answer permission so we can expand the thought and tool call and check their states + diff notes.
+            a.press_act(.Chat { act: .Choose { at: 0 } })
+            a.agent_says("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"stopReason\":\"end_turn\"}}")
+            a.paint()
+            let n5 = a.names()
+            assert find_named(n5, .Chat { act: .Flip { at: 2 } }) is .Some(th) && (th.kind is .Switch) && !th.on && th.label == "Thinking, collapsed"
+            assert find_named(n5, .Chat { act: .Flip { at: 3 } }) is .Some(tl) && (tl.kind is .Switch) && !tl.on && tl.label == "Tool call, Edit a.txt, completed, collapsed"
+            a.press_act(.Chat { act: .Flip { at: 2 } })
+            a.press_act(.Chat { act: .Flip { at: 3 } })
+            a.paint()
+            let n6 = a.names()
+            check_chat_spots_named(a)
+            assert find_named(n6, .Chat { act: .Flip { at: 2 } }) is .Some(th2) && th2.on && th2.label == "Thinking, expanded"
+            assert find_named(n6, .Chat { act: .Flip { at: 3 } }) is .Some(tl2) && tl2.on && tl2.label == "Tool call, Edit a.txt, completed, expanded"
+            assert has_note(n6, "Thinking: Checking file")
+            assert has_note(n6, "Diff a.txt: 1 added, 1 removed")
+            // Sessions history list and locked banner.
+            a.run(.ChatStop)
+            a.run(.ChatNew)
+            a.press_act(.Chat { act: .History })
+            a.paint()
+            let n7 = a.names()
+            check_chat_spots_named(a)
+            assert find_named(n7, .Chat { act: .History }) is .Some(h2) && (h2.kind is .Switch) && h2.on
+            assert find_named(n7, .Chat { act: .Past { at: 0 } }) is .Some(p0) && p0.on && p0.label.contains("Open chat, fix it, Fake")
+            assert find_named(n7, .Chat { act: .Forget { at: 0 } }) is .Some(f0) && f0.label == "Delete chat, fix it"
+            assert a.typing().label == "Chat sessions" && a.typing().value.contains("fix it")
+            assert a.news().contains("fix it")
+            // Modal question hides chat notes underneath.
+            a.press_act(.Chat { act: .Forget { at: 0 } })
+            a.paint()
+            assert a.question is .Some(_) && !has_note(a.names(), "fix it") || a.names().any({ (x: Named) -> bool => x.label.contains("delete this chat") })
+            assert !a.names().any({ (x: Named) -> bool => x.act is .Chat { act: .Past { .. } } })
+            a.keys("escape")
+            // Reopening a non-resumable session exposes the locked note.
+            a.press_act(.Chat { act: .Past { at: 0 } })
+            a.paint()
+            assert has_note(a.names(), "only be read")
         }?
     }
 }

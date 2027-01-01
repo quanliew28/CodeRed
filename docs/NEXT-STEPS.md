@@ -2,7 +2,7 @@
 
 For 0.5, close the remaining settings gaps. Built-in languages (other than Blood, Kotlin and TOML, which have no upstream grammar) now use VS Code's TextMate grammars, with extension overrides and injections.
 
-The agents panel has a first version, tried only with fake agents. Next: run real ones, on all three systems; end what an agent started along with it (wrappers such as `npx`); keep conversations; attachments, slash commands and modes; copy from the conversation.
+The agents panel has process-group cleanup, saved and resumable conversations, modes, config options and slash commands, file and selection attachments, selecting, copying and inserting code blocks, and screen reader descriptions, all tried only with fake agents. Next: run real ones, on all three systems.
 
 Notebooks have a first version (`notebooks.*` in `docs/compat/features.json`). Next: run cells on a real ipykernel on Linux and Windows (done once on macOS); try a large real notebook by hand in the window, with pictures scrolling; then Find in notebooks, selecting several cells, a kernel picker, and suggestions in cells.
 
