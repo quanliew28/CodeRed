@@ -214,7 +214,7 @@ PARTLY = {
     'workbench.list.keyboardNavigation': 'Timeline, the Source Control graph, peeked references and the breadcrumb lists have no find box.',
     'workbench.list.horizontalScrolling': 'Only the explorer scrolls sideways, and it shows no horizontal scroll bar.',
     'explorer.compactFolders': 'Folders merged into one row cannot be chosen one by one, and they stay merged when a screen reader is in use.',
-    'workbench.externalBrowser': "Taken from the user's settings only, never a workspace's, trusted or not; a browser that starts and then fails is not noticed, so the system's does not take over.",
+    'workbench.externalBrowser': "Outside macOS a browser that starts and then fails is not noticed, so the system's does not take over.",
     'workbench.layoutControl.type': "The layout button opens a list of the layout commands in the command box, not upstream's dropdown or Customize Layout picker with its toggles.",
     'workbench.startupEditor': '`readme` opens the file as text, not a preview; `terminal` opens in the panel, not in the editor area, and only in a trusted folder.',
     'workbench.secondarySideBar.defaultVisibility': 'The secondary side bar holds the Chat view only; while the setting is not set and no agent is configured it stays closed, and a new installation does not show it in an empty window.',
