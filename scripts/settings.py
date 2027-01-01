@@ -285,6 +285,7 @@ PARTLY = {
     'workbench.tips.enabled': 'The commands offered are not shuffled, and Open Recent is left out, as CodeRed has no such command.',
     'workbench.secondarySideBar.defaultVisibility': 'The secondary side bar holds the Chat view only; while the setting is not set and no agent is configured it stays closed, and a new installation does not show it in an empty window.',
     'workbench.secondarySideBar.forceMaximized': 'The secondary side bar holds the Chat view only, and the setting takes effect at startup and when the last editor closes, not the moment it is changed.',
+    'workbench.commandPalette.showAskInChat': 'Offered whenever an agent is configured, not only with natural language search; what is half written in the Chat view is kept.',
 }
 # Where CodeRed has nothing for the setting to act on: a name or a prefix ending in a dot, and why.
 NA = [
