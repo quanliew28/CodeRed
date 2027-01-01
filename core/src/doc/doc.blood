@@ -25,7 +25,16 @@ pub enum Eol { Lf, CrLf }
 pub fn Eol.text(e: Eol) -> str { match e { .Lf => "\n", .CrLf => "\r\n" } }
 
 @derive(Copy, Eq, Show)
-pub struct Indent { pub tabs: bool = false, pub size: u64 = 4 }
+pub struct Indent {
+    pub tabs: bool = false
+    /// `editor.tabSize`: how wide a tab is.
+    pub size: u64 = 4
+    /// `editor.indentSize`; 0 takes the tab's size.
+    pub step: u64 = 0
+}
+
+/// How many columns one level of indentation is.
+pub fn Indent.one(i: Indent) -> u64 { if i.step == 0 { i.size } else { i.step } }
 
 /// What an edit was, which decides whether the next one joins it in a single undo.
 @derive(Copy, Eq, Show)
@@ -81,6 +90,16 @@ pub struct Manner {
     /// `editor.comments.insertSpace` and `editor.comments.ignoreEmptyLines`.
     pub comment_space: bool = true
     pub comment_past_blanks: bool = true
+    /// `editor.useTabStops`: indenting and deleting go by tab stops.
+    pub tab_stops: bool = true
+    /// `editor.stickyTabStops`: in indentation the cursor goes from stop to stop.
+    pub sticky_stops: bool = false
+    /// `editor.trimWhitespaceOnDelete`: Delete at a line's end takes the next one's indentation too.
+    pub trim_on_delete: bool = false
+    /// `editor.multiCursorLimit`.
+    pub cursor_limit: u64 = 10000
+    /// `editor.overtypeOnPaste`: pasting writes over text while overtyping.
+    pub overtype_paste: bool = true
 }
 
 pub struct Aside { pub id: u64, pub sels: Vec<Sel>, pub main: u64 }
@@ -122,6 +141,10 @@ pub struct Doc {
     pub manner: Manner = Manner {}
     /// `editor.wordSeparators`, when it's not the usual.
     pub marks: Option<str> = .None
+    /// Overtype mode: typing writes over what's there instead of pushing it along.
+    pub replacing: bool = false
+    /// Cursors over `multiCursorLimit` have been dropped since this was last cleared.
+    pub limited: bool = false
     /// Cmd+D began on a bare cursor, so it keeps to whole words.
     priv word_mode: bool = false
     /// The selections before each move since the last change to the text, and those undone.
@@ -467,6 +490,15 @@ pub fn Doc.select(mut d: Doc, move sels: Vec<Sel>, main: u64) {
     }
     d.main = 0
     for i in 0..out.len() { if out[i].from() <= kept.from() { d.main = i } }
+    let most = std.num.max(d.manner.cursor_limit, 1)
+    if out.len() > most {
+        // The first of them stay, and the one the view follows.
+        let main = out[d.main]
+        let few = [out[i] for i in 0..most]
+        if d.main >= most { few[most - 1] = main; d.main = most - 1 }
+        out = move few
+        d.limited = true
+    }
     if !same_places(d.sels, out) {
         let was = std.mem.replace(mut d.sels, move out)
         if d.trail.is_empty() || !same_places(d.trail[d.trail.len() - 1], was) {
@@ -685,7 +717,34 @@ pub fn Doc.type_text(mut d: Doc, text: str) -> bool {
     }
     let op = if text == " " { if d.last is .FirstSpace | .MoreSpace { Op.MoreSpace } else { Op.FirstSpace } } else { Op.Typing }
     let one = d.with_eol(text)
+    if d.replacing { return d.replace_over([move one], op) }
     d.replace_sels([move one], op)
+}
+
+/// Upstream's `ReplaceOvertypeCommand`: each selection takes as many characters after it with it as
+/// the text is long, less the one a selection already stands for, but no more than its line has.
+priv fn Doc.replace_over(mut d: Doc, texts: Vec<Vec<u8>>, op: Op) -> bool {
+    let changes: Vec<Change> = []
+    for i in 0..d.sels.len() {
+        let s = d.sels[i]
+        let text = texts[if texts.len() == 1 { 0 } else { i }].clone()
+        let many: u64 = 0
+        for b in text { if !is_cont(b) { many += 1 } }
+        if !s.is_empty() && many > 0 { many -= 1 }
+        let to = s.to()
+        let end = d.buf.line_end(d.buf.line_of(to))
+        let next = if i + 1 < d.sels.len() { d.sels[i + 1].from() } else { d.buf.len() }
+        while many > 0 && to < std.num.min(end, next) { to += 1; while to < end && is_cont(d.buf.byte_at(to)) { to += 1 }; many -= 1 }
+        changes.push(Change { from: s.from(), to, text: move text })
+    }
+    d.apply_after(move changes, op)
+}
+
+/// A phrase from an input method, which writes over text too while overtyping.
+pub fn Doc.type_phrase(mut d: Doc, text: str) -> bool {
+    if !d.replacing { return d.insert(text) }
+    let one = d.with_eol(text)
+    d.replace_over([move one], .Other)
 }
 
 /// Whether a bracket or quote goes around what's selected: everywhere, and not for blanks alone or a
@@ -711,7 +770,8 @@ priv fn has_cursor(sels: Vec<Sel>, at: u64) -> bool {
 pub fn Doc.tab_text(d: Doc, col: u64) -> str {
     if d.indent.tabs { return "\t" }
     let out = ""
-    for _ in 0..d.indent.size - col % d.indent.size { out.push(" ") }
+    let step = d.indent.one()
+    for _ in 0..step - col % step { out.push(" ") }
     out
 }
 
@@ -786,7 +846,7 @@ priv enum Reach { Left, Right, WordLeft, WordRight, PartLeft, PartRight, LineLef
 priv fn Doc.reach(d: Doc, at: u64, r: Reach) -> (u64, u64) {
     match r {
         .Left => (d.delete_left_from(at), at)
-        .Right => (at, d.next_pos(at))
+        .Right => (at, d.delete_right_to(at))
         .WordLeft => (d.delete_word_left_from(at), at)
         .WordRight => (at, d.delete_word_right_to(at))
         .PartLeft => (d.delete_part_left_from(at), at)
@@ -829,6 +889,18 @@ pub fn Doc.delete_part_right(mut d: Doc) -> bool { d.delete_by(.Other, .PartRigh
 pub fn Doc.delete_line_left(mut d: Doc) -> bool { d.delete_by(.Other, .LineLeft) }
 pub fn Doc.delete_line_right(mut d: Doc) -> bool { d.delete_by(.Other, .LineRight) }
 
+/// `editor.trimWhitespaceOnDelete`: at the end of a line with something on it, Delete also takes the
+/// indentation of the next, if that one has something on it.
+priv fn Doc.delete_right_to(d: Doc, at: u64) -> u64 {
+    let to = d.next_pos(at)
+    if !d.manner.trim_on_delete { return to }
+    let line = d.buf.line_of(at)
+    if at != d.buf.line_end(line) || line + 1 >= d.buf.line_count() || lead_of(d.buf.line(line)).len() == at - d.buf.line_start(line) { return to }
+    let next = d.buf.line(line + 1)
+    let ink = lead_of(next).len()
+    if ink == next.len() { to } else { to + ink }
+}
+
 priv fn Doc.delete_left_from(d: Doc, at: u64) -> u64 {
     if at == 0 { return 0 }
     let start = d.buf.line_start(d.buf.line_of(at))
@@ -836,12 +908,12 @@ priv fn Doc.delete_left_from(d: Doc, at: u64) -> u64 {
     let head = d.buf.text(start, at)
     let blank = true
     for b in std.bytes.of_str(head) { if b != ' ' && b != '\t' { blank = false } }
-    if blank && head.byte(head.len() - 1) == ' ' {
+    if blank && d.manner.tab_stops {
+        // Back to the stop before, wherever in the indentation the cursor is.
         let col = d.visual_col(at)
-        let stop = (col - 1) / d.indent.size * d.indent.size
-        let i = at
-        while i > start && d.buf.byte_at(i - 1) == ' ' && col > stop { i -= 1; col -= 1 }
-        return i
+        let stop = (col - 1) / d.indent.one() * d.indent.one()
+        let to = start + at_visual(head, stop, d.indent.size)
+        if to < at { return to }
     }
     let g = std.text.prev_grapheme(head, head.len())
     // An accent comes off its letter, but an emoji goes whole.
@@ -891,9 +963,10 @@ pub fn Doc.paste(mut d: Doc, clip: Clip) -> bool {
         let text = d.with_eol(clip.text)
         return d.apply_keeping([Change { from: at, to: at, text: move text }], .Other)
     }
+    let over = d.replacing && d.manner.overtype_paste
     if clip.parts.len() == d.sels.len() && clip.parts.len() > 1 {
         let texts = [d.with_eol(p) for p in clip.parts]
-        return d.replace_sels(texts, .Other)
+        return if over { d.replace_over(texts, .Other) } else { d.replace_sels(texts, .Other) }
     }
     if d.manner.spread && d.sels.len() > 1 && !clip.whole_line {
         // The line ending after the last isn't a line of its own.
@@ -901,8 +974,9 @@ pub fn Doc.paste(mut d: Doc, clip: Clip) -> bool {
         if t.ends_with("\n") { t = t[..t.len() - 1].clone() }
         if t.ends_with("\r") { t = t[..t.len() - 1].clone() }
         let lines = [if l.ends_with("\r") { l[..l.len() - 1].clone() } else { l.clone() } for l in t.split("\n")]
-        if lines.len() == d.sels.len() { return d.replace_sels([std.bytes.of_str(l) for l in lines], .Other) }
+        if lines.len() == d.sels.len() { let texts = [std.bytes.of_str(l) for l in lines]; return if over { d.replace_over(texts, .Other) } else { d.replace_sels(texts, .Other) } }
     }
     let one = d.with_eol(clip.text)
+    if over { return d.replace_over([move one], .Other) }
     d.replace_sels([move one], .Other)
 }

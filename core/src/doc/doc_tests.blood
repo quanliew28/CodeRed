@@ -589,3 +589,165 @@ test "empty rows between lines are stepped over" {
     r.fit(d, Shape {}, Folds.new())
     assert r.count(d) == 3
 }
+
+priv fn whole(d: Doc) -> str { d.buf.text(0, d.buf.len()) }
+
+test "indenting goes to tab stops, or by one level without useTabStops" {
+    let d = doc("<   a\n     b|\n\n\tc")
+    d.indent = Indent { tabs: false, size: 4 }
+    let _ = d.indent_lines()
+    assert whole(d) == "    a\n        b\n\n\tc"
+    let _ = d.outdent_lines()
+    assert whole(d) == "a\n    b\n\n\tc"
+    // Without stops a level goes before what's there, and no more than a level comes off.
+    let d = doc("<   a\n     b|")
+    d.manner.tab_stops = false
+    let _ = d.indent_lines()
+    assert whole(d) == "       a\n         b"
+    let _ = d.outdent_lines()
+    assert whole(d) == "   a\n     b"
+    // With `editor.indentSize` apart from the tab's, that's the level; in a tabbed file stops are tabs.
+    let d = doc("|a")
+    d.indent = Indent { tabs: false, size: 8, step: 2 }
+    let _ = d.tab()
+    let _ = d.indent_lines()
+    assert whole(d) == "    a"
+    let d = doc("|      a")
+    d.indent = Indent { tabs: true, size: 4 }
+    let _ = d.indent_lines()
+    assert whole(d) == "\t\ta"
+    let _ = d.outdent_lines()
+    assert whole(d) == "\ta"
+}
+
+test "Backspace in indentation goes to the stop before, and takes one blank without useTabStops" {
+    let d = doc("      |a")
+    let _ = d.backspace()
+    assert whole(d) == "    a"
+    let d = doc("      |a")
+    d.manner.tab_stops = false
+    let _ = d.backspace()
+    assert whole(d) == "     a"
+    let d = doc("        |a")
+    d.indent = Indent { tabs: false, size: 8, step: 2 }
+    let _ = d.backspace()
+    assert whole(d) == "      a"
+}
+
+test "Delete at a line's end takes the next one's indentation when asked" {
+    let d = doc("one|\n    two")
+    let _ = d.delete_right()
+    assert whole(d) == "one    two"
+    let d = doc("one|\n    two")
+    d.manner.trim_on_delete = true
+    let _ = d.delete_right()
+    assert whole(d) == "onetwo"
+    // Only where both lines have something on them.
+    let d = doc("    |\n    two")
+    d.manner.trim_on_delete = true
+    let _ = d.delete_right()
+    assert whole(d) == "        two"
+    let d = doc("one|\n    \nx")
+    d.manner.trim_on_delete = true
+    let _ = d.delete_right()
+    assert whole(d) == "one    \nx"
+}
+
+priv fn atomic(line: str, way: Toward) -> Vec<i64> {
+    [match atomic_position(line, i, 4, way) { .Some(p) => p.to_i64(), .None => -1 } for i in 0..line.len() + 1]
+}
+
+test "leading blanks are tab stops as upstream's AtomicTabMoveOperations has them" {
+    // From cursorAtomicMoveOperations.test.ts.
+    assert atomic("        ", .Left) == [-1, 0, 0, 0, 0, 4, 4, 4, 4]
+    assert atomic("        ", .Right) == [4, 4, 4, 4, 8, 8, 8, 8, -1]
+    assert atomic("        ", .Nearest) == [0, 0, 0, 4, 4, 4, 4, 8, 8]
+    assert atomic(" \t", .Left) == [-1, 0, 0]
+    assert atomic(" \t", .Right) == [2, 2, -1]
+    assert atomic(" \t", .Nearest) == [0, 0, 2]
+    assert atomic("\t ", .Left) == [-1, 0, -1]
+    assert atomic("\t ", .Right) == [1, -1, -1]
+    assert atomic("\t ", .Nearest) == [0, 1, -1]
+    assert atomic(" \t ", .Left) == [-1, 0, 0, -1]
+    assert atomic(" \t ", .Right) == [2, 2, -1, -1]
+    assert atomic(" \t ", .Nearest) == [0, 0, 2, -1]
+    assert atomic("        A", .Left) == [-1, 0, 0, 0, 0, 4, 4, 4, 4, -1]
+    assert atomic("        A", .Right) == [4, 4, 4, 4, 8, 8, 8, 8, -1, -1]
+    assert atomic("        A", .Nearest) == [0, 0, 0, 4, 4, 4, 4, 8, 8, -1]
+    assert atomic("      foo", .Right) == [4, 4, 4, 4, -1, -1, -1, -1, -1, -1]
+    assert atomic("      foo", .Nearest) == [0, 0, 0, 4, 4, -1, -1, -1, -1, -1]
+}
+
+test "with stickyTabStops the arrows move over indentation stop by stop" {
+    let d = doc("        |x")
+    d.move_by(.Left, false)
+    assert d.cursor().head == 7
+    d.manner.sticky_stops = true
+    d.set_cursor(8)
+    d.move_by(.Left, false)
+    assert d.cursor().head == 4
+    d.move_by(.Left, false)
+    d.move_by(.Right, false)
+    assert d.cursor().head == 4
+}
+
+test "cursors over multiCursorLimit are dropped, and the main one stays" {
+    let d = Doc.from_str("abcdefgh")
+    d.select([Sel.at(i) for i in 0..8], 6)
+    assert d.sels.len() == 8 && !d.limited
+    d.manner.cursor_limit = 3
+    d.select([Sel.at(i) for i in 0..8], 6)
+    assert d.limited && [s.head for s in d.sels] == [0, 1, 6] && d.main == 2
+}
+
+test "overtyping writes over as many characters as are typed, within the line" {
+    let d = doc("a|bcd\ne|")
+    d.replacing = true
+    typed(mut d, "X")
+    assert whole(d) == "aXcd\neX"
+    // A selection stands for one of them, and nothing of the next line is taken.
+    let d = doc("<ab|cd\nef")
+    d.replacing = true
+    typed(mut d, "X")
+    assert whole(d) == "Xcd\nef"
+    let d = doc("ab|é\nzz")
+    d.replacing = true
+    let _ = d.type_phrase("xyz")
+    assert whole(d) == "abxyz\nzz"
+    // Pasting writes over too, unless `editor.overtypeOnPaste` is off.
+    let d = doc("|abcdef")
+    d.replacing = true
+    let _ = d.paste(Clip { text: "XY", whole_line: false, parts: [] })
+    assert whole(d) == "XYcdef"
+    d.manner.overtype_paste = false
+    let _ = d.paste(Clip { text: "Z", whole_line: false, parts: [] })
+    assert whole(d) == "XYZcdef"
+}
+
+test "wordBreak keepAll and written line feeds break rows as set" {
+    assert broken("aa漢字漢字", 5) == "aa漢|字漢|字"
+    let c = cuts("aa 漢字漢字", Shape { wrap: 9, tab: 4, keep_all: true })
+    assert [r.at for r in c.rows] == [0, 3]
+    let text = "\"ab\\ncd\\\\nef\\n\""
+    let c = cuts(text, Shape { wrap: 80, tab: 4 })
+    assert c.rows.len() == 1
+    let c = cuts(text, Shape { wrap: 80, tab: 4, escaped: true })
+    assert [text[c.rows[i].at..if i + 1 < c.rows.len() { c.rows[i + 1].at } else { text.len() }].clone() for i in 0..c.rows.len()] == ["\"ab\\n", "cd\\\\nef\\n", "\""]
+    // Only in a line with a quoted string.
+    assert cuts("ab\\ncd", Shape { wrap: 80, tab: 4, escaped: true }).rows.len() == 1
+    let d = Doc.from_str("x = \"a\\nb\"")
+    let r = Rows {}
+    r.fit(d, Shape { wrap: 80, tab: 4, escaped: true }, Folds {})
+    assert r.count(d) == 2
+}
+
+test "too many folding regions keep the outer ones, as upstream's indentFold test" {
+    let lines = ["A", "  A", "  A", "    A", "      A", "    A", "      A", "      A", "         A", "      A", "         A", "  A", "              A", "                 A", "A", "  A"]
+    let text = std.text.join([l.clone() for l in lines], "\n")
+    let all = ["0-13", "2-10", "3-4", "5-10", "7-8", "9-10", "11-13", "12-13", "14-15"]
+    // The limits and the regions of "Limit by indent".
+    let wanted: Vec<(u64, Vec<u64>)> = [(1000, [0, 1, 2, 3, 4, 5, 6, 7, 8]), (9, [0, 1, 2, 3, 4, 5, 6, 7, 8]), (8, [0, 1, 2, 3, 4, 5, 6, 8]), (7, [0, 1, 2, 3, 4, 6, 8]), (6, [0, 1, 2, 3, 6, 8]), (5, [0, 1, 2, 6, 8]), (4, [0, 1, 6, 8]), (3, [0, 1, 8]), (2, [0, 8]), (1, [0]), (0, [])]
+    for (most, keep) in wanted {
+        assert folds_in(text, FoldStyle { off_side: true, mark: "//", most }) == std.text.join([all[i].clone() for i in keep], " ")
+    }
+}

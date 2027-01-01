@@ -10,7 +10,15 @@ impl std.Default for WrapIndent { fn default() -> WrapIndent { .None } }
 
 /// `wrap` is in columns; 0 leaves lines whole.
 @derive(Copy, Eq, Show, std.Default)
-pub struct Shape { pub wrap: u64 = 0, pub tab: u64 = 4, pub indent: WrapIndent = .None }
+pub struct Shape {
+    pub wrap: u64 = 0
+    pub tab: u64 = 4
+    pub indent: WrapIndent = .None
+    /// `editor.wordBreak` is "keepAll": Chinese, Japanese and Korean text breaks only where other text does.
+    pub keep_all: bool = false
+    /// `editor.wrapOnEscapedLineFeeds`: a written `\n` in a line with a `"` starts a new row.
+    pub escaped: bool = false
+}
 
 /// Of a longer line only this many bytes are laid out.
 pub const LINE_MAX: u64 = 40_000
@@ -44,9 +52,20 @@ priv fn break_of(text: str, at: u64) -> Break {
 }
 
 /// No break before an opening bracket's text or before a full stop.
-priv fn may_break(before: Break, b: u8, next: Break) -> bool {
-    b != ' ' && ((before == .After && next != .After) || (before != .Before && next == .Before) || (before == .Wide && next != .After) || (next == .Wide && before != .Before))
+priv fn may_break(before: Break, b: u8, next: Break, keep_all: bool) -> bool {
+    b != ' ' && ((before == .After && next != .After) || (before != .Before && next == .Before) || (!keep_all && before == .Wide && next != .After) || (!keep_all && next == .Wide && before != .Before))
 }
+
+/// Whether the row ends at `i` for a `\n` written in the text: one with an odd number of backslashes.
+priv fn after_feed(text: str, i: u64) -> bool {
+    if i < 2 || i >= text.len() || text.byte(i - 1) != 'n' { return false }
+    let n: u64 = 0
+    while n < i - 1 && text.byte(i - 2 - n) == '\\' { n += 1 }
+    n % 2 == 1
+}
+
+/// Whether written line feeds break this line.
+priv fn has_feeds(text: str) -> bool { text.contains("\"") && text.contains("\\n") }
 
 pub fn cuts(text: str, s: Shape) -> Cuts {
     let rows: Vec<Cut> = [Cut { at: 0, col: 0 }]
@@ -65,6 +84,7 @@ pub fn cuts(text: str, s: Shape) -> Cuts {
     let limit = s.wrap
     let good: Option<Cut> = .None
     let before: Break = .None
+    let feeds = s.escaped && has_feeds(text)
     at = 0
     col = 0
     while at < text.len() {
@@ -72,7 +92,8 @@ pub fn cuts(text: str, s: Shape) -> Cuts {
         let next = if b < 0x80 && (at + 1 == text.len() || text.byte(at + 1) < 0x80) { at + 1 } else { std.text.next_grapheme(text, at) }
         let w = if b == '\t' { s.tab - col % s.tab } else if next == at + 1 { 1 } else { std.text.grapheme_width(text[at..next]) }
         let kind = break_of(text, at)
-        if at > 0 && may_break(before, b, kind) { good = .Some(Cut { at, col }) }
+        if feeds && after_feed(text, at) && at > rows[rows.len() - 1].at { rows.push(Cut { at, col }); limit = col + room; good = .None }
+        else if at > 0 && may_break(before, b, kind, s.keep_all) { good = .Some(Cut { at, col }) }
         if col + w > limit && at > rows[rows.len() - 1].at {
             let cut = good ?? Cut { at, col }
             if col + w - cut.col > room { cut = Cut { at, col } }
@@ -187,7 +208,8 @@ priv fn Doc.measure(d: Doc, from: u64, to: u64, shape: Shape, mut out: Vec<u32>)
             let wide = end - at
             // No character takes more cells than bytes, but for tabs.
             if wide <= shape.wrap { for i in at..end { if bytes[i] == '\t' { wide += shape.tab - 1 } } }
-            out.push(if wide <= shape.wrap { 1 } else {
+            let feeds = shape.escaped && has_feeds(std.text.from_utf8_lossy(bytes[at..end]))
+            out.push(if wide <= shape.wrap && !feeds { 1 } else {
                 // The same text as `row_text` gives, without looking it up again.
                 let stop = if end > at && bytes[end - 1] == '\r' { end - 1 } else { end }
                 if stop > at + LINE_MAX { stop = at + LINE_MAX; while stop > at && is_cont(bytes[stop]) { stop -= 1 } }
