@@ -8,28 +8,26 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 
 | Namespace | Supported | Partly | Not yet | Doesn't apply |
 |---|---|---|---|---|
-| `breadcrumbs` | 0 | 0 | 34 | 0 |
+| `breadcrumbs` | 31 | 0 | 3 | 0 |
 | `debug` | 0 | 0 | 35 | 0 |
-| `editor` | 119 | 1 | 141 | 35 |
+| `editor` | 126 | 1 | 134 | 35 |
 | `explorer` | 13 | 0 | 14 | 0 |
 | `files` | 15 | 0 | 14 | 0 |
-| `git` | 4 | 1 | 100 | 0 |
-| `problems` | 1 | 1 | 4 | 0 |
+| `git` | 5 | 0 | 100 | 0 |
+| `problems` | 2 | 0 | 4 | 0 |
 | `scm` | 1 | 0 | 31 | 0 |
 | `search` | 12 | 0 | 23 | 0 |
 | `window` | 10 | 1 | 18 | 4 |
-| `workbench` | 17 | 1 | 168 | 0 |
+| `workbench` | 21 | 1 | 164 | 0 |
 | `zenMode` | 6 | 0 | 3 | 0 |
-| All | 198 | 5 | 585 | 39 |
+| All | 242 | 3 | 543 | 39 |
 
 ## Partly
 
 | Setting | Default | What differs |
 |---|---|---|
 | `editor.cursorBlinking` | blink | `smooth`, `phase` and `expand` blink as `blink` does |
-| `git.confirmSync` | true | no "don't ask again" in the question |
-| `problems.sortOrder` | severity | what is already listed is sorted again when the server next sends it |
-| `window.title` | by platform | `${remoteName}`, `${focusedView}`, `${folderLocation}`, `${activeEditorState}` and `${activeRepository...}` are empty |
+| `window.title` | by platform | `${remoteName}` and `${folderLocation}` are empty |
 | `workbench.tree.indent` | 8 | the explorer only; its folder marks take the room they always did |
 
 ## Doesn't apply
@@ -78,6 +76,42 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 
 ## Supported
 
+### breadcrumbs
+
+| Setting | Default |
+|---|---|
+| `breadcrumbs.enabled` | true |
+| `breadcrumbs.filePath` | on |
+| `breadcrumbs.icons` | true |
+| `breadcrumbs.showArrays` | true |
+| `breadcrumbs.showBooleans` | true |
+| `breadcrumbs.showClasses` | true |
+| `breadcrumbs.showConstants` | true |
+| `breadcrumbs.showConstructors` | true |
+| `breadcrumbs.showEnumMembers` | true |
+| `breadcrumbs.showEnums` | true |
+| `breadcrumbs.showEvents` | true |
+| `breadcrumbs.showFields` | true |
+| `breadcrumbs.showFiles` | true |
+| `breadcrumbs.showFunctions` | true |
+| `breadcrumbs.showInterfaces` | true |
+| `breadcrumbs.showKeys` | true |
+| `breadcrumbs.showMethods` | true |
+| `breadcrumbs.showModules` | true |
+| `breadcrumbs.showNamespaces` | true |
+| `breadcrumbs.showNull` | true |
+| `breadcrumbs.showNumbers` | true |
+| `breadcrumbs.showObjects` | true |
+| `breadcrumbs.showOperators` | true |
+| `breadcrumbs.showPackages` | true |
+| `breadcrumbs.showProperties` | true |
+| `breadcrumbs.showStrings` | true |
+| `breadcrumbs.showStructs` | true |
+| `breadcrumbs.showTypeParameters` | true |
+| `breadcrumbs.showVariables` | true |
+| `breadcrumbs.symbolPath` | on |
+| `breadcrumbs.symbolSortOrder` | position |
+
 ### editor
 
 | Setting | Default |
@@ -100,16 +134,22 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.cursorSurroundingLinesStyle` | default |
 | `editor.cursorWidth` | 0 |
 | `editor.detectIndentation` | true |
+| `editor.dragAndDrop` | true |
 | `editor.emptySelectionClipboard` | true |
 | `editor.fastScrollSensitivity` | 5 |
 | `editor.find.autoFindInSelection` | never |
+| `editor.find.closeOnResult` | false |
+| `editor.find.cursorMoveOnType` | true |
+| `editor.find.findOnType` | true |
 | `editor.find.loop` | true |
 | `editor.find.seedSearchStringFromSelection` | always |
 | `editor.folding` | true |
 | `editor.fontFamily` | by platform |
 | `editor.fontSize` | 12 on macOS, else 14 |
+| `editor.formatOnPaste` | false |
 | `editor.formatOnSave` |  |
 | `editor.formatOnSaveMode` | file |
+| `editor.formatOnType` | false |
 | `editor.gotoLocation.multipleDeclarations` | peek |
 | `editor.gotoLocation.multipleDefinitions` | peek |
 | `editor.gotoLocation.multipleImplementations` | peek |
@@ -193,6 +233,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.suggest.showVariables` | true |
 | `editor.suggest.showWords` | true |
 | `editor.suggestOnTriggerCharacters` | true |
+| `editor.tabCompletion` | off |
 | `editor.tabSize` | 4 |
 | `editor.tokenColorCustomizations` | {} |
 | `editor.trimAutoWhitespace` | true |
@@ -244,6 +285,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 
 | Setting | Default |
 |---|---|
+| `git.confirmSync` | true |
 | `git.decorations.enabled` | true |
 | `git.enableSmartCommit` | false |
 | `git.enabled` | true |
@@ -254,6 +296,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | Setting | Default |
 |---|---|
 | `problems.decorations.enabled` | true |
+| `problems.sortOrder` | severity |
 
 ### scm
 
@@ -304,6 +347,10 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `workbench.editor.enablePreview` | true |
 | `workbench.editor.enablePreviewFromCodeNavigation` | false |
 | `workbench.editor.enablePreviewFromQuickOpen` | false |
+| `workbench.editor.limit.enabled` | false |
+| `workbench.editor.limit.excludeDirty` | false |
+| `workbench.editor.limit.perEditorGroup` | false |
+| `workbench.editor.limit.value` | 10 |
 | `workbench.editor.openPositioning` | right |
 | `workbench.editor.showIcons` | true |
 | `workbench.editor.showTabs` | multiple |
@@ -332,40 +379,9 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 
 | Setting | Default |
 |---|---|
-| `breadcrumbs.enabled` | true |
-| `breadcrumbs.filePath` | on |
-| `breadcrumbs.icons` | true |
-| `breadcrumbs.showArrays` | true |
-| `breadcrumbs.showBooleans` | true |
-| `breadcrumbs.showClasses` | true |
-| `breadcrumbs.showConstants` | true |
-| `breadcrumbs.showConstructors` | true |
 | `breadcrumbs.showEditorType` | true |
-| `breadcrumbs.showEnumMembers` | true |
-| `breadcrumbs.showEnums` | true |
-| `breadcrumbs.showEvents` | true |
-| `breadcrumbs.showFields` | true |
-| `breadcrumbs.showFiles` | true |
-| `breadcrumbs.showFunctions` | true |
 | `breadcrumbs.showInUntitledFiles` | false |
-| `breadcrumbs.showInterfaces` | true |
-| `breadcrumbs.showKeys` | true |
-| `breadcrumbs.showMethods` | true |
-| `breadcrumbs.showModules` | true |
-| `breadcrumbs.showNamespaces` | true |
-| `breadcrumbs.showNull` | true |
-| `breadcrumbs.showNumbers` | true |
-| `breadcrumbs.showObjects` | true |
-| `breadcrumbs.showOperators` | true |
-| `breadcrumbs.showPackages` | true |
-| `breadcrumbs.showProperties` | true |
-| `breadcrumbs.showStrings` | true |
-| `breadcrumbs.showStructs` | true |
-| `breadcrumbs.showTypeParameters` | true |
-| `breadcrumbs.showVariables` | true |
-| `breadcrumbs.symbolPath` | on |
 | `breadcrumbs.symbolPathSeparator` | . |
-| `breadcrumbs.symbolSortOrder` | position |
 
 ### debug
 
@@ -435,14 +451,10 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.defaultColorDecorators` | auto |
 | `editor.definitionLinkOpensInPeek` | false |
 | `editor.doubleClickSelectsBlock` | true |
-| `editor.dragAndDrop` | true |
 | `editor.dropIntoEditor.enabled` | true |
 | `editor.dropIntoEditor.preferences` | [] |
 | `editor.dropIntoEditor.showDropSelector` | afterDrop |
 | `editor.find.addExtraSpaceOnTop` | true |
-| `editor.find.closeOnResult` | false |
-| `editor.find.cursorMoveOnType` | true |
-| `editor.find.findOnType` | true |
 | `editor.find.globalFindClipboard` | false |
 | `editor.find.history` | workspace |
 | `editor.find.replaceHistory` | workspace |
@@ -453,8 +465,6 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.fontLigatures` | EditorFontLigatures.OFF |
 | `editor.fontVariations` | EditorFontVariations.OFF |
 | `editor.fontWeight` | normal |
-| `editor.formatOnPaste` | false |
-| `editor.formatOnType` | false |
 | `editor.fullwidthCharacterWidth` | font |
 | `editor.glyphMargin` | true |
 | `editor.gotoLocation.alternativeDeclarationCommand` | editor.action.goToReferences |
@@ -541,7 +551,6 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.suggestFontSize` | 0 |
 | `editor.suggestLineHeight` | 0 |
 | `editor.suggestSelection` | first |
-| `editor.tabCompletion` | off |
 | `editor.tabFocusMode` | false |
 | `editor.trimWhitespaceOnDelete` | false |
 | `editor.unfoldOnClickAfterEndOfLine` | false |
@@ -848,10 +857,6 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `workbench.editor.labelFormat` | default |
 | `workbench.editor.languageDetection` | true |
 | `workbench.editor.languageDetectionHints` | an object |
-| `workbench.editor.limit.enabled` | false |
-| `workbench.editor.limit.excludeDirty` | false |
-| `workbench.editor.limit.perEditorGroup` | false |
-| `workbench.editor.limit.value` | 10 |
 | `workbench.editor.markdownDefaultEditorInAgentsWindow` | auto |
 | `workbench.editor.mouseBackForwardToNavigate` | true |
 | `workbench.editor.navigationScope` | default |

@@ -218,6 +218,7 @@ Sources: `editor/common/model/textModelSearch.ts`, `editor/contrib/find/browser/
 - Whole word means: each side of the match is at the text edge, or a separator/whitespace/`\r`/`\n`, or the match itself starts/ends with one.
 - Zero-length matches must advance by one **code point** to avoid looping. `\n` in a query matches CRLF; `\r` never matches.
 - Widget: highlights capped at 19999; re-search delayed 240 ms after document edits; next/previous wrap around (option `find.loop`).
+- Find options (`editor/contrib/find/browser/{findWidget,findModel,findController}.ts`): `editor.find.findOnType` (default true) searches as the input changes; when off, input changes leave the searched string alone and an unmodified Enter keydown commits the input with `moveCursor=true` before Next Match runs. `editor.find.cursorMoveOnType` (default true) lets a search move to the next match from the decorations' start position; when off it updates matches and counts without moving the selection. `editor.find.closeOnResult` (default false) closes the widget in `matchFindAction` after an explicit next/previous matcher visibly changes the selection, only when the widget was visible and the find input focused; Replace One never closes it.
 - Replace: `$n`, `$&`, `\n`, `\t`, case modifiers `\u \U \l \L` in regex mode; optional preserve case. Replace All is one undo step.
 
 ## 13. Commands
@@ -309,6 +310,7 @@ Blood replacements are namespace directories as planned (the buffer currently li
 - `base/common/labels.ts` (`template`) and `workbench/browser/parts/titlebar/windowTitle.ts`: `window.title` (including `focusedView`, `activeEditorState`, `activeRepositoryName` and `activeRepositoryBranchName`).
 - `workbench/browser/parts/editor/breadcrumbs.ts`, `breadcrumbsControl.ts` and `breadcrumbsPicker.ts`: breadcrumbs bar, sibling pickers, and `breadcrumbs.*` settings.
 - `editor/contrib/format/browser/formatActions.ts`: `editor.formatOnPaste` and `editor.formatOnType`.
+- `editor/contrib/find/browser/{findWidget,findModel,findController}.ts`: `editor.find.findOnType`, `editor.find.cursorMoveOnType` and `editor.find.closeOnResult` (committing on Enter, moving while typing, and closing after an explicit navigation).
 - `editor/contrib/snippet/browser/tabCompletion.ts` and `editor/contrib/dnd/browser/dnd.ts`: `editor.tabCompletion` and `editor.dragAndDrop`.
 - `workbench/browser/parts/editor/editorGroupView.ts`: `workbench.editor.limit.*`.
 - `extensions/git/src/commands.ts`: `git.confirmSync` ("OK, Don't Show Again").

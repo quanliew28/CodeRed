@@ -176,3 +176,143 @@ test "smart selection expands by the file's wordSeparators" {
         }?
     }
 }
+
+test "find type, cursor move and close result follow settings and language overrides" {
+    let d = Settings.parse("")
+    assert d.of("rust").find_on_type && d.of("rust").find_move_on_type && !d.of("rust").find_close_on_result
+    let s = Settings.parse("{ \"editor.find.findOnType\": false, \"editor.find.cursorMoveOnType\": false, \"editor.find.closeOnResult\": true, \"[plaintext]\": { \"editor.find.findOnType\": true, \"editor.find.cursorMoveOnType\": true, \"editor.find.closeOnResult\": false } }")
+    let rust = s.of("rust")
+    assert !rust.find_on_type && !rust.find_move_on_type && rust.find_close_on_result
+    let plain = s.of("plaintext")
+    assert plain.find_on_type && plain.find_move_on_type && !plain.find_close_on_result
+}
+
+test "findOnType keeps searching for Enter, and language overrides turn it back on" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.txt", "alpha beta alpha\n")).is_ok()
+            assert a.open("$dir/a.txt")
+            a.settings = Settings.parse("{ \"editor.find.findOnType\": false }")
+            a.keys("cmd+f")
+            assert a.finder.hits.len() == 2 && a.finder.committed == "alpha"
+            a.keys("cmd+a")
+            a.types("beta")
+            assert a.finder.what.buf.all() == "beta" && a.finder.committed == "alpha"
+            assert a.finder.hits.len() == 2 && a.files[0].doc.cursor() == codered.core.Sel.at(0)
+            // Painting doesn't search what hasn't been committed.
+            a.paint()
+            assert a.finder.hits.len() == 2
+            a.keys("enter")
+            assert a.finder.committed == "beta" && a.finder.hits.len() == 1
+            assert a.finder_sel() == "beta" && a.finder.open
+            // A per-language setting overrides the user's own.
+            a.keys("escape cmd+up cmd+f cmd+a")
+            a.settings = Settings.parse("{ \"editor.find.findOnType\": false, \"[plaintext]\": { \"editor.find.findOnType\": true } }")
+            a.types("beta")
+            assert a.finder.hits.len() == 1 && a.finder_sel() == "beta"
+        }?
+    }
+}
+
+test "cursorMoveOnType false searches and highlights without moving the selection" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.txt", "cat dog cat\n")).is_ok()
+            assert a.open("$dir/a.txt")
+            a.settings = Settings.parse("{ \"editor.find.cursorMoveOnType\": false }")
+            a.keys("cmd+f cmd+a")
+            a.types("dog")
+            assert a.finder.hits.len() == 1 && a.files[0].doc.cursor() == codered.core.Sel.at(0)
+            // A selection that isn't the match stays where it was, even for no match and a found match.
+            a.keys("escape")
+            a.files[0].doc.set_sel(8, 11)
+            a.keys("cmd+f cmd+a")
+            a.types("dog")
+            assert a.finder.hits.len() == 1 && a.files[0].doc.cursor() == (codered.core.Sel { anchor: 8, head: 11 })
+            a.keys("enter")
+            assert a.finder_sel() == "dog" && a.finder.open
+            a.keys("cmd+a")
+            a.types("zzz")
+            assert a.finder.hits.is_empty() && a.finder_sel() == "dog"
+            // An explicit match still moves the cursor.
+            a.keys("cmd+a")
+            a.types("cat")
+            assert a.finder.hits.len() == 2 && a.finder_sel() == "dog"
+            a.keys("shift+enter")
+            assert a.finder.hits.len() == 2 && a.finder_sel() == "cat"
+        }?
+    }
+}
+
+test "closeOnResult closes after navigation lands on a match, but not otherwise" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.txt", "ABC\nABC\nXYZ\n")).is_ok()
+            assert a.open("$dir/a.txt")
+            // Off by default.
+            a.keys("cmd+up cmd+f")
+            a.types("ABC")
+            assert a.finder.hits.len() == 2 && a.finder_sel() == "ABC"
+            a.keys("enter")
+            assert a.finder.open && a.finder_sel() == "ABC" && a.files[0].doc.cursor().from() == 4
+            a.keys("escape cmd+up")
+            // On: Enter from an empty cursor lands on the first match and closes.
+            a.settings = Settings.parse("{ \"editor.find.closeOnResult\": true }")
+            a.keys("cmd+f enter")
+            assert !a.finder.open && a.focus == .Editor && a.files[0].doc.cursor() == (codered.core.Sel { anchor: 0, head: 3 })
+            // No match leaves it open.
+            a.keys("cmd+f cmd+a")
+            a.types("NO_MATCH")
+            assert a.finder.hits.is_empty()
+            a.keys("enter")
+            assert a.finder.open && a.focus == (Focus.In { field: .Find })
+            // Replacing the selected match doesn't close it.
+            a.keys("cmd+a")
+            a.types("ABC")
+            assert a.finder.hits.len() == 2
+            a.keys("cmd+alt+f")
+            a.types("Q")
+            a.keys("enter")
+            assert a.finder.open && a.text_now() == "Q\nABC\nXYZ\n" && a.finder_sel() == "ABC"
+            // A language override turning it off keeps the box open after landing.
+            assert (try write("$dir/b.txt", "ABC\nABC\n")).is_ok()
+            a.keys("escape")
+            assert a.open("$dir/b.txt")
+            a.settings = Settings.parse("{ \"editor.find.closeOnResult\": true, \"[plaintext]\": { \"editor.find.closeOnResult\": false } }")
+            a.keys("cmd+up cmd+f enter")
+            let b = a.here() ?? 0
+            assert a.finder.open && a.finder.hits.len() == 2 && a.files[b].doc.cursor() == (codered.core.Sel { anchor: 0, head: 3 })
+        }?
+    }
+}
+
+test "replacement uses the committed query and stays put when cursorMoveOnType is off" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.txt", "one two one\n")).is_ok()
+            assert a.open("$dir/a.txt")
+            a.settings = Settings.parse("{ \"editor.find.findOnType\": false }")
+            a.files[0].doc.set_sel(0, 3)
+            a.keys("cmd+f cmd+a")
+            a.types("two")
+            assert a.finder.hits.len() == 2 && a.finder.committed == "one"
+            a.keys("cmd+alt+f")
+            a.types("X")
+            a.keys("enter")
+            assert a.text_now() == "X two one\n" && a.finder.committed == "one" && a.finder.open
+            // With cursorMoveOnType off, replacing leaves the cursor after the replacement.
+            a.keys("escape")
+            assert (try write("$dir/b.txt", "aa bb aa\n")).is_ok()
+            assert a.open("$dir/b.txt")
+            a.settings = Settings.parse("{ \"editor.find.cursorMoveOnType\": false }")
+            let b = a.here() ?? 0
+            a.files[b].doc.set_sel(0, 2)
+            a.keys("cmd+alt+f cmd+a")
+            a.types("Z")
+            a.keys("enter")
+            assert a.text_now() == "Z bb aa\n" && a.finder.open
+            assert a.files[b].doc.cursor() == codered.core.Sel.at(1)
+            assert a.finder.hits.len() == 1
+        }?
+    }
+}
