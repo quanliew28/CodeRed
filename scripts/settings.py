@@ -227,7 +227,6 @@ PARTLY = {
     'editor.peekWidgetDefaultFocus': 'The code in a peek has no cursor of its own: with "editor" the arrows scroll it.',
     'editor.gotoLocation.alternativeDefinitionCommand': '`editor.action.revealDefinitionAside` opens in the same group.',
     'scm.workingSets.enabled': "A branch's set is its open files and the one in front, not the arrangement of editor groups.",
-    'scm.diffDecorationsGutterAction': 'The change shows as a box over the text with no buttons to revert, stage or go to the next one.',
     'scm.graph.badges': 'The graph has no picker of refs and no base branch, so "filter" shows the checked out branch and the one it follows.',
     'git.blame.editorDecoration.enabled': "Only the focused editor's working file; staged and compared texts have no blame, and the hover has no avatar, statistics actions or links.",
     'git.blame.editorDecoration.template': 'Emoji shortcodes in a subject are left as written, and dates are written year-month-day rather than by locale.',
