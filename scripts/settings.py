@@ -159,6 +159,7 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # Read, but not all of it does what upstream does.
 PARTLY = {
+    'editor.guides.bracketPairs': "Pairs that open more than 500 lines above the view aren't drawn, and a theme's `editorBracketPairGuide` colours aren't read.",
     'editor.fontWeight': 'Only four weights (regular, medium, semibold and bold), so lighter ones are drawn regular, and one weight for every language.',
     'editor.fontLigatures': 'Only macOS turns ligatures and other font features on or off, and one setting holds for every language.',
     'editor.letterSpacing': 'One value for every language.',
