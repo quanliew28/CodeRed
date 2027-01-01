@@ -1,0 +1,332 @@
+/// The graph of commits under the changes: lanes, badges, and what is coming in and going out.
+namespace codered
+
+/// A commit as `git log` says it.
+pub struct GraphCommit { pub id: str, pub parents: Vec<str> = [], pub author: str = "", pub when: i64 = 0, pub refs: Vec<str> = [], pub subject: str = "" }
+
+/// A line of the graph running between two rows: where it goes, and its colour.
+pub struct GraphLane { pub id: str, pub color: u8 }
+
+pub struct GraphRow { pub item: GraphCommit, pub input: Vec<GraphLane> = [], pub output: Vec<GraphLane> = [] }
+
+pub struct Graph {
+    /// What the commits listed were asked about.
+    pub key: str = ""
+    pub commits: Vec<GraphCommit> = []
+    pub rows: Vec<GraphRow> = []
+    /// The common ancestor of the branch and the one it follows.
+    pub base: str = ""
+    /// Whether there may be further commits, and whether some are being asked for.
+    pub more: bool = false
+    pub loading: bool = false
+    pub wanted: bool = false
+    pub top: f32 = 0.0
+    pub shut: bool = false
+    pub area: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+}
+
+pub const GRAPH_INCOMING: str = "scm-graph-incoming"
+pub const GRAPH_OUTGOING: str = "scm-graph-outgoing"
+
+/// The colours of the branch and of the one it follows; the lanes' own come after.
+priv const CURRENT: u8 = 0
+priv const REMOTE: u8 = 1
+priv const LANE_W: f32 = 11.0
+
+priv fn App.graph_ref(a: App) -> str { if a.git.now.branch.is_empty() { "HEAD" } else { "refs/heads/${a.git.now.branch}" } }
+priv fn App.graph_upstream(a: App) -> str { if a.git.now.upstream.is_empty() { "" } else { "refs/remotes/${a.git.now.upstream}" } }
+
+/// Whether the graph is on screen, and so worth asking Git about.
+priv fn App.graph_seen(a: App) -> bool { a.side_open && a.panel is .Scm && !a.graph.shut && !a.git.root.is_empty() && !a.git.now.commit.is_empty() }
+
+/// Asks for the commits when the branches have moved, and for further ones when scrolled to the end.
+pub fn App.graph_tick(mut a: App) {
+    if !a.graph_seen() { return }
+    let n = a.git.now.clone()
+    let size = a.settings.git_opts.more.graph_size
+    let key = "${a.git.root}\n${n.branch} ${n.commit} ${n.upstream} ${n.ahead} ${n.behind} $size"
+    if key != a.graph.key {
+        let shut = a.graph.shut
+        let (rows, commits, base) = (std.mem.take(mut a.graph.rows), std.mem.take(mut a.graph.commits), std.mem.take(mut a.graph.base))
+        let same = a.graph.key.starts_with("${a.git.root}\n")
+        // The old rows stay until the new are here.
+        a.graph = Graph { key, shut }
+        if same { a.graph.rows = move rows; a.graph.commits = move commits; a.graph.base = base }
+        if !n.upstream.is_empty() { let _ = a.git(.GraphBase, ["merge-base", "HEAD", a.graph_upstream()], [], "graph") }
+        a.graph_ask(0)
+        return
+    }
+    if a.graph.wanted && a.graph.more && !a.graph.loading { a.graph_ask(a.graph.commits.len()) }
+}
+
+/// `scm.graph.pageSize` commits after the first `skip`.
+priv fn App.graph_ask(mut a: App, skip: u64) {
+    a.graph.loading = true
+    a.graph.wanted = false
+    let args: Vec<str> = ["-c", "log.showSignature=false", "log", "--topo-order", "--decorate=full", "--format=%H%x1f%P%x1f%an%x1f%at%x1f%D%x1f%s", "-n${a.settings.git_opts.more.graph_size}", "--skip=$skip", a.git.now.commit.clone()]
+    let up = a.graph_upstream()
+    // Gone from the remote, the branch followed has nothing to show.
+    if !up.is_empty() && (a.git.now.ahead > 0 || a.git.now.behind > 0) { args.push(up) }
+    args.push("--")
+    let _ = a.git(.GraphLog { skip }, args, [], "graph")
+}
+
+priv fn read_commits(text: str) -> Vec<GraphCommit> {
+    let out: Vec<GraphCommit> = []
+    for l in text.lines() {
+        let f = [x.clone() for x in l.split("\x1f")]
+        if f.len() < 6 { continue }
+        let refs: Vec<str> = []
+        for r in f[4].split(", ") {
+            if r.starts_with("HEAD -> ") { refs.push(r[8..].clone()) }
+            else if r.starts_with("tag: ") { refs.push(r[5..].clone()) }
+            else if r.starts_with("refs/") && !r.ends_with("/HEAD") { refs.push(r.clone()) }
+        }
+        out.push(GraphCommit { id: f[0].clone(), parents: [p.clone() for p in f[1].split(" ") if !p.is_empty()], author: f[2].clone(), when: seconds_of(f[3]), refs: move refs, subject: f[5].clone() })
+    }
+    out
+}
+
+pub fn App.take_graph_log(mut a: App, skip: u64, ok: bool, text: str) {
+    a.graph.loading = false
+    if !ok { a.graph.more = false; return }
+    let new = read_commits(text)
+    a.graph.more = new.len() >= a.settings.git_opts.more.graph_size
+    if skip == 0 { a.graph.commits = move new } else if skip == a.graph.commits.len() { for c in new { a.graph.commits.push(c.clone()) } }
+    a.lay_graph()
+}
+
+pub fn App.take_graph_base(mut a: App, ok: bool, text: str) {
+    a.graph.base = if ok { text.trim().clone() } else { "" }
+    a.lay_graph()
+}
+
+/// The colour a ref has for being the branch or the one it follows.
+priv fn App.ref_color(a: App, name: str) -> Option<u8> { if name == a.graph_ref() { .Some(CURRENT) } else if name == a.graph_upstream() { .Some(REMOTE) } else { .None } }
+
+priv fn App.label_color(a: App, c: GraphCommit) -> Option<u8> {
+    for r in c.refs { if a.ref_color(r) is .Some(k) { return .Some(k) } }
+    .None
+}
+
+priv fn graph_lanes(all: Vec<GraphLane>) -> Vec<GraphLane> { [GraphLane { id: l.id.clone(), color: l.color } for l in all] }
+
+/// Upstream's swimlanes, and its rows for what would come in and go out
+/// (`scm.graph.showIncomingChanges` and `showOutgoingChanges`).
+pub fn App.lay_graph(mut a: App) {
+    let rows: Vec<GraphRow> = []
+    let next: u8 = 0
+    for c in a.graph.commits.clone() {
+        let input: Vec<GraphLane> = if rows.is_empty() { [] } else { graph_lanes(rows[rows.len() - 1].output) }
+        let output: Vec<GraphLane> = []
+        let first = false
+        if !c.parents.is_empty() {
+            for l in input {
+                if l.id == c.id {
+                    if !first { output.push(GraphLane { id: c.parents[0].clone(), color: a.label_color(c) ?? l.color }); first = true }
+                    continue
+                }
+                output.push(GraphLane { id: l.id.clone(), color: l.color })
+            }
+        }
+        for i in (if first { 1u64 } else { 0 })..c.parents.len() {
+            let color: Option<u8> = .None
+            if i == 0 { color = a.label_color(c) } else {
+                for l in output { if color is .None && l.id == c.parents[i] { color = .Some(l.color) } }
+                if color is .None { for p in a.graph.commits { if p.id == c.parents[i] { color = a.label_color(p) } } }
+            }
+            if color is .None { color = .Some(2 + next); next = (next + 1) % 5 }
+            output.push(GraphLane { id: c.parents[i].clone(), color: color ?? 2 })
+        }
+        rows.push(GraphRow { item: c.clone(), input: move input, output: move output })
+    }
+    a.add_incoming(mut rows)
+    a.add_outgoing(mut rows)
+    a.graph.rows = move rows
+    a.stale = true
+}
+
+priv fn App.remote_commit(a: App) -> str {
+    let up = a.graph_upstream()
+    for c in a.graph.commits { if c.refs.contains(up) { return c.id.clone() } }
+    ""
+}
+
+priv fn App.diverged(a: App) -> bool { !a.graph.base.is_empty() && !a.git.now.upstream.is_empty() && (a.git.now.ahead > 0 || a.git.now.behind > 0) }
+
+priv fn App.add_incoming(a: App, mut rows: Vec<GraphRow>) {
+    let base = a.graph.base.clone()
+    let remote = a.remote_commit()
+    if !a.settings.git_opts.more.graph_incoming || !a.diverged() || remote.is_empty() || remote == base { return }
+    let (before, after) = (Option<u64>.None, Option<u64>.None)
+    for i in 0..rows.len() {
+        if rows[i].output.any({ (l: GraphLane) -> bool => l.id == base }) { before = .Some(i) }
+        if after is .None && rows[i].item.id == base { after = .Some(i) }
+    }
+    let (.Some(b), .Some(at)) = (before, after) else { return }
+    // Already merged, there's nothing to come.
+    if rows[b].item.parents.len() == 2 && rows[b].item.parents.contains(base) { return }
+    for k in 0..rows[b].input.len() { if rows[b].input[k].id == base && rows[b].input[k].color == REMOTE { rows[b].input[k].id = GRAPH_INCOMING.clone() } }
+    for k in 0..rows[b].output.len() { if rows[b].output[k].id == base && rows[b].output[k].color == REMOTE { rows[b].output[k].id = GRAPH_INCOMING.clone() } }
+    let item = GraphCommit { id: GRAPH_INCOMING.clone(), parents: [base.clone()], author: a.git.now.upstream.clone(), subject: "Incoming Changes" }
+    let row = GraphRow { item, input: graph_lanes(rows[b].output), output: graph_lanes(rows[at].input) }
+    let _ = try rows.insert(at, move row)
+}
+
+priv fn App.add_outgoing(a: App, mut rows: Vec<GraphRow>) {
+    let head = a.git.now.commit.clone()
+    if !a.settings.git_opts.more.graph_outgoing || !a.diverged() || head == a.graph.base { return }
+    let at: Option<u64> = .None
+    for i in 0..rows.len() { if at is .None && rows[i].item.id == head { at = .Some(i) } }
+    let .Some(i) = at else { return }
+    let item = GraphCommit { id: GRAPH_OUTGOING.clone(), parents: [head.clone()], author: a.git.now.branch.clone(), subject: "Outgoing Changes" }
+    let input = graph_lanes(rows[i].input)
+    let output = graph_lanes(rows[i].input)
+    output.push(GraphLane { id: head.clone(), color: CURRENT })
+    let _ = try rows.insert(i, GraphRow { item, input: move input, output: move output })
+    rows[i + 1].input.push(GraphLane { id: head, color: CURRENT })
+}
+
+/// The badges of a commit: a ref's short name where it's spelled out, its kind, and how many share
+/// the badge. `scm.graph.badges` "filter" leaves out all but the branch and the one it follows.
+pub fn App.badges(a: App, c: GraphCommit) -> Vec<(str, str, u64, Option<u8>)> {
+    let refs = [r.clone() for r in c.refs]
+    refs.sort_by({ (x: str, y: str) -> Ordering => (a.ref_color(x) ?? 9).cmp(a.ref_color(y) ?? 9) })
+    let out: Vec<(str, str, u64, Option<u8>)> = []
+    for k in 0..refs.len() {
+        let r = refs[k].clone()
+        let color = a.ref_color(r)
+        if color is .None && a.settings.git_opts.more.graph_badges != "all" { continue }
+        let (kind, name) = if r.starts_with("refs/heads/") { ("branch", r[11..].clone()) } else if r.starts_with("refs/remotes/") { ("remote", r[13..].clone()) } else if r.starts_with("refs/tags/") { ("tag", r[10..].clone()) } else { continue }
+        // The first in colour is named; the rest are grouped by colour and kind.
+        if k == 0 && color is .Some(_) { out.push((name, kind, 1, color)); continue }
+        let joined = false
+        for i in 0..out.len() { if out[i].0.is_empty() && out[i].1 == kind && out[i].3 == color { out[i].2 += 1; joined = true } }
+        if !joined { out.push(("", kind, 1, color)) }
+    }
+    out
+}
+
+/// How much of the panel the graph takes, from its head to the bottom.
+pub fn App.graph_h(a: App, side: f32) -> f32 {
+    if a.git.root.is_empty() || a.git.now.commit.is_empty() { return 0.0 }
+    if a.graph.shut { return ROW_H }
+    let n = a.graph.rows.len() + if a.graph.more { 1u64 } else { 0 }
+    std.f32.min(ROW_H * (n.to_f32() + 1.0), std.f32.max(side * 0.4, ROW_H * 2.0))
+}
+
+/// The wheel over the graph. `scm.graph.pageOnScroll` asks for more at the end.
+pub fn App.scroll_graph(mut a: App, dy: f32) {
+    a.graph.top = std.f32.max(a.graph.top + dy, 0.0)
+    let n = a.graph.rows.len() + if a.graph.more { 1u64 } else { 0 }
+    let most = std.f32.max(n.to_f32() * ROW_H - (a.graph.area.h - ROW_H), 0.0)
+    a.graph.top = std.f32.min(a.graph.top, most)
+    if a.settings.git_opts.more.graph_scroll && a.graph.more && dy > 0.0 && a.graph.top >= most - ROW_H { a.graph.wanted = true }
+    a.stale = true
+}
+
+priv fn App.lane_ink(a: App, color: u8) -> ui.Color {
+    let t = a.theme
+    match color { 0 => t.accent, 1 => t.git_both, 2 => t.git_mod, 3 => t.git_new, 4 => t.string, 5 => t.number, _ => t.git_gone }
+}
+
+priv fn lane_x(left: f32, i: u64) -> f32 { left + LANE_W * (i.to_f32() + 1.0) }
+
+/// One row's piece of the graph; returns how wide it is.
+priv fn App.paint_lanes(mut a: App, at: ui.Rect, row: GraphRow) -> f32 {
+    let mid = at.y + at.h / 2.0
+    let circle = row.input.len()
+    for i in 0..row.input.len() { if row.input[i].id == row.item.id { circle = i; break } }
+    let o: u64 = 0
+    for i in 0..row.input.len() {
+        let ink = a.lane_ink(row.input[i].color)
+        if row.input[i].id == row.item.id {
+            if i != circle { a.canvas.fill(rect(lane_x(at.x, i), at.y, 1.0, mid - at.y), ink); a.canvas.fill(rect(lane_x(at.x, circle), mid, lane_x(at.x, i) - lane_x(at.x, circle) + 1.0, 1.0), ink) } else { o += 1 }
+            continue
+        }
+        if o < row.output.len() && row.input[i].id == row.output[o].id {
+            if i == o { a.canvas.fill(rect(lane_x(at.x, i), at.y, 1.0, at.h), ink) } else {
+                a.canvas.fill(rect(lane_x(at.x, i), at.y, 1.0, mid - at.y), ink)
+                a.canvas.fill(rect(lane_x(at.x, std.num.min(i, o)), mid, lane_x(at.x, std.num.max(i, o)) - lane_x(at.x, std.num.min(i, o)) + 1.0, 1.0), ink)
+                a.canvas.fill(rect(lane_x(at.x, o), mid, 1.0, at.y + at.h - mid), ink)
+            }
+            o += 1
+        }
+    }
+    for p in 1..row.item.parents.len() {
+        let found: Option<u64> = .None
+        for k in 0..row.output.len() { if row.output[k].id == row.item.parents[p] { found = .Some(k) } }
+        let .Some(k) = found else { continue }
+        let ink = a.lane_ink(row.output[k].color)
+        a.canvas.fill(rect(lane_x(at.x, std.num.min(k, circle)), mid, lane_x(at.x, std.num.max(k, circle)) - lane_x(at.x, std.num.min(k, circle)) + 1.0, 1.0), ink)
+        a.canvas.fill(rect(lane_x(at.x, k), mid, 1.0, at.y + at.h - mid), ink)
+    }
+    let color = if circle < row.output.len() { row.output[circle].color } else if circle < row.input.len() { row.input[circle].color } else { CURRENT }
+    let ink = a.lane_ink(color)
+    for i in 0..row.input.len() { if row.input[i].id == row.item.id && i == circle { a.canvas.fill(rect(lane_x(at.x, circle), at.y, 1.0, mid - at.y), ink) } }
+    if !row.item.parents.is_empty() { a.canvas.fill(rect(lane_x(at.x, circle), mid, 1.0, at.y + at.h - mid), ink) }
+    let t = a.skin(.Side)
+    let cx = lane_x(at.x, circle) + 0.5
+    let coming = row.item.id == GRAPH_INCOMING || row.item.id == GRAPH_OUTGOING
+    let big = coming || row.item.id == a.git.now.commit || row.item.parents.len() > 1
+    let r: f32 = if big { 6.0 } else { 4.5 }
+    a.canvas.fill(rect(cx - r, mid - r, r * 2.0, r * 2.0), ink, r)
+    // The one checked out, and what's yet to move, are rings.
+    if big { a.canvas.fill(rect(cx - 3.5, mid - 3.5, 7.0, 7.0), t.side, 3.5); if !coming { a.canvas.fill(rect(cx - 2.0, mid - 2.0, 4.0, 4.0), ink, 2.0) } }
+    LANE_W * (std.num.max(std.num.max(row.input.len(), row.output.len()), 1).to_f32() + 1.0)
+}
+
+pub fn App.paint_graph(mut a: App, at: ui.Rect) {
+    a.graph.area = at
+    if at.h <= 0.0 { return }
+    let t = a.skin(.Side)
+    a.canvas.sheet(at, .Some(t.side))
+    a.canvas.fill(rect(at.x, at.y, at.w, 1.0), t.line)
+    let head = rect(at.x, at.y, at.w, ROW_H)
+    if a.canvas.spot(head, .GraphHead, .Hand) { a.canvas.fill(head, t.hover) }
+    a.canvas.icon(rect(at.x + 8.0, at.y, 14.0, ROW_H), if a.graph.shut { "chevron.right" } else { "chevron.down" }, 9.0, t.dim)
+    let _ = a.canvas.label(rect(at.x + 24.0, at.y, at.w - 30.0, ROW_H), "GRAPH", T_HEAD, t.dim)
+    if a.graph.shut { return }
+    let list = rect(at.x, at.y + ROW_H, at.w, at.h - ROW_H)
+    a.canvas.sheet(list, .None)
+    let n = a.graph.rows.len() + if a.graph.more { 1u64 } else { 0 }
+    let first = (a.graph.top / ROW_H).to_u64()
+    for i in first..std.num.min(n, first + (list.h / ROW_H).to_u64() + 2) {
+        let r = rect(list.x, list.y + i.to_f32() * ROW_H - a.graph.top, list.w, ROW_H)
+        if i == a.graph.rows.len() {
+            if a.canvas.spot(r, .GraphMore, .Hand) { a.canvas.fill(r, t.hover) }
+            let _ = a.canvas.label(rect(r.x + 24.0, r.y, r.w - 30.0, ROW_H), if a.graph.loading { "Loading..." } else { "Load More..." }, T_UI, t.dim)
+            continue
+        }
+        let c = a.graph.rows[i].item.clone()
+        let hot = a.canvas.spot(r, .GraphItem { at: i }, .Arrow)
+        if hot { a.canvas.fill(r, t.hover) }
+        let row = GraphRow { item: c.clone(), input: graph_lanes(a.graph.rows[i].input), output: graph_lanes(a.graph.rows[i].output) }
+        let w = a.paint_lanes(r, row)
+        let right = r.x + r.w - 8.0
+        for b in a.badges(c) {
+            let words = if b.2 > 1 { "${b.2}" } else { b.0.clone() }
+            let tw = if words.is_empty() { 0.0 } else { std.f32.min(a.canvas.width(words, T_SMALL), 110.0) + 4.0 }
+            let bw = tw + 18.0
+            right -= bw
+            if right < r.x + w + 20.0 { break }
+            let pill = rect(right, r.y + 3.0, bw, ROW_H - 6.0)
+            let ink = match b.3 { .Some(k) => a.lane_ink(k), .None => t.active }
+            a.canvas.fill(pill, ink, 7.0)
+            let text = if b.3 is .Some(_) { t.on_accent } else { t.text }
+            a.canvas.icon(rect(pill.x + 2.0, pill.y, 14.0, pill.h), if b.1 == "tag" { "circle" } else if b.1 == "remote" { "icloud.and.arrow.up" } else { "arrow.triangle.branch" }, 8.0, text)
+            if tw > 0.0 { let _ = a.canvas.label(rect(pill.x + 16.0, pill.y, tw, pill.h), words, T_SMALL, text) }
+            right -= 4.0
+        }
+        let x = r.x + w + 4.0
+        let used = a.canvas.label(rect(x, r.y, std.f32.max(right - x - 4.0, 0.0), ROW_H), c.subject, if c.id == a.git.now.commit { T_BOLD } else { T_UI }, t.text)
+        if right - x - used > 40.0 { let _ = a.canvas.label(rect(x + used + 8.0, r.y, right - x - used - 12.0, ROW_H), c.author, T_SMALL, t.dim) }
+    }
+    a.canvas.sheet(at, .None)
+}
+
+pub fn App.say_graph(a: App, at: u64) -> str {
+    if at >= a.graph.rows.len() { return "History" }
+    let c = a.graph.rows[at].item.clone()
+    "${c.subject}, ${c.author}"
+}

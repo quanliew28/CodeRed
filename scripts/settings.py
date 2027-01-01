@@ -159,6 +159,9 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # Read, but not all of it does what upstream does.
 PARTLY = {
+    'scm.graph.badges': 'The graph has no picker of refs and no base branch, so "filter" shows the checked out branch and the one it follows.',
+    'scm.graph.showIncomingChanges': "A row that marks where they are; it doesn't open to show the changed files.",
+    'scm.graph.showOutgoingChanges': "A row that marks where they are; it doesn't open to show the changed files.",
     'git.blame.editorDecoration.enabled': "Only the focused editor's working file; staged and compared texts have no blame, and the hover has no avatar, statistics actions or links.",
     'git.blame.editorDecoration.template': 'Emoji shortcodes in a subject are left as written, and dates are written year-month-day rather than by locale.',
     'git.blame.statusBarItem.enabled': "Clicking the item doesn't open the commit.",

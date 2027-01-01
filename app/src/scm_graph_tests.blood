@@ -1,0 +1,95 @@
+/// The graph under the changes.
+namespace codered
+
+priv fn App.gg_seen(mut a: App, json: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    a.gt_with(json)
+    a.open_scm()
+    a.graph.key = ""
+    a.gt_refresh()
+}
+priv fn App.gg_subjects(a: App) -> str { std.text.join([r.item.subject.clone() for r in a.graph.rows], ", ") }
+priv fn gg_commit(dir: str, subject: str) needs { std.sys.Fs, std.sys.Process } {
+    assert (try write("$dir/$subject.txt", "x\n")).is_ok()
+    let _ = sh(dir, ["add", "-A"])
+    let _ = sh(dir, ["commit", "-q", "-m", subject.clone()])
+}
+
+/// A branch two commits ahead of the remote's and one behind.
+priv fn App.gg_diverge(mut a: App, dir: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    a.gt_repo(dir)
+    let bare = "$dir-bare"
+    assert (try std.sys.Fs.make_dir_all(bare)).is_ok()
+    let _ = sh(bare, ["init", "-q", "--bare"])
+    let _ = sh(dir, ["remote", "add", "origin", bare])
+    gg_commit(dir, "base")
+    let _ = sh(dir, ["tag", "v1"])
+    gg_commit(dir, "theirs")
+    let _ = sh(dir, ["push", "-q", "-u", "origin", "HEAD"])
+    let _ = sh(dir, ["reset", "-q", "--hard", "HEAD~1"])
+    gg_commit(dir, "mine")
+    gg_commit(dir, "more")
+}
+
+test "scm.graph: the commits, what comes in and goes out, and the badges" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.gg_diverge(dir)
+            a.gg_seen("")
+            let all = a.gg_subjects()
+            assert all.contains("Outgoing Changes, more") && all.contains("Incoming Changes, base") && all.contains("theirs") && all.contains("mine")
+            a.gg_seen("{ \"scm.graph.showIncomingChanges\": false }")
+            assert !a.gg_subjects().contains("Incoming") && a.gg_subjects().contains("Outgoing")
+            a.gg_seen("{ \"scm.graph.showOutgoingChanges\": false }")
+            assert a.gg_subjects().contains("Incoming") && !a.gg_subjects().contains("Outgoing")
+            // The lanes join: what follows the last merge is one line again.
+            a.gg_seen("")
+            let n = a.graph.rows.len()
+            assert a.graph.rows[n - 1].output.is_empty() && a.graph.rows[0].output.len() >= 1
+            // Badges: by default only the branch's and the followed one's.
+            let branch = a.git.now.branch.clone()
+            assert a.gg_named() == "origin/$branch:remote, $branch:branch" || a.gg_named() == "$branch:branch, origin/$branch:remote"
+            a.gg_seen("{ \"scm.graph.badges\": \"all\" }")
+            assert a.gg_named().contains(":tag")
+            a.gg_seen("{ \"scm.graph.badges\": \"x\" }")
+            assert !a.gg_named().contains(":tag")
+            a.paint()
+            assert a.graph.area.h > ROW_H
+            // The head shuts it.
+            let before = a.graph.area.h
+            a.do_act(.GraphHead, 1)
+            a.paint()
+            assert a.graph.area.h == ROW_H && before > ROW_H
+        }?
+    }
+}
+
+test "scm.graph.pageSize and pageOnScroll" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.gt_repo(dir)
+            for s in ["c1", "c2", "c3", "c4", "c5", "c6"] { gg_commit(dir, s) }
+            a.gg_seen("")
+            let total = a.graph.rows.len()
+            assert total >= 6 && !a.graph.more
+            a.gg_seen("{ \"scm.graph.pageSize\": 2 }")
+            assert a.graph.rows.len() == 2 && a.graph.more
+            assert Settings.parse("{ \"scm.graph.pageSize\": 0 }").git_opts.more.graph_size == 1
+            a.paint()
+            a.scroll_graph(10_000.0)
+            a.gt_refresh()
+            assert a.graph.rows.len() == 4
+            // Without it only "Load More..." does.
+            a.gg_seen("{ \"scm.graph.pageSize\": 2, \"scm.graph.pageOnScroll\": false }")
+            a.paint()
+            a.scroll_graph(10_000.0)
+            a.gt_refresh()
+            assert a.graph.rows.len() == 2
+            a.paint()
+            assert a.canvas.spots.any({ (s: Spot) -> bool => s.act is .GraphMore })
+            a.do_act(.GraphMore, 1)
+            a.gt_refresh()
+            assert a.graph.rows.len() == 4
+        }?
+    }
+}
+priv fn App.gg_named(a: App) -> str { std.text.join([std.text.join(["${b.0}:${b.1}" for b in a.badges(r.item)], " ") for r in a.graph.rows if !a.badges(r.item).is_empty()], ", ") }
