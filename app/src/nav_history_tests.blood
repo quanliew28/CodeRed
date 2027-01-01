@@ -1,0 +1,164 @@
+/// Go Back and Go Forward, their scopes, and the mouse buttons and swipes that drive them.
+namespace codered
+
+priv fn nvh_text() -> str { std.text.join(["line $k\n" for k in 0..200], "") }
+priv fn App.nvh_set(mut a: App, body: str) { a.settings = Settings.parse("{ $body }") }
+priv fn App.nvh_file(a: App) -> str { match a.here() { .Some(i) => a.files[i].name.clone(), .None => "" } }
+priv fn App.nvh_line(a: App) -> u64 { match a.here() { .Some(i) => a.files[i].doc.buf.line_of(a.files[i].doc.cursor().head), .None => 0 } }
+priv fn App.nvh_go(mut a: App, path: str) needs { std.sys.Fs, std.sys.Process } { assert a.open(path); a.paint(); a.note_place() }
+priv fn App.nvh_move(mut a: App, line: u64) { let i = a.here() ?? 0; let at = a.files[i].doc.buf.line_start(line); a.files[i].doc.set_cursor(at); a.note_place() }
+priv fn App.nvh_back(mut a: App) needs { std.sys.Fs, std.os.Libc, std.sys.Process } { a.run(.GoBack) }
+priv fn App.nvh_on(mut a: App) needs { std.sys.Fs, std.os.Libc, std.sys.Process } { a.run(.GoForward) }
+
+test "Go Back and Go Forward keep moves of ten lines or more, and every jump" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.txt", nvh_text())).is_ok()
+            assert (try write("$dir/b.txt", nvh_text())).is_ok()
+            assert !a.keys.of(.GoBack).is_empty() && !a.keys.of(.GoForward).is_empty()
+            a.nvh_go("$dir/a.txt")
+            // Near moves are one entry that follows the cursor.
+            a.nvh_move(3)
+            a.nvh_move(5)
+            a.nvh_move(50)
+            a.nvh_go("$dir/b.txt")
+            a.nvh_move(100)
+            a.nvh_back()
+            assert a.nvh_file() == "b.txt" && a.nvh_line() == 0
+            a.nvh_back()
+            assert a.nvh_file() == "a.txt" && a.nvh_line() == 50
+            a.nvh_back()
+            assert a.nvh_line() == 5
+            // There is nothing before the first.
+            a.nvh_back()
+            assert a.nvh_line() == 5
+            a.nvh_on()
+            assert a.nvh_line() == 50
+            // Going somewhere new drops what was ahead.
+            a.nvh_move(150)
+            a.nvh_on()
+            assert a.nvh_file() == "a.txt" && a.nvh_line() == 150
+            // A jump counts even when it's near.
+            a.go_to(153, 1)
+            a.note_place()
+            a.nvh_back()
+            assert a.nvh_line() == 150
+        }?
+    }
+}
+
+test "Go Back reopens a closed file and skips one that has gone" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            for n in ["a.txt", "b.txt", "c.txt"] { assert (try write("$dir/$n", nvh_text())).is_ok() }
+            a.nvh_go("$dir/a.txt")
+            a.nvh_move(40)
+            a.nvh_go("$dir/b.txt")
+            a.nvh_go("$dir/c.txt")
+            a.run(.CloseThis)
+            a.run(.CloseThis)
+            a.run(.CloseThis)
+            assert a.files.is_empty()
+            assert (try std.sys.Fs.remove("$dir/b.txt")).is_ok()
+            a.nvh_go("$dir/c.txt")
+            a.nvh_back()
+            assert a.nvh_file() == "a.txt" && a.nvh_line() == 40
+        }?
+    }
+}
+
+test "workbench.editor.navigationScope keeps a history for each group or editor" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.w = 1200.0
+            a.h = 700.0
+            assert (try write("$dir/a.txt", nvh_text())).is_ok()
+            assert (try write("$dir/b.txt", nvh_text())).is_ok()
+            for (scope, file, line) in [("default", "a.txt", 30u64), ("editorGroup", "b.txt", 0u64), ("editor", "b.txt", 60u64), ("nonsense", "a.txt", 30u64)] {
+                a.nvh_set("\"workbench.editor.navigationScope\": \"$scope\"")
+                a.trail = Trails {}
+                a.nvh_go("$dir/a.txt")
+                a.nvh_move(30)
+                a.run(.SplitRight)
+                a.nvh_go("$dir/b.txt")
+                a.nvh_back()
+                // Back from the top of b.txt in the second group.
+                if scope == "editorGroup" {
+                    assert a.group == 1 && a.nvh_file() == "a.txt"
+                } else if scope == "editor" {
+                    assert a.nvh_file() == "b.txt" && a.nvh_line() == 0
+                    a.nvh_move(60)
+                    a.nvh_move(120)
+                    a.nvh_back()
+                    assert a.nvh_file() == file && a.nvh_line() == line
+                } else {
+                    assert a.nvh_file() == file && a.nvh_line() == line
+                }
+                for _ in 0..4 { a.run(.CloseThis) }
+                assert a.files.is_empty() && a.groups.len() == 1
+            }
+        }?
+    }
+}
+
+test "workbench.editor.mouseBackForwardToNavigate says whether buttons 4 and 5 go back and forward" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.txt", nvh_text())).is_ok()
+            a.nvh_go("$dir/a.txt")
+            a.nvh_move(80)
+            a.menu_chosen(NAV_MOUSE_BACK)
+            assert a.nvh_line() == 0
+            a.menu_chosen(NAV_MOUSE_FORWARD)
+            assert a.nvh_line() == 80
+            a.nvh_set("\"workbench.editor.mouseBackForwardToNavigate\": false")
+            a.menu_chosen(NAV_MOUSE_BACK)
+            assert a.nvh_line() == 80
+        }?
+    }
+}
+
+test "workbench.editor.swipeToNavigate walks the recently used editors, off by default" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            for n in ["a.txt", "b.txt", "c.txt"] { assert (try write("$dir/$n", nvh_text())).is_ok() }
+            for n in ["a.txt", "b.txt", "c.txt", "a.txt"] { a.nvh_go("$dir/$n") }
+            a.menu_chosen(NAV_SWIPE_LEFT)
+            assert a.nvh_file() == "a.txt"
+            a.nvh_set("\"workbench.editor.swipeToNavigate\": true")
+            a.menu_chosen(NAV_SWIPE_LEFT)
+            assert a.nvh_file() == "c.txt"
+            a.menu_chosen(NAV_SWIPE_LEFT)
+            assert a.nvh_file() == "b.txt"
+            a.menu_chosen(NAV_SWIPE_LEFT)
+            assert a.nvh_file() == "b.txt"
+            a.menu_chosen(NAV_SWIPE_RIGHT)
+            assert a.nvh_file() == "c.txt"
+            a.menu_chosen(NAV_SWIPE_RIGHT)
+            assert a.nvh_file() == "a.txt"
+        }?
+    }
+}
+
+test "the history follows an editor moved to another group" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.w = 1200.0
+            a.h = 700.0
+            assert (try write("$dir/a.txt", nvh_text())).is_ok()
+            assert (try write("$dir/b.txt", nvh_text())).is_ok()
+            a.nvh_go("$dir/b.txt")
+            a.run(.SplitRight)
+            a.run(.FocusGroup { n: 0 })
+            a.nvh_go("$dir/a.txt")
+            a.nvh_move(70)
+            a.move_tab(1)
+            a.note_place()
+            a.nvh_move(140)
+            a.nvh_back()
+            assert a.group == 1 && a.nvh_file() == "a.txt" && a.nvh_line() == 70
+            a.nvh_back()
+            assert a.group == 1 && a.nvh_file() == "a.txt" && a.nvh_line() == 0
+        }?
+    }
+}

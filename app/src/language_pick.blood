@@ -1,0 +1,95 @@
+/// The language of a file: choosing it, and detecting it for untitled ones. As upstream's
+/// editorStatus.ts, textEditorModel.ts and languageDetectionWorkerServiceImpl.ts.
+namespace codered
+
+/// How long typing has to rest before the language is worked out again.
+priv const DETECT_AFTER: u64 = 600
+/// The start of a text is what says its language, and all that is read in a frame.
+priv const DETECT_BYTES: u64 = 4000
+
+/// Every language there is a name for, as (name, id).
+pub fn App.tongue_list(a: App) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for (_, label, _, _) in LANGUAGES { let id = language_id(label); if !out.any({ (x: (str, str)) -> bool => x.1 == id }) { out.push((label.clone(), id)) } }
+    for g in a.grammars { let id = g.language.clone(); if !out.any({ (x: (str, str)) -> bool => x.1 == id }) { out.push((id.clone(), id)) } }
+    out
+}
+
+/// Change Language Mode.
+pub fn App.pick_language(mut a: App) {
+    let .Some(i) = a.here() else { return }
+    let picks: Vec<Pick> = []
+    // Offered, as upstream does, once there is something to go on.
+    if a.files[i].doc.buf.len() > 0 { picks.push(Pick { label: "Auto Detect", detail: "", choice: .Do { cmd: .AutoLanguage } }) }
+    let now = language_id(a.files[i].paint.language)
+    let all = a.tongue_list()
+    for k in 0..all.len() { picks.push(Pick { label: all[k].0.clone(), detail: "(${all[k].1})${if all[k].1 == now { " - Configured Language" } else { "" }}", choice: .Do { cmd: .SetLanguage { at: k } } }) }
+    a.picker = .Some(Picker { field: field(""), given: move picks, fixed: true, hint: "Select Language Mode" })
+    a.focus = .In { field: .Palette }
+    a.refill()
+}
+
+/// Gives file `i` the language `id`; `chosen` when somebody asked for it, which ends detection.
+priv fn App.speak(mut a: App, i: u64, id: str, chosen: bool) {
+    a.files[i].tongue = id.clone()
+    a.files[i].tongue_chosen = chosen
+    let paint = a.paint_for(i)
+    if paint.language != a.files[i].paint.language { a.untell(i) }
+    a.files[i].paint = move paint
+    a.stale = true
+}
+
+pub fn App.set_language(mut a: App, at: u64) {
+    let .Some(i) = a.here() else { return }
+    let all = a.tongue_list()
+    if at >= all.len() { return }
+    a.speak(i, all[at].1, true)
+}
+
+/// The languages to lean towards, as `historyBasedLanguageDetection` has it: those seen so far.
+priv fn App.tongue_history(a: App) -> Vec<str> { if a.settings.parts.guess_history { a.tongues_seen.clone() } else { [] } }
+
+/// What file `i` looks like to be written in.
+pub fn App.guess_for(a: App, i: u64) -> Option<str> {
+    let len = a.files[i].doc.buf.len()
+    let text = std.text.from_utf8_lossy(a.files[i].doc.buf.read(0, std.num.min(len, DETECT_BYTES)))
+    guess_language(text, a.tongue_history(), a.settings.parts.prefer_history)
+}
+
+/// Detect Language from Content, and "Auto Detect" in the list of languages.
+pub fn App.detect_language(mut a: App) {
+    let .Some(i) = a.here() else { return }
+    match a.guess_for(i) {
+        .Some(id) => a.speak(i, id, false)
+        .None => a.say("Unable to detect editor language")
+    }
+}
+
+/// Keeps up with what is typed into untitled files whose language nobody chose. Called every turn
+/// of the window's loop.
+pub fn App.watch_tongues(mut a: App) {
+    for i in 0..a.files.len() {
+        let language = language_id(a.files[i].paint.language)
+        if language != "plaintext" && !a.tongues_seen.contains(language) { a.tongues_seen.push(language.clone()) }
+        if !a.files[i].path.is_empty() || !a.files[i].view.is_empty() || a.files[i].tongue_chosen { continue }
+        let version = a.files[i].doc.version
+        if a.files[i].tongue_read == version || a.now < a.typed_at + DETECT_AFTER * MS { continue }
+        a.files[i].tongue_read = version
+        let guess = a.guess_for(i)
+        a.files[i].tongue_guess = match guess { .Some(x) => x.clone(), .None => "" }
+        a.stale = true
+        // `workbench.editor.languageDetection`, which the language it has now can turn off.
+        if !a.settings.of(language).detect { continue }
+        if guess is .Some(id) && id != language { a.speak(i, id, false) }
+    }
+}
+
+/// The language to offer in the status bar: one detected that the file doesn't have.
+pub fn App.tongue_offer(a: App, i: u64) -> Option<str> {
+    if !a.settings.parts.hint_untitled || !a.files[i].path.is_empty() || !a.files[i].view.is_empty() { return .None }
+    let guess = a.files[i].tongue_guess.clone()
+    let now = language_id(a.files[i].paint.language)
+    if guess.is_empty() || guess == now || (now == "jsonc" && guess == "json") { return .None }
+    for (name, id) in a.tongue_list() { if id == guess { return .Some(name.clone()) } }
+    .None
+}

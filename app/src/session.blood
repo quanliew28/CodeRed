@@ -64,6 +64,7 @@ pub fn App.keep(mut a: App, all: bool) -> bool needs { std.sys.Fs } {
         let none = a.files.is_empty() && a.debug.halts.is_empty() && a.debug.watches.is_empty()
         if none && (try std.sys.Fs.stat(dir)).is_err() { a.kept.shape = shape } else if (try std.sys.Fs.make_dir_all(dir)).is_ok() && (try std.sys.Fs.write_atomic(join(dir, "session.json"), std.bytes.of_str(a.session_text(true)))).is_ok() {
             a.kept.shape = shape
+            a.save_views()
             // Only now does nothing point at these any more.
             for (id, _) in a.kept.texts { if !a.is_unsaved(id) { let _ = try std.sys.Fs.remove(join(dir, "b$id")) } }
             a.kept.texts = [(f, w) for (f, w) in a.kept.texts if a.is_unsaved(f)]
@@ -173,6 +174,7 @@ priv fn App.session_text(a: App, exact: bool) -> str {
         w.begin_object()
         w.key("at")
         w.u64(g.at)
+        if g.locked { w.key("locked"); w.bool(true) }
         w.key("tabs")
         w.begin_array()
         for t in g.tabs {
@@ -199,6 +201,8 @@ priv fn App.session_text(a: App, exact: bool) -> str {
 pub fn App.take_up(mut a: App, tabs: bool) needs { std.sys.Fs, std.sys.Process } {
     if a.kept.owner.is_empty() { return }
     let start = "${key_of(a.place_key())}-"
+    // Views are a folder's: while another window has it open, they stay that window's.
+    if a.memos.is_empty() && !a.folder_in_use(start) { a.load_views() }
     let recent = [r.clone() for r in a.recent]
     let some = false
     // Before 0.5 each profile kept its own.
@@ -230,6 +234,20 @@ pub fn App.take_up(mut a: App, tabs: bool) needs { std.sys.Fs, std.sys.Process }
     if some { a.say("Your unsaved changes from last time are back.") }
 }
 
+/// Whether another window that is running has this folder, whose sessions begin with `start`.
+priv fn App.folder_in_use(a: App, start: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let dir = a.sessions()
+    for e in (try std.sys.Fs.list(dir)).ok() ?? Vec.new<std.sys.DirEntry>() {
+        if !e.name.starts_with(start) { continue }
+        let owner = e.name[start.len()..].clone()
+        if owner == a.kept.owner { continue }
+        let lock = (try std.sys.Fs.try_lock_path(join(dir, owner))).ok() ?? .None
+        let .Some(held) = move lock else { return true }
+        std.sys.Fs.Lock.release(move held)
+    }
+    false
+}
+
 /// Opens what a session describes, and says how many unsaved texts came back. `.None` when any of
 /// it couldn't be read: then it has to stay where it is.
 priv fn App.restore(mut a: App, dir: str, tabs: bool) -> Option<u64> needs { std.sys.Fs, std.sys.Process } {
@@ -251,7 +269,7 @@ priv fn App.restore(mut a: App, dir: str, tabs: bool) -> Option<u64> needs { std
             if text.is_empty() {
                 // One that's gone since then isn't worth a message.
                 // Without `restoreEditors` only what has unsaved text comes back.
-                if !tabs || !a.settings.tabbing.restore_editors || (try std.sys.Fs.stat(path)).is_err() || !a.open(path) { continue }
+                if !tabs || !a.settings.tabbing.restore_editors || (try std.sys.Fs.stat(path)).is_err() || !a.open_unasked(path) { continue }
                 if a.here() is .Some(i) {
                     let named = word(f, "encoding")
                     if codered.core.encoding(named) is .Some(_) && !a.files[i].doc.dirty() { a.files[i].encoding = named; a.files[i].chosen = true; a.reload(i) }
@@ -331,7 +349,7 @@ priv fn App.arrange(mut a: App, v: std.json.Value, ids: Vec<(u64, u64)>) {
             // Pinned ones go first, whatever the file says.
             let ordered = [x for x in out if x.sticky]
             for x in out { if !x.sticky { ordered.push(x) } }
-            if !ordered.is_empty() || !a.settings.tabbing.close_empty { groups.push(Group { tabs: move ordered, at }) }
+            if !ordered.is_empty() || !a.settings.tabbing.close_empty { groups.push(Group { tabs: move ordered, at, locked: g.get_view("locked") is .Some(_) }) }
         }
     }
     if groups.is_empty() { groups.push(Group {}) }
@@ -341,7 +359,7 @@ priv fn App.arrange(mut a: App, v: std.json.Value, ids: Vec<(u64, u64)>) {
     a.groups = move groups
     // A group whose files are gone leaves the others side by side.
     if a.grid.count() != a.groups.len() { a.grid = even_row(a.groups.len()) }
-    a.take_view()
+    a.refold_all()
     a.restore_zen(v)
     a.stale = true
 }

@@ -1,0 +1,220 @@
+/// Where each editor was: its scroll position, cursors and closed folds, kept per group and file,
+/// over restarts too. As upstream's editorPane.ts and editorWithViewState.ts.
+namespace codered
+
+/// Where an editor was: which group, which file, and the view, cursors and closed folds in it.
+/// `used` counts up, so that the latest of several is known.
+pub struct ViewMemo { pub group: u64, pub path: str, pub top: f64, pub left: f32, pub sels: Vec<(u64, u64)>, pub main: u64 = 0, pub folds: Vec<(u64, u64)> = [], pub used: u64 = 0 }
+
+/// A memo read from disk names its group by its place in the grid, over this.
+priv const STORED: u64 = 1u64 << 48
+/// A few hundred is more than anybody goes back to.
+priv const MEMOS_MOST: u64 = 500
+
+pub fn App.group_id(mut a: App, g: u64) -> u64 {
+    if a.groups[g].id == 0 { a.uses += 1; a.groups[g].id = a.uses }
+    a.groups[g].id
+}
+
+/// What tab `at` of group `g` looks at now.
+priv fn App.view_now(a: App, g: u64, at: u64) -> Option<ViewMemo> {
+    if g >= a.groups.len() || at >= a.groups[g].tabs.len() { return .None }
+    let t = a.groups[g].tabs[at]
+    let .Some(i) = a.index(t.file) else { return .None }
+    let path = a.files[i].path.clone()
+    if path.is_empty() || !a.files[i].view.is_empty() { return .None }
+    let sels = [(x.anchor, x.head) for x in a.files[i].doc.sels]
+    let main = a.files[i].doc.main
+    if t.view != 0 && t.view != a.files[i].held_by {
+        for x in a.files[i].doc.asides { if x.id == t.view { sels = [(s.anchor, s.head) for s in x.sels]; main = x.main } }
+    }
+    let folds = [(x.from, x.to) for x in a.files[i].folds.shut]
+    .Some(ViewMemo { group: 0, path, top: t.top, left: t.left, sels: move sels, main, folds: move folds, used: t.used })
+}
+
+/// Keeps where tab `at` of group `g` is, as it's about to go.
+pub fn App.remember_view(mut a: App, g: u64, at: u64) {
+    let .Some(m) = a.view_now(g, at) else { return }
+    let memo = move m
+    memo.group = a.group_id(g)
+    a.uses += 1
+    memo.used = a.uses
+    let group = memo.group
+    let path = memo.path.clone()
+    a.memos.retain({ (x: ViewMemo) -> bool => !(x.group == group && x.path == path) })
+    if a.memos.len() >= MEMOS_MOST { let _ = try a.memos.remove(0) }
+    a.memos.push(move memo)
+}
+
+/// What `remember_view` kept is lost with its group, unless views are shared between groups.
+pub fn App.forget_views(mut a: App, g: u64) {
+    let group = a.groups[g].id
+    if group == 0 || a.settings.tabbing.share_view { return }
+    a.memos.retain({ (x: ViewMemo) -> bool => x.group != group })
+}
+
+/// Puts the editor in front of group `g` where memo `m` says, as far as its text still goes.
+priv fn App.apply_view(mut a: App, g: u64, m: ViewMemo) {
+    let at = a.groups[g].at
+    let .Some(i) = a.index(a.groups[g].tabs[at].file) else { return }
+    let end = a.files[i].doc.buf.len()
+    a.groups[g].tabs[at].top = m.top
+    a.groups[g].tabs[at].left = m.left
+    let sels = [codered.core.Sel { anchor: std.num.min(x, end), head: std.num.min(y, end) } for (x, y) in m.sels]
+    if !sels.is_empty() { let main = std.num.min(m.main, sels.len() - 1); a.files[i].doc.select(move sels, main) }
+    if m.folds.is_empty() { return }
+    let lines = a.files[i].doc.buf.line_count()
+    a.files[i].shut_again([codered.core.Fold { from, to } for (from, to) in m.folds if from < to && to < lines])
+}
+
+/// The folds have to have caught up with the text before they're told what is shut.
+priv fn File.shut_again(mut f: File, which: Vec<codered.core.Fold>) {
+    let folds = std.mem.take(mut f.folds)
+    folds.follow(f.doc)
+    folds.set(which, true)
+    f.folds = move folds
+}
+
+/// Puts the new tab in front of group `g` back where its file was left: in this group, or with
+/// `sharedViewState` wherever it was looked at last.
+pub fn App.recall_view(mut a: App, g: u64) {
+    if a.groups[g].tabs.is_empty() { return }
+    let at = a.groups[g].at
+    let .Some(i) = a.index(a.groups[g].tabs[at].file) else { return }
+    if !a.format_of(i).keep_view { return }
+    let path = a.files[i].path.clone()
+    let file = a.files[i].id
+    let group = a.group_id(g)
+    let stored = STORED + g
+    let found: Option<u64> = .None
+    for k in 0..a.memos.len() { if a.memos[k].path == path && (a.memos[k].group == group || (a.memos[k].group == stored && found is .None)) { found = .Some(k) } }
+    if a.settings.tabbing.share_view && found is .None {
+        // Another group showing it now comes before what was closed.
+        let live: Option<(u64, u64, u64)> = .None
+        for other in 0..a.groups.len() {
+            if other == g { continue }
+            for k in 0..a.groups[other].tabs.len() {
+                let t = a.groups[other].tabs[k]
+                if t.file == file && (match live { .Some(l) => t.used >= l.0, .None => true }) { live = .Some((t.used, other, k)) }
+            }
+        }
+        if live is .Some(l) && a.view_now(l.1, l.2) is .Some(m) { a.apply_view(g, m); return }
+        for k in 0..a.memos.len() { if a.memos[k].path == path && (match found { .Some(b) => a.memos[k].used >= a.memos[b].used, .None => true }) { found = .Some(k) } }
+    }
+    let .Some(k) = found else { return }
+    let memo = a.memos[k].clone()
+    a.apply_view(g, memo)
+}
+
+/// After a restart: gives the tab in front of group `g` its other cursors and closed folds back.
+/// The session has put the main cursor and the scroll position.
+pub fn App.refold_view(mut a: App, g: u64) {
+    if g >= a.groups.len() || a.groups[g].tabs.is_empty() { return }
+    let .Some(i) = a.index(a.groups[g].tabs[a.groups[g].at].file) else { return }
+    let path = a.files[i].path.clone()
+    let stored = STORED + g
+    for k in 0..a.memos.len() {
+        if a.memos[k].group == stored && a.memos[k].path == path { let memo = a.memos[k].clone(); a.apply_view(g, memo); return }
+    }
+}
+
+/// `refold_view` for every tab there is, leaving the same ones in front.
+pub fn App.refold_all(mut a: App) {
+    let front = a.group
+    for g in 0..a.groups.len() {
+        let at = a.groups[g].at
+        for k in 0..a.groups[g].tabs.len() {
+            a.group = g
+            a.groups[g].at = k
+            a.take_view()
+            a.refold_view(g)
+        }
+        a.groups[g].at = at
+        a.to_group(g)
+    }
+    a.to_group(front)
+}
+
+// --- over restarts -------------------------------------------------------------------------------------------------
+
+priv fn App.views_path(a: App) -> str { let n = std.hash.fnv1a(std.bytes.of_str(a.place_key())); join(a.shared(), "viewstate/f$n.json") }
+
+priv fn write_memo(mut w: std.json.Writer, m: ViewMemo, group: i64) {
+    w.begin_object()
+    w.key("group"); w.i64(group)
+    w.key("path"); w.str(m.path)
+    w.key("top"); w.f64(m.top)
+    w.key("left"); w.f64(m.left.to_f64())
+    w.key("main"); w.u64(m.main)
+    for (name, pairs) in [("sels", m.sels.clone()), ("folds", m.folds.clone())] {
+        w.key(name)
+        w.begin_array()
+        for (x, y) in pairs { w.u64(x); w.u64(y) }
+        w.end_array()
+    }
+    w.end_object()
+}
+
+/// Everything remembered and what is open now, as the text to keep.
+priv fn App.views_text(a: App) -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for m in a.memos {
+        let place: i64 = -1
+        for g in 0..a.groups.len() { if a.groups[g].id != 0 && a.groups[g].id == m.group { place = g.to_i64() } }
+        if m.group >= STORED { place = (m.group - STORED).to_i64() }
+        // A memo of a group that's gone only matters to those who share.
+        if place < 0 && !a.settings.tabbing.share_view { continue }
+        let open = place >= 0 && place.to_u64() < a.groups.len() && a.groups[place.to_u64()].tabs.any({ (t: Tab) -> bool => match a.index(t.file) { .Some(i) => a.files[i].path == m.path, .None => false } })
+        if !open { write_memo(mut w, m, place) }
+    }
+    // The open ones last, so that they count as the latest.
+    for g in 0..a.groups.len() {
+        for k in 0..a.groups[g].tabs.len() { if a.view_now(g, k) is .Some(m) { write_memo(mut w, m, g.to_i64()) } }
+    }
+    w.end_array()
+    std.json.Writer.finish(move w)
+}
+
+/// Writes the views down when they have changed.
+pub fn App.save_views(mut a: App) needs { std.sys.Fs } {
+    if a.home.is_empty() { return }
+    let text = a.views_text()
+    if text == a.views_written { return }
+    let path = a.views_path()
+    if text == "[]" && (try std.sys.Fs.stat(path)).is_err() { a.views_written = text; return }
+    if (try std.sys.Fs.make_dir_all(parent_of(path))).is_ok() && (try std.sys.Fs.write_atomic(path, std.bytes.of_str(text))).is_ok() { a.views_written = text }
+}
+
+priv fn view_float(v: std.json.Value, name: str) -> f64 { match v.get_view(name) { .Some(x) => std.f64.max(x.as_f64() ?? 0.0, 0.0), .None => 0.0 } }
+
+priv fn view_number(v: std.json.Value, name: str) -> u64 { match v.get_view(name) { .Some(x) => x.as_u64() ?? 0, .None => 0 } }
+
+priv fn view_pairs(v: std.json.Value, name: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let .Some(list) = v.get_view(name) else { return out }
+    let n = std.num.min(list.len() / 2, 10_000)
+    for k in 0..n {
+        let .Some(x) = list.at_view(k * 2) else { continue }
+        let .Some(y) = list.at_view(k * 2 + 1) else { continue }
+        if x.as_u64() is .Some(x) && y.as_u64() is .Some(y) { out.push((x, y)) }
+    }
+    out
+}
+
+/// Reads what an earlier run kept for this folder.
+pub fn App.load_views(mut a: App) needs { std.sys.Fs } {
+    let read: Option<str> = try std.sys.Fs.read_text(a.views_path())
+    let .Some(text) = read else { return }
+    let .Ok(v) = try std.json.Value.parse(text) else { return }
+    for k in 0..std.num.min(v.len(), MEMOS_MOST) {
+        let .Some(m) = v.at_view(k) else { continue }
+        let path = match m.get_view("path") { .Some(x) => x.as_str() ?? "", .None => "" }
+        if path.is_empty() { continue }
+        let place = match m.get_view("group") { .Some(x) => x.as_i64() ?? -1, .None => -1 }
+        // One of a group that's gone belongs to none.
+        let group = if place < 0 { 0 } else { STORED + place.to_u64() }
+        a.memos.push(ViewMemo { group, path: path.clone(), top: view_float(m.to_owned(), "top"), left: view_float(m.to_owned(), "left").to_f32(), sels: view_pairs(m.to_owned(), "sels"), main: view_number(m.to_owned(), "main"), folds: view_pairs(m.to_owned(), "folds"), used: k })
+    }
+    a.uses = std.num.max(a.uses, std.num.min(v.len(), MEMOS_MOST))
+}

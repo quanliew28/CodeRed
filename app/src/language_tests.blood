@@ -1,0 +1,156 @@
+/// Choosing and detecting languages, and what an empty untitled file says.
+namespace codered
+
+priv const LNG_PY: str = "import os\nfrom sys import argv\n\ndef main():\n    print(argv)\n"
+priv const LNG_RS: str = "use std::io;\n\npub fn main() {\n    let mut x = 1;\n    println!(x);\n}\n"
+
+priv fn App.lng_set(mut a: App, body: str) { a.settings = Settings.parse("{ $body }") }
+priv fn App.lng_now(a: App) -> str { match a.here() { .Some(i) => language_id(a.files[i].paint.language), .None => "" } }
+/// Types `text` into a new file, then lets the typing rest.
+priv fn App.lng_new(mut a: App, text: str) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    a.run(.NewFile)
+    let i = a.here() ?? 0
+    let _ = a.files[i].doc.type_phrase(text)
+    a.edited(i)
+    a.now += 2000 * MS
+    a.tick(a.now)
+    a.paint()
+}
+priv fn App.lng_drop(mut a: App) needs { std.sys.Fs, std.os.Libc, std.sys.Process } { for _ in 0..8 { a.run(.CloseThis); if a.question is .Some(_) { a.answer(1) } }; a.tongues_seen.clear() }
+/// What the links on the screen that the hint made are called.
+priv fn App.lng_links(mut a: App) -> Vec<str> {
+    a.paint()
+    let out: Vec<str> = []
+    for s in a.canvas.spots { if s.act is .GroupDo { cmd, .. } && a.hint_says(cmd) is .Some(x) { out.push(x) } }
+    out
+}
+
+test "guessing a language from what a text says" {
+    let none: Vec<str> = []
+    assert guess_language(LNG_PY, none, false) == Option<str>.Some("python")
+    assert guess_language(LNG_RS, [], false) == Option<str>.Some("rust")
+    assert guess_language("{\n  \"a\": 1,\n  \"b\": 2\n}\n", [], false) == Option<str>.Some("json")
+    assert guess_language("#include <stdio.h>\nint main(void) {\n    printf(\"x\");\n}\n", [], false) == Option<str>.Some("c")
+    assert guess_language("<!DOCTYPE html>\n<html>\n<body></body>\n</html>\n", [], false) == Option<str>.Some("html")
+    assert guess_language("just some words\nand more of them\n", [], false) is .None
+    assert guess_language("", [], false) is .None
+}
+
+test "workbench.editor.languageDetection gives a new file the language of what is typed" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.lng_new(LNG_PY)
+            assert a.lng_now() == "python"
+            a.lng_drop()
+            for body in ["\"workbench.editor.languageDetection\": false", "\"[plaintext]\": { \"workbench.editor.languageDetection\": false }"] {
+                a.lng_set(body)
+                a.lng_new(LNG_PY)
+                assert a.lng_now() == "plaintext"
+                a.lng_drop()
+            }
+            a.lng_set("")
+            // One chosen by hand stays, and a saved file is named by its name.
+            a.run(.NewFile)
+            let all = a.tongue_list()
+            for k in 0..all.len() { if all[k].1 == "rust" { a.run(.SetLanguage { at: k }) } }
+            let i = a.here() ?? 0
+            let _ = a.files[i].doc.type_phrase(LNG_PY)
+            a.edited(i)
+            a.now += 2000 * MS
+            a.tick(a.now)
+            assert a.lng_now() == "rust"
+            assert (try write("$dir/a.txt", LNG_PY)).is_ok()
+            assert a.open("$dir/a.txt")
+            a.now += 2000 * MS
+            a.tick(a.now)
+            assert a.lng_now() == "plaintext"
+        }?
+    }
+}
+
+test "workbench.editor.languageDetectionHints offers the detected language in the status bar" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            let off = "\"workbench.editor.languageDetection\": false"
+            for (hints, offered) in [("{}", true), ("{ \"untitledEditors\": true }", true), ("{ \"untitledEditors\": false }", false), ("{ \"notebookEditors\": false }", true), ("false", true)] {
+                a.lng_set("$off, \"workbench.editor.languageDetectionHints\": $hints")
+                a.lng_new(LNG_PY)
+                let i = a.here() ?? 0
+                assert (a.tongue_offer(i) is .Some(_)) == offered
+                if offered { assert a.press_on(.Run { cmd: .AutoLanguage }); assert a.lng_now() == "python" }
+                a.lng_drop()
+            }
+        }?
+    }
+}
+
+test "workbench.editor.historyBasedLanguageDetection and preferHistoryBasedLanguageDetection lean towards what was open" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.rs", LNG_RS)).is_ok()
+            // Too little to go on, unless Rust has been open.
+            let thin = "struct A {\n}\n-> x\nmod m\n"
+            for (history, detected) in [(true, "rust"), (false, "plaintext")] {
+                a.lng_set("\"workbench.editor.historyBasedLanguageDetection\": $history")
+                assert a.open("$dir/a.rs")
+                a.now += 2000 * MS
+                a.tick(a.now)
+                a.lng_new(thin)
+                assert a.lng_now() == detected
+                a.lng_drop()
+            }
+            // Mostly Python, with a little of Rust that only preferring history lets win.
+            let mixed = "def f():\n    pass\nprint(x)\nfn g() {\n"
+            for (prefer, detected) in [(false, "python"), (true, "rust")] {
+                a.lng_set("\"workbench.editor.preferHistoryBasedLanguageDetection\": $prefer")
+                assert a.open("$dir/a.rs")
+                a.now += 2000 * MS
+                a.tick(a.now)
+                a.lng_new(mixed)
+                assert a.lng_now() == detected
+                a.lng_drop()
+            }
+        }?
+    }
+}
+
+test "workbench.editor.empty.hint and emptyEditorHintActions say what an empty untitled file shows" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.w = 1200.0
+            a.h = 700.0
+            let list = ["Select a Language", "Open With Another Editor...", "dismiss", "Don't Show Again"]
+            let line = ["Select a Language", "Don't Show Again"]
+            a.run(.NewFile)
+            assert a.lng_links() == list
+            a.lng_set("\"workbench.editor.experimental.emptyEditorHintActions\": false")
+            assert a.lng_links() == line
+            a.lng_set("\"workbench.editor.empty.hint\": \"hidden\"")
+            assert a.lng_links().is_empty()
+            a.lng_set("\"workbench.editor.empty.hint\": \"nonsense\"")
+            assert a.lng_links() == list
+            // Too little room for the list gets the line.
+            a.h = 200.0
+            assert a.lng_links() == line
+            a.h = 700.0
+            // Typing ends it, and so does Escape for this file alone.
+            a.types("x")
+            assert a.lng_links().is_empty()
+            a.run(.NewFile)
+            a.keys("escape")
+            assert a.lng_links().is_empty()
+            a.run(.NewFile)
+            assert a.lng_links() == list
+            // Not on a file that is on disk.
+            assert (try write("$dir/e.txt", "")).is_ok()
+            assert a.open("$dir/e.txt")
+            assert a.lng_links().is_empty()
+            // "Don't Show Again" writes the setting.
+            assert (try std.sys.Fs.make_dir_all(a.home)).is_ok()
+            a.run(.NewFile)
+            assert a.press_on(.GroupDo { group: 0, cmd: .NeverEmptyHint })
+            let kept = (try got(a.config("settings.json"))).ok() ?? ""
+            assert kept.contains("\"workbench.editor.empty.hint\": \"hidden\"")
+        }?
+    }
+}
