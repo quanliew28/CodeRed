@@ -212,7 +212,6 @@ PARTLY = {
     'workbench.list.defaultFindMode': 'Timeline, the Source Control graph, peeked references and the breadcrumb lists have no find box; a folder in the filtered explorer cannot be shut.',
     'workbench.list.defaultFindMatchType': 'Timeline, the Source Control graph, peeked references and the breadcrumb lists have no find box.',
     'workbench.list.keyboardNavigation': 'Timeline, the Source Control graph, peeked references and the breadcrumb lists have no find box.',
-    'workbench.list.typeNavigationMode': 'The settings editor\'s table of contents never has the keys, so typing does not go to names there.',
     'workbench.list.multiSelectModifier': 'The Testing tree, the Timeline and the Source Control graph choose one row at a time.',
     'workbench.list.horizontalScrolling': 'Only the explorer scrolls sideways, and it shows no horizontal scroll bar.',
     'explorer.compactFolders': 'Folders merged into one row cannot be chosen one by one, and they stay merged when a screen reader is in use.',
