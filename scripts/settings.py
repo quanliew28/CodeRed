@@ -159,6 +159,7 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # Read, but not all of it does what upstream does.
 PARTLY = {
+    'explorer.autoRevealExclude': 'Uses the CodeRed glob matcher, which supports a subset of VS Code patterns.',
     'zenMode.silentNotifications': 'Hides non-prompt messages including errors because notifications lack severity.',
     'breadcrumbs.showEditorType': 'The picker covers built-in editors only and lacks default and open-to-side choices.',
     'editor.suggest.showInlineDetails': 'There is no separate details pane, so turning inline details off hides details altogether.',

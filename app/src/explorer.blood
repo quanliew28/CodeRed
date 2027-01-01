@@ -189,12 +189,98 @@ pub fn App.subject(a: App) -> str {
     match a.here() { .Some(i) => a.files[i].path.clone(), .None => "" }
 }
 
+/// A path as `explorer.copyPathSeparator` or `copyRelativePathSeparator` writes it.
+pub fn path_for_copy(path: str, which: str, windows: bool) -> str {
+    let sep = if which == "auto" { if windows { "\\" } else { "/" } } else { which }
+    if windows {
+        if sep == "\\" { path.replace("/", "\\") } else { path.replace("\\", "/") }
+    } else {
+        if sep == "\\" { path.replace("/", "\\") } else { path.clone() }
+    }
+}
+
 pub fn App.copy_path(mut a: App, relative: bool) {
     let all: Vec<str> = if a.focus is .Tree { a.chosen_all() } else { [] }
     if all.is_empty() { all.push(a.subject()) }
-    let lines = [if relative && a.holds(p) { a.inside(p) } else { p.clone() } for p in all if !p.is_empty()]
+    let sep = if relative { a.settings.copy_rel_separator.clone() } else { a.settings.copy_separator.clone() }
+    let windows = std.os.target() is .Windows
+    let lines = [path_for_copy(if relative && a.holds(p) { a.inside(p) } else { p.clone() }, sep.clone(), windows) for p in all if !p.is_empty()]
     if lines.is_empty() { return }
-    a.wants.push(.ClipSet { text: std.text.join(lines, "\n") })
+    a.wants.push(.ClipSet { text: std.text.join(lines, if windows { "\r\n" } else { "\n" }) })
+}
+
+// --- revealing the active file -------------------------------------------------------------------------------
+
+/// The rules `explorer.autoRevealExclude` has for a path's folder.
+priv fn App.reveal_rules(a: App, path: str) -> Vec<Rule> {
+    match a.root_at(path) { .Some(k) => a.folders[k].own.reveal_exclude.clone(), .None => a.settings.reveal_exclude.clone() }
+}
+
+priv fn reveal_matches(a: App, path: str, root: str) -> bool needs { std.sys.Fs } {
+    let rules = a.reveal_rules(path)
+    if rules.is_empty() { return false }
+    let abs = false
+    let check_siblings = false
+    for r in rules {
+        if r.absolute { abs = true }
+        if !r.when.is_empty() { check_siblings = true }
+    }
+    let siblings: Vec<str> = []
+    if check_siblings {
+        for e in (try std.sys.Fs.list(parent_of(path))).ok() ?? Vec.new<std.sys.DirEntry>() { siblings.push(e.name.clone()) }
+    }
+    let rel = below_dir(path, root)
+    if hidden(rules.clone(), rel, siblings.clone()) { return true }
+    if abs { return hidden(rules, path, siblings) }
+    false
+}
+
+/// Whether `explorer.autoRevealExclude` keeps `path` (or a folder above it) from being revealed.
+pub fn App.reveal_excluded(a: App, path: str, root: str) -> bool needs { std.sys.Fs } {
+    let parent = parent_of(path)
+    if reveal_matches(a, path, root) { return true }
+    let d = parent
+    while d.len() > root.len() && d != root && within(d, root) {
+        if reveal_matches(a, d, root.clone()) { return true }
+        d = parent_of(d)
+    }
+    false
+}
+
+priv fn App.show_tree_row(mut a: App, row: u64) {
+    let y = row.to_f32() * ROW_H
+    let h = std.f32.max(a.frame().side.h - TABS_H, ROW_H)
+    if y < a.tree_top || y + ROW_H > a.tree_top + h {
+        let top = std.f32.max(a.rows.len().to_f32() * ROW_H - h + ROW_H, 0.0)
+        a.tree_top = std.f32.clamp(y - (h - ROW_H) / 2.0, 0.0, top)
+    }
+}
+
+/// Reveals and selects the active editor's file as `explorer.autoReveal` says. `when_visible`
+/// is when the explorer has just appeared, which scrolls even for `focusNoScroll`.
+pub fn App.auto_reveal_active(mut a: App, when_visible: bool) needs { std.sys.Fs, std.sys.Process } {
+    if a.settings.auto_reveal == "false" { return }
+    if !(a.side_open && a.panel is .Files) { return }
+    let .Some(i) = a.here() else { return }
+    let path = a.files[i].path.clone()
+    if path.is_empty() { return }
+    let root = a.root_of(path)
+    if root.is_empty() || path == root { return }
+    if a.reveal_excluded(path.clone(), root.clone()) { return }
+    let found: Option<u64> = .None
+    for k in 0..a.rows.len() { if a.rows[k].path == path { found = .Some(k) } }
+    if found is .None {
+        let d = parent_of(path.clone())
+        while a.holds(d) { let _ = a.opened.insert(d.clone()); d = parent_of(d) }
+        if !a.space.is_empty() && a.is_root(d) { let _ = a.opened.insert(d) }
+        a.load_tree()
+        for k in 0..a.rows.len() { if a.rows[k].path == path { found = .Some(k) } }
+    }
+    let .Some(row) = found else { return }
+    a.pick_one()
+    a.row = .Some(row)
+    if when_visible || a.settings.auto_reveal != "focusNoScroll" { a.show_tree_row(row) }
+    a.stale = true
 }
 
 /// Opens the menu that fits what was clicked.

@@ -305,6 +305,14 @@ Sources: `workbench/browser/workbench.zenMode.contribution.ts` and `workbench/br
 - `zenMode.restore` defaults to true. A window exited in zen mode restores into it on the next start when true; when false, the layout zen mode put away is restored instead.
 - `zenMode.silentNotifications` defaults to true. Entering zen mode with notifications not already silenced turns do-not-disturb on, and leaving turns it off only when zen mode was the one that turned it on. Changing the setting while in zen mode applies at once. CodeRed has no notification severity, so it silences all non-prompt messages rather than only non-errors; questions, key prompts and notification history stay available.
 
+## Explorer auto reveal and copied paths
+
+Sources: `workbench/contrib/files/browser/explorerService.ts`, `views/explorerView.ts`, `common/resources.ts`, `base/common/glob.ts`, `files.contribution.ts`, `browser/fileCommands.ts` and `services/label/common/labelService.ts`.
+
+- `explorer.autoReveal` defaults to true and accepts false or `focusNoScroll` as well. When the explorer is visible and the active editor changes, the file's ancestors open and its row is selected; false does nothing; `focusNoScroll` selects without scrolling. When the explorer becomes visible, the active file is revealed and scrolled into view even under `focusNoScroll`.
+- `explorer.autoRevealExclude` defaults to `**/node_modules` and `**/bower_components`, and supports boolean entries, glob patterns and `{ "when": "$(basename).ext" }` sibling checks. Patterns are evaluated against paths below the workspace folder, with absolute patterns also checked against the whole path; matching the file or an ancestor folder keeps it out of auto reveal. CodeRed follows its own glob matcher for these patterns.
+- `explorer.copyPathSeparator` and `explorer.copyRelativePathSeparator` default to `auto` (backslash on Windows, slash elsewhere), or force `/` or `\`. They apply to each copied path; multiple paths are joined by the platform's newline.
+
 ## Settings
 
 `docs/SETTINGS.md` is made by `scripts/settings.py` from the configuration registrations under `src/vs/` and from `extensions/git/package.json`. Behaviour of the settings added was read from:

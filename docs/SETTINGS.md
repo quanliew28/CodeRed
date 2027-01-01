@@ -11,7 +11,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `breadcrumbs` | 33 | 1 | 0 | 0 |
 | `debug` | 0 | 0 | 35 | 0 |
 | `editor` | 128 | 3 | 130 | 35 |
-| `explorer` | 13 | 0 | 14 | 0 |
+| `explorer` | 16 | 1 | 10 | 0 |
 | `files` | 15 | 0 | 14 | 0 |
 | `git` | 5 | 0 | 100 | 0 |
 | `problems` | 2 | 0 | 4 | 0 |
@@ -20,7 +20,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `window` | 10 | 1 | 18 | 4 |
 | `workbench` | 21 | 1 | 164 | 0 |
 | `zenMode` | 8 | 1 | 0 | 0 |
-| All | 248 | 7 | 533 | 39 |
+| All | 251 | 8 | 529 | 39 |
 
 ## Partly
 
@@ -30,6 +30,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.cursorBlinking` | blink | `smooth`, `phase` and `expand` blink as `blink` does |
 | `editor.suggest.showInlineDetails` | true | There is no separate details pane, so turning inline details off hides details altogether. |
 | `editor.suggest.showStatusBar` | false | Shows the Insert/Select action only; there are no separate insert/replace ranges or resolvable details for Replace and Show More/Less. |
+| `explorer.autoRevealExclude` | an object | Uses the CodeRed glob matcher, which supports a subset of VS Code patterns. |
 | `window.title` | by platform | `${remoteName}` and `${folderLocation}` are empty |
 | `workbench.tree.indent` | 8 | the explorer only; its folder marks take the room they always did |
 | `zenMode.silentNotifications` | true | Hides non-prompt messages including errors because notifications lack severity. |
@@ -255,10 +256,13 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 
 | Setting | Default |
 |---|---|
+| `explorer.autoReveal` | true |
 | `explorer.confirmDelete` | true |
 | `explorer.confirmDragAndDrop` | true |
 | `explorer.confirmPasteNative` | true |
 | `explorer.confirmUndo` | UndoConfirmLevel.Default |
+| `explorer.copyPathSeparator` | auto |
+| `explorer.copyRelativePathSeparator` | auto |
 | `explorer.decorations.badges` | true |
 | `explorer.decorations.colors` | true |
 | `explorer.enableDragAndDrop` | true |
@@ -565,11 +569,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | Setting | Default |
 |---|---|
 | `explorer.autoOpenDroppedFile` | true |
-| `explorer.autoReveal` | true |
-| `explorer.autoRevealExclude` | an object |
 | `explorer.compactFolders` | true |
-| `explorer.copyPathSeparator` | auto |
-| `explorer.copyRelativePathSeparator` | auto |
 | `explorer.expandSingleFolderWorkspaces` | true |
 | `explorer.fileNesting.enabled` | false |
 | `explorer.fileNesting.expand` | true |
