@@ -655,3 +655,396 @@ while ($true) {
   }
 }
 "#
+
+// --- the debug.* settings ------------------------------------------------------------------------------
+
+priv fn App.with(mut a: App, json: str) {
+    let keep = a.settings.debuggers.clone()
+    a.settings = Settings.parse(json)
+    a.settings.debuggers = keep
+}
+
+/// A message from the debugger of session `k`, handed over without a program.
+priv fn App.feed(mut a: App, k: u64, json: str) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    a.debug.sessions[k].talk.receive(std.bytes.of_str("Content-Length: ${json.len()}\r\n\r\n$json"))
+    a.step_debug()
+}
+
+priv fn App.feed_stop(mut a: App, k: u64, reason: str) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    a.feed(k, "{\"type\":\"event\",\"event\":\"stopped\",\"body\":{\"reason\":\"$reason\",\"threadId\":1}}")
+}
+
+/// Every session's debugger goes away, as one that has ended does.
+priv fn App.feed_end(mut a: App) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    while a.debugging() { a.debug.sessions[0].talk.fail(""); a.step_debug() }
+}
+
+priv fn App.has_spot(a: App, cmd: Cmd) -> bool { a.canvas.spots.any({ (s: Spot) -> bool => s.act == (Act.Run { cmd }) }) }
+
+priv fn asks_raise(a: App) -> bool { for w in a.wants { if w is .Raise { return true } }; false }
+
+test "debug settings: saveBeforeStart saves what it says before a session" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.fake_ready(dir)
+            for (json, saved, untitled) in [("{}", true, true), ("{\"debug.saveBeforeStart\": \"nonUntitledEditorsInActiveGroup\"}", true, false), ("{\"debug.saveBeforeStart\": \"none\"}", false, false), ("{\"[c]\": {\"debug.saveBeforeStart\": \"none\"}}", true, true)] {
+                let _ = try write("$dir/a.c", "one\n")
+                let _ = try write("$dir/b.txt", "one\n")
+                a.with(json)
+                assert a.open("$dir/a.c")
+                a.files[a.here() ?? 9].doc.mark_unsaved()
+                assert a.open("$dir/b.txt")
+                // A file opened again has its cursor where it was: `workbench.editor.restoreViewState`.
+                a.files[a.here() ?? 9].doc.set_cursor(0)
+                a.types("x")
+                a.new_file()
+                a.types("new")
+                a.wants = []
+                // The language of the untitled editor in front has no say of its own.
+                a.start_debug("A", false)
+                assert a.debugging()
+                assert (try got("$dir/b.txt")).ok() == .Some(if saved { "xone\n" } else { "one\n" })
+                let asked = false
+                for w in a.wants { if w is .SaveAs { .. } { asked = true } }
+                assert asked == untitled
+                a.feed_end()
+                a.files[a.here() ?? 9].doc.mark_saved()
+                
+                for id in [f.id for f in a.files] { a.forget(id) }
+            }
+            // The language in front decides.
+            a.with("{\"[c]\": {\"debug.saveBeforeStart\": \"none\"}}")
+            assert a.open("$dir/a.c")
+            a.types("y")
+            a.start_debug("A", false)
+            assert a.files[a.here() ?? 9].doc.dirty()
+            a.feed_end()
+        }?
+    }
+}
+
+test "debug settings: openDebug, focusWindowOnBreak and the end of the last session" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.fake_ready(dir)
+            // By default only a breakpoint opens the view, and the window comes forward at any stop.
+            a.start_debug("A", false)
+            a.panel = .Files
+            a.feed_stop(0, "entry")
+            assert a.panel is .Files && asks_raise(a)
+            a.feed_stop(0, "breakpoint")
+            assert a.panel is .Debug
+            // Neither the explorer nor a closed console by default.
+            a.feed_end()
+            assert a.panel is .Debug && a.dock.open && a.dock.tab is .Console
+            a.with("{\"debug.openDebug\": \"neverOpen\", \"debug.focusWindowOnBreak\": false, \"debug.openExplorerOnEnd\": true, \"debug.console.closeOnEnd\": true}")
+            a.panel = .Files
+            a.wants = []
+            a.start_debug("A", false)
+            a.feed_stop(0, "breakpoint")
+            assert a.panel is .Files && !asks_raise(a)
+            a.show_debug(true)
+            a.feed_end()
+            assert a.panel is .Files && !(a.focus is .Debug) && !a.dock.open
+            // At the start of every session, and only of the first.
+            a.with("{\"debug.openDebug\": \"openOnSessionStart\"}")
+            a.panel = .Files
+            a.start_debug("A", false)
+            assert a.panel is .Debug
+            a.feed_end()
+            a.with("{\"debug.openDebug\": \"openOnFirstSessionStart\"}")
+            a.panel = .Files
+            a.start_debug("A", false)
+            assert a.panel is .Files
+            a.feed_end()
+            a.debug_ran = false
+            a.start_debug("A", false)
+            assert a.panel is .Debug
+            a.feed_end()
+            // Running without debugging opens nothing.
+            a.debug_ran = false
+            a.panel = .Files
+            a.start_debug("A", true)
+            assert a.panel is .Files
+            a.feed_end()
+        }?
+    }
+}
+
+test "debug settings: focusEditorOnBreak decides where the keyboard goes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.fake_ready(dir)
+            for (json, editor) in [("{}", true), ("{\"debug.focusEditorOnBreak\": false}", false)] {
+                a.with(json)
+                let live: Vec<LiveBug> = []
+                a.start_debug("A", false)
+                a.focus = .Tree
+                assert a.wait_bug(mut live) { x => x.debug.sessions.len() == 1 && x.debug.sessions[0].stopped && !x.debug.sessions[0].frames.is_empty() }
+                // The place is shown either way.
+                assert a.files[a.here() ?? 9].name == "a.c" && a.files[a.here() ?? 9].doc.buf.line_of(a.files[a.here() ?? 9].doc.cursor().head) == 1
+                assert (a.focus is .Editor) == editor
+                assert (a.focus is .Tree) == !editor
+                a.stop_debug_all()
+                assert a.wait_bug(mut live) { x => !x.debugging() }
+                end_bugs(move live)
+            }
+        }?
+    }
+}
+
+test "debug settings: confirmOnExit asks before the window closes on a session" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.fake_ready(dir)
+            a.start_debug("A", false)
+            a.quit()
+            assert a.quitting
+            a.quitting = false
+            a.with("{\"debug.confirmOnExit\": \"always\"}")
+            a.quit()
+            assert !a.quitting && a.question is .Some(q) && q.title == "There is an active debug session, are you sure you want to stop it?"
+            a.answer(1)
+            assert !a.quitting && a.debugging()
+            a.start_debug("B", false)
+            a.quit()
+            assert a.question is .Some(q) && q.title == "There are active debug sessions, are you sure you want to stop them?"
+            a.answer(0)
+            assert a.quitting
+            a.feed_end()
+            a.quitting = false
+            a.quit()
+            assert a.quitting && a.question is .None
+        }?
+    }
+}
+
+test "debug settings: onTaskErrors after a preLaunchTask that failed" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.fake_ready(dir)
+            let _ = try write("$dir/.vscode/tasks.json", "{\"version\":\"2.0.0\",\"tasks\":[{\"label\":\"make\",\"type\":\"shell\",\"command\":\"false\"}]}")
+            let _ = try write("$dir/.vscode/launch.json", "{\"configurations\":[{\"name\":\"T\",\"type\":\"fake\",\"request\":\"launch\",\"preLaunchTask\":\"make\"}]}")
+            // Asked by default, and nothing starts before the answer.
+            a.fail_task()
+            assert a.question is .Some(q) && q.title == "The preLaunchTask 'make' terminated with exit code 3."
+            assert a.question is .Some(q) && [x.0.clone() for x in q.answers] == ["Debug Anyway", "Show Errors", "Abort"]
+            assert a.debugging() && !a.debug.sessions[0].first.is_empty()
+            a.answer(0)
+            assert a.debugging() && a.debug.sessions[0].first.is_empty()
+            a.feed_end()
+            a.fail_task()
+            a.answer(1)
+            assert !a.debugging() && a.dock.open && a.dock.tab is .Problems
+            a.dock.open = false
+            a.fail_task()
+            a.input(ui.InputEvent { kind: .Key { key: .Escape, repeat: false }, x: 0.0, y: 0.0, rect: rect(0.0, 0.0, 0.0, 0.0), mods: ui.Mods {}, time_ns: 0 })
+            assert !a.debugging()
+            assert a.question is .None
+            assert !a.dock.open || a.dock.tab != .Problems
+            for (how, goes) in [("debugAnyway", true), ("showErrors", false), ("abort", false)] {
+                a.with("{\"debug.onTaskErrors\": \"$how\"}")
+                a.dock.open = false
+                a.fail_task()
+                assert a.question is .None && a.debugging() == goes
+                assert (a.dock.open && a.dock.tab is .Problems) == (how == "showErrors")
+                a.feed_end()
+            }
+        }?
+    }
+}
+
+test "debug settings: status bar entry and colour, toolbar place and the launch button" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.fake_ready(dir)
+            a.w = 1200.0
+            a.h = 800.0
+            a.show_debug(false)
+            a.paint()
+            assert !a.has_spot(.DebugPick) && a.has_spot(.DebugStart)
+            a.with("{\"debug.showInStatusBar\": \"always\"}")
+            a.paint()
+            assert a.has_spot(.DebugPick)
+            // By default it's there from the first session on, named after it.
+            a.with("{}")
+            a.start_debug("A", false)
+            a.paint()
+            assert a.has_spot(.DebugPick) && a.canvas.words().contains("\nA\n")
+            // The floating toolbar stands over the editors, right of the side bar.
+            let stops = [s.at for s in a.canvas.spots if s.act == (Act.Run { cmd: .DebugStop })]
+            assert stops.len() == 1 && stops[0].x > a.frame().side.x + a.frame().side.w
+            assert a.has_spot(.DebugStart) && a.canvas.words().contains("RUN AND DEBUG")
+            a.with("{\"debug.toolBarLocation\": \"docked\", \"debug.showInStatusBar\": \"never\"}")
+            a.paint()
+            let stops = [s.at for s in a.canvas.spots if s.act == (Act.Run { cmd: .DebugStop })]
+            assert stops.len() == 1 && stops[0].x + stops[0].w <= a.frame().side.x + a.frame().side.w
+            assert !a.has_spot(.DebugStart) && !a.has_spot(.DebugPick)
+            a.with("{\"debug.toolBarLocation\": \"hidden\"}")
+            a.paint()
+            assert !a.has_spot(.DebugStop) && a.has_spot(.DebugStart)
+            a.with("{\"debug.hideLauncherWhileDebugging\": true}")
+            a.paint()
+            assert !a.has_spot(.DebugStart) && a.has_spot(.DebugStop)
+            // The theme's colour for debugging, unless turned off.
+            a.shades = [Shade { name: "statusBar.debuggingBackground", rgb: 0x123456, solid: 1.0 }]
+            a.skins = skins_of(a.theme, a.shades)
+            let orange = a.skin(.StatusBug).side
+            assert a.status_skin().side == orange
+            a.with("{\"debug.enableStatusBarColor\": false}")
+            assert a.status_skin().side != orange
+            a.with("{}")
+            a.feed_end()
+            assert a.status_skin().side != orange
+            a.paint()
+            assert a.has_spot(.DebugStart) && a.has_spot(.DebugPick)
+            // Running without debugging isn't coloured.
+            a.start_debug("A", true)
+            assert a.status_skin().side != orange
+            a.feed_end()
+        }?
+    }
+}
+
+test "debug settings: breakpoints in the overview ruler and with the middle button" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            let _ = try write("$dir/a.c", "one\ntwo\nthree\n")
+            assert a.open("$dir/a.c")
+            a.w = 1000.0
+            a.h = 700.0
+            a.paint()
+            let dots = [s.at for s in a.canvas.spots if s.act == (Act.Dots { group: 0 })]
+            assert dots.len() == 1
+            let second = dots[0].y + a.line_h() * 1.5
+            for (json, asks) in [("{}", "log"), ("{\"debug.gutterMiddleClickAction\": \"conditionalBreakpoint\"}", "when"), ("{\"debug.gutterMiddleClickAction\": \"none\"}", ""), ("{\"debug.gutterMiddleClickAction\": \"triggeredBreakpoint\"}", "")] {
+                a.with(json)
+                a.picker = .None
+                a.focus = .Editor
+                a.middle(dots[0].x + 4.0, second)
+                assert (match a.picker { .Some(p) => p.asking.clone(), .None => "" }) == asks
+                assert a.debug.halts.is_empty()
+            }
+            // The answer goes to the line that was clicked, not the cursor's.
+            a.with("{}")
+            a.middle(dots[0].x + 4.0, second)
+            a.picker = .None
+            a.answer_typed("log", "seen")
+            assert a.debug.halts.len() == 1 && a.debug.halts[0].line == 1 && a.debug.halts[0].log == "seen"
+            assert a.lane_marks() == 0
+            a.with("{\"debug.showBreakpointsInOverviewRuler\": true}")
+            assert a.lane_marks() == 1
+        }?
+    }
+}
+
+test "debug settings: showVariableTypes names types beside variables and watches" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.fake_ready(dir)
+            a.start_debug("A", false)
+            a.debug.sessions[0].nodes = [Node { depth: 0, name: "n", value: "3", kind: "int" }]
+            a.debug.watches.push(Watch { text: "w" })
+            let id = a.debug.sessions[0].talk.evaluate("w", .None, "watch")
+            a.debug.watches[0].asked = id
+            a.debug.watches[0].whose = a.debug.sessions[0].id
+            a.feed(0, "{\"type\":\"response\",\"request_seq\":$id,\"success\":true,\"body\":{\"result\":\"7\",\"type\":\"long\",\"variablesReference\":0}}")
+            assert a.bug_names() == ["n", "w"]
+            a.with("{\"debug.showVariableTypes\": true}")
+            assert a.bug_names() == ["n: int", "w: long"]
+            a.feed_end()
+        }?
+    }
+}
+
+test "debug settings: the console counts repeats, keeps so many lines and wraps" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.print("stdout", "same\nsame\nsa")
+            a.print("stdout", "me\n")
+            a.print("stderr", "same\n")
+            assert a.debug.lines.len() == 2 && a.debug.reps == [3u64, 1]
+            // What was typed and what came of it are never folded together.
+            a.print("asked", "x\n")
+            a.print("asked", "x\n")
+            assert a.debug.lines.len() == 4
+            a.w = 1000.0
+            a.h = 700.0
+            a.open_dock(.Console)
+            a.paint()
+            assert a.canvas.words().contains("\n3\n")
+            a.with("{\"debug.console.collapseIdenticalLines\": false}")
+            a.debug.clear_console()
+            a.print("stdout", "same\nsame\n")
+            assert a.debug.lines.len() == 2 && a.debug.reps == [1u64, 1]
+            // Ten thousand lines by default.
+            a.with("{}")
+            a.debug.clear_console()
+            let many = ""
+            for n in 0..10_005 { many.push("$n\n") }
+            a.print("stdout", many)
+            assert a.debug.lines.len() == 10_000 && a.debug.reps.len() == 10_000 && a.debug.lines[0].1 == "5"
+            a.with("{\"debug.console.maximumLines\": 3}")
+            a.print("stdout", "a\nb\n")
+            assert [l.1.clone() for l in a.debug.lines] == ["10004", "a", "b"]
+            // A long line goes on in the next row, unless wrapping is off.
+            assert wrap_rows("abcdefg", 3) == ["abc", "def", "g"]
+            a.with("{}")
+            a.debug.clear_console()
+            let long = "abcdefghij".repeat(40)
+            a.print("stdout", "$long\n")
+            assert a.long_rows() > 1
+            a.with("{\"debug.console.wordWrap\": false}")
+            assert a.long_rows() == 1
+            // Size, line height and family.
+            let pt: f32 = if std.os.target() is .MacOs { 12.0 } else { 14.0 }
+            let usual = a.long_type()
+            assert usual.pt == pt && usual.face == a.code_face() && a.console_row() == pt * 1.4
+            a.with("{\"debug.console.fontSize\": 20, \"debug.console.lineHeight\": 40, \"debug.console.fontFamily\": \"Courier\"}")
+            let now = a.long_type()
+            assert now.pt == 20.0 && now.face == FACE_CONSOLE && a.console_row() == 40.0
+        }?
+    }
+}
+
+priv fn App.fail_task(mut a: App) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    a.start_debug("T", false)
+    assert a.debugging() && a.steps.len() == 1
+    a.steps[0].state = .Bad
+    a.steps[0].code = .Some(3)
+    a.step_debug()
+}
+
+priv fn App.middle(mut a: App, x: f32, y: f32) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    a.input(ui.InputEvent { kind: .Down { button: .Middle, clicks: 1 }, x, y, rect: rect(0.0, 0.0, 0.0, 0.0), mods: ui.Mods {}, time_ns: 0 })
+}
+
+/// How many marks stand in the left lane beside the scroll bar.
+priv fn App.lane_marks(mut a: App) -> u64 {
+    a.paint()
+    let bar = a.frame().groups[0].bar
+    let ink = a.theme.accent
+    let n: u64 = 0
+    for l in a.canvas.layers { for r in l.rects { if r.fill == ink && r.at.x >= bar.x + bar.w - 14.0 && r.at.y >= bar.y && r.at.w < 6.0 { n += 1 } } }
+    n
+}
+
+priv fn App.bug_names(a: App) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in a.bug_rows() { if r is .Node { .. } | .Watch { .. } { out.push(a.bug_text(r).0.clone()) } }
+    out
+}
+
+/// The rows the long console line is painted in.
+priv fn App.long_rows(mut a: App) -> u64 {
+    a.paint()
+    let n: u64 = 0
+    for l in a.canvas.layers { for t in l.texts { if t.text.contains("abcdefg") { n += 1 } } }
+    n
+}
+
+priv fn App.long_type(mut a: App) -> Type {
+    a.paint()
+    for l in a.canvas.layers { for t in l.texts { if t.text.starts_with("abcdefg") { return t.ty } } }
+    T_UI
+}

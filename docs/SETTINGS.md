@@ -9,31 +9,58 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | Namespace | Supported | Partly | Not yet | Doesn't apply |
 |---|---|---|---|---|
 | `breadcrumbs` | 33 | 1 | 0 | 0 |
-| `debug` | 0 | 0 | 35 | 0 |
-| `editor` | 132 | 3 | 126 | 35 |
+| `debug` | 15 | 6 | 14 | 0 |
+| `editor` | 152 | 6 | 103 | 35 |
 | `explorer` | 19 | 1 | 7 | 0 |
-| `files` | 15 | 0 | 14 | 0 |
-| `git` | 10 | 0 | 95 | 0 |
-| `problems` | 2 | 0 | 4 | 0 |
-| `scm` | 1 | 0 | 31 | 0 |
+| `files` | 19 | 4 | 6 | 0 |
+| `git` | 47 | 6 | 52 | 0 |
+| `problems` | 5 | 0 | 1 | 0 |
+| `scm` | 9 | 0 | 23 | 0 |
 | `search` | 14 | 2 | 19 | 0 |
 | `window` | 10 | 1 | 18 | 4 |
-| `workbench` | 21 | 1 | 164 | 0 |
+| `workbench` | 42 | 9 | 135 | 0 |
 | `zenMode` | 8 | 1 | 0 | 0 |
-| All | 265 | 10 | 513 | 39 |
+| All | 373 | 37 | 378 | 39 |
 
 ## Partly
 
 | Setting | Default | What differs |
 |---|---|---|
 | `breadcrumbs.showEditorType` | true | The picker covers built-in editors only and lacks default and open-to-side choices. |
+| `debug.console.fontFamily` | default | Rows of a proportional font are wrapped by an approximate width. |
+| `debug.gutterMiddleClickAction` | logpoint | `triggeredBreakpoint` does nothing, and neither does a middle click on a breakpoint. |
+| `debug.onTaskErrors` | prompt | The question has no "Remember my choice". |
+| `debug.saveBeforeStart` | allEditorsInActiveGroup | Saving an untitled editor asks for its name without holding the session back. |
+| `debug.showInStatusBar` | onFirstSessionStart | The launch configuration's folder isn't named. |
+| `debug.toolBarLocation` | floating | `commandCenter` shows the floating toolbar; there is no command center. |
 | `editor.cursorBlinking` | blink | `smooth`, `phase` and `expand` blink as `blink` does |
+| `editor.foldingMaximumRegions` | 5000 | Nothing says that the limit was reached. |
+| `editor.padding.top` | 0 | The minimap does not leave the same room above its first line. |
 | `editor.suggest.showInlineDetails` | true | There is no separate details pane, so turning inline details off hides details altogether. |
 | `editor.suggest.showStatusBar` | false | Shows the Insert/Select action only; there are no separate insert/replace ranges or resolvable details for Replace and Show More/Less. |
+| `editor.useTabStops` | true | Indenting does not realign a line that an `onEnter` rule put off its tab stop, such as one continuing a block comment. |
 | `explorer.autoRevealExclude` | an object | Uses the CodeRed glob matcher, which supports a subset of VS Code patterns. |
+| `files.readonlyExclude` | {} | Remote files are not covered. |
+| `files.readonlyFromPermissions` | false | Remote files are not covered. |
+| `files.readonlyInclude` | {} | Remote files are not covered. |
+| `files.trimTrailingWhitespaceInRegexAndStrings` | true | Goes by what's coloured as a string; regular expressions coloured otherwise are trimmed. |
+| `git.branchProtection` | [] | Patterns are matched by the CodeRed glob matcher, which has no extglobs, and no extension can add protected branches. |
+| `git.checkoutType` | ["local", "remote", "tags"] | Remote branches with a local branch of the same name are left out, and the list has no commands of its own. |
+| `git.inputValidation` | false | Warns in one line under the commit message, about the line with the cursor; no underlines in the box and no quick fix to wrap lines. |
+| `git.inputValidationLength` | 72 | As git.inputValidation: only the line with the cursor is reported. |
+| `git.inputValidationSubjectLength` | 50 | As git.inputValidation: only the line with the cursor is reported. |
+| `git.path` | null | Relative paths are always ignored, and a file is not asked for its version before it is used. |
 | `search.quickAccess.preserveInput` | false | Quick Search (the `%` quick access provider) is not implemented; the name is read and scoped, but there is no Quick Search input to restore |
 | `search.useIgnoreFilesInFindFiles` | false | CodeRed has no extension host or `workspace.findFiles` API; the name is read and scoped and `App.find_files_heeds_ignores` mirrors the policy, but no API call uses it |
 | `window.title` | by platform | `${remoteName}` and `${folderLocation}` are empty |
+| `workbench.editor.centeredLayoutFixedWidth` | false | The centred column cannot be resized by dragging, so a fixed width is always the initial 900 points. |
+| `workbench.editor.decorations.badges` | true | Only Git status and problem marks decorate tabs; there are no extension decorations. |
+| `workbench.editor.decorations.colors` | true | Only Git status and problem marks decorate tabs; there are no extension decorations. |
+| `workbench.editor.restoreViewState` | true | Keeps the main cursor and scroll position of closed editors until CodeRed quits, not folds or further cursors, and not across restarts; session restore keeps the places of open tabs whatever the setting says. |
+| `workbench.editor.sharedViewState` | false | Shares the main cursor and scroll position of editors closed since CodeRed started, and nothing else. |
+| `workbench.editor.titleScrollbarSizing` | default | Applies to the tab scroll bar; breadcrumbs have no scroll bar. |
+| `workbench.editor.titleScrollbarVisibility` | auto | Applies to the tab scroll bar, which in auto shows while the pointer is over the tabs and does not fade; breadcrumbs have none. |
+| `workbench.editor.untitled.labelFormat` | content | Names untitled editors in their tabs and the window title; other lists keep Untitled-N. |
 | `workbench.tree.indent` | 8 | the explorer only; its folder marks take the room they always did |
 | `zenMode.silentNotifications` | true | Hides non-prompt messages including errors because notifications lack severity. |
 
@@ -121,6 +148,26 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `breadcrumbs.symbolPathSeparator` | . |
 | `breadcrumbs.symbolSortOrder` | position |
 
+### debug
+
+| Setting | Default |
+|---|---|
+| `debug.confirmOnExit` | never |
+| `debug.console.closeOnEnd` | false |
+| `debug.console.collapseIdenticalLines` | true |
+| `debug.console.fontSize` | isMacintosh ? 12: 14 |
+| `debug.console.lineHeight` | 0 |
+| `debug.console.maximumLines` | 10000 |
+| `debug.console.wordWrap` | true |
+| `debug.enableStatusBarColor` | true |
+| `debug.focusEditorOnBreak` | true |
+| `debug.focusWindowOnBreak` | true |
+| `debug.hideLauncherWhileDebugging` | false |
+| `debug.openDebug` | openOnDebugBreak |
+| `debug.openExplorerOnEnd` | false |
+| `debug.showBreakpointsInOverviewRuler` | false |
+| `debug.showVariableTypes` | false |
+
 ### editor
 
 | Setting | Default |
@@ -139,6 +186,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.columnSelection` | false |
 | `editor.comments.ignoreEmptyLines` | true |
 | `editor.comments.insertSpace` | true |
+| `editor.cursorHeight` | 0 |
 | `editor.cursorStyle` | TextEditorCursorStyle.Line |
 | `editor.cursorSurroundingLines` | 0 |
 | `editor.cursorSurroundingLinesStyle` | default |
@@ -154,12 +202,14 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.find.loop` | true |
 | `editor.find.seedSearchStringFromSelection` | always |
 | `editor.folding` | true |
+| `editor.foldingHighlight` | true |
 | `editor.fontFamily` | by platform |
 | `editor.fontSize` | 12 on macOS, else 14 |
 | `editor.formatOnPaste` | false |
 | `editor.formatOnSave` |  |
 | `editor.formatOnSaveMode` | file |
 | `editor.formatOnType` | false |
+| `editor.glyphMargin` | true |
 | `editor.gotoLocation.multipleDeclarations` | peek |
 | `editor.gotoLocation.multipleDefinitions` | peek |
 | `editor.gotoLocation.multipleImplementations` | peek |
@@ -173,6 +223,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.hover.enabled` | on |
 | `editor.hover.hidingDelay` | 300 |
 | `editor.hover.sticky` | true |
+| `editor.indentSize` | tabSize |
 | `editor.insertSpaces` | true |
 | `editor.lightbulb.enabled` | ShowLightbulbIconMode.OnCode |
 | `editor.lineHeight` | 0 |
@@ -188,16 +239,22 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.minimap.size` | proportional |
 | `editor.mouseWheelScrollSensitivity` | 1 |
 | `editor.mouseWheelZoom` | false |
+| `editor.multiCursorLimit` | 10000 |
 | `editor.multiCursorModifier` | altKey |
 | `editor.multiCursorPaste` | spread |
 | `editor.occurrencesHighlight` | singleFile |
+| `editor.occurrencesHighlightDelay` | 0 |
+| `editor.overtypeCursorStyle` | TextEditorCursorStyle.Block |
+| `editor.overtypeOnPaste` | true |
 | `editor.overviewRulerBorder` | true |
 | `editor.overviewRulerLanes` | 3 |
+| `editor.padding.bottom` | 0 |
 | `editor.parameterHints.cycle` | true |
 | `editor.parameterHints.enabled` | true |
 | `editor.quickSuggestions` | defaults |
 | `editor.quickSuggestionsDelay` | 10 |
 | `editor.renderControlCharacters` | true |
+| `editor.renderFinalNewline` | dimmed on Linux, else on |
 | `editor.renderLineHighlight` | line |
 | `editor.renderLineHighlightOnlyWhenFocus` | false |
 | `editor.renderWhitespace` | selection |
@@ -206,8 +263,13 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.scrollBeyondLastLine` | true |
 | `editor.scrollPredominantAxis` | true |
 | `editor.scrollbar.horizontal` | auto |
+| `editor.scrollbar.horizontalScrollbarSize` | 12 |
+| `editor.scrollbar.ignoreHorizontalScrollbarInContentHeight` | false |
+| `editor.scrollbar.scrollByPage` | false |
 | `editor.scrollbar.vertical` | auto |
+| `editor.scrollbar.verticalScrollbarSize` | 14 |
 | `editor.selectionHighlight` | true |
+| `editor.selectionHighlightMaxLength` | 200 |
 | `editor.semanticHighlighting.enabled` | configuredByTheme |
 | `editor.semanticTokenColorCustomizations` | {} |
 | `editor.showFoldingControls` | mouseover |
@@ -218,6 +280,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.stickyScroll.enabled` | true |
 | `editor.stickyScroll.maxLineCount` | 5 |
 | `editor.stickyScroll.scrollWithEditor` | true |
+| `editor.stickyTabStops` | false |
 | `editor.suggest.reopenOnDelete` | false |
 | `editor.suggest.selectionMode` | always |
 | `editor.suggest.showClasses` | true |
@@ -252,10 +315,14 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.tabSize` | 4 |
 | `editor.tokenColorCustomizations` | {} |
 | `editor.trimAutoWhitespace` | true |
+| `editor.trimWhitespaceOnDelete` | false |
+| `editor.unfoldOnClickAfterEndOfLine` | false |
 | `editor.wordBasedSuggestions` | offWithInlineSuggestions |
+| `editor.wordBreak` | normal |
 | `editor.wordSeparators` | the usual separators |
 | `editor.wordWrap` | off |
 | `editor.wordWrapColumn` | 80 |
+| `editor.wrapOnEscapedLineFeeds` | false |
 | `editor.wrappingIndent` | same |
 
 ### explorer
@@ -292,12 +359,16 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `files.autoSaveWhenNoErrors` | false |
 | `files.autoSaveWorkspaceFilesOnly` | false |
 | `files.defaultLanguage` |  |
+| `files.dialog.defaultPath` |  |
+| `files.enableTrash` | true |
 | `files.encoding` | utf8 |
 | `files.eol` | auto |
 | `files.exclude` | an object |
 | `files.hotExit` | onExit |
 | `files.insertFinalNewline` | false |
 | `files.refactoring.autoSave` | true |
+| `files.restoreUndoStack` | true |
+| `files.saveConflictResolution` | askUser |
 | `files.trimFinalNewlines` | false |
 | `files.trimTrailingWhitespace` | false |
 | `files.watcherExclude` | an object |
@@ -306,29 +377,77 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 
 | Setting | Default |
 |---|---|
+| `git.allowForcePush` | false |
+| `git.allowNoVerifyCommit` | false |
+| `git.alwaysShowStagedChangesResourceGroup` | false |
+| `git.alwaysSignOff` | false |
+| `git.autoStash` | false |
+| `git.autofetch` | false |
+| `git.autofetchPeriod` | 180 |
+| `git.autorefresh` | true |
+| `git.branchPrefix` | "" |
+| `git.branchProtectionPrompt` | alwaysPrompt |
+| `git.branchSortOrder` | committerdate |
+| `git.branchValidationRegex` | "" |
+| `git.branchWhitespaceChar` | - |
+| `git.confirmEmptyCommits` | true |
+| `git.confirmForcePush` | true |
+| `git.confirmNoVerifyCommit` | true |
 | `git.confirmSync` | true |
+| `git.countBadge` | all |
 | `git.decorations.enabled` | true |
+| `git.defaultBranchName` | main |
+| `git.discardUntrackedChangesToTrash` | true |
+| `git.enableCommitSigning` | false |
 | `git.enableSmartCommit` | false |
 | `git.enableStatusBarSync` | true |
 | `git.enabled` | true |
+| `git.fetchOnPull` | false |
+| `git.followTagsWhenSync` | false |
+| `git.ignoreSubmodules` | false |
 | `git.openDiffOnClick` | true |
+| `git.postCommitCommand` | none |
+| `git.promptToSaveFilesBeforeCommit` | always |
+| `git.pruneOnFetch` | false |
+| `git.pullBeforeCheckout` | false |
+| `git.pullTags` | true |
+| `git.rebaseWhenSync` | false |
+| `git.replaceTagsWhenPull` | false |
+| `git.requireGitUserConfig` | true |
 | `git.showCommitInput` | true |
 | `git.showInlineOpenFileAction` | true |
 | `git.showPushSuccessNotification` | false |
+| `git.similarityThreshold` | 50 |
 | `git.smartCommitChanges` | all |
+| `git.statusLimit` | 10000 |
+| `git.suggestSmartCommit` | true |
+| `git.untrackedChanges` | mixed |
+| `git.useForcePushIfIncludes` | true |
+| `git.useForcePushWithLease` | true |
 
 ### problems
 
 | Setting | Default |
 |---|---|
+| `problems.autoReveal` | true |
 | `problems.decorations.enabled` | true |
+| `problems.showCurrentInStatus` | false |
 | `problems.sortOrder` | severity |
+| `problems.visibility` | true |
 
 ### scm
 
 | Setting | Default |
 |---|---|
+| `scm.countBadge` | all |
+| `scm.defaultViewSortKey` | path |
 | `scm.diffDecorations` | all |
+| `scm.diffDecorationsGutterVisibility` | always |
+| `scm.diffDecorationsGutterWidth` | 3 |
+| `scm.diffDecorationsIgnoreTrimWhitespace` | false |
+| `scm.inputFontSize` | 13 |
+| `scm.inputMaxLineCount` | 10 |
+| `scm.inputMinLineCount` | 1 |
 
 ### search
 
@@ -371,19 +490,40 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `workbench.activityBar.location` | default |
 | `workbench.colorCustomizations` | {} |
 | `workbench.colorTheme` | the dark theme |
+| `workbench.editor.autoExpandMinimizedGroups` | true |
+| `workbench.editor.centeredLayoutAutoResize` | true |
+| `workbench.editor.closeEmptyGroups` | true |
 | `workbench.editor.closeOnFileDelete` | false |
+| `workbench.editor.doubleClickTabToToggleEditorGroupSizes` | expand |
 | `workbench.editor.enablePreview` | true |
 | `workbench.editor.enablePreviewFromCodeNavigation` | false |
 | `workbench.editor.enablePreviewFromQuickOpen` | false |
+| `workbench.editor.focusRecentEditorAfterClose` | true |
+| `workbench.editor.highlightModifiedTabs` | false |
+| `workbench.editor.labelFormat` | default |
 | `workbench.editor.limit.enabled` | false |
 | `workbench.editor.limit.excludeDirty` | false |
 | `workbench.editor.limit.perEditorGroup` | false |
 | `workbench.editor.limit.value` | 10 |
 | `workbench.editor.openPositioning` | right |
+| `workbench.editor.openSideBySideDirection` | right |
+| `workbench.editor.pinnedTabSizing` | normal |
+| `workbench.editor.pinnedTabsOnSeparateRow` | false |
+| `workbench.editor.preventPinnedEditorClose` | keyboardAndMouse |
+| `workbench.editor.restoreEditors` | true |
+| `workbench.editor.revealIfOpen` | false |
+| `workbench.editor.scrollToSwitchTabs` | false |
 | `workbench.editor.showIcons` | true |
+| `workbench.editor.showTabIndex` | false |
 | `workbench.editor.showTabs` | multiple |
+| `workbench.editor.splitSizing` | auto |
 | `workbench.editor.tabActionCloseVisibility` | true |
 | `workbench.editor.tabActionLocation` | right |
+| `workbench.editor.tabActionUnpinVisibility` | true |
+| `workbench.editor.tabSizing` | fit |
+| `workbench.editor.tabSizingFixedMaxWidth` | 160 |
+| `workbench.editor.tabSizingFixedMinWidth` | 50 |
+| `workbench.editor.wrapTabs` | false |
 | `workbench.iconTheme` | Seti |
 | `workbench.panel.defaultLocation` | bottom |
 | `workbench.panel.opensMaximized` | preserve |
@@ -413,37 +553,16 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `debug.autoExpandLazyVariables` | auto |
 | `debug.breakpointsView.presentation` | list |
 | `debug.closeReadonlyTabsOnEnd` | false |
-| `debug.confirmOnExit` | never |
 | `debug.console.acceptSuggestionOnEnter` | off |
-| `debug.console.closeOnEnd` | false |
-| `debug.console.collapseIdenticalLines` | true |
 | `debug.console.filters` | {} |
-| `debug.console.fontFamily` | default |
-| `debug.console.fontSize` | isMacintosh ? 12: 14 |
 | `debug.console.historySuggestions` | true |
-| `debug.console.lineHeight` | 0 |
-| `debug.console.maximumLines` | 10000 |
-| `debug.console.wordWrap` | true |
 | `debug.disassemblyView.closeOnEnd` | true |
 | `debug.disassemblyView.showSourceCode` | true |
-| `debug.enableStatusBarColor` | true |
-| `debug.focusEditorOnBreak` | true |
-| `debug.focusWindowOnBreak` | true |
-| `debug.gutterMiddleClickAction` | logpoint |
-| `debug.hideLauncherWhileDebugging` | false |
 | `debug.hideSlowPreLaunchWarning` | false |
 | `debug.inlineValues` | auto |
-| `debug.onTaskErrors` | prompt |
-| `debug.openDebug` | openOnDebugBreak |
-| `debug.openExplorerOnEnd` | false |
-| `debug.saveBeforeStart` | allEditorsInActiveGroup |
-| `debug.showBreakpointsInOverviewRuler` | false |
-| `debug.showInStatusBar` | onFirstSessionStart |
 | `debug.showInlineBreakpointCandidates` | true |
 | `debug.showSubSessionsInToolBar` | false |
-| `debug.showVariableTypes` | false |
 | `debug.terminal.clearBeforeReusing` | false |
-| `debug.toolBarLocation` | floating |
 
 ### editor
 
@@ -466,7 +585,6 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.colorDecoratorsActivatedOn` | clickAndHover |
 | `editor.colorDecoratorsLimit` | 500 |
 | `editor.copyWithSyntaxHighlighting` | true |
-| `editor.cursorHeight` | 0 |
 | `editor.cursorShape` | square |
 | `editor.cursorSmoothCaretAnimation` | off |
 | `editor.defaultColorDecorators` | auto |
@@ -479,15 +597,12 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.find.globalFindClipboard` | false |
 | `editor.find.history` | workspace |
 | `editor.find.replaceHistory` | workspace |
-| `editor.foldingHighlight` | true |
 | `editor.foldingImportsByDefault` | false |
-| `editor.foldingMaximumRegions` | 5000 |
 | `editor.foldingStrategy` | auto |
 | `editor.fontLigatures` | EditorFontLigatures.OFF |
 | `editor.fontVariations` | EditorFontVariations.OFF |
 | `editor.fontWeight` | normal |
 | `editor.fullwidthCharacterWidth` | font |
-| `editor.glyphMargin` | true |
 | `editor.gotoLocation.alternativeDeclarationCommand` | editor.action.goToReferences |
 | `editor.gotoLocation.alternativeDefinitionCommand` | editor.action.goToReferences |
 | `editor.gotoLocation.alternativeImplementationCommand` | "" |
@@ -497,7 +612,6 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.guides.bracketPairsHorizontal` | active |
 | `editor.guides.highlightActiveBracketPair` | true |
 | `editor.hover.showLongLineWarning` | true |
-| `editor.indentSize` | tabSize |
 | `editor.inertialScroll` | false |
 | `editor.inlayHints.enabled` | on |
 | `editor.inlayHints.fontFamily` | "" |
@@ -519,38 +633,25 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.minimap.showMarkSectionHeaders` | true |
 | `editor.minimap.showRegionSectionHeaders` | true |
 | `editor.mouseMiddleClickAction` | default |
-| `editor.multiCursorLimit` | 10000 |
 | `editor.multiCursorMergeOverlapping` | true |
-| `editor.occurrencesHighlightDelay` | 0 |
 | `editor.occurrencesHighlightFromAllProviders` | false |
-| `editor.overtypeCursorStyle` | TextEditorCursorStyle.Block |
-| `editor.overtypeOnPaste` | true |
-| `editor.padding.bottom` | 0 |
-| `editor.padding.top` | 0 |
 | `editor.pasteAs.enabled` | true |
 | `editor.pasteAs.preferences` | [] |
 | `editor.pasteAs.showPasteSelector` | afterPaste |
 | `editor.peekWidgetDefaultFocus` | tree |
 | `editor.rename.enablePreview` | true |
 | `editor.renameOnType` | false |
-| `editor.renderFinalNewline` | dimmed on Linux, else on |
 | `editor.roundedSelection` | true |
 | `editor.screenReaderAnnounceInlineSuggestion` | true |
 | `editor.scrollOnMiddleClick` | false |
-| `editor.scrollbar.horizontalScrollbarSize` | 12 |
-| `editor.scrollbar.ignoreHorizontalScrollbarInContentHeight` | false |
-| `editor.scrollbar.scrollByPage` | false |
-| `editor.scrollbar.verticalScrollbarSize` | 14 |
 | `editor.selectedTextMatchMode` | findOptions |
 | `editor.selectionClipboard` | true |
-| `editor.selectionHighlightMaxLength` | 200 |
 | `editor.selectionHighlightMultiline` | false |
 | `editor.showDeprecated` | true |
 | `editor.showUnused` | true |
 | `editor.smoothScrolling` | false |
 | `editor.snippets.codeActions.enabled` | true |
 | `editor.stablePeek` | false |
-| `editor.stickyTabStops` | false |
 | `editor.suggest.filterGraceful` | true |
 | `editor.suggest.filteredTypes` |  |
 | `editor.suggest.insertMode` | insert |
@@ -566,14 +667,9 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.suggestLineHeight` | 0 |
 | `editor.suggestSelection` | first |
 | `editor.tabFocusMode` | false |
-| `editor.trimWhitespaceOnDelete` | false |
-| `editor.unfoldOnClickAfterEndOfLine` | false |
 | `editor.unusualLineTerminators` | prompt |
-| `editor.useTabStops` | true |
-| `editor.wordBreak` | normal |
 | `editor.wordSegmenterLocales` | defaults |
 | `editor.wordWrapIndicator` | false |
-| `editor.wrapOnEscapedLineFeeds` | false |
 | `editor.wrappingStrategy` | simple |
 
 ### explorer
@@ -594,17 +690,9 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 |---|---|
 | `files.autoGuessEncoding` | false |
 | `files.candidateGuessEncodings` | [] |
-| `files.dialog.defaultPath` |  |
-| `files.enableTrash` | true |
 | `files.participants.timeout` | 60000 |
-| `files.readonlyExclude` | {} |
-| `files.readonlyFromPermissions` | false |
-| `files.readonlyInclude` | {} |
-| `files.restoreUndoStack` | true |
-| `files.saveConflictResolution` | askUser |
 | `files.simpleDialog.enable` | false |
 | `files.simpleDialog.selectInitialPath` | auto |
-| `files.trimTrailingWhitespaceInRegexAndStrings` | true |
 | `files.watcherInclude` | [] |
 
 ### git
@@ -612,39 +700,19 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | Setting | Default |
 |---|---|
 | `git.addAICoAuthor` | off |
-| `git.allowForcePush` | false |
-| `git.allowNoVerifyCommit` | false |
-| `git.alwaysShowStagedChangesResourceGroup` | false |
-| `git.alwaysSignOff` | false |
 | `git.autoRepositoryDetection` | true |
-| `git.autoStash` | false |
-| `git.autofetch` | false |
-| `git.autofetchPeriod` | 180 |
-| `git.autorefresh` | true |
 | `git.blame.editorDecoration.disableHover` | false |
 | `git.blame.editorDecoration.enabled` | false |
 | `git.blame.editorDecoration.template` | see source |
 | `git.blame.ignoreWhitespace` | false |
 | `git.blame.statusBarItem.enabled` | true |
 | `git.blame.statusBarItem.template` | ${authorName} (${authorDateAgo}) |
-| `git.branchPrefix` | "" |
-| `git.branchProtection` | [] |
-| `git.branchProtectionPrompt` | alwaysPrompt |
 | `git.branchRandomName.dictionary` | ["adjectives", "animals"] |
 | `git.branchRandomName.enable` | false |
-| `git.branchSortOrder` | committerdate |
-| `git.branchValidationRegex` | "" |
-| `git.branchWhitespaceChar` | - |
-| `git.checkoutType` | ["local", "remote", "tags"] |
 | `git.closeDiffOnOperation` | false |
 | `git.commandsToLog` | [] |
 | `git.commitShortHashLength` | 7 |
 | `git.confirmCommittedDelete` | true |
-| `git.confirmEmptyCommits` | true |
-| `git.confirmForcePush` | true |
-| `git.confirmNoVerifyCommit` | true |
-| `git.countBadge` | all |
-| `git.defaultBranchName` | main |
 | `git.defaultCloneDirectory` | null |
 | `git.detectSubmodules` | true |
 | `git.detectSubmodulesLimit` | 10 |
@@ -652,56 +720,33 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `git.detectWorktreesLimit` | 50 |
 | `git.diagnosticsCommitHook.enabled` | false |
 | `git.diagnosticsCommitHook.sources` | {"*": "error"} |
-| `git.discardUntrackedChangesToTrash` | true |
-| `git.enableCommitSigning` | false |
-| `git.fetchOnPull` | false |
-| `git.followTagsWhenSync` | false |
 | `git.githubAuthentication` | null |
 | `git.ignoreLegacyWarning` | false |
 | `git.ignoreLimitWarning` | false |
 | `git.ignoreMissingGitWarning` | false |
 | `git.ignoreRebaseWarning` | false |
-| `git.ignoreSubmodules` | false |
 | `git.ignoreWindowsGit27Warning` | false |
 | `git.ignoredRepositories` | [] |
-| `git.inputValidation` | false |
-| `git.inputValidationLength` | 72 |
-| `git.inputValidationSubjectLength` | 50 |
 | `git.mergeEditor` | false |
 | `git.openAfterClone` | prompt |
 | `git.openRepositoryInParentFolders` | prompt |
 | `git.optimisticUpdate` | true |
-| `git.path` | null |
-| `git.postCommitCommand` | none |
-| `git.promptToSaveFilesBeforeCommit` | always |
 | `git.promptToSaveFilesBeforeStash` | always |
-| `git.pruneOnFetch` | false |
-| `git.pullBeforeCheckout` | false |
-| `git.pullTags` | true |
-| `git.rebaseWhenSync` | false |
 | `git.rememberPostCommitCommand` | false |
-| `git.replaceTagsWhenPull` | false |
 | `git.repositoryScanIgnoredFolders` | ["node_modules"] |
 | `git.repositoryScanMaxDepth` | 1 |
-| `git.requireGitUserConfig` | true |
 | `git.scanRepositories` | [] |
 | `git.showActionButton` | an object |
 | `git.showProgress` | true |
 | `git.showReferenceDetails` | true |
-| `git.similarityThreshold` | 50 |
-| `git.statusLimit` | 10000 |
-| `git.suggestSmartCommit` | true |
 | `git.supportCancellation` | false |
 | `git.terminalAuthentication` | true |
 | `git.terminalGitEditor` | false |
 | `git.timeline.date` | committed |
 | `git.timeline.showAuthor` | true |
 | `git.timeline.showUncommitted` | false |
-| `git.untrackedChanges` | mixed |
 | `git.useCommitInputAsStashMessage` | false |
 | `git.useEditorAsCommitInput` | true |
-| `git.useForcePushIfIncludes` | true |
-| `git.useForcePushWithLease` | true |
 | `git.useIntegratedAskPass` | true |
 | `git.verboseCommit` | false |
 | `git.worktreeIncludeFiles` | [] |
@@ -711,10 +756,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 
 | Setting | Default |
 |---|---|
-| `problems.autoReveal` | true |
 | `problems.defaultViewMode` | tree |
-| `problems.showCurrentInStatus` | false |
-| `problems.visibility` | true |
 
 ### scm
 
@@ -724,23 +766,15 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `scm.alwaysShowRepositories` | false |
 | `scm.autoReveal` | true |
 | `scm.compactFolders` | true |
-| `scm.countBadge` | all |
 | `scm.defaultViewMode` | list |
-| `scm.defaultViewSortKey` | path |
 | `scm.diffDecorationsGutterAction` | diff |
 | `scm.diffDecorationsGutterPattern` | {'added': false, 'modified': true} |
-| `scm.diffDecorationsGutterVisibility` | always |
-| `scm.diffDecorationsGutterWidth` | 3 |
-| `scm.diffDecorationsIgnoreTrimWhitespace` | false |
 | `scm.graph.badges` | filter |
 | `scm.graph.pageOnScroll` | true |
 | `scm.graph.pageSize` | 50 |
 | `scm.graph.showIncomingChanges` | true |
 | `scm.graph.showOutgoingChanges` | true |
 | `scm.inputFontFamily` | default |
-| `scm.inputFontSize` | 13 |
-| `scm.inputMaxLineCount` | 10 |
-| `scm.inputMinLineCount` | 1 |
 | `scm.providerCountBadge` | hidden |
 | `scm.repositories.explorer` | false |
 | `scm.repositories.selectionMode` | multiple |
@@ -834,25 +868,15 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `workbench.commandPalette.showAskInChat` | true |
 | `workbench.diffEditorAssociations` |  |
 | `workbench.editor.alwaysShowEditorActions` | false |
-| `workbench.editor.autoExpandMinimizedGroups` | true |
 | `workbench.editor.autoLockGroups` | defaultAutoLockGroupConfiguration |
-| `workbench.editor.centeredLayoutAutoResize` | true |
-| `workbench.editor.centeredLayoutFixedWidth` | false |
-| `workbench.editor.closeEmptyGroups` | true |
-| `workbench.editor.decorations.badges` | true |
-| `workbench.editor.decorations.colors` | true |
 | `workbench.editor.defaultBinaryEditor` | "" |
-| `workbench.editor.doubleClickTabToToggleEditorGroupSizes` | expand |
 | `workbench.editor.dragToOpenWindow` | true |
 | `workbench.editor.editorActionsLocation` | default |
 | `workbench.editor.empty.hint` | text |
 | `workbench.editor.experimental.emptyEditorHintActions` | true |
 | `workbench.editor.experimental.emptyEditorHintOpenInMarkdownEditor` | false |
-| `workbench.editor.focusRecentEditorAfterClose` | true |
 | `workbench.editor.hiddenEditorTypes` | [] |
-| `workbench.editor.highlightModifiedTabs` | false |
 | `workbench.editor.historyBasedLanguageDetection` | true |
-| `workbench.editor.labelFormat` | default |
 | `workbench.editor.languageDetection` | true |
 | `workbench.editor.languageDetectionHints` | an object |
 | `workbench.editor.markdownDefaultEditorInAgentsWindow` | auto |
@@ -861,31 +885,12 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `workbench.editor.newTabButton` | false |
 | `workbench.editor.newWindowDimensions` | default |
 | `workbench.editor.openLinksInModalOnMiddleClick` | false |
-| `workbench.editor.openSideBySideDirection` | right |
-| `workbench.editor.pinnedTabSizing` | normal |
-| `workbench.editor.pinnedTabsOnSeparateRow` | false |
 | `workbench.editor.preferHistoryBasedLanguageDetection` | false |
-| `workbench.editor.preventPinnedEditorClose` | keyboardAndMouse |
-| `workbench.editor.restoreEditors` | true |
-| `workbench.editor.restoreViewState` | true |
-| `workbench.editor.revealIfOpen` | false |
-| `workbench.editor.scrollToSwitchTabs` | false |
-| `workbench.editor.sharedViewState` | false |
-| `workbench.editor.showTabIndex` | false |
 | `workbench.editor.splitInGroupLayout` | horizontal |
 | `workbench.editor.splitOnDragAndDrop` | true |
-| `workbench.editor.splitSizing` | auto |
 | `workbench.editor.swipeToNavigate` | false |
 | `workbench.editor.tabActionReserveSpace` | true |
-| `workbench.editor.tabActionUnpinVisibility` | true |
-| `workbench.editor.tabSizing` | fit |
-| `workbench.editor.tabSizingFixedMaxWidth` | 160 |
-| `workbench.editor.tabSizingFixedMinWidth` | 50 |
-| `workbench.editor.titleScrollbarSizing` | default |
-| `workbench.editor.titleScrollbarVisibility` | auto |
-| `workbench.editor.untitled.labelFormat` | content |
 | `workbench.editor.useModal` | some |
-| `workbench.editor.wrapTabs` | false |
 | `workbench.editorAssociations` |  |
 | `workbench.editorLargeFileConfirmation` | see source |
 | `workbench.enableExperiments` | true |

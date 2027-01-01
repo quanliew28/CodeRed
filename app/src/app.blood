@@ -18,6 +18,8 @@ pub struct File {
     pub chosen: bool = false
     pub stamp: Stamp = Stamp {}
     pub damaged: bool = false
+    /// Its permissions don't allow writing, as of the last read.
+    pub locked: bool = false
     /// Somebody else wrote the file while it has changes here.
     pub conflict: bool = false
     /// It was named before there was such a file, and hasn't been saved yet.
@@ -92,7 +94,7 @@ pub enum Then { Close, Quit, Folder { path: str }, Remote { host: str, path: str
 pub struct Leaving { pub files: Vec<u64>, pub dropped: Vec<u64> = [], pub then: Then, pub space_settled: bool = false }
 
 @derive(Copy, Eq)
-pub enum Answer { Save, Discard, Cancel, Overwrite, Reload, Import, Trash, Replace, Trust, Distrust, GitDiscard, Git { pick: GitPick }, GitPublish, GitSync, GitSyncAlways, TermPaste, TermLine, TaskRestart, TaskEnd, TaskSave, TaskSkip, LookSwap, PasteFiles, MoveFiles, ReplaceFiles, MergeFiles, UndoFiles, SpaceSave, SpaceDrop, SpaceStay, LinkOpen, LinkCopy, ProfileDrop, ChatWrite, ChatRefuse, ChatHalt, ChatClear, ChatUndo, ChatSwitch, ChatForget, AutoAllow, AutoDeny, AutoOpen, NbDeleteRunning, ProfileImport }
+pub enum Answer { Save, Discard, Cancel, Overwrite, Reload, Import, Trash, Replace, Trust, Distrust, GitDiscard, Git { pick: GitPick }, GitPublish, GitSync, GitSyncAlways, TermPaste, TermLine, TaskRestart, TaskEnd, TaskSave, TaskSkip, LookSwap, PasteFiles, MoveFiles, ReplaceFiles, MergeFiles, UndoFiles, SpaceSave, SpaceDrop, SpaceStay, LinkOpen, LinkCopy, ProfileDrop, ChatWrite, ChatRefuse, ChatHalt, ChatClear, ChatUndo, ChatSwitch, ChatForget, AutoAllow, AutoDeny, AutoOpen, NbDeleteRunning, ProfileImport, RedoFiles, DebugAnyway, DebugShowErrors, DebugAbort, QuitDebugging, DeleteForever, DeleteReadonly, Unlock }
 pub struct Question { pub file: u64, pub title: str, pub detail: str, pub answers: Vec<(str, Answer)> }
 
 /// What only the window can do.
@@ -103,6 +105,10 @@ pub enum Grab { None, Cell, Text { group: u64, unit: u64, from: u64, to: u64 }, 
 
 pub struct App {
     pub root: str = ""
+    /// A debug session has been started in this window, for `debug.openDebug` and `showInStatusBar`.
+    pub debug_ran: bool = false
+    /// Closed files that still have their undo history.
+    pub closed: Vec<Closed> = []
     /// The profile's own folder, and the one all profiles share when that's another. See profiles.blood.
     pub home: str = ""
     pub base: str = ""
@@ -518,7 +524,7 @@ pub fn App.peek_at(mut a: App, id: u64) {
         a.remember_view(g, k)
         a.groups[g].tabs[k] = Tab { file: id, preview: true }
         a.groups[g].at = k
-        if !a.is_shown(was) && a.index(was) is .Some(i) { a.untell(i); let _ = try a.files.remove(i) }
+        if !a.is_shown(was) && a.index(was) is .Some(i) { a.drop_file(i) }
         a.take_view()
         a.recall_view(g)
         return
@@ -548,8 +554,9 @@ pub fn App.load_file(mut a: App, path: str) -> Option<u64> needs { std.sys.Fs } 
     let l = try { load(path, "", usual)? } catch { e => { a.say("Can't open ${base_name(path)}. ${explain(e)}"); return .None } }
     // What a replacement did to it can be undone here, as if it had been open.
     let kept = a.with_swap(path, l)
-    let doc = match move kept { .Some(d) => d, .None => codered.core.Doc.new(move l.text) }
-    doc.read_only = l.read_only
+    let had: Option<codered.core.Doc> = match move kept { .Some(d) => Option<codered.core.Doc>.Some(move d), .None => a.restored(path, l.text[..]) }
+    let doc = match move had { .Some(d) => d, .None => codered.core.Doc.new(move l.text) }
+    doc.read_only = a.sealed(path, l.damaged, l.locked)
     let f = a.format_at(path, language_id(a.highlighter(base_name(path), path, first_line(doc.buf)).language))
     if doc.buf.len() == 0 { f.start(mut doc) } else if !f.detect_indentation { doc.indent = f.indent() } else if f.indent() != (codered.core.Indent {}) { doc.guess_indent(f.indent()) }
     let i = a.add(path, base_name(path), move doc)
@@ -558,6 +565,7 @@ pub fn App.load_file(mut a: App, path: str) -> Option<u64> needs { std.sys.Fs } 
     a.files[i].encoding = l.encoding.clone()
     a.files[i].stamp = l.stamp
     a.files[i].damaged = l.damaged
+    a.files[i].locked = l.locked
     if l.damaged { a.say("${base_name(path)} isn't ${encoding_name(l.encoding)}. It's open read-only, with the unreadable parts shown as \u{FFFD}. Click the encoding below to read it as something else.") }
     .Some(i)
 }
@@ -585,7 +593,7 @@ pub fn App.save(mut a: App, i: u64, force: bool) -> bool needs { std.sys.Fs, std
 /// Cleans up as the settings ask, in upstream's order. `spare` leaves the cursors' surroundings.
 priv fn App.groom(mut a: App, i: u64, spare: bool) {
     let f = a.format_of(i)
-    if f.trim_spaces && a.files[i].doc.trim_ends(spare) { a.edited(i) }
+    if f.trim_spaces && a.trim_ends(i, spare) { a.edited(i) }
     if f.final_newline && a.files[i].doc.end_last_line() { a.edited(i) }
     if f.trim_newlines && a.files[i].doc.trim_last_lines(spare) { a.edited(i) }
 }
@@ -600,8 +608,10 @@ priv fn App.auto_save(mut a: App, i: u64, spare: bool) needs { std.sys.Fs, std.o
     let done = a.put_away(i, false, spare)
     a.files[i].tried = a.files[i].doc.version
     if done { a.after_save(i); return }
-    if a.question is .Some(_) {
+    if a.question is .Some(q) {
+        let locked = q.answers[0].1 is .Unlock
         a.question = .None
+        if locked { return }
         a.files[i].conflict = true
         let n = a.files[i].name.clone()
         a.say("$n has changed on disk, so it wasn't saved by itself. Save it to decide.")
@@ -651,9 +661,11 @@ priv fn App.put_away(mut a: App, i: u64, force: bool, spare: bool) -> bool needs
     // A new file has nothing to compare with, unless somebody made one meanwhile.
     let on_remote = a.remote_file(path)
     let first = if on_remote { a.files[i].unborn } else { a.files[i].unborn && (try std.sys.Fs.stat(path)).is_err() }
-    let expect: Option<Stamp> = if force || first { .None } else { .Some(a.files[i].stamp) }
+    // `files.saveConflictResolution`: what's here may go over what was written there since.
+    let over = force || a.format_of(i).save_conflict == "overwriteFileOnDisk"
+    let expect: Option<Stamp> = if over || first { .None } else { .Some(a.files[i].stamp) }
     let written = a.files[i].stamp
-    let done = if on_remote { a.save_remote(path, raw, force || first, written) } else { try save(path, raw, expect) }
+    let done = if on_remote { a.save_remote(path, raw, over || first, written) } else { try save(path, raw, expect) }
     a.stale = true
     match move done {
         .Ok(stamp) => {
@@ -670,7 +682,14 @@ priv fn App.put_away(mut a: App, i: u64, force: bool, spare: bool) -> bool needs
             a.question = .Some(Question { file: a.files[i].id, title: "$name has changed $where.", detail: "Saving now replaces what was written there since you opened it.", answers: [("Overwrite", .Overwrite), ("Use Version on Disk", .Reload), ("Cancel", .Cancel)] })
             false
         }
-        .Err(.ReadOnly) => { a.say("$name is read-only."); false }
+        .Err(.ReadOnly) => {
+            a.say("$name is read-only.")
+            // Only a text that may be edited is offered a way to unlock its file.
+            if !on_remote && !a.files[i].doc.read_only && a.question is .None {
+                a.question = .Some(Question { file: a.files[i].id, title: "Failed to save '$name': File is read-only.", detail: "Select 'Overwrite' to attempt to make it writeable.", answers: [("Overwrite", .Unlock), ("Cancel", .Cancel)] })
+            }
+            false
+        }
         .Err(.Failed { why }) => { a.say("Couldn't save $name. $why Your changes are still here."); false }
     }
 }
@@ -697,7 +716,8 @@ pub fn App.save_to(mut a: App, id: u64, path: Option<str>) needs { std.sys.Fs, s
     // The panel asked about replacing already.
     if a.save(i, true) {
         a.files[i].paint = a.highlighter(base_name(p), p, first_line(a.files[i].doc.buf))
-        a.files[i].doc.read_only = false
+        a.files[i].locked = false
+        a.files[i].doc.read_only = a.sealed(p, false, false)
         a.unbook(id)
         a.sync_books()
         a.remember(p)
@@ -715,7 +735,7 @@ pub fn App.reload(mut a: App, i: u64) needs { std.sys.Fs, std.sys.Process } {
     let want = if a.files[i].chosen { a.files[i].encoding.clone() } else { "" }
     let l = try { load(path, want, usual)? } catch { e => { a.say("Can't read ${base_name(path)}. ${explain(e)}"); return } }
     let doc = codered.core.Doc.new(move l.text)
-    doc.read_only = l.read_only
+    doc.read_only = a.sealed(path, l.damaged, l.locked)
     doc.indent = a.files[i].doc.indent
     // Whatever was worked out from the old text has to notice.
     doc.version = a.files[i].doc.version + 1
@@ -730,6 +750,7 @@ pub fn App.reload(mut a: App, i: u64) needs { std.sys.Fs, std.sys.Process } {
     a.files[i].encoding = l.encoding.clone()
     a.files[i].stamp = l.stamp
     a.files[i].damaged = l.damaged
+    a.files[i].locked = l.locked
     a.files[i].conflict = false
     a.stale = true
 }
@@ -750,7 +771,7 @@ pub fn App.check_disk(mut a: App) needs { std.sys.Fs, std.sys.Process } {
             continue
         } }
         if s == a.files[i].stamp { continue }
-        if a.files[i].doc.dirty() { a.files[i].conflict = true; let n = a.files[i].name.clone(); a.say("$n has changed on disk. Your changes are kept until you decide.") } else { a.reload(i) }
+        if !a.files[i].doc.dirty() { a.reload(i) } else if a.format_of(i).save_conflict != "overwriteFileOnDisk" { a.files[i].conflict = true; let n = a.files[i].name.clone(); a.say("$n has changed on disk. Your changes are kept until you decide.") }
     }
     for id in closing { a.forget(id) }
 }
@@ -763,7 +784,7 @@ pub fn App.drop_tab(mut a: App, g: u64, at: u64) {
     if at < front { a.groups[g].at = front - 1 } else if at == front || front >= a.groups[g].tabs.len() { a.groups[g].at = a.next_front(g, at) }
     // `workbench.editor.closeEmptyGroups`.
     if a.groups[g].tabs.is_empty() && a.groups.len() > 1 && a.settings.tabbing.close_empty { a.drop_group(g) }
-    if !a.is_shown(id) && a.index(id) is .Some(i) { a.untell(i); let _ = try a.files.remove(i) }
+    if !a.is_shown(id) && a.index(id) is .Some(i) { a.drop_file(i) }
     a.take_view()
     a.stale = true
 }
@@ -781,6 +802,17 @@ pub fn App.close_tab(mut a: App, g: u64, at: u64) needs { std.sys.Fs, std.os.Lib
 }
 
 pub fn App.quit(mut a: App) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    // `debug.confirmOnExit`.
+    if a.settings.debugging.confirm_on_exit == "always" && a.debugging() {
+        let title = if a.debug.sessions.len() == 1 { "There is an active debug session, are you sure you want to stop it?" } else { "There are active debug sessions, are you sure you want to stop them?" }
+        a.question = .Some(Question { file: 0, title, detail: "", answers: [("Stop Debugging", .QuitDebugging), ("Cancel", .Cancel)] })
+        a.stale = true
+        return
+    }
+    a.quit_now()
+}
+
+priv fn App.quit_now(mut a: App) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
     // Nothing to ask when everything unsaved will be there again at the next start.
     if a.settings.hot_exit && a.keep(true) { a.note_root(); a.quitting = true; return }
     a.leaving = .Some(Leaving { files: [f.id for f in a.files], then: .Quit })
@@ -852,8 +884,15 @@ pub fn App.answer(mut a: App, n: u64) needs { std.sys.Fs, std.os.Libc, std.sys.P
     if q.answers[n].1 is .Trash { a.trash_now(); return }
     if q.answers[n].1 is .PasteFiles | .MoveFiles { a.hand_over(q.answers[n].1 is .MoveFiles); return }
     match q.answers[n].1 {
+        .DebugAnyway => { a.debug_anyway(q.file); return }
+        .DebugShowErrors => { a.debug_show_errors(q.file); return }
+        .DebugAbort => { a.debug_abort(q.file); return }
+        .QuitDebugging => { a.stop_debug_all(); a.quit_now(); return }
+        .DeleteForever => { a.delete_now(); return }
+        .DeleteReadonly => { a.confirm_delete(); return }
         .ReplaceFiles | .MergeFiles => { a.place_taken(q.answers[n].1 is .MergeFiles); return }
         .UndoFiles => { a.reverse(false); return }
+        .RedoFiles => { a.reverse(true); return }
         .LinkOpen | .LinkCopy => { a.link_answer(q.answers[n].1); return }
         .SpaceSave | .SpaceDrop | .SpaceStay => { a.space_answer(q.answers[n].1); return }
         .Trust | .Distrust => { a.set_trust(q.answers[n].1 is .Trust); return }
@@ -881,10 +920,11 @@ pub fn App.answer(mut a: App, n: u64) needs { std.sys.Fs, std.os.Libc, std.sys.P
     let .Some(i) = a.index(q.file) else { return }
     match q.answers[n].1 {
         .Replace => { let path = a.going.clone(); a.save_to(q.file, .Some(path)) }
-        .Cancel | .Import | .Trash | .Trust | .Distrust | .GitDiscard | .Git { .. } | .GitPublish | .GitSync | .GitSyncAlways | .TermPaste | .TermLine | .TaskRestart | .TaskEnd | .TaskSave | .TaskSkip | .LookSwap | .PasteFiles | .MoveFiles | .ReplaceFiles | .MergeFiles | .UndoFiles | .LinkOpen | .LinkCopy | .ProfileDrop | .ProfileImport | .SpaceSave | .SpaceDrop | .SpaceStay | .ChatWrite | .ChatRefuse | .ChatHalt | .ChatClear | .ChatUndo | .ChatSwitch | .ChatForget | .AutoAllow | .AutoDeny | .AutoOpen | .NbDeleteRunning => a.leaving = .None
+        .Cancel | .Import | .Trash | .Trust | .Distrust | .GitDiscard | .Git { .. } | .GitPublish | .GitSync | .GitSyncAlways | .TermPaste | .TermLine | .TaskRestart | .TaskEnd | .TaskSave | .TaskSkip | .LookSwap | .PasteFiles | .MoveFiles | .ReplaceFiles | .MergeFiles | .UndoFiles | .LinkOpen | .LinkCopy | .ProfileDrop | .ProfileImport | .SpaceSave | .SpaceDrop | .SpaceStay | .ChatWrite | .ChatRefuse | .ChatHalt | .ChatClear | .ChatUndo | .ChatSwitch | .ChatForget | .AutoAllow | .AutoDeny | .AutoOpen | .NbDeleteRunning | .RedoFiles | .DebugAnyway | .DebugShowErrors | .DebugAbort | .QuitDebugging | .DeleteForever | .DeleteReadonly => a.leaving = .None
         // Only an untitled file, or one with a new question, still has a way on from here. Anything
         // else that couldn't be saved calls the leaving off, or it would happen much later.
-        .Save => if a.save(i, false) { a.go_on() } else if !a.files[i].path.is_empty() && a.question is .None { a.leaving = .None }
+        .Save => if a.save(i, false) { a.go_on() } else if !a.files[i].path.is_empty() && (a.question is .None || a.question is .Some(asked) && asked.answers[0].1 is .Unlock) { a.leaving = .None }
+        .Unlock => if a.unlock_save(i) { a.go_on() } else if a.question is .None { a.leaving = .None }
         .Overwrite => if a.save(i, true) { a.go_on() } else { a.leaving = .None }
         .Reload => { a.reload(i); a.go_on() }
         .Discard => {
@@ -1574,7 +1614,8 @@ pub fn App.config(a: App, name: str) -> str { join(a.home, name) }
 /// Reads the settings, the keys and the files opened lately.
 pub fn App.load_config(mut a: App) needs { std.sys.Fs, std.sys.Process } {
     a.told.config = a.config_stamps()
-    let font = (a.settings.font_size, a.settings.font_family.clone(), a.settings.term.size, a.settings.term.family.clone(), a.settings.git_opts.input_size)
+    let font = (a.settings.font_size, a.settings.font_family.clone(), a.settings.term.size, a.settings.term.family.clone(), a.types_used())
+    let console = a.settings.debugging.console_family.clone()
     let had_git = a.settings.git
     let had_status = a.status_asked()
     let problem_order = a.settings.problem_order.clone()
@@ -1636,7 +1677,8 @@ pub fn App.load_config(mut a: App) needs { std.sys.Fs, std.sys.Process } {
     a.theme_terms()
     let known = (try std.sys.Fs.read_text(join(a.shared(), "recent"))).ok() ?? ""
     if a.recent.is_empty() { a.recent = [l.clone() for l in known.lines() if !l.is_empty()] }
-    if font.0 != a.settings.font_size || font.1 != a.settings.font_family || font.2 != a.settings.term.size || font.3 != a.settings.term.family || font.4 != a.settings.git_opts.input_size { a.wants.push(.Font) }
+    if font.0 != a.settings.font_size || font.1 != a.settings.font_family || font.2 != a.settings.term.size || font.3 != a.settings.term.family || font.4 != a.types_used() || console != a.settings.debugging.console_family { a.wants.push(.Font) }
+    a.reseal()
     a.load_trust()
     if servers != a.settings.servers { a.servers_changed(servers) }
     if had_git != a.settings.git { a.start_git() }
@@ -1754,7 +1796,7 @@ pub fn App.run(mut a: App, cmd: Cmd) needs { std.sys.Fs, std.os.Libc, std.sys.Pr
         .SwapLetters => a.edit { mut d => { let _ = d.swap_letters() } }
         .TextLeft => a.edit { mut d => { let _ = d.move_text(false) } }
         .TextRight => a.edit { mut d => { let _ = d.move_text(true) } }
-        .TrimEnds => a.edit { mut d => { let _ = d.trim_ends(false) } }
+        .TrimEnds => if a.here() is .Some(i) && !a.files[i].doc.read_only && a.trim_ends(i, false) { a.edited(i) }
         .DropBrackets => a.edit { mut d => { let _ = d.drop_brackets(100_000) } }
         .PartCutLeft => a.edit { mut d => { let _ = d.delete_part_left() } }
         .PartCutRight => a.edit { mut d => { let _ = d.delete_part_right() } }

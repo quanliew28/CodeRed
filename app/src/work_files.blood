@@ -1,0 +1,143 @@
+/// What the `files.*` settings do to open files: which are read-only, overwriting one that's
+/// locked, what a save leaves in strings, and undo that outlives a tab.
+namespace codered
+
+/// A closed file's text with its history, for `files.restoreUndoStack`.
+pub struct Closed { pub path: str, pub doc: codered.core.Doc }
+
+/// As upstream bounds what closed files may keep: by how much text it is.
+priv const CLOSED_MOST: u64 = 20 * 1024 * 1024
+
+priv fn App.readonly_rules_match(a: App, rules: Vec<Rule>, path: str) -> bool {
+    if rules.is_empty() { return false }
+    let root = a.root_of(path)
+    let rel = if root.is_empty() || path == root { path.clone() } else { below_dir(path, root) }
+    let none: Vec<str> = []
+    if hidden(rules.clone(), rel, none.clone()) { return true }
+    rules.any({ (r: Rule) -> bool => r.absolute }) && hidden([r.clone() for r in rules if r.absolute], path, none)
+}
+
+/// What `files.readonlyInclude` and `files.readonlyExclude` say of a path, and nothing when neither
+/// names it. Our own settings and the workspace file are never read-only.
+pub fn App.configured_readonly(a: App, path: str) -> Option<bool> {
+    if path.is_empty() || path == a.space || within(path, a.home) || within(path, a.shared()) { return .None }
+    let (include, exclude) = match a.root_at(path) {
+        .Some(k) => (a.folders[k].own.keeping.readonly_include.clone(), a.folders[k].own.keeping.readonly_exclude.clone())
+        .None => (a.settings.keeping.readonly_include.clone(), a.settings.keeping.readonly_exclude.clone())
+    }
+    if !a.readonly_rules_match(include, path) { return .None }
+    .Some(!a.readonly_rules_match(exclude, path))
+}
+
+/// Whether a file opens so that it can't be edited: it couldn't be read whole, the settings say so,
+/// or its permissions do and `files.readonlyFromPermissions` heeds them.
+pub fn App.sealed(a: App, path: str, damaged: bool, locked: bool) -> bool {
+    damaged || match a.configured_readonly(path) { .Some(x) => x, .None => locked && a.settings.keeping.readonly_permissions }
+}
+
+/// Applies changed settings to the files that are open.
+pub fn App.reseal(mut a: App) {
+    for i in 0..a.files.len() {
+        let path = a.files[i].path.clone()
+        if path.is_empty() || !a.files[i].view.is_empty() || a.remote_file(path) || a.book_of(a.files[i].id) is .Some(_) { continue }
+        let shut = a.sealed(path, a.files[i].damaged, a.files[i].locked)
+        a.files[i].doc.read_only = shut
+    }
+}
+
+/// "Overwrite" for a file whose permissions don't allow writing: allows it, then saves.
+pub fn App.unlock_save(mut a: App, i: u64) -> bool needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let real = real_path(a.files[i].path)
+    let name = a.files[i].name.clone()
+    match try std.sys.Fs.stat(real) {
+        .Ok(s) => match try std.sys.Fs.open(real, .Read) {
+            .Ok(fd) => {
+                let done = try std.sys.set_file_mode(fd, s.mode.to_u32() | 0x80)
+                let _ = try std.sys.Fs.close(move fd)
+                if done is .Err(e) { a.say("Couldn't save $name. ${explain(e)}"); return false }
+            }
+            .Err(e) => { a.say("Couldn't save $name. ${explain(e)}"); return false }
+        }
+        .Err(e) => { a.say("Couldn't save $name. ${explain(e)}"); return false }
+    }
+    a.files[i].locked = false
+    let done = a.save(i, false)
+    if done { a.after_save(i) }
+    done
+}
+
+/// Takes the blanks from the ends of lines. With `files.trimTrailingWhitespaceInRegexAndStrings`
+/// off, lines that end inside a string or a regular expression keep theirs.
+pub fn App.trim_ends(mut a: App, i: u64, spare: bool) -> bool {
+    let keep: Vec<bool> = []
+    if !a.format_of(i).trim_in_strings {
+        let ends: Vec<(u64, u64)> = []
+        for n in 0..a.files[i].doc.buf.line_count() {
+            let start = a.files[i].doc.buf.line_start(n)
+            let end = a.files[i].doc.buf.line_end(n)
+            let from = end
+            while from > start && (a.files[i].doc.buf.byte_at(from - 1) == ' ' || a.files[i].doc.buf.byte_at(from - 1) == '\t') { from -= 1 }
+            if from < end { ends.push((n, from - start)) }
+        }
+        if !ends.is_empty() {
+            let spans = a.files[i].colours(0, ends[ends.len() - 1].0 + 1)
+            for (n, at) in ends {
+                if n >= spans.len() { continue }
+                if !spans[n].any({ (s: syntax.Span) -> bool => s.start <= at && at < s.end && s.tone is .StringLit }) { continue }
+                while keep.len() < n { keep.push(false) }
+                keep.push(true)
+            }
+        }
+    }
+    a.files[i].doc.trim_ends(spare, keep)
+}
+
+/// Drops a file nobody shows any more, keeping its history for when it's opened again.
+pub fn App.drop_file(mut a: App, i: u64) {
+    a.untell(i)
+    let keep = a.settings.keeping.restore_undo && !a.files[i].path.is_empty() && a.files[i].view.is_empty() && !a.remote_file(a.files[i].path)
+    let got = try a.files.remove(i)
+    let .Ok(f) = move got else { return }
+    if !keep { return }
+    let File { path, doc, .. } = move f
+    if !doc.can_undo() && !doc.can_redo() { return }
+    let _ = a.take_closed(path)
+    a.closed.push(Closed { path, doc: move doc })
+    let size: u64 = 0
+    for c in a.closed { size += c.doc.buf.len() }
+    while size > CLOSED_MOST && !a.closed.is_empty() {
+        size -= a.closed[0].doc.buf.len()
+        let _ = try a.closed.remove(0)
+    }
+}
+
+priv fn App.take_closed(mut a: App, path: str) -> Option<codered.core.Doc> {
+    for k in 0..a.closed.len() {
+        if a.closed[k].path != path { continue }
+        let got = try a.closed.remove(k)
+        let .Ok(c) = move got else { return .None }
+        let Closed { doc, .. } = move c
+        return .Some(move doc)
+    }
+    .None
+}
+
+/// The history a file had when it was closed, if it's still the text it was then.
+pub fn App.restored(mut a: App, path: str, text: [u8]) -> Option<codered.core.Doc> {
+    let held = a.take_closed(path)
+    let .Some(doc) = move held else { return .None }
+    if !a.settings.keeping.restore_undo || doc.buf.len() != text.len() || doc.buf.read(0, doc.buf.len()) != text.to_vec() { return .None }
+    doc.set_cursor(0)
+    doc.mark_saved()
+    doc.version += 1
+    .Some(move doc)
+}
+
+/// Where a file dialog starts when nothing else suggests a place, no folder and no file being open:
+/// `files.dialog.defaultPath`, if it's a whole path to something that's there.
+pub fn App.dialog_dir(a: App) -> Option<str> needs { std.sys.Fs } {
+    let path = a.settings.keeping.dialog_path.clone()
+    if !a.root.is_empty() || a.files.any({ (f: File) -> bool => !f.path.is_empty() }) || !path.starts_with("/") && !(path.len() > 2 && path[1..3] == ":\\") { return .None }
+    if (try std.sys.Fs.stat(path)).is_err() { return .None }
+    .Some(path)
+}

@@ -1,0 +1,284 @@
+/// The `files.*` and `problems.*` settings that decide what may be edited, deleted and shown.
+namespace codered
+
+priv fn App.sets(mut a: App, json: str) { a.settings = Settings.parse(json); a.reseal() }
+priv fn lock(path: str) -> bool needs { std.sys.Fs, std.sys.Process } { (try chmod(path, "444")).is_ok() }
+priv fn App.row_named(mut a: App, name: str) { a.row = .None; for i in 0..a.rows.len() { if a.rows[i].name == name { a.row = .Some(i) } }; a.focus = .Tree }
+priv fn bad(m: str) -> codered.lsp.Problem { codered.lsp.Problem { range: codered.lsp.Range { start: codered.lsp.Pos { line: 0, ch: 0 }, end: codered.lsp.Pos { line: 0, ch: 2 } }, severity: .Error, message: m.clone(), source: "cc" } }
+priv fn App.closes(mut a: App) needs { std.sys.Fs, std.os.Libc, std.sys.Process } { a.run(.CloseTab) }
+priv fn trashed_paths(a: App) -> Vec<str> { let out: Vec<str> = []; for w in a.wants { if w is .Trash { path } { out.push(path.clone()) } }; out }
+
+test "files settings: readonly globs and permissions decide what may be edited" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert lay(dir, [("a.txt", "a\n"), ("gen/b.txt", "b\n"), ("gen/keep.txt", "k\n"), ("locked.txt", "l\n")])
+            assert lock("$dir/locked.txt") && lock("$dir/gen/keep.txt")
+            // By default neither names nor permissions stop an edit.
+            assert a.open("$dir/locked.txt") && !a.files[a.here() ?? 9].doc.read_only
+            assert a.open("$dir/gen/b.txt") && !a.files[a.here() ?? 9].doc.read_only
+            // Changing the settings applies to what's already open.
+            a.sets("{\"files.readonlyInclude\": {\"gen/**\": true, \"a.txt\": false}, \"files.readonlyExclude\": {\"**/keep.txt\": true}}")
+            assert a.files[a.here() ?? 9].doc.read_only
+            a.types("x")
+            assert a.text() == "b\n"
+            assert a.open("$dir/a.txt") && !a.files[a.here() ?? 9].doc.read_only
+            assert a.open("$dir/gen/keep.txt") && !a.files[a.here() ?? 9].doc.read_only
+            assert a.open("$dir/locked.txt") && !a.files[a.here() ?? 9].doc.read_only
+            a.sets("{\"files.readonlyFromPermissions\": true, \"files.readonlyExclude\": {\"**/keep.txt\": true}}")
+            assert a.files[a.here() ?? 9].doc.read_only
+            // Excluding alone says nothing; including and then excluding overrides the permissions.
+            assert a.open("$dir/gen/keep.txt") && a.files[a.here() ?? 9].doc.read_only
+            a.sets("{\"files.readonlyFromPermissions\": true, \"files.readonlyInclude\": {\"**/keep.txt\": true}, \"files.readonlyExclude\": {\"gen/*\": true}}")
+            assert !a.files[a.here() ?? 9].doc.read_only
+        }?
+    }
+}
+
+test "files settings: a locked file is unlocked only after Overwrite" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert lay(dir, [("r.txt", "one\n")]) && lock("$dir/r.txt")
+            assert a.open("$dir/r.txt")
+            a.types("x")
+            a.run(.Save)
+            assert a.question is .Some(q) && q.title == "Failed to save 'r.txt': File is read-only." && [x.0.clone() for x in q.answers] == ["Overwrite", "Cancel"]
+            assert says("$dir/r.txt") == "one\n"
+            a.keys("escape")
+            assert a.question is .None && says("$dir/r.txt") == "one\n" && a.files[0].doc.dirty()
+            // Quitting with it unsaved stops at the same question, and Cancel keeps the window.
+            a.quit()
+            a.answer(0)
+            assert !a.quitting && a.question is .Some(_)
+            a.answer(1)
+            assert !a.quitting && says("$dir/r.txt") == "one\n"
+            a.run(.Save)
+            a.answer(0)
+            assert says("$dir/r.txt") == "xone\n" && !a.files[0].doc.dirty()
+        }?
+    }
+}
+
+test "files settings: saveConflictResolution asks, or writes over what's there" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert lay(dir, [("a.txt", "one\n")])
+            assert a.open("$dir/a.txt")
+            a.types("mine ")
+            assert (try write("$dir/a.txt", "theirs, longer\n")).is_ok()
+            a.check_disk()
+            assert a.files[0].conflict
+            a.run(.Save)
+            assert a.question is .Some(q) && [x.0.clone() for x in q.answers] == ["Overwrite", "Use Version on Disk", "Cancel"]
+            assert says("$dir/a.txt") == "theirs, longer\n"
+            a.keys("escape")
+            a.sets("{\"files.saveConflictResolution\": \"overwriteFileOnDisk\"}")
+            a.run(.Save)
+            assert a.question is .None && says("$dir/a.txt") == "mine one\n"
+            // A change seen while there are unsaved ones is no conflict then.
+            a.types("again ")
+            assert (try write("$dir/a.txt", "theirs once more\n")).is_ok()
+            a.check_disk()
+            assert !a.files[0].conflict
+            a.run(.Save)
+            assert a.question is .None && says("$dir/a.txt") == "mine again one\n"
+        }?
+    }
+}
+
+test "files settings: trimming leaves the blanks in strings when told to" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            let text = "let a = 1;   \nlet s = `  \nin  \n`;  \n"
+            for (json, want) in [("{\"files.trimTrailingWhitespace\": true}", "let a = 1;\nlet s = `\nin\n`;\n"), ("{\"files.trimTrailingWhitespace\": true, \"files.trimTrailingWhitespaceInRegexAndStrings\": false}", "let a = 1;\nlet s = `  \nin  \n`;\n"), ("{\"files.trimTrailingWhitespace\": true, \"[javascript]\": {\"files.trimTrailingWhitespaceInRegexAndStrings\": false}}", "let a = 1;\nlet s = `  \nin  \n`;\n")] {
+                assert lay(dir, [("a.js", text.clone())])
+                a.sets(json)
+                assert a.open("$dir/a.js")
+                a.types(" ")
+                a.keys("backspace")
+                a.run(.Save)
+                assert says("$dir/a.js") == want
+                a.closes()
+            }
+        }?
+    }
+}
+
+test "files settings: restoreUndoStack brings back the history of an unchanged file" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            for (json, kept) in [("{}", true), ("{\"files.restoreUndoStack\": false}", false)] {
+                assert lay(dir, [("a.txt", "one\n")])
+                a.sets(json)
+                assert a.open("$dir/a.txt")
+                // A file opened again has its cursor where it was: `workbench.editor.restoreViewState`.
+                a.files[0].doc.set_cursor(0)
+                a.types("x")
+                a.run(.Save)
+                a.closes()
+                assert a.files.is_empty()
+                assert a.open("$dir/a.txt") && a.files[0].doc.can_undo() == kept && !a.files[0].doc.dirty()
+                a.run(.Undo)
+                assert a.text() == (if kept { "one\n" } else { "xone\n" })
+                if kept { a.run(.Redo); assert a.text() == "xone\n" && !a.files[0].doc.dirty() }
+                a.closes()
+                // Somebody else's text has no history here.
+                assert (try write("$dir/a.txt", "another\n")).is_ok()
+                assert a.open("$dir/a.txt") && !a.files[0].doc.can_undo() && a.text() == "another\n"
+                a.closes()
+            }
+        }?
+    }
+}
+
+test "files settings: enableTrash off deletes for good, and only after asking" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert lay(dir, [("a.txt", "a\n"), ("box/in.txt", "in\n")])
+            a.sets("{\"files.enableTrash\": false}")
+            a.load_tree()
+            a.row_named("a.txt")
+            a.run(.Delete)
+            assert a.question is .Some(q) && q.title == "Are you sure you want to permanently delete 'a.txt'?" && q.detail == "You can restore this file using the Undo command." && q.answers[0].0 == "Delete"
+            a.keys("escape")
+            assert a.question is .None && there("$dir/a.txt") && a.wants.is_empty()
+            a.row_named("a.txt")
+            a.run(.Delete)
+            a.answer(0)
+            assert !there("$dir/a.txt") && trashed_paths(a).is_empty()
+            // The file can be undone; redoing it deletes again, so it's asked about.
+            a.focus = .Tree
+            a.keys("cmd+z")
+            assert a.question is .None && says("$dir/a.txt") == "a\n"
+            a.focus = .Tree
+            a.keys("cmd+shift+z")
+            assert a.question is .Some(q) && q.title.starts_with("Would you like to redo") && there("$dir/a.txt")
+            a.answer(1)
+            assert there("$dir/a.txt")
+            a.focus = .Tree
+            a.keys("cmd+shift+z")
+            a.answer(0)
+            assert !there("$dir/a.txt") && trashed_paths(a).is_empty()
+            // A folder can't be undone, and says so. Not even confirmDelete off may drop unsaved text silently.
+            assert a.open("$dir/box/in.txt")
+            a.types("typed ")
+            a.settings.ask_delete = false
+            a.load_tree()
+            a.row_named("box")
+            a.run(.Delete)
+            assert a.question is .Some(q) && q.title == "You are deleting a folder box with unsaved changes in 1 file. Do you want to continue?" && q.detail == "Your changes will be lost if you don't save them."
+            a.keys("escape")
+            assert there("$dir/box/in.txt")
+            a.row_named("box")
+            a.run(.Delete)
+            a.answer(0)
+            assert !there("$dir/box") && trashed_paths(a).is_empty()
+        }?
+    }
+}
+
+test "files settings: enableTrash names folders as irreversible, and a link goes without its target" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert lay(dir, [("box/in.txt", "in\n"), ("far/stays.txt", "s\n")])
+            assert (try std.sys.Fs.symlink("$dir/far", "$dir/link")).is_ok()
+            a.sets("{\"files.enableTrash\": false}")
+            a.load_tree()
+            a.row_named("box")
+            a.run(.Delete)
+            assert a.question is .Some(q) && q.title == "Are you sure you want to permanently delete 'box' and its contents?" && q.detail == "This action is irreversible!"
+            a.answer(0)
+            assert !there("$dir/box") && a.deeds.is_empty()
+            a.row_named("link")
+            a.run(.Delete)
+            a.answer(0)
+            assert !there("$dir/link") && says("$dir/far/stays.txt") == "s\n"
+        }?
+    }
+}
+
+test "files settings: deleting what is configured read-only is asked about first" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert lay(dir, [("a.txt", "a\n")])
+            a.sets("{\"files.readonlyInclude\": {\"a.txt\": true}, \"explorer.confirmDelete\": false}")
+            a.load_tree()
+            a.row_named("a.txt")
+            a.run(.Delete)
+            assert a.question is .Some(q) && q.title == "You are deleting a file a.txt that is configured to be read-only. Do you want to continue?" && q.detail == "The read-only protection will be overridden if you continue." && q.answers[0].0 == "Continue"
+            assert a.wants.is_empty()
+            a.keys("escape")
+            assert a.wants.is_empty()
+            a.row_named("a.txt")
+            a.run(.Delete)
+            a.answer(0)
+            assert trashed_paths(a) == ["$dir/a.txt"]
+        }?
+    }
+}
+
+test "problems settings: the file in front is revealed, and the status line and marks follow" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert lay(dir, [("a.c", "one\ntwo\n"), ("b.c", "one\ntwo\n")])
+            a.w = 1200.0
+            a.h = 800.0
+            for (json, reveals) in [("{}", true), ("{\"problems.autoReveal\": false}", false)] {
+                a.sets(json)
+                assert a.open("$dir/a.c")
+                a.note_problems("c", "$dir/a.c", [bad("a-err")])
+                a.note_problems("c", "$dir/b.c", [bad("b-err")])
+                a.open_dock(.Problems)
+                a.troubles[1].open = false
+                a.dock.revealed = ""
+                assert a.open("$dir/b.c")
+                a.paint()
+                assert a.canvas.words().contains("b-err") == reveals
+            }
+            // The problem under the cursor is said in the status bar only when asked for.
+            a.sets("{}")
+            a.dock.open = false
+            assert a.open("$dir/a.c")
+            a.files[a.here() ?? 9].problems = [bad("a-err")]
+            a.files[a.here() ?? 9].doc.set_cursor(1)
+            a.paint()
+            assert !a.canvas.words().contains("a-err")
+            a.sets("{\"problems.showCurrentInStatus\": true}")
+            a.paint()
+            assert a.canvas.words().contains("a-err")
+            // With problems not shown there are no waves, no marks, and the status bar says so.
+            let i = a.here() ?? 9
+            assert a.shown_marks(i).len() == 1 && a.marks_of_trouble().len() > 0
+            a.sets("{\"problems.visibility\": false, \"problems.showCurrentInStatus\": true}")
+            assert a.shown_marks(i).is_empty() && a.marks_of_trouble().len() == 0
+            a.paint()
+            let words = a.canvas.words()
+            assert words.contains("\nOff\n") && !words.contains("a-err")
+            // The list itself still has them.
+            a.open_dock(.Problems)
+            a.paint()
+            assert a.canvas.words().contains("a-err")
+        }?
+    }
+}
+
+test "files settings: dialog.defaultPath is where dialogs start with nothing else to go by" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert lay(dir, [("a.txt", "a")])
+            let set = "{\"files.dialog.defaultPath\": \"$dir\"}"
+            a.sets(set)
+            // A folder or an open file comes first.
+            assert a.dialog_dir() is .None
+            a.root = ""
+            assert a.dialog_dir() == Option<str>.Some(dir.clone())
+            assert a.open("$dir/a.txt") && a.dialog_dir() is .None
+            a.closes()
+            // The default, a path that isn't whole or isn't there, and a workspace's say are nothing.
+            for json in ["{}", "{\"files.dialog.defaultPath\": \"sub\"}", "{\"files.dialog.defaultPath\": \"$dir/none\"}"] {
+                a.sets(json)
+                assert a.dialog_dir() is .None
+            }
+            assert Settings.parse("{}", "", set).keeping.dialog_path.is_empty()
+        }?
+    }
+}

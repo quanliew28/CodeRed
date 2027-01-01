@@ -175,6 +175,7 @@ PARTLY = {
     'window.title': '`${remoteName}` and `${folderLocation}` are empty',
     'search.quickAccess.preserveInput': 'Quick Search (the `%` quick access provider) is not implemented; the name is read and scoped, but there is no Quick Search input to restore',
     'search.useIgnoreFilesInFindFiles': 'CodeRed has no extension host or `workspace.findFiles` API; the name is read and scoped and `App.find_files_heeds_ignores` mirrors the policy, but no API call uses it',
+    'editor.padding.top': 'The minimap does not leave the same room above its first line.',
     'editor.useTabStops': 'Indenting does not realign a line that an `onEnter` rule put off its tab stop, such as one continuing a block comment.',
     'editor.foldingMaximumRegions': 'Nothing says that the limit was reached.',
     'workbench.editor.decorations.badges': 'Only Git status and problem marks decorate tabs; there are no extension decorations.',
@@ -185,6 +186,16 @@ PARTLY = {
     'workbench.editor.titleScrollbarSizing': 'Applies to the tab scroll bar; breadcrumbs have no scroll bar.',
     'workbench.editor.titleScrollbarVisibility': 'Applies to the tab scroll bar, which in auto shows while the pointer is over the tabs and does not fade; breadcrumbs have none.',
     'workbench.editor.centeredLayoutFixedWidth': 'The centred column cannot be resized by dragging, so a fixed width is always the initial 900 points.',
+    'debug.saveBeforeStart': 'Saving an untitled editor asks for its name without holding the session back.',
+    'debug.onTaskErrors': 'The question has no "Remember my choice".',
+    'debug.toolBarLocation': '`commandCenter` shows the floating toolbar; there is no command center.',
+    'debug.gutterMiddleClickAction': '`triggeredBreakpoint` does nothing, and neither does a middle click on a breakpoint.',
+    'debug.showInStatusBar': "The launch configuration's folder isn't named.",
+    'debug.console.fontFamily': 'Rows of a proportional font are wrapped by an approximate width.',
+    'files.readonlyInclude': 'Remote files are not covered.',
+    'files.readonlyExclude': 'Remote files are not covered.',
+    'files.readonlyFromPermissions': 'Remote files are not covered.',
+    'files.trimTrailingWhitespaceInRegexAndStrings': "Goes by what's coloured as a string; regular expressions coloured otherwise are trimmed.",
 }
 # Where CodeRed has nothing for the setting to act on: a name or a prefix ending in a dot, and why.
 NA = [
