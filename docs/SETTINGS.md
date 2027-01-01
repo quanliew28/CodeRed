@@ -10,27 +10,25 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 |---|---|---|---|---|
 | `breadcrumbs` | 0 | 0 | 34 | 0 |
 | `debug` | 0 | 0 | 35 | 0 |
-| `editor` | 118 | 2 | 141 | 35 |
+| `editor` | 119 | 1 | 141 | 35 |
 | `explorer` | 13 | 0 | 14 | 0 |
 | `files` | 15 | 0 | 14 | 0 |
 | `git` | 4 | 1 | 100 | 0 |
 | `problems` | 1 | 1 | 4 | 0 |
 | `scm` | 1 | 0 | 31 | 0 |
 | `search` | 12 | 0 | 23 | 0 |
-| `window` | 9 | 2 | 18 | 4 |
+| `window` | 10 | 1 | 18 | 4 |
 | `workbench` | 17 | 1 | 168 | 0 |
 | `zenMode` | 6 | 0 | 3 | 0 |
-| All | 196 | 7 | 585 | 39 |
+| All | 198 | 5 | 585 | 39 |
 
 ## Partly
 
 | Setting | Default | What differs |
 |---|---|---|
 | `editor.cursorBlinking` | blink | `smooth`, `phase` and `expand` blink as `blink` does |
-| `editor.wordSeparators` | the usual separators | whole-word Find and growing the selection still use the usual separators |
 | `git.confirmSync` | true | no "don't ask again" in the question |
 | `problems.sortOrder` | severity | what is already listed is sorted again when the server next sends it |
-| `window.menuBarVisibility` | classic | `compact` shows the bar as `classic` does |
 | `window.title` | by platform | `${remoteName}`, `${focusedView}`, `${folderLocation}`, `${activeEditorState}` and `${activeRepository...}` are empty |
 | `workbench.tree.indent` | 8 | the explorer only; its folder marks take the room they always did |
 
@@ -199,6 +197,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.tokenColorCustomizations` | {} |
 | `editor.trimAutoWhitespace` | true |
 | `editor.wordBasedSuggestions` | offWithInlineSuggestions |
+| `editor.wordSeparators` | the usual separators |
 | `editor.wordWrap` | off |
 | `editor.wordWrapColumn` | 80 |
 | `editor.wrappingIndent` | same |
@@ -284,6 +283,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | Setting | Default |
 |---|---|
 | `window.enableMenuBarMnemonics` | true |
+| `window.menuBarVisibility` | classic |
 | `window.newWindowProfile` | null |
 | `window.openFilesInNewWindow` | off |
 | `window.openFoldersInNewWindow` | default |

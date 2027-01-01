@@ -19,8 +19,8 @@ Known problems:
 - The terminal starts afresh with CodeRed; shells don't come back after a restart. Splits follow the shell's folder only when it reports it with OSC 7, and the profile list has the system's built-in shells plus those in settings.
 - Tasks: `${command:...}` and `command` inputs are refused, and so are task types that come from extensions. Test PowerShell and cmd quoting in real Windows shells.
 - Discarding many new files moves them to the Trash one at a time and holds up the window meanwhile.
-- Switching profiles doesn't restart language servers that run already, and a window without a folder forgets its profile. A profile's folder can't be shared with the default one, as VS Code allows part by part.
-- One language server per language; changing the setting needs a restart.
+- Switching profiles restarts language servers only when `codered.languageServers` changes, and a window without a folder forgets its profile. A profile's folder can't be shared with the default one, as VS Code allows part by part.
+- One language server per language.
 - Underlines stay where they were until the server answers an edit.
 - Words such as `all` are coloured as keywords in Blood even when they're names.
 - Renaming opens every file it changes in a tab. Servers that move files while renaming are refused.
