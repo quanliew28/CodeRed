@@ -10,6 +10,7 @@ Blood 0.0.28, pinned in `workspace.blood`. `scripts/dev` lists every command; it
 | One test | `blood test app --release 'find and replace'` | |
 | Every test on Linux, in Docker | `scripts/dev linux` | 1 min |
 | Measure | `scripts/dev bench`, with nothing else running | 40 s |
+| Loading, beside VS Code, on a Mac | `scripts/dev race`, hands off | 2 min |
 | See a state without a window | `build/codered --shot out.png --keys "cmd+f =word" FILE` | 1 s |
 
 `--keys` presses keys in order; `=word` types text. `--size 1100x700` and `--settle MS` (for language servers) help. Set `CODERED_HOME` to an empty folder so your own settings stay out of it.

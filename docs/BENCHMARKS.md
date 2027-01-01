@@ -2,7 +2,30 @@
 
 Apple M5, 24 GB, macOS 26.6.2, Blood 0.0.28, release build, 31 December 2026; the second table 1 January 2027. Repeat with `scripts/dev bench`.
 
-No other editor was measured, so nothing here says CodeRed is faster than one.
+## Loading, beside VS Code
+
+From launching the program until the file's text can be seen in its window, on the same machine on 1 January 2027, with VS Code 1.147.0. Both were timed from outside by the same program, which looks at the window until the text is there. They took turns at going first.
+
+| File | Editor | Window, median ms | Text, median ms | Fastest | Slowest | Runs |
+|---|---|---|---|---|---|---|
+| 7 KB | CodeRed | 169 | 169 | 119 | 181 | 12 |
+| 7 KB | VS Code | 283 | 617 | 599 | 639 | 12 |
+| 10 MB | CodeRed | 173 | 173 | 149 | 190 | 8 |
+| 10 MB | VS Code | 276 | 654 | 609 | 688 | 8 |
+| 100 MB | CodeRed | 209 | 209 | 204 | 221 | 5 |
+| 100 MB | VS Code | 278 | 831 | 804 | 837 | 5 |
+
+So CodeRed shows a file 3.7 to 4.0 times sooner. What to know about that:
+
+- Every start was warm: both had been opened just before. A first start after the computer comes on takes longer and wasn't measured.
+- VS Code ran with an empty profile, and without extensions, AI features, the minimap or a folder. CodeRed had no folder or minimap either.
+- VS Code does more once it's open, and has features CodeRed lacks. This is only about loading.
+- Looking at the window takes about 20 ms, so VS Code's text may have been there up to that much earlier.
+- Plain text only, on one Mac. Linux and Windows weren't measured.
+
+Repeat with `scripts/dev race`.
+
+## CodeRed alone
 
 | | |
 |---|---|
@@ -106,4 +129,4 @@ One on every line, measured 1 January 2027 while the machine ran about half as f
 
 `CODERED_BENCH=cursors scripts/dev bench` measures only these. The same change made lines quicker to find. Measured right after one another, old and new, typing and repainting in a 1 MB file went from 0.72 to 0.31 ms and in a 100 MB file from 1.12 to 0.63 ms. Opening 100 MB went from 153 to 166 ms. The tables above are from before it.
 
-Not measured: time to a visible window, scrolling on screen, key to screen and files over 100 MB.
+Not measured: scrolling on screen, key to screen and files over 100 MB.

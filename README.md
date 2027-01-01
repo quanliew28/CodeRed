@@ -172,6 +172,8 @@ Errors are read by VS Code's problem matchers: `$tsc`, `$eslint-stylish`, `$esli
 
 Bug reports and pull requests are welcome: start with [CONTRIBUTING.md](CONTRIBUTING.md). Report security problems as [SECURITY.md](SECURITY.md) describes, not in an issue.
 
+Loading is about four times as fast as VS Code's: a small file is on screen 0.17 s after launch, against 0.62 s, on an Apple M5 with VS Code 1.147.0 and no extensions. [How that was measured](docs/BENCHMARKS.md#loading-beside-vs-code).
+
 More to read: [Architecture](docs/ARCHITECTURE.md) · [Measurements](docs/BENCHMARKS.md) · [Progress](docs/PROGRESS.md)
 
 ## Star history
