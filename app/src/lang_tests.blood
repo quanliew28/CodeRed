@@ -197,3 +197,141 @@ test "leaving the window runs the actions to be run always, if the settings ask 
         }
     }
 }
+
+priv fn App.lang_offers(a: App) -> str { match a.list { .Some(l) => std.text.join([l.all[l.shown[k]].label.clone() for k in 0..l.shown.len()], " "), .None => "" } }
+priv fn App.lang_focused(a: App) -> str { match a.list { .Some(l) => if l.at < l.shown.len() { l.all[l.shown[l.at]].label.clone() } else { "" }, .None => "" } }
+/// Types `word` at the end of the first line and has the pretended server answer with `items`.
+priv fn App.lang_complete(mut a: App, word: str, items: str) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let i = a.here() ?? 0
+    a.files[i].doc.set_cursor(a.files[i].doc.buf.line_end(0))
+    for ch in word.chars() { let _ = a.files[i].doc.type_text(std.text.from_scalar(ch)) }
+    a.suggest(true)
+    a.answers(items)
+}
+priv fn lang_items(names: Vec<str>) -> str { "[${std.text.join(["{\"label\":\"$n\"}" for n in names], ",")}]" }
+
+test "typos and weak first letters are forgiven only as the settings say" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        for (settings, word, shown) in [
+            ("{}", "cnoso", "console")
+            ("{\"editor.suggest.filterGraceful\":false}", "cnoso", "")
+            ("{}", "ons", "")
+            ("{\"editor.suggest.matchOnWordStartOnly\":false}", "ons", "console")
+            ("{\"editor.suggest.matchOnWordStartOnly\":\"no\"}", "ons", "")
+        ] {
+            lang_at(settings, "\n", ["completionProvider"]) { mut a, _ =>
+                a.lang_complete(word, lang_items(["console"]))
+                assert a.lang_offers() == shown
+            }?
+        }
+    }
+}
+
+test "accepting keeps or takes the rest of the word" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        let mixed = "{\"editor.suggest.insertMode\":\"replace\"}"
+        for (settings, want) in [("{}", "fooBar|tail x\n"), (mixed, "fooBar| x\n"), ("{\"editor.suggest.insertMode\":\"over\"}", "fooBar|tail x\n")] {
+            for ranged in [false, true] {
+                lang_at(settings, "fotail x\n", ["completionProvider"]) { mut a, _ =>
+                    a.files[0].doc.set_cursor(2)
+                    a.suggest(true)
+                    let at = "{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":2}}"
+                    let all = "{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":6}}"
+                    a.answers(if ranged { "[{\"label\":\"fooBar\",\"textEdit\":{\"newText\":\"fooBar\",\"insert\":$at,\"replace\":$all}}]" } else { "[{\"label\":\"fooBar\"}]" })
+                    a.keys("tab")
+                    let head = a.files[0].doc.cursor().head
+                    assert "${a.files[0].doc.buf.text(0, head)}|${a.files[0].doc.buf.text(head, a.files[0].doc.buf.len())}" == want
+                }?
+            }
+        }
+    }
+}
+
+test "words near the cursor come first with the locality bonus" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        for (settings, shown) in [("{}", "abfar abnear"), ("{\"editor.suggest.localityBonus\":true}", "abnear abfar")] {
+            lang_at(settings, "abfar;\nf { abnear; \n}\n", ["completionProvider"]) { mut a, _ =>
+                a.files[0].doc.set_cursor(a.files[0].doc.buf.line_end(1))
+                let _ = a.files[0].doc.type_text("a")
+                a.suggest(true)
+                a.answers(lang_items(["abfar", "abnear"]))
+                assert a.lang_offers() == shown
+            }?
+        }
+    }
+}
+
+test "what was taken before is picked again, as suggestSelection says, and is remembered" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        for (settings, second) in [("{}", "abc"), ("{\"editor.suggestSelection\":\"recentlyUsed\"}", "abd"), ("{\"editor.suggestSelection\":\"recentlyUsedByPrefix\"}", "abd"), ("{\"editor.suggestSelection\":\"last\"}", "abc")] {
+            lang_at(settings, "\n", ["completionProvider"]) { mut a, _ =>
+                let items = lang_items(["abc", "abd"])
+                a.lang_complete("a", items)
+                a.keys("down tab")
+                a.files[0].doc.set_sel(0, a.files[0].doc.buf.line_end(0))
+                let _ = a.files[0].doc.backspace()
+                a.lang_complete("a", items)
+                assert a.lang_focused() == second
+                // It is kept in the profile for the next start.
+                a.tick(a.now + 10 * MS)
+                let kept = (try std.sys.Fs.read_text(a.config("suggest_memory.json"))).ok() ?? ""
+                assert kept.contains("abd") == (second == "abd")
+                a.memory = SuggestMemory {}
+                a.load_memory()
+                assert (a.memory.taken.len() > 0) == (second == "abd")
+            }?
+        }
+        // Shared memory is filed under no folder.
+        for (settings, shared) in [("{\"editor.suggestSelection\":\"recentlyUsed\"}", false), ("{\"editor.suggestSelection\":\"recentlyUsed\",\"editor.suggest.shareSuggestSelections\":true}", true)] {
+            lang_at(settings, "\n", ["completionProvider"]) { mut a, _ =>
+                a.lang_complete("a", lang_items(["abc"]))
+                a.keys("tab")
+                assert a.memory.taken.len() == 1 && (a.memory.taken[0].scope == "*") == shared
+            }?
+        }
+    }
+}
+
+test "the list takes its letters and rows from the settings" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        for (settings, pt, high) in [("{}", 13.0f32, 20.0f32), ("{\"editor.suggestFontSize\":22,\"editor.suggestLineHeight\":40}", 22.0, 40.0), ("{\"editor.suggestLineHeight\":2}", 13.0, 8.0)] {
+            lang_at(settings, "\n", ["completionProvider"]) { mut a, _ =>
+                a.lang_complete("a", lang_items(["abc", "abd"]))
+                assert a.types_used().any({ (t: Type) -> bool => t.pt == pt })
+                a.paint()
+                let sizes: Vec<f32> = []
+                for l in a.canvas.layers { for t in l.texts { if t.text == "abd" { sizes.push(t.ty.pt) } } }
+                assert sizes.len() == 1 && sizes[0] == pt
+                let rows = [s.at.h for s in a.canvas.spots if s.act is .Suggestion { .. }]
+                assert rows.len() == 2 && rows[0] == high
+            }?
+        }
+    }
+}
+
+test "the deprecated filteredTypes still hides its kinds" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        for (settings, shown) in [("{}", "abfun abkey"), ("{\"editor.suggest.filteredTypes\":{\"function\":false,\"keyword\":true}}", "abkey"), ("{\"editor.suggest.filteredTypes\":{\"function\":false},\"editor.suggest.showFunctions\":true}", "abfun abkey")] {
+            lang_at(settings, "\n", ["completionProvider"]) { mut a, _ =>
+                a.lang_complete("ab", "[{\"label\":\"abfun\",\"kind\":3},{\"label\":\"abkey\",\"kind\":14}]")
+                assert a.lang_offers() == shown
+            }?
+        }
+    }
+}
+
+test "an active snippet stops quick suggestions only if the settings say so" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        for (settings, comes) in [("{}", true), ("{\"editor.suggest.snippetsPreventQuickSuggestions\":true}", false)] {
+            lang_at(settings, "abcdef\n\n", []) { mut a, _ =>
+                a.files[0].doc.set_cursor(7)
+                a.insert_snippet(0, [Slot { from: 7, to: 7, chosen: "" }], 0, "($${1}) $0", [])
+                assert a.filling is .Some(_)
+                a.types("abc")
+                a.tick(a.now + 100 * MS)
+                // The server is asked only when the list is to come up.
+                assert a.lang_said().contains("textDocument/completion") == comes
+            }?
+        }
+    }
+}

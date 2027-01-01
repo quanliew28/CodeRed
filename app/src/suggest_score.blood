@@ -1,0 +1,183 @@
+/// How well a suggestion fits what's typed, and the order of the list. The scoring is VS Code's
+/// `fuzzyScore` and `fuzzyScoreGracefulAggressive` (filters.ts, MIT, Microsoft), the order that of
+/// its completionModel.ts.
+namespace codered
+
+priv const SCORE_MOST: u64 = 128
+priv const NO_SCORE: i64 = -1_000_000_000
+
+priv fn code_points(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for ch in s.chars() { let c: u32 = ch; out.push(c); if out.len() == SCORE_MOST { break } }
+    out
+}
+priv fn small(c: u32) -> u32 { if c >= 65 && c <= 90 { c + 32 } else { c } }
+priv fn small_all(w: Vec<u32>) -> Vec<u32> { [small(c) for c in w] }
+
+priv fn separates(low: Vec<u32>, at: u64) -> bool {
+    if at >= low.len() { return false }
+    let c = low[at]
+    // Underline, dash, period, space, slashes, quotes, colon, dollar, angle and other brackets.
+    c == 95 || c == 45 || c == 46 || c == 32 || c == 47 || c == 92 || c == 39 || c == 34 || c == 58 || c == 36 || c == 60 || c == 62 || c == 40 || c == 41 || c == 91 || c == 93 || c == 123 || c == 125 || (c >= 0x1F300 && c < 0x1FAFF) || (c >= 0x2600 && c < 0x27C0)
+}
+priv fn spaces(low: Vec<u32>, at: u64) -> bool { at < low.len() && (low[at] == 32 || low[at] == 9) }
+
+priv struct Fit { pattern: Vec<u32>, low: Vec<u32>, word: Vec<u32>, word_low: Vec<u32> }
+
+priv fn cell_score(f: Fit, at: u64, k: u64, from: u64, new_match: bool, mut strong: bool) -> i64 {
+    if f.low[at] != f.word_low[k] { return NO_SCORE }
+    let upper = f.word[k] != f.word_low[k]
+    let score: i64 = 1
+    let gap = false
+    if k == at - from { score = if f.pattern[at] == f.word[k] { 7 } else { 5 } }
+    else if upper && (k == 0 || f.word[k - 1] == f.word_low[k - 1]) { score = if f.pattern[at] == f.word[k] { 7 } else { 5 }; gap = true }
+    else if separates(f.word_low, k) && (k == 0 || !separates(f.word_low, k - 1)) { score = 5 }
+    else if k > 0 && (separates(f.word_low, k - 1) || spaces(f.word_low, k - 1)) { score = 5; gap = true }
+    if score > 1 && at == from { strong = true }
+    if !gap { gap = upper || (k > 0 && (separates(f.word_low, k - 1) || spaces(f.word_low, k - 1))) }
+    if at == from { if k > 0 { score -= if gap { 3 } else { 5 } } }
+    else if new_match { score += if gap { 2 } else { 0 } }
+    else { score += if gap { 0 } else { 1 } }
+    if k + 1 == f.word.len() { score -= if gap { 3 } else { 5 } }
+    score
+}
+
+/// The score of `pattern` from its character `from` in `word`; nothing when it doesn't match, or
+/// starts weakly and `weak_start` isn't wanted.
+priv fn fit(pattern: Vec<u32>, word: Vec<u32>, from: u64, weak_start: bool) -> Option<i64> {
+    let m = pattern.len()
+    let n = word.len()
+    if from >= m || n == 0 || m - from > n { return .None }
+    let f = Fit { low: small_all(pattern), word_low: small_all(word), pattern: pattern.clone(), word: word.clone() }
+    // The first and last place in the word that each character of the pattern can take.
+    let first: Vec<u64> = [0u64 for _ in 0..m]
+    let last: Vec<u64> = [0u64 for _ in 0..m]
+    let at = from
+    let k: u64 = 0
+    while at < m && k < n { if f.low[at] == f.word_low[k] { first[at] = k; at += 1 }; k += 1 }
+    if at < m { return .None }
+    at = m
+    k = n
+    while at > from && k > 0 { if f.low[at - 1] == f.word_low[k - 1] { at -= 1; last[at] = k - 1 }; k -= 1 }
+    let wide = n + 1
+    let rows = m - from + 1
+    let table: Vec<i64> = [0i64 for _ in 0..rows * wide]
+    let runs: Vec<u64> = [0u64 for _ in 0..rows * wide]
+    // 1 came diagonally, 2 from the left, 3 from two to the left.
+    let arrows: Vec<u8> = [0u8 for _ in 0..rows * wide]
+    let strong = false
+    let column: u64 = 1
+    for p in from..m {
+        let row = p - from + 1
+        let least = first[p]
+        let most = last[p]
+        let until = if p + 1 < m { last[p + 1] } else { n }
+        column = least + 1
+        k = least
+        while k < until {
+            let here = row * wide + column
+            let up = (row - 1) * wide + column - 1
+            let score = if k <= most { cell_score(f, p, k, from, runs[up] == 0, mut strong) } else { NO_SCORE }
+            let diagonal = score != NO_SCORE
+            let along = if diagonal { score + table[up] } else { 0 }
+            let can_left = k > least
+            let left = if can_left { table[here - 1] + (if runs[here - 1] > 0 { -5i64 } else { 0 }) } else { 0 }
+            let can_two = k > least + 1 && runs[here - 1] > 0
+            let two = if can_two { table[here - 2] + (if runs[here - 2] > 0 { -5i64 } else { 0 }) } else { 0 }
+            if can_two && (!can_left || two >= left) && (!diagonal || two >= along) { table[here] = two; arrows[here] = 3 }
+            else if can_left && (!diagonal || left >= along) { table[here] = left; arrows[here] = 2 }
+            else if diagonal { table[here] = along; arrows[here] = 1; runs[here] = runs[up] + 1 }
+            column += 1
+            k += 1
+        }
+    }
+    if !strong && !weak_start { return .None }
+    let row = m - from
+    column -= 1
+    let total = table[row * wide + column]
+    let run: u64 = 0
+    let end: u64 = 0
+    while row >= 1 {
+        let c = column
+        while c >= 1 {
+            let a = arrows[row * wide + c]
+            if a == 3 && c >= 2 { c -= 2 } else if a == 2 { c -= 1 } else { break }
+        }
+        // Keeping a run going backwards can beat what was chosen going forwards.
+        if run > 1 && f.low[from + row - 1] == f.word_low[column - 1] && c >= 1 && f.word[c - 1] == f.word_low[c - 1] && run + 1 > runs[row * wide + c] { c = column }
+        run = if c == column { run + 1 } else { 1 }
+        if end == 0 { end = c }
+        row -= 1
+        column = if c > 0 { c - 1 } else { 0 }
+    }
+    let result = total
+    if n == m { result += 2 }
+    .Some(result - (end.to_i64() - m.to_i64()))
+}
+
+/// `fit`, and when `graceful` also with neighbouring letters swapped, for typos.
+priv fn fit_typed(pattern: Vec<u32>, word: Vec<u32>, weak_start: bool, graceful: bool) -> Option<i64> {
+    let top = fit(pattern, word, 0, weak_start)
+    if !graceful || pattern.len() < 3 { return top }
+    let tries = std.num.min(7u64, pattern.len() - 1)
+    for at in 1..tries {
+        if at + 1 >= pattern.len() || pattern[at] == pattern[at + 1] { continue }
+        let swapped = pattern.clone()
+        swapped[at] = pattern[at + 1]
+        swapped[at + 1] = pattern[at]
+        if fit(swapped, word, 0, weak_start) is .Some(s) {
+            if top is .None || s - 3 > (top ?? 0) { top = .Some(s - 3) }
+        }
+    }
+    top
+}
+
+/// What decides the order besides the words themselves.
+pub struct Ranking {
+    /// `editor.suggest.filterGraceful` and `matchOnWordStartOnly`.
+    pub graceful: bool = true
+    pub word_start: bool = true
+    /// `editor.snippetSuggestions`.
+    pub snippets: str = "inline"
+    /// `editor.suggest.localityBonus`: how far each of `all` is from the cursor; empty when off.
+    pub distance: Vec<u64> = []
+}
+
+/// Those of `all` that fit `word`, the best first, and how many share the best score.
+pub fn ranked(all: Vec<codered.lsp.Choice>, word: str, how: Ranking) -> (Vec<u64>, u64) {
+    let typed = code_points(word)
+    // Where nothing decides between two, the order is that of their sort texts, then their names.
+    let keys: Vec<str> = [std.text.ascii_lower_str(if c.sort.is_empty() { c.label.clone() } else { c.sort.clone() }) for c in all]
+    let order: Vec<u64> = [k for k in 0..all.len()]
+    order.sort_by({ (x: u64, y: u64) -> Ordering => {
+        let s = keys[x].cmp(keys[y])
+        if !(s is .Equal) { return s }
+        let l = all[x].label.cmp(all[y].label)
+        if !(l is .Equal) { return l }
+        match all[x].kind.cmp(all[y].kind) { .Equal => x.cmp(y), o => o }
+    } })
+    let many = all.len() > 2000
+    let found: Vec<(i64, u64, u64, u64)> = []
+    for n in 0..order.len() {
+        let k = order[n]
+        let score: i64 = -100
+        if !typed.is_empty() {
+            let name = if all[k].filter.is_empty() { all[k].label.trim() } else { all[k].filter.clone() }
+            let .Some(s) = fit_typed(typed, code_points(name), !how.word_start, how.graceful && !many) else { continue }
+            score = s
+        }
+        found.push((score, if k < how.distance.len() { how.distance[k] } else { 0 }, n, k))
+    }
+    found.sort_by({ (x: (i64, u64, u64, u64), y: (i64, u64, u64, u64)) -> Ordering => {
+        if how.snippets == "top" || how.snippets == "bottom" {
+            let a = all[x.3].kind == 15
+            let b = all[y.3].kind == 15
+            if a != b { return if a == (how.snippets == "top") { .Less } else { .Greater } }
+        }
+        if x.0 != y.0 { return y.0.cmp(x.0) }
+        match x.1.cmp(y.1) { .Equal => x.2.cmp(y.2), o => o }
+    } })
+    let ties: u64 = 0
+    while ties < found.len() && found[ties].0 == found[0].0 { ties += 1 }
+    ([k for (_, _, _, k) in found], ties)
+}

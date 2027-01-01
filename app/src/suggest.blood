@@ -32,6 +32,8 @@ pub struct Suggest {
     pub place: codered.lsp.Pos = codered.lsp.Pos {}
     /// How the list was asked for, for `editor.suggest.selectionMode` and deleting back to a trigger.
     pub source: SuggestFrom = .Manual
+    /// How many of the first in `shown` fit equally well.
+    pub ties: u64 = 0
 }
 
 /// A list the server still owes.
@@ -49,6 +51,8 @@ pub fn App.suggest_typed(mut a: App, text: str) {
     // An open list follows by itself.
     if a.list is .Some(l) && !l.partial && wordy(text.byte(0)) { return }
     let f = a.format_of(i)
+    // `editor.suggest.snippetsPreventQuickSuggestions`.
+    if a.list is .None && wordy(text.byte(0)) && f.lang.snippets_prevent && a.filling is .Some(_) { a.stop_quick(); return }
     let head = a.files[i].doc.cursor().head
     if wordy(text.byte(0)) {
         let from = word_start(a.files[i].doc, head)
@@ -105,7 +109,7 @@ pub fn App.quick_tick(mut a: App) {
     let .Some(i) = a.here() else { return }
     if a.files[i].id != file || a.files[i].doc.read_only { return }
     let f = a.format_of(i)
-    if !f.quick { return }
+    if !f.quick || (f.lang.snippets_prevent && a.filling is .Some(_)) { return }
     let head = a.files[i].doc.cursor().head
     let from = word_start(a.files[i].doc, head)
     if head <= from || head - from > 200 { return }
@@ -214,16 +218,10 @@ pub fn App.follow_list(mut a: App) {
     if word == l.typed { a.list = .Some(move l); return }
     a.stale = true
     let q = move l
-    q.shown = rank(q.all, word)
-    // `editor.snippetSuggestions` may put the snippets together, before or after the rest.
-    let place = a.format_of(i).snippet_place.clone()
-    if place == "top" || place == "bottom" {
-        let first: Vec<u64> = []
-        let then: Vec<u64> = []
-        for k in q.shown { if (q.all[k].kind == 15) == (place == "top") { first.push(k) } else { then.push(k) } }
-        first.append_move(move then)
-        q.shown = move first
-    }
+    let f = a.format_of(i)
+    let (shown, ties) = ranked(q.all, word, Ranking { graceful: f.lang.graceful, word_start: f.lang.word_start, snippets: f.snippet_place.clone(), distance: if f.lang.locality { a.distances(i, q.all) } else { [] } })
+    q.shown = shown
+    q.ties = ties
     let initial = q.typed == "\0"
     q.typed = word.clone()
     q.top = 0
@@ -232,7 +230,11 @@ pub fn App.follow_list(mut a: App) {
         return
     }
     if q.shown.len() == 1 && q.all[q.shown[0]].insert == word { return }
-    if suggest_focus(a.format_of(i), q.source, !initial) { q.at = 0 } else { q.at = q.shown.len() }
+    if suggest_focus(a.format_of(i), q.source, !initial) {
+        // `editor.suggestSelection` picks among the best.
+        q.at = a.remembered_pick(i, q)
+        q.top = if q.at >= SUGGEST_ROWS { q.at + 1 - SUGGEST_ROWS } else { 0 }
+    } else { q.at = q.shown.len() }
     a.suggest_shown = true
     a.list = .Some(move q)
 }
@@ -317,32 +319,8 @@ pub fn App.reopen_after_delete(mut a: App) {
     }
 }
 
-/// Those that start with the word, then those that have its letters in order. Within each, the
-/// server's own order.
-pub fn rank(all: Vec<codered.lsp.Choice>, word: str) -> Vec<u64> {
-    let low = std.text.ascii_lower_str(word)
-    let found: Vec<(u64, u64)> = []
-    for k in 0..all.len() {
-        let name = if all[k].filter.is_empty() { all[k].label.trim() } else { all[k].filter.clone() }
-        let small = std.text.ascii_lower_str(name)
-        let tier: u64 = if name.starts_with(word) { 0 } else if small.starts_with(low) { 1 } else if in_order(small, low) { 2 } else { continue }
-        found.push((tier, k))
-    }
-    found.sort_by({ (x: (u64, u64), y: (u64, u64)) -> Ordering => if x.0 != y.0 { x.0.cmp(y.0) } else {
-        let s = all[x.1].sort.cmp(all[y.1].sort)
-        if s is .Equal { x.1.cmp(y.1) } else { s }
-    } })
-    [k for (_, k) in found]
-}
-
-/// The first letter has to fit; upstream demands that as well.
-priv fn in_order(name: str, word: str) -> bool {
-    if word.is_empty() { return true }
-    if name.is_empty() || name.byte(0) != word.byte(0) { return false }
-    let k: u64 = 0
-    for n in 0..name.len() { if k < word.len() && name.byte(n) == word.byte(k) { k += 1 } }
-    k == word.len()
-}
+/// Those that fit the word, the best first, as the defaults have it.
+pub fn rank(all: Vec<codered.lsp.Choice>, word: str) -> Vec<u64> { ranked(all, word, Ranking {}).0 }
 
 /// The list's own keys. True when it took one.
 pub fn App.suggest_key(mut a: App, c: str) -> bool {
@@ -436,15 +414,22 @@ pub fn App.accept(mut a: App, n: u64, join_next: bool = false) {
     if n >= l.shown.len() || a.files[i].id != l.file { return }
     let c = l.all[l.shown[n]].clone()
     if l.choosing { a.choose(i, c.insert); return }
+    a.memorize(i, c)
     let head = a.files[i].doc.cursor().head
     let line = a.files[i].doc.buf.line_of(head)
     let from = l.from
     let end = head
+    // `editor.suggest.insertMode`: "replace" takes the rest of the word with it.
+    let replacing = a.format_of(i).lang.insert_mode == "replace"
     if c.range is .Some(r) && r.start.line == line && r.end.line == line {
         let start = a.files[i].offset(r.start)
         if start <= head { from = start }
         // The part behind the cursor that the server wants replaced as well.
-        if r.end.ch > l.place.ch { end = std.num.max(a.files[i].offset(codered.lsp.Pos { line, ch: a.files[i].place().ch + r.end.ch - l.place.ch }), head) }
+        let last = if replacing && c.replace is .Some(w) && w.end.line == line { w.end.ch } else { r.end.ch }
+        if last > l.place.ch { end = std.num.max(a.files[i].offset(codered.lsp.Pos { line, ch: a.files[i].place().ch + last - l.place.ch }), head) }
+    } else if replacing && c.range is .None {
+        let len = a.files[i].doc.buf.len()
+        while end < len && end - head < 200 && wordy(a.files[i].doc.buf.byte_at(end)) { end += 1 }
     }
     let before = a.files[i].doc.buf.read(from, head)
     let after = a.files[i].doc.buf.read(head, end)
@@ -474,4 +459,10 @@ pub fn kind_icon(kind: u64) -> str {
         2 | 3 | 4 => "function", 5 | 10 => "wrench", 6 | 12 | 21 => "number", 7 | 22 | 8 => "cube", 9 | 17 | 19 => "folder"
         13 | 20 => "list.bullet", 14 => "key", 15 => "curlybraces", 1 => "textformat.abc", _ => "circle"
     }
+}
+
+/// The list's letters and its smaller ones: `editor.suggestFontSize`, or the editor's.
+pub fn App.suggest_types(a: App, f: Format) -> (Type, Type) {
+    let pt = if f.lang.suggest_font > 0 { f.lang.suggest_font.to_f32() } else { a.settings.font_size }
+    (Type { face: a.code_face(), pt }, Type { face: a.code_face(), pt: std.f32.round(pt * 0.85) })
 }

@@ -197,6 +197,8 @@ PARTLY = {
     'files.readonlyFromPermissions': 'Remote files are not covered.',
     'files.trimTrailingWhitespaceInRegexAndStrings': "Goes by what's coloured as a string; regular expressions coloured otherwise are trimmed.",
     'editor.snippets.codeActions.enabled': 'The light bulb does not show where snippets are all there is.',
+    'editor.suggest.insertMode': 'No Shift+Enter or Shift+Tab to accept the other way once.',
+    'editor.suggest.localityBonus': 'Brackets in strings and comments count.',
     'editor.definitionLinkOpensInPeek': 'The word is not underlined while the key is held, and the click has no variant that opens to the side.',
     'editor.peekWidgetDefaultFocus': 'The code in a peek has no cursor of its own: with "editor" the arrows scroll it.',
     'editor.gotoLocation.alternativeDefinitionCommand': '`editor.action.revealDefinitionAside` opens in the same group.',
