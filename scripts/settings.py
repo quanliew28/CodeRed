@@ -159,6 +159,7 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # Read, but not all of it does what upstream does.
 PARTLY = {
+    'editor.dropIntoEditor.enabled': 'Only files dragged from the explorer can be dropped into text, not ones from other programs.',
     'editor.foldingStrategy': "A server's `workspace/foldingRange/refresh` is not heeded: its ranges are asked for again only after an edit.",
     'editor.foldingImportsByDefault': 'A file closed and opened again has its imports closed again, even if they were left open.',
     'editor.wordWrapIndicator': "The theme's `editorWordWrapIndicator.foreground` is not read: the arrow has the colour of blanks.",
