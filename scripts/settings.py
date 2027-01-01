@@ -187,6 +187,7 @@ PARTLY = {
     'workbench.editor.decorations.colors': 'Only Git status and problem marks decorate tabs; there are no extension decorations.',
     'debug.console.fontFamily': 'Rows with characters outside ASCII in a font of your own are wrapped by an estimate.',
     'editor.rename.enablePreview': 'The Refactor Preview opens the file at a change instead of showing the difference, and has no folding or grouping of its list.',
+    'editor.guides.bracketPairs': 'In files over 5 MB only pairs that open within 500 lines above the view are drawn.',
     'editor.inlayHints.enabled': 'A hint\'s tooltip shows at once, not after `editor.hover.delay`, as plain text; hints are not resolved lazily and have no context menu.',
     'editor.suggest.preview': 'Where text follows the cursor on its line, only the first line of a suggestion is shown ahead; upstream takes the text down with the rest.',
     'editor.codeLens': 'A lens takes a whole line of its own; only server commands and showing references can be run from one.',
