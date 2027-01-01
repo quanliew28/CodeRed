@@ -187,7 +187,6 @@ PARTLY = {
     'workbench.tree.indent': 'the explorer only; its folder marks take the room they always did',
     'window.title': '`${folderLocation}` is empty: upstream fills it from a label that a remote or an extension provides',
     'search.useIgnoreFilesInFindFiles': 'CodeRed has no extension host or `workspace.findFiles` API; the name is read and scoped and `App.find_files_heeds_ignores` mirrors the policy, but no API call uses it',
-    'editor.foldingMaximumRegions': 'Nothing says that the limit was reached.',
     'workbench.editor.decorations.badges': 'Only Git status and problem marks decorate tabs; there are no extension decorations.',
     'workbench.editor.decorations.colors': 'Only Git status and problem marks decorate tabs; there are no extension decorations.',
     'debug.console.fontFamily': 'Rows with characters outside ASCII in a font of your own are wrapped by an estimate.',
