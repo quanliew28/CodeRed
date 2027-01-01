@@ -178,7 +178,6 @@ PARTLY = {
     'editor.fullwidthCharacterWidth': '`font` still gives a full-width character two columns, and `twoCells` centres it as if its glyph were one em wide.',
     'editor.selectionClipboard': "On Linux, as upstream, but what's selected is kept within CodeRed's window rather than in the system's primary selection.",
     'editor.scrollOnMiddleClick': "The pointer doesn't change shape to show the direction.",
-    'editor.language.colorizedBracketPairs': 'Pairs of more than one character, such as `begin` and `end`, are left out.',
     'editor.tabFocusMode': 'Tab only goes to the side bar or the panel, not through every control.',
     'editor.accessibilityPageSize': 'A page of more than 20,000 bytes is cut round the cursor.',
     'explorer.autoRevealExclude': 'A [set] in a pattern matches ASCII characters only, and braces expand to at most 64 patterns.',
