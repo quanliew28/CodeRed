@@ -1,0 +1,187 @@
+/// Scope names and the stacks they make, each known by a number, and the selectors that pick stacks
+/// out, as vscode-textmate's matcher.ts reads them.
+namespace codered
+
+/// Beyond these no new ones are made: names can come out of the text.
+priv const STACKS_MAX: u64 = 30_000
+priv const NAMES_MAX: u64 = 20_000
+/// A name longer than this isn't kept.
+priv const NAME_LEN_MAX: u64 = 300
+
+/// Stack 0 is the empty one.
+pub struct Scopes {
+    names: Vec<str> = []
+    known: Map<str, u64> = Map.new()
+    /// For stack `n + 1`: the stack below and the name on top.
+    under: Vec<u64> = []
+    top: Vec<u64> = []
+    made: Map<u64, u64> = Map.new()
+}
+
+/// The number of a name, or none when there are too many.
+pub fn Scopes.name(mut s: Scopes, name: str) -> Option<u64> {
+    if (try s.known.get(name)).ok() is .Some(n) { return .Some(n) }
+    if s.names.len() >= NAMES_MAX || name.len() > NAME_LEN_MAX { return .None }
+    let n = s.names.len()
+    s.names.push(name.clone())
+    s.known.insert(name.clone(), n)
+    .Some(n)
+}
+
+/// `stack` with the name numbered `name` on top, or `stack` itself when no more can be made.
+pub fn Scopes.push(mut s: Scopes, stack: u64, name: u64) -> u64 {
+    let key = stack * 1_000_000 + name
+    if (try s.made.get(key)).ok() is .Some(n) { return n }
+    if s.under.len() >= STACKS_MAX { return stack }
+    s.under.push(stack)
+    s.top.push(name)
+    let n = s.under.len()
+    s.made.insert(key, n)
+    n
+}
+
+/// Several names at once, with spaces between them.
+pub fn Scopes.push_all(mut s: Scopes, stack: u64, names: str) -> u64 {
+    let out = stack
+    if names.is_empty() { return out }
+    for one in names.split(" ") { if !one.is_empty() && s.name(one) is .Some(n) { out = s.push(out, n) } }
+    out
+}
+
+pub fn Scopes.below(s: Scopes, stack: u64) -> u64 { if stack == 0 { 0 } else { s.under[stack - 1] } }
+pub fn Scopes.leaf(s: Scopes, stack: u64) -> str { if stack == 0 { "" } else { s.names[s.top[stack - 1]].clone() } }
+
+/// The names of a stack, the outermost first.
+pub fn Scopes.path(s: Scopes, stack: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let at = stack
+    while at > 0 { out.push(s.leaf(at)); at = s.below(at) }
+    out.reverse()
+    out
+}
+
+/// Whether a scope is `pattern` or more particular than it.
+pub fn scope_under(name: str, pattern: str) -> bool {
+    !name.is_empty() && name.starts_with(pattern) && (name.len() == pattern.len() || name.byte(pattern.len()) == '.')
+}
+
+// --- selectors --------------------------------------------------------------------------------------------
+
+/// Deeper brackets and minus signs than this match nothing.
+priv const DEPTH_MAX: u64 = 40
+priv const SELECTOR_MAX: u64 = 2000
+
+priv enum Picking { Names { all: Vec<str> }, Not { one: u64 }, All { each: Vec<u64> }, Any { each: Vec<u64> }, Never }
+
+/// One of the alternatives of a selector. `rank` is 0 for `L:`, 1 for none and 2 for `R:`.
+pub struct Selector { parts: Vec<Picking> = [], root: u64 = 0, pub rank: u64 = 1 }
+
+priv struct Reading { words: Vec<str>, at: u64 = 0, parts: Vec<Picking> = [] }
+
+priv fn word_byte(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '.' || b == ':' }
+
+/// `([LR]:|[\w\.:][\w\.:\-]*|[\,\|\-\(\)])`, and what's none of these is passed over.
+priv fn selector_words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if (b == 'L' || b == 'R') && i + 1 < text.len() && text.byte(i + 1) == ':' { out.push(text[i..i + 2].clone()); i += 2; continue }
+        if word_byte(b) {
+            let k = i + 1
+            while k < text.len() && (word_byte(text.byte(k)) || text.byte(k) == '-') { k += 1 }
+            out.push(text[i..k].clone())
+            i = k
+            continue
+        }
+        if b == ',' || b == '|' || b == '-' || b == '(' || b == ')' { out.push(text[i..i + 1].clone()) }
+        i += 1
+    }
+    out
+}
+
+priv fn Reading.word(r: Reading) -> str { if r.at < r.words.len() { r.words[r.at].clone() } else { "" } }
+priv fn Reading.add(mut r: Reading, move p: Picking) -> u64 { r.parts.push(p); r.parts.len() - 1 }
+
+priv fn selector_name(w: str) -> bool { !w.is_empty() && word_byte(w.byte(0)) }
+
+priv fn Reading.operand(mut r: Reading, depth: u64) -> Option<u64> {
+    let w = r.word()
+    if depth > DEPTH_MAX { r.at = r.words.len(); return .Some(r.add(.Never)) }
+    if w == "-" {
+        r.at += 1
+        let what = r.operand(depth + 1)
+        return .Some(match what { .Some(one) => r.add(.Not { one }), .None => r.add(.Never) })
+    }
+    if w == "(" {
+        r.at += 1
+        let inner = r.inner(depth + 1)
+        if r.word() == ")" { r.at += 1 }
+        return .Some(inner)
+    }
+    if !selector_name(w) { return .None }
+    let all: Vec<str> = []
+    while selector_name(r.word()) { all.push(r.word()); r.at += 1 }
+    .Some(r.add(.Names { all: move all }))
+}
+
+priv fn Reading.conjunction(mut r: Reading, depth: u64) -> u64 {
+    let each: Vec<u64> = []
+    while r.operand(depth) is .Some(one) { each.push(one) }
+    r.add(.All { each: move each })
+}
+
+priv fn Reading.inner(mut r: Reading, depth: u64) -> u64 {
+    let each: Vec<u64> = []
+    while true {
+        each.push(r.conjunction(depth))
+        if !(r.word() is "|" | ",") { break }
+        while r.word() is "|" | "," { r.at += 1 }
+    }
+    r.add(.Any { each: move each })
+}
+
+/// Reads `L:a.b c - d, e`: one selector for each part between the commas.
+pub fn selectors(text: str) -> Vec<Selector> {
+    let out: Vec<Selector> = []
+    if text.len() > SELECTOR_MAX { return out }
+    let r = Reading { words: selector_words(text) }
+    while r.at < r.words.len() {
+        let rank: u64 = 1
+        let w = r.word()
+        if w.len() == 2 && w.byte(1) == ':' {
+            if w == "R:" { rank = 2 }
+            if w == "L:" { rank = 0 }
+            r.at += 1
+        }
+        let root = r.conjunction(0)
+        out.push(Selector { parts: r.parts.clone(), root, rank })
+        if r.word() != "," { break }
+        r.at += 1
+    }
+    out
+}
+
+/// Whether it picks a stack, given as its names from the outermost.
+pub fn Selector.picks(s: Selector, path: Vec<str>) -> bool { s.holds(s.root, path) }
+
+priv fn Selector.holds(s: Selector, n: u64, path: Vec<str>) -> bool {
+    match s.parts[n] {
+        .Never => false
+        .Not { one } => !s.holds(one, path)
+        .All { each } => { for x in each { if !s.holds(x, path) { return false } }; true }
+        .Any { each } => { for x in each { if s.holds(x, path) { return true } }; false }
+        .Names { all } => {
+            // Each name further in than the one before it.
+            if path.len() < all.len() { return false }
+            let from: u64 = 0
+            for name in all {
+                let k = from
+                while k < path.len() && !scope_under(path[k], name) { k += 1 }
+                if k == path.len() { return false }
+                from = k + 1
+            }
+            true
+        }
+    }
+}
