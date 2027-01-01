@@ -1,0 +1,227 @@
+/// What goes on out of sight: the Output panel with what Git and the language servers say, and the
+/// messages in the corner, which are kept in a list behind the bell.
+namespace codered
+
+/// A channel keeps this many lines, and a line this many bytes.
+priv const LOG_MAX: u64 = 5000
+priv const LOG_LINE: u64 = 4000
+priv const LOG_ROW: f32 = 18.0
+/// How many messages are kept, and how many show at once.
+priv const NOTES_MAX: u64 = 50
+priv const NOTES_UP: u64 = 3
+priv const NOTE_W: f32 = 420.0
+
+/// One channel. `open` when its last line may still go on.
+pub struct Log { pub name: str, pub lines: Vec<str>, pub open: bool = false }
+
+/// A message, in the corner until then. `fresh` until the list has been looked at. A `brief` one is
+/// only about the keys being pressed, and isn't kept.
+pub struct Note { pub text: str, pub until: u64, pub fresh: bool = true, pub brief: bool = false }
+
+/// Adds to a channel, which begins with its first words.
+pub fn App.log(mut a: App, name: str, text: str) {
+    if text.is_empty() { return }
+    let at: Option<u64> = .None
+    for k in 0..a.logs.len() { if a.logs[k].name == name { at = .Some(k) } }
+    if at is .None { a.logs.push(Log { name: name.clone(), lines: [] }); at = .Some(a.logs.len() - 1) }
+    let .Some(k) = at else { return }
+    let parts = text.split("\n")
+    let before = a.logs[k].lines.len()
+    for n in 0..parts.len() {
+        // After the last line end there's nothing yet.
+        if n + 1 == parts.len() && parts[n].is_empty() { break }
+        let line = plain_line(std.bytes.of_str(parts[n])).replace("\t", "    ")
+        let last = a.logs[k].lines.len()
+        if n == 0 && a.logs[k].open && last > 0 { if a.logs[k].lines[last - 1].len() < LOG_LINE { a.logs[k].lines[last - 1].push(line) } } else { a.logs[k].lines.push(line) }
+    }
+    a.logs[k].open = !text.ends_with("\n")
+    let more = a.logs[k].lines.len() - before
+    if a.logs[k].lines.len() > LOG_MAX { a.logs[k].lines = a.logs[k].lines[a.logs[k].lines.len() - LOG_MAX * 4 / 5..].to_vec() }
+    if a.shown_log() != Option<u64>.Some(k) { return }
+    // Scrolled back, the lines in view stay.
+    if a.log_back > 0.0 { a.log_back += more.to_f32() * LOG_ROW }
+    if a.dock.open && a.dock.tab is .Output { a.stale = true }
+}
+
+/// The channel in the panel: the one chosen, or else the first.
+pub fn App.shown_log(a: App) -> Option<u64> {
+    for k in 0..a.logs.len() { if a.logs[k].name == a.log_name { return .Some(k) } }
+    if a.logs.is_empty() { .None } else { .Some(0) }
+}
+
+pub fn App.output_do(mut a: App, cmd: Cmd) {
+    a.stale = true
+    match cmd {
+        .Output => if a.dock.open && a.dock.tab is .Output { a.close_dock() } else { a.open_dock(.Output) }
+        .OutPick => {
+            let picks = [Pick { label: a.logs[k].name.clone(), detail: "", choice: .Channel { at: k } } for k in 0..a.logs.len()]
+            if picks.is_empty() { a.say("Nothing has been printed yet."); return }
+            a.picker = .Some(Picker { field: field(""), given: picks, fixed: true, hint: "Select output channel" })
+            a.focus = .In { field: .Palette }
+            a.refill()
+        }
+        .OutClear => if a.shown_log() is .Some(k) { a.logs[k].lines.clear(); a.logs[k].open = false; a.log_back = 0.0 }
+        .OutEdit => if a.shown_log() is .Some(k) {
+            let name = a.logs[k].name.clone()
+            let doc = codered.core.Doc.from_str("${std.text.join(a.logs[k].lines, "\n")}\n")
+            let i = a.add("", name, move doc)
+            let id = a.files[i].id
+            a.show(id)
+        }
+        .Notes => { a.notes_open = !a.notes_open; for k in 0..a.notes.len() { a.notes[k].fresh = false; a.notes[k].until = 0 } }
+        .NotesClear => { a.notes.clear(); a.notes_open = false }
+        .NotesQuiet => a.quiet = !a.quiet
+        _ => ()
+    }
+}
+
+pub fn App.take_channel(mut a: App, k: u64) {
+    if k >= a.logs.len() { return }
+    a.log_name = a.logs[k].name.clone()
+    a.log_back = 0.0
+    a.open_dock(.Output)
+}
+
+/// Keys in the panel. True when it was one of these.
+pub fn App.output_key(mut a: App, c: str) -> bool {
+    let page = std.f32.max(a.frame().dock.h - DOCK_HEAD - LOG_ROW, LOG_ROW)
+    let by = match c { "up" => LOG_ROW, "down" => -LOG_ROW, "pageup" => page, "pagedown" => -page, "home" => 1.0e9f32, "end" => -1.0e9f32, _ => return false }
+    a.scroll_log(by)
+    true
+}
+/// Painting keeps it within the lines there are.
+pub fn App.scroll_log(mut a: App, by: f32) { a.log_back = std.f32.max(a.log_back + by, 0.0); a.stale = true }
+
+pub fn App.paint_output(mut a: App, at: ui.Rect) {
+    let t = a.skin(.Panel)
+    let list = rect(at.x, at.y + DOCK_HEAD, at.w, std.f32.max(at.h - DOCK_HEAD, 0.0))
+    a.canvas.sheet(list, .None)
+    let which = a.shown_log()
+    let n = match which { .Some(k) => a.logs[k].lines.len(), .None => 0 }
+    let over = std.f32.max(n.to_f32() * LOG_ROW + 6.0 - list.h, 0.0)
+    a.log_back = std.f32.clamp(a.log_back, 0.0, over)
+    let .Some(k) = which else { let _ = a.canvas.label(rect(list.x + 24.0, list.y + 4.0, list.w - 30.0, ROW_H), "What Git and the language servers print shows here.", T_UI, t.dim); return }
+    let top = over - a.log_back
+    let ty = a.code_type()
+    let first = (top / LOG_ROW).to_u64()
+    for i in first..std.num.min(n, first + (list.h / LOG_ROW).to_u64() + 2) {
+        let line = a.logs[k].lines[i].clone()
+        let _ = a.canvas.label(rect(list.x + 24.0, list.y + i.to_f32() * LOG_ROW - top, list.w - 34.0, LOG_ROW), line, ty, if line.starts_with("> ") { t.dim } else { t.text })
+    }
+}
+
+// --- messages ------------------------------------------------------------------------------------------
+
+/// Says something in the corner, and keeps it.
+pub fn App.say(mut a: App, text: str) {
+    if text.is_empty() { return }
+    a.toast = text.clone()
+    a.toast_until = a.now + 5000 * MS
+    a.notes = [n.clone() for n in a.notes if n.text != text]
+    if a.notes.len() >= NOTES_MAX { let _ = try a.notes.remove(0) }
+    a.notes.push(Note { text: text.clone(), until: if a.notes_open { 0 } else { a.toast_until }, fresh: !a.notes_open })
+    a.log("CodeRed", "$text\n")
+    a.stale = true
+}
+
+/// Says what the keys are waiting for. It goes with `end_brief`, or by itself.
+pub fn App.say_brief(mut a: App, text: str) {
+    a.end_brief()
+    a.toast = text.clone()
+    a.toast_until = a.now + 5000 * MS
+    a.notes.push(Note { text: text.clone(), until: a.toast_until, fresh: false, brief: true })
+    a.stale = true
+}
+pub fn App.end_brief(mut a: App) { if a.notes.any({ (n: Note) -> bool => n.brief }) { a.notes = [n.clone() for n in a.notes if !n.brief]; a.stale = true } }
+
+pub fn App.notes_tick(mut a: App) { if a.notes.any({ (n: Note) -> bool => n.brief && a.now >= n.until }) { a.end_brief() }; for k in 0..a.notes.len() { if a.notes[k].until > 0 && a.now >= a.notes[k].until { a.notes[k].until = 0; a.stale = true } } }
+
+pub fn App.end_note(mut a: App, k: u64) {
+    if k < a.notes.len() { let _ = try a.notes.remove(k) }
+    if a.notes.is_empty() { a.notes_open = false }
+    a.stale = true
+}
+
+/// Takes those in the corner away; they stay in the list.
+pub fn App.hush_notes(mut a: App) { for k in 0..a.notes.len() { if a.notes[k].until > 0 { a.notes[k].until = 0; a.stale = true } } }
+
+/// Text in lines of at most `w`, and no more than `most` of them.
+priv fn App.folded(a: App, text: str, w: f32, most: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for para in text.replace("\r", "").split("\n") {
+        let line = ""
+        for word in para.split(" ") {
+            let longer = if line.is_empty() { word.clone() } else { "$line $word" }
+            if !line.is_empty() && a.canvas.width(longer, T_UI) > w { out.push(line.clone()); line = word.clone() } else { line = longer }
+            if out.len() >= most { return out }
+        }
+        if out.len() < most { out.push(line) }
+    }
+    out
+}
+
+priv fn App.note_h(a: App, k: u64) -> f32 { a.folded(a.notes[k].text, NOTE_W - 62.0, 8).len().to_f32() * 18.0 + 18.0 }
+
+priv fn App.paint_note(mut a: App, k: u64, r: ui.Rect) {
+    let t = a.skin(.Notice)
+    let y = r.y + 9.0
+    for line in a.folded(a.notes[k].text, NOTE_W - 62.0, 8) { let _ = a.canvas.label(rect(r.x + 16.0, y, r.w - 46.0, 18.0), line, T_UI, t.text); y += 18.0 }
+    let x = rect(r.x + r.w - 27.0, r.y + 8.0, 20.0, 20.0)
+    if a.canvas.spot(x, .NoteEnd { at: k }, .Hand) { a.canvas.fill(x, t.hover, 4.0) }
+    a.canvas.icon(x, "xmark", 9.0, t.dim)
+}
+
+/// The list over the bell, or the newest few in the corner.
+pub fn App.paint_notes(mut a: App) {
+    let t = a.skin(.Notice)
+    let w = std.f32.min(NOTE_W, a.w - 28.0)
+    let x = a.w - w - 14.0
+    let foot = a.h - a.status_h() - 10.0
+    if !a.notes_open {
+        if a.quiet { return }
+        let y = foot
+        let up: u64 = 0
+        for n in 0..a.notes.len() {
+            let k = a.notes.len() - 1 - n
+            if a.notes[k].until == 0 || up == NOTES_UP { continue }
+            let h = a.note_h(k)
+            y -= h
+            if y < 40.0 { break }
+            let r = rect(x, y, w, h)
+            a.canvas.float(r, t.panel)
+            let _ = a.canvas.spot(r, .None, .Arrow)
+            a.canvas.fill(rect(r.x, r.y, 3.0, r.h), t.accent)
+            a.paint_note(k, r)
+            y -= 8.0
+            up += 1
+        }
+        return
+    }
+    // As many as there's room for, the newest on top.
+    let shown: Vec<(u64, f32)> = []
+    let high: f32 = 34.0
+    for n in 0..a.notes.len() { let k = a.notes.len() - 1 - n; let h = a.note_h(k); if high + h > std.f32.min(foot - 50.0, 460.0) && n > 0 { break }; high += h; shown.push((k, h)) }
+    let all = rect(x, foot - high, w, high)
+    a.canvas.float(all, t.panel)
+    let _ = a.canvas.spot(all, .None, .Arrow)
+    let _ = a.canvas.label(rect(x + 16.0, all.y, w - 110.0, 34.0), if a.notes.is_empty() { "NO NOTIFICATIONS" } else { "NOTIFICATIONS" }, T_HEAD, t.dim)
+    let left = x + w - 27.0
+    for (icon, cmd) in [("chevron.down", Cmd.Notes), (if a.quiet { "bell.slash" } else { "bell" }, Cmd.NotesQuiet), ("trash", Cmd.NotesClear)] {
+        let r = rect(left, all.y + 7.0, 20.0, 20.0)
+        if a.canvas.spot(r, .Run { cmd }, .Hand) { a.canvas.fill(r, t.hover, 4.0) }
+        a.canvas.icon(r, icon, 10.0, t.dim)
+        left -= 26.0
+    }
+    let y = all.y + 34.0
+    for (k, h) in shown { a.canvas.fill(rect(x, y, w, 1.0), t.line); a.paint_note(k, rect(x, y, w, h)); y += h }
+}
+
+/// The bell at the right end of the status bar. Gives how much room it took.
+pub fn App.paint_bell(mut a: App, at: ui.Rect) -> f32 {
+    let t = a.status_skin()
+    let r = rect(at.x + at.w - 30.0, at.y + 1.0, 26.0, at.h - 1.0)
+    if a.canvas.spot(r, .Run { cmd: .Notes }, .Hand) || a.notes_open { a.canvas.fill(r, t.active) }
+    let fresh = a.notes.any({ (n: Note) -> bool => n.fresh })
+    a.canvas.icon(r, if a.quiet { "bell.slash" } else if fresh { "bell.badge" } else { "bell" }, 10.0, t.dim)
+    30.0
+}

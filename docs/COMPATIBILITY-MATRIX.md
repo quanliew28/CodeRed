@@ -35,7 +35,7 @@ PY
 |---|---|---|---|
 | core | 61 | 57 | 93% |
 | ui | 22 | 17 | 77% |
-| workbench | 53 | 43 | 81% |
+| workbench | 53 | 44 | 83% |
 | extensions | 6 | 0 | 0% |
 | platform | 12 | 3 | 25% |
 | performance | 11 | 11 | 100% |
@@ -188,7 +188,7 @@ PY
 | `workbench.lang.rename-actions` | P2 | TESTED | Rename and code actions | No preview of a rename; Code actions can't make, move or delete files; A fix is only offered at the cursor, not from elsewhere on the line |
 | `workbench.lang.format` | P2 | TESTED | Format document and selection | One formatter per language, from its language server |
 | `workbench.lang.snippets` | P2 | TESTED | Snippets | editor.tabCompletion isn't read: a prefix is expanded from the list of suggestions; Folder snippets count for every file in the window; No CURRENT_TIMEZONE_NAME on Windows |
-| `workbench.output.notifications` | P2 | PARTIAL | Notifications and output channels | One short message at a time |
+| `workbench.output.notifications` | P2 | TESTED | Notifications and output channels | Messages have no buttons, no progress and no severity; a server's question is shown and answered with nothing; Do Not Disturb lasts until the window closes; Lines in the Output panel aren't wrapped or selectable; Open Output in Editor has the whole text; No filter, log levels or log files |
 | `workbench.window.multi` | P2 | TESTED | Multiple windows | Each window is a process of its own; Editors can't be moved into a window of their own; Quitting one window leaves the others, and only the last one's files come back |
 
 ## extensions

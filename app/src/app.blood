@@ -54,7 +54,7 @@ pub enum Focus { Editor, Tree, Dock, Scm, Debug, Term, In { field: Field } }
 pub struct Row { pub path: str, pub name: str, pub depth: u64, pub dir: bool, pub open: bool, pub ignored: bool = false }
 
 @derive(Eq)
-pub enum Choice { Snip { at: u64 }, Theme { name: str }, Icons { name: str }, Leave { path: str }, File { path: str }, Into { path: str }, Chosen { path: str }, Do { cmd: Cmd }, Line { line: u64, col: u64 }, Symbol { path: str, line: u64, ch: u64 }, Branch { name: str, remote: bool }, NewBranch { name: str }, RunTask { name: str }, Launch { name: str, plain: bool }, Fix { at: u64 }, Encoding { save: bool, to: str }, Typed { what: str, text: str } }
+pub enum Choice { Channel { at: u64 }, Snip { at: u64 }, Theme { name: str }, Icons { name: str }, Leave { path: str }, File { path: str }, Into { path: str }, Chosen { path: str }, Do { cmd: Cmd }, Line { line: u64, col: u64 }, Symbol { path: str, line: u64, ch: u64 }, Branch { name: str, remote: bool }, NewBranch { name: str }, RunTask { name: str }, Launch { name: str, plain: bool }, Fix { at: u64 }, Encoding { save: bool, to: str }, Typed { what: str, text: str } }
 /// `lit` are the letters that fit what's typed, in bytes of the name and of what's behind it.
 pub struct Pick { pub label: str, pub detail: str, pub key: str = "", pub choice: Choice, pub lit: Vec<(u64, u64)> = [], pub lit_detail: Vec<(u64, u64)> = [] }
 pub struct Picker { pub field: codered.core.Doc, pub browse: Option<Browse> = .None, pub picks: Vec<Pick> = [], pub at: u64 = 0, pub top: u64 = 0
@@ -147,6 +147,14 @@ pub struct App {
     pub typed_at: u64 = 0
     pub toast: str = ""
     pub toast_until: u64 = 0
+    /// What was said, oldest first; whether its list is open, and whether the corner stays empty.
+    pub notes: Vec<Note> = []
+    pub notes_open: bool = false
+    pub quiet: bool = false
+    /// The Output panel's channels, the one chosen, and how far up it's scrolled from its end.
+    pub logs: Vec<Log> = []
+    pub log_name: str = ""
+    pub log_back: f32 = 0.0
     pub stale: bool = true
     pub talks: Vec<Talk> = []
     pub troubles: Vec<Trouble> = []
@@ -291,8 +299,6 @@ pub fn App.line_h(a: App) -> f32 {
     let s = a.settings.line_height
     std.f32.round(if s >= 8.0 { s } else if s > 0.0 { s * a.settings.font_size } else { a.settings.font_size * 1.5 })
 }
-
-pub fn App.say(mut a: App, text: str) { a.toast = text.clone(); a.toast_until = a.now + 5000 * MS; a.stale = true }
 
 // --- files and tabs ----------------------------------------------------------------------------------
 
@@ -912,6 +918,7 @@ pub fn App.take_pick(mut a: App, n: u64) needs { std.sys.Fs, std.os.Libc } {
         .Into { .. } => ()
         .Chosen { path } => if p.browse is .Some(how) { a.browse_done(how, path) }
         .Do { cmd } => a.run(cmd)
+        .Channel { at } => a.take_channel(at)
         .Snip { at } => a.take_snippet(at)
         .Theme { .. } | .Icons { .. } => a.take_look_of(p.picks[n].choice)
         .Line { line, col } => if line > 0 { a.go_to(line - 1, col) }
@@ -1093,7 +1100,7 @@ priv fn App.more_facts(a: App, mut facts: Vec<(str, str)>) {
     if a.filling is .Some(f) { on(mut facts, "hasNextTabstop", f.at + 1 < f.orders.len()); on(mut facts, "hasPrevTabstop", f.at > 0) }
     if a.list is .Some(l) { on(mut facts, "suggestWidgetHasFocusedSuggestion", l.at < l.shown.len()); on(mut facts, "suggestWidgetMultipleSuggestions", l.shown.len() > 1) }
     if a.side_open { facts.push(("activeViewlet", match a.panel { .Files => "workbench.view.explorer", .Search => "workbench.view.search", .Scm => "workbench.view.scm", .Debug => "workbench.view.debug" })) }
-    if a.dock.open { match a.dock.tab { .Problems => facts.push(("activePanel", "workbench.panel.markers")), .Console => facts.push(("activePanel", "workbench.panel.repl")), .Terminal => facts.push(("activePanel", "terminal")), .Places => () } }
+    if a.dock.open { match a.dock.tab { .Problems => facts.push(("activePanel", "workbench.panel.markers")), .Output => facts.push(("activePanel", "workbench.panel.output")), .Console => facts.push(("activePanel", "workbench.panel.repl")), .Terminal => facts.push(("activePanel", "terminal")), .Places => () } }
     let view = match a.focus { .Tree => "workbench.explorer.fileView", .Term => "terminal", .Scm => "workbench.scm", .Dock => if a.dock.tab is .Problems { "workbench.panel.markers.view" } else { "" }, .In { field } => match field { .Console => "workbench.panel.repl.view", .Message => "workbench.scm", _ => if a.in_look() { "workbench.view.search" } else { "" } }, _ => "" }
     if !view.is_empty() { facts.push(("focusedView", view)) }
     if a.focus is .Tree && a.chosen() is .Some(r) {
@@ -1413,6 +1420,7 @@ pub fn App.run(mut a: App, cmd: Cmd) needs { std.sys.Fs, std.os.Libc } {
         .ZoomIn => a.zoom_by(.Some(1.0))
         .ZoomOut => a.zoom_by(.Some(-1.0))
         .ZoomReset => a.zoom_by(.None)
+        .Output | .OutPick | .OutClear | .OutEdit | .Notes | .NotesClear | .NotesQuiet => a.output_do(cmd)
         .SnippetIn => a.pick_snippet(false)
         .SnippetAround => a.pick_snippet(true)
         .PickTheme => a.pick_theme()
@@ -1526,6 +1534,7 @@ pub fn App.tick(mut a: App, now: u64) needs { std.sys.Fs, std.os.Libc } {
     a.git_tick()
     a.compare()
     a.run_steps()
+    a.notes_tick()
     if a.toast_until > 0 && now >= a.toast_until { a.toast = ""; a.toast_until = 0; a.stale = true }
     a.heed()
     // The watcher doesn't see everything: files elsewhere, network drives, too many folders.
