@@ -53,7 +53,7 @@ Blood 0.0.28, pinned in `workspace.blood`. `scripts/dev` lists every command; it
 - `app/src/settings.blood` the layers of settings; a new one also goes in `PER_LANGUAGE` or `OVERALL`, or it's reported as unused. `docs/SETTINGS.md` lists upstream's beside ours: make it again with `scripts/settings.py`. `glob.blood` patterns, `import.blood` VS Code's settings.
 - `app/src/title.blood` what the window is called: `window.title`.
 - `app/src/textmate.blood` grammars from extensions, `oniguruma.blood` their expressions in our engine's terms, `snippet_text.blood` and `snippets.blood` snippets.
-- `app/src/agents.blood` the Chat view's agent: settings, starting and stopping, what it may read and write, what it changed; `agents_paint.blood` paints it. Only `pump_chat` has the process. Check `App.trusted()` before starting one.
+- `app/src/agents.blood` the Chat view's agent: settings, starting and stopping, what it may read and write, what it changed; `agents_paint.blood` paints it and describes it to screen readers; `chats.blood` saves, lists, reopens and deletes conversations; `chat_menus.blood` mode/config menus and slash/`#` completions; `attach.blood` file and selection attachments; `chat_copy.blood` selecting and copying from the conversation and copying/inserting code blocks. Only `pump_chat` has the process. Check `App.trusted()` before starting one.
 - `menubar/` the Mac's menu bar, the only native code of our own; what's in the menus is `app/src/menubar.blood`. Elsewhere the same menus are painted in the window; `a.bar_here` turns that on in a test.
 - `assets/icon.svg` the icon. After a change, make `icon.png` from it with `sips -s format png`.
 - `probes/` a separate package that proves what the compiler can do.

@@ -2,7 +2,7 @@
 
 For 0.5, close the remaining settings gaps. Only files coloured by an extension's grammar get a theme's finer colours; grammars for the built-in languages, which extensions would also inject into, are next.
 
-The agents panel has a first version, tried only with fake agents. Next: run real ones, on all three systems; end what an agent started along with it (wrappers such as `npx`); keep conversations; attachments, slash commands and modes; copy from the conversation.
+The agents panel has process-group cleanup, saved and resumable conversations, modes, config options and slash commands, file and selection attachments, selecting, copying and inserting code blocks, and screen reader descriptions, all tried only with fake agents. Next: run real ones, on all three systems.
 
 1. **By hand, in the window:** Cmd+O, Cmd+K Cmd+O and Cmd+Shift+S panels, a Japanese or Chinese input method, selecting by dragging, trackpad scrolling, full screen, rust-analyzer, copying files between the explorer and Finder.
 2. **Accessibility.** Use it with VoiceOver on. What it's told is in `app/src/speech.blood`; look there first if something is silent or said twice.
