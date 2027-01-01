@@ -18,9 +18,9 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `scm` | 22 | 8 | 2 | 0 |
 | `search` | 28 | 3 | 4 | 0 |
 | `window` | 14 | 10 | 5 | 4 |
-| `workbench` | 73 | 54 | 59 | 0 |
+| `workbench` | 74 | 53 | 59 | 0 |
 | `zenMode` | 8 | 1 | 0 | 0 |
-| All | 533 | 151 | 104 | 39 |
+| All | 534 | 150 | 104 | 39 |
 
 ## Partly
 
@@ -124,7 +124,6 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `window.title` | by platform | `${remoteName}` and `${folderLocation}` are empty |
 | `workbench.commandPalette.showAskInChat` | true | Offered whenever an agent is configured, not only with natural language search; what is half written in the Chat view is kept. |
 | `workbench.editor.autoLockGroups` | defaultAutoLockGroupConfiguration | Only the text editor (`default`) and the notebook editor exist to be listed. |
-| `workbench.editor.centeredLayoutFixedWidth` | false | The centred column cannot be resized by dragging, so a fixed width is always the initial 900 points. |
 | `workbench.editor.decorations.badges` | true | Only Git status and problem marks decorate tabs; there are no extension decorations. |
 | `workbench.editor.decorations.colors` | true | Only Git status and problem marks decorate tabs; there are no extension decorations. |
 | `workbench.editor.defaultBinaryEditor` | "" | Only `default` and `jupyter-notebook` open a binary file without asking, and the question is a dialog, not a page in the editor. |
@@ -740,6 +739,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `workbench.editor.alwaysShowEditorActions` | false |
 | `workbench.editor.autoExpandMinimizedGroups` | true |
 | `workbench.editor.centeredLayoutAutoResize` | true |
+| `workbench.editor.centeredLayoutFixedWidth` | false |
 | `workbench.editor.closeEmptyGroups` | true |
 | `workbench.editor.closeOnFileDelete` | false |
 | `workbench.editor.doubleClickTabToToggleEditorGroupSizes` | expand |

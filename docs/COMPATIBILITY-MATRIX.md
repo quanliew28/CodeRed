@@ -35,7 +35,7 @@ PY
 |---|---|---|---|
 | core | 61 | 58 | 95% |
 | ui | 27 | 23 | 85% |
-| workbench | 103 | 94 | 91% |
+| workbench | 104 | 95 | 91% |
 | extensions | 6 | 0 | 0% |
 | platform | 12 | 3 | 25% |
 | performance | 11 | 11 | 100% |
@@ -246,6 +246,7 @@ PY
 | `workbench.editors.tab-drag` | P2 | TESTED | Dragging tabs to reorder, move, copy, split or open a window; Move and Copy Editor into New Window | Only saved files go to another window; Maximizing a new window is macOS only and untested in a live window |
 | `workbench.editors.language-mode` | P2 | TESTED | Change Language Mode, and detecting the language of untitled files from their text | A hand-written guesser of sixteen languages, not upstream's model; The chosen language is not kept over restarts |
 | `workbench.editors.empty-hint` | P2 | TESTED | The hint in an empty untitled file |  |
+| `workbench.editors.centred-sashes` | P2 | TESTED | Dragging the edges of the centred layout |  |
 
 ## extensions
 
