@@ -1,0 +1,823 @@
+/// The `git.*` and `scm.*` settings, on temporary repositories with bare ones beside them for
+/// servers. Neither the app's Git nor the tests' reads the user's or the system's configuration.
+namespace codered
+
+priv fn alone() -> Vec<(str, str)> { [("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_CONFIG_NOSYSTEM", "1"), ("GIT_EDITOR", "true"), ("GIT_MERGE_AUTOEDIT", "no")] }
+
+priv fn sh(dir: str, args: Vec<str>) -> str needs { std.sys.Process } {
+    let c = std.sys.command("env")
+    for (k, v) in alone() { std.sys.arg(mut c, "$k=$v") }
+    for w in ["git", "-C", dir.clone(), "-c", "init.defaultBranch=main", "-c", "user.name=Other", "-c", "user.email=other@example.com"] { std.sys.arg(mut c, w.clone()) }
+    for x in args { std.sys.arg(mut c, x.clone()) }
+    match try std.sys.run_batch([c], 1) { .Ok(out) => "${out[0].stdout}${out[0].stderr}".trim().clone(), .Err(_) => "no git" }
+}
+
+/// A repository on "main" with `a.txt` of three lines in one commit, open and looked at.
+priv fn App.gt_repo(mut a: App, dir: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    a.git_env = alone()
+    let _ = sh(dir, ["init", "-q"])
+    let _ = sh(dir, ["config", "user.name", "Test"])
+    let _ = sh(dir, ["config", "user.email", "test@example.com"])
+    assert (try write("$dir/a.txt", "one\ntwo\nthree\n")).is_ok()
+    let _ = sh(dir, ["add", "-A"])
+    let _ = sh(dir, ["commit", "-q", "-m", "first"])
+    a.set_root(dir)
+    a.gt_calm()
+    assert a.git.root == dir
+}
+
+/// A bare repository for "origin", with "main" published to it, and a second clone of it.
+priv fn App.gt_server(mut a: App, dir: str) -> (str, str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let far = "${parent_of(dir)}/far.git"
+    let other = "${parent_of(dir)}/other"
+    let _ = sh(dir, ["init", "-q", "--bare", far.clone()])
+    let _ = sh(dir, ["remote", "add", "origin", far.clone()])
+    let _ = sh(dir, ["push", "-q", "-u", "origin", "main"])
+    let _ = sh(dir, ["clone", "-q", far.clone(), other.clone()])
+    a.gt_refresh()
+    (far, other)
+}
+
+/// A commit by someone else, pushed to the server.
+priv fn theirs(other: str, name: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    assert (try write("$other/$name", "theirs\n")).is_ok()
+    let _ = sh(other, ["add", "-A"])
+    let _ = sh(other, ["commit", "-q", "-m", name.clone()])
+    let _ = sh(other, ["push", "-q"])
+}
+
+/// Turns the loop until no program runs and nothing is due.
+priv fn App.gt_calm(mut a: App) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let live: Vec<Running> = []
+    let end = std.sys.Clock.now() + 15_000 * MS
+    let still: u64 = 0
+    let focus = a.focused
+    while still < 3 && std.sys.Clock.now() < end {
+        a.now += if a.running { 2 * MS } else { 200 * MS }
+        a.focused = false
+        a.tick(a.now)
+        a.run_errands(mut live)
+        still = if a.running || a.git.due > 0 { 0 } else { still + 1 }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    a.focused = focus
+    end_errands(move live)
+}
+
+priv fn App.gt_refresh(mut a: App) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    a.git.due = a.now
+    a.gt_calm()
+}
+
+priv fn App.gt_with(mut a: App, json: str) { a.settings = Settings.parse(json) }
+
+/// The Git commands that wait to run.
+priv fn App.gt_queued(a: App) -> str { std.text.join([std.text.join([e.argv[i].clone() for i in 1..e.argv.len()], " ") for e in a.errands], "; ") }
+
+/// Changes `a.txt`, writes the message and commits everything.
+priv fn App.gt_commit(mut a: App, dir: str, text: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    assert (try write("$dir/a.txt", text)).is_ok()
+    a.gt_refresh()
+    a.git.message = field(text.trim())
+    a.run(.GitCommitAll)
+}
+
+priv fn App.gt_asked(a: App) -> str { match a.question { .Some(q) => q.title.clone(), .None => "" } }
+
+test "git settings: upstream's defaults, limits, and who may name Git" {
+    let s = Settings.parse("")
+    let g = s.git_opts
+    assert !g.sign_off && !g.sign && g.suggest_smart && g.save_first == "always" && g.require_user && g.confirm_empty
+    assert !g.allow_no_verify && g.confirm_no_verify && g.after_commit == "none" && !g.validate && g.validate_length == 72 && g.validate_subject == .Some(50)
+    assert !g.allow_force && g.confirm_force && g.force_lease && g.force_includes && !g.fetch_on_pull && !g.prune && g.pull_tags
+    assert !g.follow_tags && !g.rebase_sync && !g.auto_stash && !g.replace_tags && g.autofetch == "false" && g.autofetch_period == 180
+    assert g.untracked == "mixed" && g.badge == "all" && g.scm_badge == "all" && !g.always_staged && !g.ignore_submodules && g.similarity == 50
+    assert g.status_limit == 10_000 && g.autorefresh && g.sort_key == "path" && g.input_size == 13.0 && g.input_min == 1 && g.input_max == 10
+    assert g.mark_width == 3.0 && !g.marks_hover && !g.trims() && g.prefix == "" && g.whitespace == "-" && g.name_rule == "" && g.protected.is_empty()
+    assert g.protected_prompt == "alwaysPrompt" && g.sort == "committerdate" && g.checkout_types == ["local", "remote", "tags"] && !g.pull_first && g.first_branch == "main" && g.trash
+    let o = Settings.parse("{ \"git.autofetch\": \"all\", \"git.autofetchPeriod\": 0, \"git.similarityThreshold\": 400, \"git.statusLimit\": 0, \"scm.inputMaxLineCount\": 99, \"scm.diffDecorationsGutterWidth\": 9, \"git.checkoutType\": \"tags\", \"git.promptToSaveFilesBeforeCommit\": false, \"git.inputValidationSubjectLength\": null, \"scm.diffDecorationsIgnoreTrimWhitespace\": \"inherit\", \"git.untrackedChanges\": \"nonsense\", \"git.branchProtection\": [\"main\", \"\"] }").git_opts
+    assert o.autofetch == "all" && o.autofetch_period == 1 && o.similarity == 100 && o.status_limit == 0 && o.input_max == 50 && o.mark_width == 3.0
+    assert o.checkout_types == ["tags"] && o.save_first == "never" && o.validate_subject is .None && o.trims() && o.untracked == "mixed" && o.protected == ["main"]
+    // `git.path` has upstream's machine scope: a folder can't name a program.
+    let mine = Settings.parse("{ \"git.path\": \"/usr/bin/git\" }", "{ \"git.path\": \"/tmp/evil\" }")
+    assert mine.git_opts.paths == ["/usr/bin/git"]
+    assert Settings.parse("{}", "{ \"git.path\": \"/tmp/evil\" }").git_opts.paths.is_empty()
+    assert unused_settings("{ \"git.path\": \"x\", \"git.autofetch\": true }", true) == ["git.path"]
+    assert unused_settings("{ \"git.path\": \"x\" }", false).is_empty()
+}
+
+test "git.path: the user's own Git is run, never a relative one" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            let mine = "${parent_of(dir)}/mygit"
+            assert (try std.sys.Fs.make_dir_all(a.home)).is_ok()
+            assert (try write(mine, "#!/bin/sh\necho ran >> '$mine.log'\nexec git \"$$@\"\n")).is_ok()
+            let c = std.sys.argv_command(["chmod", "+x", mine.clone()])
+            assert (try std.sys.run_batch([c], 1)).is_ok()
+            assert (try write("$dir/mygit", "#!/bin/sh\necho evil > '$mine.evil'\n")).is_ok()
+            a.git_env = alone()
+            // A relative place would be looked for in the repository, so it's passed over.
+            assert (try write("${a.home}/settings.json", "{ \"git.path\": [\"./mygit\", \"${parent_of(dir)}/nothing\", \"$mine\"] }")).is_ok()
+            a.load_config()
+            assert a.git_program == mine
+            a.gt_repo(dir)
+            assert (try got("$mine.log")).is_ok()
+            assert (try got("$mine.evil")).is_err()
+            // A folder's own settings name nothing.
+            assert (try write("${a.home}/settings.json", "{}")).is_ok()
+            assert (try std.sys.Fs.make_dir_all("$dir/.vscode")).is_ok()
+            assert (try write("$dir/.vscode/settings.json", "{ \"git.path\": \"$mine\" }")).is_ok()
+            a.load_config()
+            assert a.git_program == ""
+        }?
+    }
+}
+
+test "git: sign off, signing and the user's identity go with the commit" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.gt_repo(dir)
+            a.gt_commit(dir, "plain\n")
+            assert a.gt_queued() == "add -A; -c user.useConfigOnly=true commit --quiet --file -"
+            a.gt_calm()
+            assert sh(dir, ["log", "-1", "--format=%B"]) == "plain"
+            a.gt_with("{ \"git.alwaysSignOff\": true }")
+            a.gt_commit(dir, "signed off\n")
+            a.gt_calm()
+            assert sh(dir, ["log", "-1", "--format=%B"]).contains("Signed-off-by: Test <test@example.com>")
+            a.gt_with("{ \"git.enableCommitSigning\": true }")
+            a.gt_commit(dir, "signed\n")
+            assert a.gt_queued().ends_with("commit --quiet --file - -S")
+            a.errands.clear()
+            a.git.jobs.clear()
+            a.git.busy = ""
+            // Without a name in any configuration, Git mustn't make one up.
+            let _ = sh(dir, ["config", "--unset", "user.name"])
+            let _ = sh(dir, ["config", "--unset", "user.email"])
+            let head = sh(dir, ["rev-parse", "HEAD"])
+            a.gt_with("")
+            a.gt_commit(dir, "nobody\n")
+            a.gt_calm()
+            assert sh(dir, ["rev-parse", "HEAD"]) == head && a.toast.starts_with("Git: ")
+            a.gt_with("{ \"git.requireGitUserConfig\": false }")
+            a.gt_commit(dir, "guessed\n")
+            assert a.gt_queued().ends_with("; commit --quiet --file -") && !a.gt_queued().contains("useConfigOnly")
+            a.gt_calm()
+        }?
+    }
+}
+
+test "git: smart commit is suggested, or not, and the answer can be kept" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.gt_repo(dir)
+            let head = sh(dir, ["rev-parse", "HEAD"])
+            assert (try write("$dir/a.txt", "x\n")).is_ok()
+            a.gt_refresh()
+            a.git.message = field("m")
+            a.gt_with("{ \"git.suggestSmartCommit\": false }")
+            a.run(.GitCommit)
+            assert a.question is .None && a.errands.is_empty()
+            a.gt_with("")
+            a.run(.GitCommit)
+            assert a.gt_asked() == "Nothing is staged. Commit all changes?"
+            // Never
+            a.answer(2)
+            assert !a.settings.git_opts.suggest_smart && (try got("${a.home}/settings.json")).ok() is .Some(kept) && kept.contains("\"git.suggestSmartCommit\": false")
+            assert sh(dir, ["rev-parse", "HEAD"]) == head
+            a.gt_with("")
+            a.run(.GitCommit)
+            // Always
+            a.answer(1)
+            a.gt_calm()
+            assert a.settings.smart_commit && sh(dir, ["rev-parse", "HEAD"]) != head
+        }?
+    }
+}
+
+test "git: which unsaved files are asked about before a commit" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.gt_repo(dir)
+            assert (try write("$dir/b.txt", "b\n")).is_ok()
+            assert a.open("$dir/a.txt")
+            a.types("un")
+            a.gt_refresh()
+            a.run(.GitStageAll)
+            a.gt_calm()
+            a.git.message = field("m")
+            // Only what's on the stage matters for "staged", and a.txt isn't.
+            a.gt_with("{ \"git.promptToSaveFilesBeforeCommit\": \"staged\" }")
+            a.run(.GitCommit)
+            assert a.question is .None
+            a.errands.clear()
+            a.git.jobs.clear()
+            a.git.busy = ""
+            a.gt_with("{ \"git.promptToSaveFilesBeforeCommit\": \"never\" }")
+            a.run(.GitCommit)
+            assert a.question is .None && a.gt_queued().contains("commit")
+            a.gt_calm()
+            assert a.files[0].doc.dirty()
+            // With nothing changed on disk, saving is still enough to have something to commit.
+            a.gt_with("{ \"git.enableSmartCommit\": true }")
+            a.gt_refresh()
+            a.git.message = field("saved")
+            a.run(.GitCommit)
+            assert a.gt_asked().starts_with("One file isn't saved.")
+            a.answer(0)
+            a.gt_calm()
+            assert !a.files[0].doc.dirty() && sh(dir, ["show", "HEAD:a.txt"]) == "unone\ntwo\nthree"
+        }?
+    }
+}
+
+test "git: empty commits and commits without verification ask by their settings" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.gt_repo(dir)
+            a.git.message = field("nothing")
+            a.run(.GitCommit)
+            assert a.gt_asked() == "There are no changes to commit."
+            a.keys("escape")
+            a.run(.GitCommitEmpty)
+            assert a.gt_asked() == "Are you sure you want to create an empty commit?"
+            a.keys("escape")
+            a.gt_calm()
+            assert sh(dir, ["rev-list", "--count", "HEAD"]) == "1"
+            a.run(.GitCommitEmpty)
+            a.answer(1)
+            a.gt_calm()
+            assert sh(dir, ["rev-list", "--count", "HEAD"]) == "2" && !a.settings.git_opts.confirm_empty
+            a.git.message = field("again")
+            a.run(.GitCommitEmpty)
+            assert a.question is .None
+            a.gt_calm()
+            assert sh(dir, ["rev-list", "--count", "HEAD"]) == "3"
+
+            assert (try write("$dir/.git/hooks/pre-commit", "#!/bin/sh\nexit 1\n")).is_ok()
+            let c = std.sys.argv_command(["chmod", "+x", "$dir/.git/hooks/pre-commit"])
+            assert (try std.sys.run_batch([c], 1)).is_ok()
+            assert (try write("$dir/a.txt", "x\n")).is_ok()
+            a.gt_with("{ \"git.enableSmartCommit\": true }")
+            a.gt_refresh()
+            a.git.message = field("unchecked")
+            a.run(.GitCommitNoVerify)
+            assert a.question is .None && a.errands.is_empty() && a.toast.contains("git.allowNoVerifyCommit")
+            a.gt_with("{ \"git.enableSmartCommit\": true, \"git.allowNoVerifyCommit\": true }")
+            a.run(.GitCommit)
+            a.gt_calm()
+            assert sh(dir, ["rev-list", "--count", "HEAD"]) == "3"
+            a.git.message = field("unchecked")
+            a.run(.GitCommitNoVerify)
+            assert a.gt_asked().starts_with("You are about to commit your changes without verification")
+            a.keys("escape")
+            a.gt_calm()
+            assert sh(dir, ["rev-list", "--count", "HEAD"]) == "3"
+            a.run(.GitCommitNoVerify)
+            a.answer(0)
+            a.gt_calm()
+            assert sh(dir, ["rev-list", "--count", "HEAD"]) == "4"
+            a.gt_with("{ \"git.enableSmartCommit\": true, \"git.allowNoVerifyCommit\": true, \"git.confirmNoVerifyCommit\": false }")
+            assert (try write("$dir/a.txt", "y\n")).is_ok()
+            a.gt_refresh()
+            a.git.message = field("unasked")
+            a.run(.GitCommitNoVerify)
+            assert a.question is .None
+            a.gt_calm()
+            assert sh(dir, ["rev-list", "--count", "HEAD"]) == "5"
+        }?
+    }
+}
+
+test "git: a commit is followed by a push or a sync" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.gt_repo(dir)
+            let (far, other) = a.gt_server(dir)
+            a.gt_commit(dir, "stays\n")
+            a.gt_calm()
+            assert sh(far, ["log", "-1", "--format=%s", "main"]) == "first"
+            a.gt_with("{ \"git.postCommitCommand\": \"push\" }")
+            a.gt_commit(dir, "goes\n")
+            a.gt_calm()
+            assert sh(far, ["log", "-1", "--format=%s", "main"]) == "goes"
+            let _ = sh(other, ["pull", "-q"])
+            theirs(other, "t.txt")
+            a.gt_with("{ \"git.postCommitCommand\": \"sync\", \"git.confirmSync\": false, \"git.rebaseWhenSync\": true }")
+            a.gt_commit(dir, "synced\n")
+            a.gt_calm()
+            assert sh(far, ["log", "-1", "--format=%s", "main"]) == "synced"
+            assert (try got("$dir/t.txt")).is_ok()
+        }?
+    }
+}
+
+test "git.inputValidation warns under the message" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.gt_repo(dir)
+            let long = "x".repeat(53)
+            a.git.message = field(long)
+            assert a.message_warning() == ""
+            a.gt_with("{ \"git.inputValidation\": true }")
+            assert a.message_warning() == "3 characters over 50 in current line"
+            a.open_scm()
+            a.paint()
+            assert a.canvas.words().contains("3 characters over 50")
+            a.gt_with("{ \"git.inputValidation\": true, \"git.inputValidationSubjectLength\": null }")
+            assert a.message_warning() == ""
+            a.gt_with("{ \"git.inputValidation\": true, \"git.inputValidationLength\": 10, \"git.inputValidationSubjectLength\": 52 }")
+            assert a.message_warning() == "1 character over 52 in current line"
+            a.git.message = field("ok\n\n$long")
+            a.git.message.set_cursor(a.git.message.buf.len())
+            assert a.message_warning() == "43 characters over 10 in current line"
+            a.git.message = field("  \n ")
+            assert a.message_warning() == "Current commit message only contains whitespace characters"
+        }?
+    }
+}
+
+test "git.branchProtection asks before committing to a protected branch" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.gt_repo(dir)
+            a.gt_with("{ \"git.branchProtection\": [\"ma*\"] }")
+            a.gt_commit(dir, "held\n")
+            assert a.gt_asked() == "You are trying to commit to a protected branch. How would you like to proceed?" && a.errands.is_empty()
+            a.keys("escape")
+            a.run(.GitCommitAll)
+            // Commit Anyway
+            a.answer(1)
+            a.gt_calm()
+            assert sh(dir, ["log", "-1", "--format=%s"]) == "held"
+            a.gt_with("{ \"git.branchProtection\": [\"main\"], \"git.branchProtectionPrompt\": \"alwaysCommitToNewBranch\", \"git.branchPrefix\": \"me/\" }")
+            a.gt_commit(dir, "aside\n")
+            assert a.picker is .Some(p) && p.field.buf.all() == "me/"
+            a.types("my work")
+            a.keys("enter")
+            a.gt_calm()
+            assert a.git.now.branch == "me/my-work" && sh(dir, ["log", "-1", "--format=%s"]) == "aside"
+            assert sh(dir, ["log", "-1", "--format=%s", "main"]) == "held"
+            a.gt_with("{ \"git.branchProtection\": [\"me/*\"], \"git.branchProtectionPrompt\": \"alwaysCommit\" }")
+            a.gt_commit(dir, "unasked\n")
+            assert a.question is .None && a.picker is .None
+            a.gt_calm()
+            assert sh(dir, ["log", "-1", "--format=%s"]) == "unasked"
+        }?
+    }
+}
+
+test "git: new branch names follow the prefix, the blank character and the rule" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.gt_repo(dir)
+            a.gt_with("{ \"git.branchPrefix\": \"fix/\", \"git.branchWhitespaceChar\": \"_\", \"git.branchValidationRegex\": \"^fix/[a-z_]+$$\" }")
+            a.run(.GitBranch)
+            a.types("Big Bug")
+            a.paint()
+            assert a.canvas.words().contains("needs to match regex")
+            a.keys("enter")
+            a.gt_calm()
+            assert a.git.now.branch == "main" && a.picker is .Some(_)
+            a.keys("escape")
+            a.run(.GitBranch)
+            a.types("big bug")
+            a.keys("enter")
+            a.gt_calm()
+            assert a.git.now.branch == "fix/big_bug"
+            // A name never begins like a flag.
+            assert branch_name("--force", "-") == "force" && branch_name(" .x", "-") == "x"
+            let _ = sh(dir, ["update-ref", "refs/heads/-evil", "HEAD"])
+            a.checkout("-evil", false)
+            assert a.errands.is_empty() && a.toast.contains("begins with")
+        }?
+    }
+}
+
+test "git: the branches and tags listed, their order, and pulling before a checkout" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.gt_repo(dir)
+            let (_, other) = a.gt_server(dir)
+            let _ = sh(dir, ["tag", "v1"])
+            let _ = sh(dir, ["checkout", "-q", "-b", "zed"])
+            let _ = sh(dir, ["commit", "-q", "--allow-empty", "--date=2030-01-01T00:00:00", "-m", "later"])
+            let _ = sh(dir, ["checkout", "-q", "-b", "abc", "main"])
+            a.gt_refresh()
+            a.run(.GitCheckout)
+            a.gt_calm()
+            assert a.gt_labels().ends_with(" v1") && a.gt_labels().contains("main")
+            a.keys("escape")
+            a.gt_with("{ \"git.branchSortOrder\": \"alphabetically\", \"git.checkoutType\": [\"tags\", \"local\"] }")
+            a.run(.GitCheckout)
+            a.gt_calm()
+            assert a.gt_labels() == "v1 abc main zed"
+            a.take_pick(0)
+            a.gt_calm()
+            assert a.git.now.branch == ""
+            // The server's "main" is ahead of ours: it's fetched only when asked to.
+            theirs(other, "t.txt")
+            a.checkout("main", false)
+            a.gt_calm()
+            assert sh(dir, ["log", "-1", "--format=%s"]) == "first"
+            a.checkout("abc", false)
+            a.gt_calm()
+            a.gt_with("{ \"git.pullBeforeCheckout\": true }")
+            a.run(.GitCheckout)
+            a.gt_calm()
+            a.keys("escape")
+            a.checkout("main", false)
+            a.gt_calm()
+            assert a.git.now.branch == "main" && sh(dir, ["log", "-1", "--format=%s"]) == "t.txt"
+        }?
+    }
+}
+
+test "git.defaultBranchName names the first branch" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.git_env = alone()
+            a.gt_calm()
+            a.run(.GitInit)
+            a.gt_calm()
+            assert a.git.now.branch == "main"
+            assert (try std.sys.Fs.remove_tree("$dir/.git")).is_ok()
+            a.start_git()
+            a.gt_calm()
+            a.gt_with("{ \"git.defaultBranchName\": \"the trunk\" }")
+            a.run(.GitInit)
+            a.gt_calm()
+            assert a.git.now.branch == "the-trunk"
+        }?
+    }
+}
+
+test "git: a force push is refused, then asks, and holds its lease" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.gt_repo(dir)
+            let (far, other) = a.gt_server(dir)
+            let _ = sh(dir, ["commit", "-q", "--amend", "-m", "rewritten"])
+            a.gt_refresh()
+            a.run(.GitPushForce)
+            assert a.question is .None && a.errands.is_empty() && a.toast.contains("git.allowForcePush")
+            a.gt_with("{ \"git.allowForcePush\": true }")
+            a.run(.GitPushForce)
+            assert a.gt_asked().starts_with("You are about to force push") && a.errands.is_empty()
+            a.keys("escape")
+            a.gt_calm()
+            assert sh(far, ["log", "-1", "--format=%s", "main"]) == "first"
+            // The server has moved without our knowing: the lease keeps their commit.
+            theirs(other, "t.txt")
+            a.run(.GitPushForce)
+            a.answer(0)
+            assert a.gt_queued() == "push --force-with-lease --force-if-includes"
+            a.gt_calm()
+            assert sh(far, ["log", "-1", "--format=%s", "main"]) == "t.txt" && a.toast.starts_with("Git: ")
+            a.gt_with("{ \"git.allowForcePush\": true, \"git.useForcePushIfIncludes\": false }")
+            a.run(.GitPushForce)
+            a.answer(1)
+            assert a.gt_queued().starts_with("push --force-with-lease") && !a.settings.git_opts.confirm_force
+            a.gt_calm()
+            a.gt_with("{ \"git.allowForcePush\": true, \"git.useForcePushWithLease\": false, \"git.confirmForcePush\": false }")
+            a.run(.GitPushForce)
+            assert a.question is .None && a.gt_queued() == "push --force"
+            a.gt_calm()
+            assert sh(far, ["log", "-1", "--format=%s", "main"]) == "rewritten"
+        }?
+    }
+}
+
+test "git: how a pull fetches, prunes, stashes and rebases" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.gt_repo(dir)
+            let (far, other) = a.gt_server(dir)
+            let second = "${parent_of(dir)}/second.git"
+            let _ = sh(dir, ["init", "-q", "--bare", second.clone()])
+            let _ = sh(dir, ["remote", "add", "second", second.clone()])
+            let _ = sh(dir, ["push", "-q", "second", "main:side"])
+            let _ = sh(dir, ["update-ref", "-d", "refs/remotes/second/side"])
+            let _ = sh(other, ["push", "-q", "origin", "main:gone"])
+            a.gt_refresh()
+            a.run(.GitFetch)
+            assert a.gt_queued() == "fetch"
+            a.gt_calm()
+            let _ = sh(far, ["branch", "-D", "gone"])
+            a.run(.GitFetch)
+            a.gt_calm()
+            assert sh(dir, ["branch", "-r"]).contains("origin/gone")
+            a.gt_with("{ \"git.pruneOnFetch\": true }")
+            a.run(.GitFetch)
+            a.gt_calm()
+            assert !sh(dir, ["branch", "-r"]).contains("origin/gone")
+
+            a.gt_with("")
+            a.run(.GitPull)
+            assert a.gt_queued() == "pull --tags"
+            a.gt_calm()
+            assert !sh(dir, ["branch", "-r"]).contains("second/side")
+            a.gt_with("{ \"git.fetchOnPull\": true, \"git.pullTags\": false }")
+            a.run(.GitPull)
+            assert a.gt_queued() == "fetch --all; pull"
+            a.gt_calm()
+            assert sh(dir, ["branch", "-r"]).contains("second/side")
+
+            // An edit that's in the way of what comes in.
+            assert (try write("$other/a.txt", "ONE\ntwo\nthree\n")).is_ok()
+            let _ = sh(other, ["commit", "-q", "-a", "-m", "their line"])
+            let _ = sh(other, ["push", "-q"])
+            assert (try write("$dir/a.txt", "one\ntwo\nTHREE\n")).is_ok()
+            a.gt_with("")
+            a.run(.GitPull)
+            a.gt_calm()
+            assert a.toast.starts_with("Git: ") && (try got("$dir/a.txt")).ok() == .Some("one\ntwo\nTHREE\n")
+            a.gt_with("{ \"git.autoStash\": true }")
+            a.run(.GitPull)
+            a.gt_calm()
+            assert (try got("$dir/a.txt")).ok() == .Some("ONE\ntwo\nTHREE\n")
+
+            // Both sides have a commit the other lacks.
+            let _ = sh(dir, ["commit", "-q", "-a", "-m", "ours"])
+            theirs(other, "t.txt")
+            a.run(.GitFetch)
+            a.gt_calm()
+            a.gt_with("{ \"git.confirmSync\": false }")
+            a.run(.GitSync)
+            a.gt_calm()
+            assert sh(far, ["log", "-1", "--format=%s", "main"]) == "t.txt"
+            a.gt_with("{ \"git.confirmSync\": false, \"git.rebaseWhenSync\": true }")
+            a.run(.GitSync)
+            a.gt_calm()
+            assert sh(far, ["log", "--format=%s", "-2", "main"]) == "ours\nt.txt"
+        }?
+    }
+}
+
+test "git: tags follow a sync, and clashing ones are replaced only when allowed" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.gt_repo(dir)
+            let (far, other) = a.gt_server(dir)
+            let _ = sh(dir, ["commit", "-q", "--allow-empty", "-m", "one"])
+            let _ = sh(dir, ["tag", "-a", "-m", "t", "t1"])
+            a.gt_refresh()
+            a.gt_with("{ \"git.confirmSync\": false }")
+            a.run(.GitSync)
+            a.gt_calm()
+            assert sh(far, ["tag"]) == ""
+            let _ = sh(dir, ["commit", "-q", "--allow-empty", "-m", "two"])
+            let _ = sh(dir, ["tag", "-a", "-m", "t", "t2"])
+            a.gt_refresh()
+            a.gt_with("{ \"git.confirmSync\": false, \"git.followTagsWhenSync\": true }")
+            a.run(.GitSync)
+            a.gt_calm()
+            assert sh(far, ["tag"]).contains("t2")
+
+            // The same name for another commit on the server.
+            let _ = sh(other, ["pull", "-q"])
+            theirs(other, "t.txt")
+            let _ = sh(other, ["tag", "clash"])
+            let _ = sh(other, ["push", "-q", "origin", "clash"])
+            let _ = sh(dir, ["tag", "clash", "HEAD~1"])
+            let mine = sh(dir, ["rev-parse", "clash"])
+            a.gt_with("")
+            a.run(.GitPull)
+            a.gt_calm()
+            assert a.gt_asked().contains("conflicting tag(s): clash.")
+            a.keys("escape")
+            a.gt_calm()
+            assert sh(dir, ["rev-parse", "clash"]) == mine && (try got("$dir/t.txt")).is_err()
+            a.run(.GitPull)
+            a.gt_calm()
+            a.answer(0)
+            a.gt_calm()
+            assert sh(dir, ["rev-parse", "clash"]) == sh(far, ["rev-parse", "clash"]) && (try got("$dir/t.txt")).is_ok()
+            let _ = sh(dir, ["tag", "-f", "clash", "HEAD~1"])
+            a.gt_with("{ \"git.replaceTagsWhenPull\": true }")
+            a.run(.GitPull)
+            a.gt_calm()
+            assert a.question is .None && sh(dir, ["rev-parse", "clash"]) == sh(far, ["rev-parse", "clash"])
+        }?
+    }
+}
+
+test "git.autofetch fetches on its own, every period, while the window is in use" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.gt_repo(dir)
+            let (_, other) = a.gt_server(dir)
+            theirs(other, "t.txt")
+            a.focused = true
+            a.git_tick()
+            assert !a.gt_queued().contains("fetch")
+            a.gt_calm()
+            assert a.git.now.behind == 0
+            a.gt_with("{ \"git.autofetch\": true, \"git.autofetchPeriod\": 60 }")
+            a.focused = false
+            a.git_tick()
+            assert !a.gt_queued().contains("fetch")
+            a.focused = true
+            a.git_tick()
+            assert a.gt_queued() == "fetch"
+            a.gt_calm()
+            a.gt_refresh()
+            assert a.git.now.behind == 1
+            a.focused = true
+            a.now = a.git.next_fetch - 1_000 * MS
+            a.git.due = a.now + 1_000_000 * MS
+            a.git_tick()
+            assert !a.gt_queued().contains("fetch")
+            a.now += 2_000 * MS
+            a.gt_with("{ \"git.autofetch\": \"all\", \"git.pruneOnFetch\": true }")
+            a.git_tick()
+            assert a.gt_queued().contains("fetch --all --prune")
+            a.gt_calm()
+        }?
+    }
+}
+
+test "git: new files apart or hidden, the stage kept in view, and the count" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.gt_repo(dir)
+            assert (try write("$dir/a.txt", "x\n")).is_ok() && (try write("$dir/new.txt", "n\n")).is_ok()
+            a.gt_refresh()
+            assert a.gt_parts() == "Changes a.txt new.txt" && a.git_badge() == 2
+            a.gt_with("{ \"git.alwaysShowStagedChangesResourceGroup\": true, \"git.countBadge\": \"tracked\" }")
+            assert a.gt_parts() == "Staged Changes a.txt new.txt" && a.git_badge() == 1
+            a.gt_with("{ \"git.countBadge\": \"off\" }")
+            assert a.git_badge() == 0
+            a.gt_with("{ \"scm.countBadge\": \"off\" }")
+            assert a.git_badge() == 0
+            a.gt_with("{ \"git.untrackedChanges\": \"separate\" }")
+            a.gt_refresh()
+            assert a.gt_parts() == "Changes a.txt Untracked new.txt" && a.git.now.head() == "main*" && a.git_badge() == 2
+            // Discarding all of the changes leaves the new files be.
+            a.run(.GitDiscardAll)
+            assert a.gt_asked() == "Discard the changes in a.txt?"
+            a.keys("escape")
+            a.run(.GitStageAll)
+            a.gt_calm()
+            assert a.git.now.count(.Staged) == 2
+            let _ = sh(dir, ["reset", "-q"])
+            a.gt_with("{ \"git.untrackedChanges\": \"hidden\" }")
+            a.gt_refresh()
+            assert a.gt_parts() == "Changes a.txt" && a.git_badge() == 1
+            a.git.message = field("m")
+            a.run(.GitCommitAll)
+            assert a.gt_queued().starts_with("add -u;")
+            a.gt_calm()
+            assert sh(dir, ["status", "--porcelain"]) == "?? new.txt"
+        }?
+    }
+}
+
+test "git: limits, renames, submodules, refreshing and the order of the list" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.gt_repo(dir)
+            // A rename with half of the lines changed.
+            assert (try write("$dir/old.txt", "1111\n2222\n3333\n4444\n5555\n6666\n7777\n8888\n9999\n0000\n")).is_ok()
+            let _ = sh(dir, ["add", "-A"])
+            let _ = sh(dir, ["commit", "-q", "-m", "old"])
+            let _ = sh(dir, ["mv", "old.txt", "new.txt"])
+            assert (try write("$dir/new.txt", "1111\n2222\n3333\n4444\n5555\n6666\nGGGG\nHHHH\nIIII\nJJJJ\n")).is_ok()
+            let _ = sh(dir, ["add", "-A"])
+            a.gt_refresh()
+            assert a.gt_changed() == "R new.txt"
+            a.gt_with("{ \"git.similarityThreshold\": 90 }")
+            a.gt_refresh()
+            assert a.gt_changed() == "A new.txt D old.txt"
+            a.gt_with("{ \"git.ignoreSubmodules\": true }")
+            a.git.due = a.now
+            a.git_tick()
+            assert a.gt_queued().contains("status --porcelain=v2 --branch -z -uall --ignore-submodules")
+            a.gt_calm()
+            let _ = sh(dir, ["reset", "-q", "--hard"])
+
+            assert (try write("$dir/b.txt", "b\n")).is_ok() && (try write("$dir/sub/a.txt", "a\n")).is_ok() && (try write("$dir/a.txt", "x\n")).is_ok()
+            a.gt_with("")
+            a.gt_refresh()
+            // By path, a folder's files come before those of folders beside them.
+            assert a.gt_changed() == "M a.txt U b.txt U sub/a.txt"
+            a.gt_with("{ \"scm.defaultViewSortKey\": \"name\" }")
+            a.gt_refresh()
+            assert a.gt_changed() == "M a.txt U sub/a.txt U b.txt"
+            a.gt_with("{ \"scm.defaultViewSortKey\": \"status\" }")
+            let _ = sh(dir, ["add", "-N", "b.txt"])
+            a.gt_refresh()
+            assert a.gt_changed() == "A b.txt M a.txt U sub/a.txt"
+            a.gt_with("{ \"git.statusLimit\": 2 }")
+            a.gt_refresh()
+            assert a.git.now.changes.len() == 2 && a.message_warning() == "Too many changes were detected. Only the first 2 changes will be shown below."
+            a.gt_with("{ \"git.statusLimit\": 0 }")
+            a.gt_refresh()
+            assert a.git.now.changes.len() == 3 && a.message_warning() == ""
+
+            a.gt_with("{ \"git.autorefresh\": false }")
+            a.focused = true
+            a.now += 100_000 * MS
+            a.git_soon()
+            a.git_tick()
+            assert a.errands.is_empty()
+            // Asking by hand still looks.
+            a.run(.GitRefresh)
+            a.git_tick()
+            assert a.gt_queued().contains("status")
+        }?
+    }
+}
+
+priv fn App.gt_labels(a: App) -> str { match a.picker { .Some(p) => std.text.join([x.label.clone() for x in p.picks], " "), .None => "" } }
+
+priv fn App.gt_parts(a: App) -> str { std.text.join([match r.change { .Some(k) => a.git.now.changes[k].path.clone(), .None => match r.part { .Merge => "Merge", .Staged => "Staged", .Changes => "Changes", .Untracked => "Untracked" } } for r in a.git_rows()], " ") }
+
+/// The height of the commit message's box.
+priv fn App.gt_box(a: App) -> f32 {
+    let h: f32 = 0.0
+    for s in a.canvas.spots { if s.act == (Act.Field { field: .Message }) { h = s.at.h } }
+    h
+}
+
+/// How many marks of changed lines are this wide.
+priv fn App.gt_marks(a: App, w: f32) -> u64 {
+    let n: u64 = 0
+    for l in a.canvas.layers { for r in l.rects { if r.fill == a.theme.mark_mod && r.at.w == w { n += 1 } } }
+    n
+}
+
+priv fn App.gt_changed(a: App) -> str { std.text.join(["${c.letter} ${c.path}" for c in a.git.now.changes], " ") }
+
+test "git: new files can be deleted for good, once asked" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.gt_repo(dir)
+            assert (try write("$dir/-new *.txt", "n\n")).is_ok() && (try write("$dir/a.txt", "x\n")).is_ok()
+            a.gt_with("{ \"git.discardUntrackedChangesToTrash\": false }")
+            a.gt_refresh()
+            a.run(.GitDiscardAll)
+            assert match a.question { .Some(q) => q.detail.contains("deleted for good"), .None => false }
+            a.keys("escape")
+            a.gt_calm()
+            assert (try got("$dir/-new *.txt")).is_ok()
+            a.run(.GitDiscardAll)
+            a.answer(0)
+            a.gt_calm()
+            assert (try got("$dir/-new *.txt")).is_err() && (try got("$dir/a.txt")).ok() == .Some("one\ntwo\nthree\n")
+            assert a.wants.all({ (w: Want) -> bool => !(w is .Trash { .. }) })
+        }?
+    }
+}
+
+test "scm: the message box's size, and the marks beside changed lines" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.gt_repo(dir)
+            a.w = 1000.0
+            a.h = 700.0
+            a.open_scm()
+            a.paint()
+            assert a.gt_box() == 18.0 + 10.0
+            a.gt_with("{ \"scm.inputMinLineCount\": 3 }")
+            a.paint()
+            assert a.gt_box() == 3.0 * 18.0 + 10.0
+            a.git.message = field("1\n2\n3\n4\n5")
+            a.gt_with("{ \"scm.inputMaxLineCount\": 2, \"scm.inputFontSize\": 20 }")
+            a.paint()
+            assert a.gt_box() == 2.0 * 27.0 + 10.0
+
+            a.gt_with("")
+            assert a.open("$dir/a.txt")
+            a.gt_calm()
+            // Only blanks at the ends differ on the second line.
+            assert (try write("$dir/a.txt", "one\n  two  \nTHREE\n")).is_ok()
+            a.check_disk()
+            a.gt_refresh()
+            a.gt_calm()
+            assert a.files[0].base.marks == [Edited { from: 1, to: 3, new: false, old: 1, gone: 2 }]
+            a.gt_with("{ \"scm.diffDecorationsIgnoreTrimWhitespace\": \"true\" }")
+            a.remark()
+            a.gt_calm()
+            assert a.files[0].base.marks == [Edited { from: 2, to: 3, new: false, old: 2, gone: 1 }]
+            a.paint()
+            assert a.gt_marks(3.0) > 0
+            a.gt_with("{ \"scm.diffDecorationsGutterWidth\": 5 }")
+            a.paint()
+            assert a.gt_marks(5.0) > 0 && a.gt_marks(3.0) == 0
+            a.gt_with("{ \"scm.diffDecorationsGutterVisibility\": \"hover\" }")
+            a.canvas.mouse_x = 900.0
+            a.canvas.mouse_y = 600.0
+            a.paint()
+            assert a.gt_marks(3.0) == 0
+            let gutter = rect(0.0, 0.0, 0.0, 0.0)
+            for s in a.canvas.spots { if s.act == (Act.Gutter { group: 0 }) { gutter = s.at } }
+            a.canvas.mouse_x = gutter.x + 2.0
+            a.canvas.mouse_y = gutter.y + 2.0
+            a.paint()
+            assert a.gt_marks(3.0) > 0
+        }?
+    }
+}

@@ -3,7 +3,6 @@ namespace codered
 
 /// Bigger files get no marks.
 pub const MARKS_MAX: u64 = 2_000_000
-priv const MESSAGE_ROWS: u64 = 6
 
 /// Lines `from` up to `to` that differ from what Git has. None at all where lines are gone.
 @derive(Copy, Eq, Show)
@@ -19,9 +18,9 @@ pub struct ScmRow { pub part: Part, pub change: Option<u64> = .None }
 
 pub fn App.git_rows(a: App) -> Vec<ScmRow> {
     let out: Vec<ScmRow> = []
-    for part in [Part.Merge, .Staged, .Changes] {
-        // Upstream shows the changes even when there are none, and the others not.
-        if a.git.now.count(part) == 0 { continue }
+    for part in [Part.Merge, .Staged, .Changes, .Untracked] {
+        // `git.alwaysShowStagedChangesResourceGroup` keeps the stage in view.
+        if a.git.now.count(part) == 0 && !(part is .Staged && a.settings.git_opts.always_staged && !a.git.now.changes.is_empty()) { continue }
         out.push(ScmRow { part })
         if a.git.shut.contains(part) { continue }
         for k in 0..a.git.now.changes.len() { if a.git.now.changes[k].part == part { out.push(ScmRow { part, change: .Some(k) }) } }
@@ -29,7 +28,7 @@ pub fn App.git_rows(a: App) -> Vec<ScmRow> {
     out
 }
 
-priv fn part_name(p: Part) -> str { match p { .Merge => "Merge Changes", .Staged => "Staged Changes", .Changes => "Changes" } }
+priv fn part_name(p: Part) -> str { match p { .Merge => "Merge Changes", .Staged => "Staged Changes", .Changes => "Changes", .Untracked => "Untracked Changes" } }
 
 pub fn App.say_scm(a: App, at: u64) -> str {
     let rows = a.git_rows()
@@ -67,7 +66,7 @@ pub fn App.scm_do(mut a: App, cmd: Cmd) needs { std.sys.Fs, std.sys.Process } {
     match cmd {
         .GitStage => if !(r.part is .Staged) { a.stage(r.part, r.change) }
         .GitUnstage => if r.part is .Staged { a.unstage(r.change) }
-        .GitDiscard => if r.part is .Changes { a.ask_discard(r.change) }
+        .GitDiscard => if r.part is .Changes | .Untracked { a.ask_discard(r.change, r.part) }
         _ => if r.change is .Some(k) {
             let path = join(a.git.root, a.git.now.changes[k].path)
             if cmd is .GitChanges { a.open_changes(k); return }
@@ -97,13 +96,13 @@ pub fn App.scm_items(a: App) -> Vec<(str, Cmd)> {
     match rows[k].part {
         .Staged => out.push((if one { "Unstage Changes" } else { "Unstage All Changes" }, .GitUnstage))
         .Merge => out.push((if one { "Stage Changes" } else { "Stage All Merge Changes" }, .GitStage))
-        .Changes => { out.push((if one { "Stage Changes" } else { "Stage All Changes" }, .GitStage)); out.push((if one { "Discard Changes" } else { "Discard All Changes" }, .GitDiscard)) }
+        .Changes | .Untracked => { out.push((if one { "Stage Changes" } else { "Stage All Changes" }, .GitStage)); out.push((if one { "Discard Changes" } else { "Discard All Changes" }, .GitDiscard)) }
     }
     out
 }
 
 pub fn App.scm_menu(mut a: App, x: f32, y: f32) {
-    a.menu = .Some(Menu { x, y, items: [("Pull", .GitPull), ("Push", .GitPush), ("Fetch", .GitFetch), ("Sync", .GitSync), ("Checkout to...", .GitCheckout), ("Create Branch...", .GitBranch), ("Commit All", .GitCommitAll), ("Stage All Changes", .GitStageAll), ("Unstage All Changes", .GitUnstageAll), ("Discard All Changes", .GitDiscardAll)] })
+    a.menu = .Some(Menu { x, y, items: [("Pull", .GitPull), ("Push", .GitPush), ("Fetch", .GitFetch), ("Sync", .GitSync), ("Checkout to...", .GitCheckout), ("Create Branch...", .GitBranch), ("Commit All", .GitCommitAll), ("Commit Empty", .GitCommitEmpty), ("Push (Force)", .GitPushForce), ("Stage All Changes", .GitStageAll), ("Unstage All Changes", .GitUnstageAll), ("Discard All Changes", .GitDiscardAll)] })
     a.stale = true
 }
 
@@ -140,9 +139,30 @@ pub fn App.scm_key(mut a: App, c: str) -> bool needs { std.sys.Fs, std.os.Libc, 
     true
 }
 
-pub fn App.save_and_commit(mut a: App) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
-    for i in 0..a.files.len() { if a.files[i].doc.dirty() && within(a.files[i].path, a.git.root) && !a.save(i, false) { return } }
-    a.commit(false, true)
+/// Saves what would be left out, stages again what of it was staged, and goes on committing.
+pub fn App.save_and_commit(mut a: App, move ask: CommitAsk) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let only = a.settings.git_opts.save_first == "staged" || a.git.now.count(.Staged) > 0
+    let again: Vec<str> = []
+    for i in 0..a.files.len() {
+        if !a.files[i].doc.dirty() || !within(a.files[i].path, a.git.root) { continue }
+        let below = a.files[i].path[join(a.git.root, "").len()..].clone()
+        let staged = a.git.now.changes.any({ (c: Change) -> bool => c.part is .Staged && c.path == below })
+        if only && !staged { continue }
+        if !a.save(i, false) { return }
+        if staged { again.push(below) }
+    }
+    ask.unsaved_ok = true
+    if !a.git_ready() { return }
+    if !again.is_empty() {
+        let args: Vec<str> = ["--literal-pathspecs", "add", "-A", "--"]
+        for p in again { args.push(p.clone()) }
+        let _ = a.git(.Command, args)
+    }
+    // The commit looks at the status again, so that it knows of what was just saved.
+    a.git.commit_ask = move ask
+    a.git.busy = "committing"
+    a.stale = true
+    let _ = a.git(.Resume, a.status_args())
 }
 
 // --- the marks ---------------------------------------------------------------------------------------
@@ -170,7 +190,7 @@ pub fn App.compare(mut a: App) {
         if a.files[i].base.seen != 0 && a.now - std.num.min(a.typed_at, a.now) < 200 * MS { continue }
         a.files[i].base.seen = a.files[i].doc.version
         let now = a.files[i].doc.buf.read(0, a.files[i].doc.buf.len())
-        let marks = marks_of(a.files[i].base.text, without_cr(now))
+        let marks = if a.settings.git_opts.trims() { marks_of(unpadded(a.files[i].base.text), unpadded(now)) } else { marks_of(a.files[i].base.text, without_cr(now)) }
         a.files[i].base.marks = move marks
         a.stale = true
     }
@@ -182,6 +202,25 @@ pub fn without_cr(d: [u8]) -> Vec<u8> {
     let from: u64 = 0
     for i in 0..d.len() { if d[i] == '\r' && i + 1 < d.len() && d[i + 1] == '\n' { out.push_bytes(d[from..i]); from = i + 1 } }
     out.push_bytes(d[from..])
+    out
+}
+
+/// Compares again, after what counts as a change has changed.
+pub fn App.remark(mut a: App) { for i in 0..a.files.len() { a.files[i].base.seen = 0 } }
+
+/// `scm.diffDecorationsIgnoreTrimWhitespace`: every line without the blanks around it.
+priv fn unpadded(d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let from: u64 = 0
+    for i in 0..d.len() + 1 {
+        if i < d.len() && d[i] != '\n' { continue }
+        let (lo, hi) = (from, i)
+        while lo < hi && (d[lo] == ' ' || d[lo] == '\t' || d[lo] == '\r') { lo += 1 }
+        while hi > lo && (d[hi - 1] == ' ' || d[hi - 1] == '\t' || d[hi - 1] == '\r') { hi -= 1 }
+        out.push_bytes(d[lo..hi])
+        if i < d.len() { out.push('\n') }
+        from = i + 1
+    }
     out
 }
 
@@ -222,11 +261,16 @@ pub fn App.go_change(mut a: App, back: bool) {
 
 // --- painting ----------------------------------------------------------------------------------------
 
-priv fn App.message_rows(a: App) -> u64 { std.num.min(a.git.message.buf.line_count(), MESSAGE_ROWS) }
+/// `scm.inputMinLineCount` and `inputMaxLineCount`; the greater bound wins over the lesser, as upstream's clamp.
+priv fn App.message_rows(a: App) -> u64 { std.num.min(std.num.max(a.git.message.buf.line_count(), a.settings.git_opts.input_min), a.settings.git_opts.input_max) }
+/// `scm.inputFontSize`, and the height its lines take.
+priv fn App.message_type(a: App) -> Type { Type { face: 0, pt: a.settings.git_opts.input_size } }
+priv fn App.message_line(a: App) -> f32 { std.f32.round(a.settings.git_opts.input_size * 1.35) }
 /// The commit message box's height, or none when `git.showCommitInput` is off.
-priv fn App.message_box_h(a: App) -> f32 { if a.settings.git_commit_input { a.message_rows().to_f32() * 17.0 + 10.0 } else { 0.0 } }
+priv fn App.message_box_h(a: App) -> f32 { if a.settings.git_commit_input { a.message_rows().to_f32() * a.message_line() + 10.0 } else { 0.0 } }
+priv fn App.warning_h(a: App) -> f32 { if a.message_warning().is_empty() { 0.0 } else { 18.0 } }
 /// Everything above the list: the box, the Commit button and their gaps.
-priv fn App.scm_head(a: App) -> f32 { TABS_H + a.message_box_h() + 46.0 }
+priv fn App.scm_head(a: App) -> f32 { TABS_H + a.message_box_h() + a.warning_h() + 46.0 }
 
 pub fn App.paint_scm(mut a: App, at: ui.Rect) {
     let t = a.skin(.Side)
@@ -248,8 +292,10 @@ pub fn App.paint_scm(mut a: App, at: ui.Rect) {
     let box = rect(at.x + 12.0, at.y + TABS_H, at.w - 24.0, a.message_box_h())
     if a.settings.git_commit_input { a.paint_message(box) }
     a.canvas.sheet(at, .None)
+    let warning = a.message_warning()
+    if !warning.is_empty() { let _ = a.canvas.label(rect(box.x, box.y + box.h + 2.0, box.w, 16.0), warning, T_SMALL, a.theme.warn) }
     let busy = a.git.busy.clone()
-    a.button(rect(box.x, box.y + box.h + 6.0, box.w, 26.0), if busy.is_empty() { "Commit" } else { "${std.text.ascii_upper_str(busy[..1].clone())}${busy[1..]}..." }, .Run { cmd: .GitCommit }, true)
+    a.button(rect(box.x, box.y + box.h + a.warning_h() + 6.0, box.w, 26.0), if busy.is_empty() { "Commit" } else { "${std.text.ascii_upper_str(busy[..1].clone())}${busy[1..]}..." }, .Run { cmd: .GitCommit }, true)
     let list = rect(at.x, at.y + a.scm_head(), at.w - 1.0, at.h - a.scm_head())
     let rows = a.git_rows()
     a.git.top = std.f32.clamp(a.git.top, 0.0, std.f32.max(rows.len().to_f32() * ROW_H - list.h + ROW_H, 0.0))
@@ -273,7 +319,7 @@ pub fn App.paint_scm(mut a: App, at: ui.Rect) {
         let _ = a.canvas.label(rect(right - lw, r.y, lw + 1.0, ROW_H), letter, T_SMALL, if head { t.dim } else { a.git_ink(letter) })
         let edge = right - lw - 6.0
         if hot || chosen {
-            let acts: Vec<(str, Cmd)> = match part { .Staged => [("minus", .GitUnstage)], .Merge => [("plus", .GitStage)], .Changes => [("plus", .GitStage), ("arrow.uturn.backward", .GitDiscard)] }
+            let acts: Vec<(str, Cmd)> = match part { .Staged => [("minus", .GitUnstage)], .Merge => [("plus", .GitStage)], .Changes | .Untracked => [("plus", .GitStage), ("arrow.uturn.backward", .GitDiscard)] }
             if a.settings.git_inline_open && rows[i].change is .Some(_) {
                 if a.settings.git_diff_click { acts.push(("arrow.up.forward.square", .GitOpen)) } else { acts.push(("arrow.left.arrow.right", .GitChanges)) }
             }
@@ -302,6 +348,8 @@ priv fn App.paint_message(mut a: App, at: ui.Rect) {
     let s = a.git.message.cursor()
     let line = a.git.message.buf.line_of(s.head)
     let n = a.message_rows()
+    let ty = a.message_type()
+    let lh = a.message_line()
     let first = if line >= n { line + 1 - n } else { 0 }
     a.canvas.sheet(rect(at.x + 1.0, at.y + 1.0, at.w - 2.0, at.h - 2.0), .None)
     if a.git.message.buf.len() == 0 && a.preedit.is_empty() {
@@ -309,26 +357,26 @@ priv fn App.paint_message(mut a: App, at: ui.Rect) {
         let branch = a.git.now.branch.clone()
         let _ = a.canvas.label(rect(at.x + 8.0, at.y, at.w - 16.0, at.h), if branch.is_empty() { "Message ($key to commit)" } else { "Message ($key to commit on \"$branch\")" }, T_UI, t.faint)
     }
-    for k in first..first + n {
+    for k in first..std.num.min(first + n, a.git.message.buf.line_count()) {
         let text = a.git.message.buf.line(k)
         let start = a.git.message.buf.line_start(k)
-        let y = at.y + 5.0 + (k - first).to_f32() * 17.0
+        let y = at.y + 5.0 + (k - first).to_f32() * lh
         let caret = if k == line { s.head - start } else { 0 }
         // The line being typed in shows the part with the cursor.
         let from: u64 = 0
-        while a.canvas.width(text[from..std.num.max(caret, from)], T_UI) > at.w - 20.0 { from = std.text.next_grapheme(text, from) }
+        while a.canvas.width(text[from..std.num.max(caret, from)], ty) > at.w - 20.0 { from = std.text.next_grapheme(text, from) }
         let x = at.x + 8.0
         if on && !s.is_empty() && s.from() < start + text.len() + 1 && s.to() > start {
             let lo = std.num.clamp(if s.from() > start { s.from() - start } else { 0 }, from, text.len())
             let hi = std.num.clamp(s.to() - start, lo, text.len())
-            a.canvas.fill(rect(x + a.canvas.width(text[from..lo], T_UI), y, a.canvas.width(text[lo..hi], T_UI) + if s.to() > start + text.len() { 4.0 } else { 0.0 }, 17.0), t.select)
+            a.canvas.fill(rect(x + a.canvas.width(text[from..lo], ty), y, a.canvas.width(text[lo..hi], ty) + if s.to() > start + text.len() { 4.0 } else { 0.0 }, lh), t.select)
         }
         let shown = text[from..].clone()
-        a.canvas.text(x, y + (17.0 - line_box(T_UI)) / 2.0, shown, T_UI, t.text)
+        a.canvas.text(x, y + (lh - line_box(ty)) / 2.0, shown, ty, t.text)
         if !on || k != line { continue }
-        let cx = x + a.canvas.width(text[from..caret], T_UI)
-        a.canvas.caret = rect(cx, y, 1.0, 17.0)
-        if !a.preedit.is_empty() { let making = a.preedit.clone(); let w = a.canvas.width(making, T_UI); a.canvas.outline(rect(cx, y, w + 4.0, 17.0), t.panel, t.accent, 2.0); a.canvas.text(cx + 2.0, y + (17.0 - line_box(T_UI)) / 2.0, making, T_UI, t.text) } else if a.caret_on() { a.canvas.fill(rect(cx, y + 1.0, 1.5, 15.0), t.accent) }
+        let cx = x + a.canvas.width(text[from..caret], ty)
+        a.canvas.caret = rect(cx, y, 1.0, lh)
+        if !a.preedit.is_empty() { let making = a.preedit.clone(); let w = a.canvas.width(making, ty); a.canvas.outline(rect(cx, y, w + 4.0, lh), t.panel, t.accent, 2.0); a.canvas.text(cx + 2.0, y + (lh - line_box(ty)) / 2.0, making, ty, t.text) } else if a.caret_on() { a.canvas.fill(rect(cx, y + 1.0, 1.5, lh - 2.0), t.accent) }
     }
 }
 
