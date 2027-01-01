@@ -169,6 +169,16 @@ PARTLY = {
     'window.title': '`${remoteName}` and `${folderLocation}` are empty',
     'search.quickAccess.preserveInput': 'Quick Search (the `%` quick access provider) is not implemented; the name is read and scoped, but there is no Quick Search input to restore',
     'search.useIgnoreFilesInFindFiles': 'CodeRed has no extension host or `workspace.findFiles` API; the name is read and scoped and `App.find_files_heeds_ignores` mirrors the policy, but no API call uses it',
+    'debug.saveBeforeStart': 'Saving an untitled editor asks for its name without holding the session back.',
+    'debug.onTaskErrors': 'The question has no "Remember my choice".',
+    'debug.toolBarLocation': '`commandCenter` shows the floating toolbar; there is no command center.',
+    'debug.gutterMiddleClickAction': '`triggeredBreakpoint` does nothing, and neither does a middle click on a breakpoint.',
+    'debug.showInStatusBar': "The launch configuration's folder isn't named.",
+    'debug.console.fontFamily': 'Rows of a proportional font are wrapped by an approximate width.',
+    'files.readonlyInclude': 'Remote files are not covered.',
+    'files.readonlyExclude': 'Remote files are not covered.',
+    'files.readonlyFromPermissions': 'Remote files are not covered.',
+    'files.trimTrailingWhitespaceInRegexAndStrings': "Goes by what's coloured as a string; regular expressions coloured otherwise are trimmed.",
 }
 # Where CodeRed has nothing for the setting to act on: a name or a prefix ending in a dot, and why.
 NA = [

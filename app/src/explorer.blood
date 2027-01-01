@@ -144,7 +144,7 @@ pub fn App.moved(mut a: App, was: str, now: str) {
     a.reopen_dirs(was, now)
 }
 
-pub fn App.ask_delete(mut a: App) needs { std.sys.Fs } {
+pub fn App.ask_delete(mut a: App) needs { std.sys.Fs, std.sys.Process } {
     if a.remote.connected() { a.say("Deleting isn't available in a remote folder yet."); return }
     let all = a.chosen_loose()
     if all.is_empty() { return }
@@ -152,12 +152,71 @@ pub fn App.ask_delete(mut a: App) needs { std.sys.Fs } {
     for f in a.files { for p in all { if (f.path == p || within(f.path, p)) && f.doc.dirty() { unsaved += 1 } } }
     a.doomed = all.clone()
     a.stale = true
-    if !a.settings.ask_delete && unsaved == 0 { a.trash_now(); return }
-    let dir = match a.chosen() { .Some(r) => r.dir, .None => false }
+    let trash = a.settings.keeping.enable_trash
+    // Deleting for good drops unsaved changes only after upstream's question about them.
+    if !trash && unsaved > 0 {
+        let title = if all.len() > 1 { "You are deleting files with unsaved changes. Do you want to continue?" }
+            else if a.chosen() is .Some(r) && r.dir { "You are deleting a folder ${base_name(all[0])} with unsaved changes in ${plural(unsaved, "file")}. Do you want to continue?" }
+            else { "You are deleting ${base_name(all[0])} with unsaved changes. Do you want to continue?" }
+        a.question = .Some(Question { file: 0, title, detail: "Your changes will be lost if you don't save them.", answers: [("Delete", .DeleteForever), ("Cancel", .Cancel)] })
+        return
+    }
+    if unsaved == 0 && all.any({ (p: str) -> bool => a.configured_readonly(p) == Option<bool>.Some(true) }) {
+        let shut = [p.clone() for p in all if a.configured_readonly(p) == Option<bool>.Some(true)]
+        let title = if shut.len() > 1 { "You are deleting files that are configured to be read-only. Do you want to continue?" }
+            else if plain_folder(shut[0]) { "You are deleting a folder ${base_name(shut[0])} that is configured to be read-only. Do you want to continue?" }
+            else { "You are deleting a file ${base_name(shut[0])} that is configured to be read-only. Do you want to continue?" }
+        a.question = .Some(Question { file: 0, title, detail: "The read-only protection will be overridden if you continue.", answers: [("Continue", .DeleteReadonly), ("Cancel", .Cancel)] })
+        return
+    }
+    a.confirm_delete()
+}
+
+priv fn plain_folder(path: str) -> bool needs { std.sys.Fs } { match try std.sys.Fs.lstat(path) { .Ok(s) => s.kind is .Dir, .Err(_) => false } }
+
+/// `explorer.confirmDelete`: asks about what's in `doomed`, or goes ahead.
+pub fn App.confirm_delete(mut a: App) needs { std.sys.Fs, std.sys.Process } {
+    let all = a.doomed.clone()
+    if all.is_empty() { return }
+    let trash = a.settings.keeping.enable_trash
+    let unsaved: u64 = 0
+    for f in a.files { for p in all { if (f.path == p || within(f.path, p)) && f.doc.dirty() { unsaved += 1 } } }
+    if !a.settings.ask_delete && unsaved == 0 { if trash { a.trash_now() } else { a.delete_now() }; return }
+    a.stale = true
+    if !trash {
+        let folders = [p.clone() for p in all if plain_folder(p)].len()
+        let title = if folders > 0 && folders < all.len() { "Are you sure you want to permanently delete the following ${all.len()} files/directories and their contents?" }
+            else if all.len() > 1 && folders > 0 { "Are you sure you want to permanently delete the following ${all.len()} directories and their contents?" }
+            else if all.len() > 1 { "Are you sure you want to permanently delete the following ${all.len()} files?" }
+            else if folders > 0 { "Are you sure you want to permanently delete '${base_name(all[0])}' and its contents?" }
+            else { "Are you sure you want to permanently delete '${base_name(all[0])}'?" }
+        let end = if folders > 0 { "This action is irreversible!" } else if all.len() > 1 { "You can restore these files using the Undo command." } else { "You can restore this file using the Undo command." }
+        let detail = if all.len() > 1 { "${some_names(all)}. $end" } else { end.clone() }
+        a.question = .Some(Question { file: 0, title, detail, answers: [("Delete", .DeleteForever), ("Cancel", .Cancel)] })
+        return
+    }
+    let dir = plain_folder(all[0])
     let what = if all.len() > 1 { "these ${all.len()} items" } else if dir { "the folder ${base_name(all[0])} and everything in it" } else { base_name(all[0]) }
     let detail = if unsaved > 1 || (unsaved == 1 && all.len() > 1) { "${plural(unsaved, "file")} with unsaved changes will stay open here until you close them." } else if unsaved > 0 { "It has unsaved changes here. They stay open until you close them." } else { "You can put ${if all.len() > 1 { "them" } else { "it" }} back from the Trash." }
     if all.len() > 1 { detail = "${some_names(all)}. $detail" }
     a.question = .Some(Question { file: 0, title: "Move $what to the Trash?", detail, answers: [("Move to Trash", .Trash), ("Cancel", .Cancel)] })
+}
+
+/// `files.enableTrash` off: deletes `doomed` for good. What was a file can still be undone, as
+/// upstream has it; a folder can't.
+pub fn App.delete_now(mut a: App) needs { std.sys.Fs, std.sys.Process } {
+    let all = std.mem.take(mut a.doomed)
+    a.did_delete([p.clone() for p in all if !plain_folder(p)])
+    for path in all { a.delete_for_good(path) }
+    a.pick_one()
+}
+
+pub fn App.delete_for_good(mut a: App, path: str) needs { std.sys.Fs, std.sys.Process } {
+    // A link goes, never what it points at.
+    let done = if plain_folder(path) { try std.sys.Fs.remove_tree(path) } else { try std.sys.Fs.remove(path) }
+    let why = if done is .Err(e) { "${base_name(path)} couldn't be deleted. ${explain(e)}" } else { "" }
+    if !why.is_empty() { a.undid_drop(path); a.say(why); a.load_tree(); return }
+    a.trashed(path, "")
 }
 
 pub fn App.trash_now(mut a: App) needs { std.sys.Fs } { a.did_drop(a.doomed.clone()); for path in std.mem.take(mut a.doomed) { a.wants.push(.Trash { path: path.clone() }) }; a.pick_one() }
@@ -334,7 +393,7 @@ pub fn App.open_menu(mut a: App, x: f32, y: f32, act: Act) needs { std.sys.Fs } 
             if !a.is_picked(at) { a.pick_one() }
             a.row = .Some(at)
             a.focus = .Tree
-            if a.is_root(a.rows[at].path) { [("New File...", .TreeFile), ("New Folder...", .TreeFolder), (reveal_name(), .Reveal), ("Add Folder to Workspace...", .AddFolder), ("Open Workspace File", .SpaceFile), ("Remove Folder from Workspace", .DropChosen), ("Copy", .Copy), ("Paste", .Paste), ("Copy Path", .CopyPath), ("Copy Relative Path", .CopyRelative)] } else { [("New File...", .TreeFile), ("New Folder...", .TreeFolder), (reveal_name(), .Reveal), ("Cut", .Cut), ("Copy", .Copy), ("Paste", .Paste), ("Copy Path", .CopyPath), ("Copy Relative Path", .CopyRelative), ("Rename...", .Rename), ("Move to Trash", .Delete)] }
+            if a.is_root(a.rows[at].path) { [("New File...", .TreeFile), ("New Folder...", .TreeFolder), (reveal_name(), .Reveal), ("Add Folder to Workspace...", .AddFolder), ("Open Workspace File", .SpaceFile), ("Remove Folder from Workspace", .DropChosen), ("Copy", .Copy), ("Paste", .Paste), ("Copy Path", .CopyPath), ("Copy Relative Path", .CopyRelative)] } else { [("New File...", .TreeFile), ("New Folder...", .TreeFolder), (reveal_name(), .Reveal), ("Cut", .Cut), ("Copy", .Copy), ("Paste", .Paste), ("Copy Path", .CopyPath), ("Copy Relative Path", .CopyRelative), ("Rename...", .Rename), (if a.settings.keeping.enable_trash { "Move to Trash" } else { "Delete Permanently" }, .Delete)] }
         }
         .Scm { at } => { a.git.at = .Some(at); a.focus = .Scm; a.scm_items() }
         .Bug { at } | .BugDrop { at } => { a.debug.at = .Some(at); a.focus = .Debug; [("Enable All Breakpoints", .HaltsOn), ("Disable All Breakpoints", .HaltsOff), ("Remove All Breakpoints", .HaltsClear), ("Open launch.json", .DebugSetup)] }
