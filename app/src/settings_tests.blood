@@ -1,0 +1,159 @@
+/// Settings by VS Code's names: that each is read in every layer, and does what it says.
+namespace codered
+
+priv fn App.inked(a: App, ink: ui.Color) -> Vec<ui.Rect> {
+    let out: Vec<ui.Rect> = []
+    for l in a.canvas.layers { for r in l.rects { if r.fill == ink { out.push(r.at) } } }
+    out
+}
+
+priv fn App.ringed(a: App, border: ui.Color) -> u64 {
+    let n: u64 = 0
+    for l in a.canvas.layers { for r in l.rects { if r.border_w > 0.0 && r.border_color == border { n += 1 } } }
+    n
+}
+
+priv fn App.wheels(mut a: App, dx: f32, dy: f32, mods: ui.Mods = ui.Mods {}) needs { std.sys.Fs, std.os.Libc } {
+    let g = a.frame().groups[0].text
+    a.input(ui.InputEvent { kind: .Wheel { dx, dy, precise: true }, x: g.x + 40.0, y: g.y + 40.0, rect: rect(0.0, 0.0, 0.0, 0.0), mods, time_ns: 0 })
+}
+
+/// The command key of this system.
+priv fn commanding() -> ui.Mods { if std.os.target() is .MacOs { ui.Mods { cmd: true } } else { ui.Mods { ctrl: true } } }
+
+test "the editor's look is read for a language, a folder and a workspace, and odd values are left" {
+    let s = Settings.parse("{ \"editor.cursorStyle\": \"block\", \"editor.cursorWidth\": 3, \"editor.cursorBlinking\": \"solid\", \"editor.renderLineHighlight\": \"all\", \"editor.matchBrackets\": \"near\", \"editor.mouseWheelScrollSensitivity\": 0, \"editor.fastScrollSensitivity\": -1, \"[rust]\": { \"editor.scrollBeyondLastColumn\": 20 } }", "{ \"editor.cursorStyle\": \"underline\", \"editor.cursorBlinking\": \"nonsense\", \"editor.scrollBeyondLastLine\": false }", "{ \"editor.cursorStyle\": \"line-thin\", \"editor.renderLineHighlightOnlyWhenFocus\": true, \"editor.mouseWheelZoom\": true }")
+    let f = s.of("rust")
+    assert f.caret_style == "underline" && f.caret_width == 3 && f.caret_blink == "solid" && f.line_mark == "all" && f.line_mark_focus
+    assert f.match_brackets == "near" && !f.past_end && f.past_column == 20 && f.wheel_zoom && f.one_axis
+    // As upstream: nothing at all is the usual.
+    assert f.wheel == 1.0 && f.fast_wheel == 5.0
+    assert s.of("c").past_column == 4
+    let d = Settings.parse("").of("c")
+    assert d.caret_style == "line" && d.caret_width == 0 && d.caret_blink == "blink" && d.line_mark == "line" && !d.line_mark_focus
+    assert d.match_brackets == "always" && d.past_end && d.past_column == 4 && d.wheel == 1.0 && d.fast_wheel == 5.0 && d.one_axis && !d.wheel_zoom
+}
+
+test "the line with the cursor, the cursor and matching brackets are painted by the settings" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.txt", "one\n(two\nthree)\n")).is_ok() && a.open("$dir/a.txt")
+            let lh = a.line_h()
+            // Two cursors, both lines marked, beside the keyboard or not.
+            a.with_doc { mut d => d.select([codered.core.Sel.at(0), codered.core.Sel.at(4)], 0) }
+            a.paint()
+            assert a.inked(a.theme.current).len() == 2
+            a.focus = .Tree
+            a.paint()
+            assert a.inked(a.theme.current).len() == 2
+            let ways: Vec<(str, u64)> = [("none", 0), ("gutter", 2), ("line", 2), ("all", 4)]
+            for (way, want) in ways {
+                a.settings = Settings.parse("{ \"editor.renderLineHighlight\": \"$way\" }")
+                a.focus = .Editor
+                a.paint()
+                assert a.inked(a.theme.current).len() == want
+            }
+            // A selection takes the mark off the text, not off the margin.
+            a.with_doc { mut d => d.set_sel(0, 2) }
+            a.paint()
+            assert a.inked(a.theme.current).len() == 1 && a.inked(a.theme.current)[0].x == a.frame().groups[0].gutter.x
+            a.settings = Settings.parse("{ \"editor.renderLineHighlightOnlyWhenFocus\": true }")
+            a.with_doc { mut d => d.set_cursor(0) }
+            a.focus = .Tree
+            a.paint()
+            assert a.inked(a.theme.current).is_empty()
+            a.focus = .Editor
+            // The cursor before "two".
+            a.with_doc { mut d => d.set_cursor(5) }
+            let cell = a.cell
+            // A colour of its own, so that nothing else painted with it is counted.
+            a.theme.caret = ui.Color.from_rgb(0x123457, 1.0)
+            let shapes: Vec<(str, u64, f32, f32)> = [("line", 0, 2.0, lh), ("line", 4, 4.0, lh), ("line", 400, cell, lh), ("line-thin", 4, 1.0, lh), ("block", 0, cell, lh), ("underline", 0, cell, 2.0), ("underline-thin", 0, cell, 1.0)]
+            for (style, width, w, h) in shapes {
+                a.settings = Settings.parse("{ \"editor.cursorStyle\": \"$style\", \"editor.cursorWidth\": $width }")
+                a.paint()
+                let got = a.inked(a.theme.caret)
+                assert got.len() == 1 && got[0].w == w && got[0].h == h
+            }
+            // The block shows its letter in the background's colour.
+            a.settings = Settings.parse("{ \"editor.cursorStyle\": \"block\" }")
+            a.paint()
+            assert a.canvas.layers.any({ (l: Layer) -> bool => l.texts.any({ (t: TextOp) -> bool => t.text == "t" && t.color == a.theme.bg }) })
+            a.settings = Settings.parse("{ \"editor.cursorStyle\": \"block-outline\" }")
+            a.paint()
+            assert a.ringed(a.theme.caret) == 1 && a.inked(a.theme.caret).is_empty()
+            // Blinking is off half of the time, unless it's solid.
+            a.settings = Settings.parse("")
+            a.now = a.typed_at + 600 * MS
+            a.paint()
+            assert a.inked(a.theme.caret).is_empty()
+            a.settings = Settings.parse("{ \"editor.cursorBlinking\": \"solid\" }")
+            a.paint()
+            assert a.inked(a.theme.caret).len() == 1
+            // Inside the brackets but beside neither.
+            a.with_doc { mut d => d.set_cursor(7) }
+            for (way, want) in [("always", 2u64), ("near", 0), ("never", 0)] {
+                a.settings = Settings.parse("{ \"editor.matchBrackets\": \"$way\" }")
+                a.paint()
+                assert a.ringed(a.theme.faint) == want
+            }
+            a.with_doc { mut d => d.set_cursor(4) }
+            for (way, want) in [("near", 2u64), ("never", 0)] {
+                a.settings = Settings.parse("{ \"editor.matchBrackets\": \"$way\" }")
+                a.paint()
+                assert a.ringed(a.theme.faint) == want
+            }
+        }?
+    }
+}
+
+test "scrolling goes by the settings: how far, how fast, which way, and the wheel's zoom" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            let long = "${"x".repeat(400)}\n${"line\n".repeat(99)}"
+            assert (try write("$dir/a.txt", long)).is_ok() && a.open("$dir/a.txt")
+            a.paint()
+            let lh = a.line_h().to_f64()
+            let tall = a.frame().groups[0].text.h.to_f64()
+            // 101 rows, the last of them empty.
+            a.wheels(0.0, 100_000.0)
+            assert a.groups[0].tabs[0].top == 100.0 * lh
+            a.settings = Settings.parse("{ \"editor.scrollBeyondLastLine\": false }")
+            a.paint()
+            assert a.groups[0].tabs[0].top == 101.0 * lh - tall
+            a.wheels(0.0, -100_000.0)
+            assert a.groups[0].tabs[0].top == 0.0
+            // Sideways: the longest line, what's set beyond it and one for the cursor.
+            let wide = 400.0 * a.cell
+            let room = a.frame().groups[0].text.w
+            for (more, setting) in [(4u64, ""), (30, "\"editor.scrollBeyondLastColumn\": 30")] {
+                a.settings = Settings.parse("{ $setting }")
+                a.paint()
+                a.wheels(100_000.0, 0.0)
+                assert a.groups[0].tabs[0].left == wide + a.cell * (more + 1).to_f32() - room
+                a.wheels(-100_000.0, 0.0)
+            }
+            a.settings = Settings.parse("{ \"editor.mouseWheelScrollSensitivity\": 2, \"editor.fastScrollSensitivity\": 3 }")
+            a.wheels(1.0, 10.0)
+            assert a.groups[0].tabs[0].top == 20.0 && a.groups[0].tabs[0].left == 0.0
+            a.wheels(0.0, 10.0, ui.Mods { opt: true })
+            assert a.groups[0].tabs[0].top == 80.0
+            // Mostly sideways goes only sideways, unless that's turned off.
+            a.wheels(10.0, 1.0)
+            assert a.groups[0].tabs[0].top == 80.0 && a.groups[0].tabs[0].left == 20.0
+            a.settings = Settings.parse("{ \"editor.scrollPredominantAxis\": false }")
+            a.wheels(10.0, 5.0)
+            assert a.groups[0].tabs[0].top == 85.0 && a.groups[0].tabs[0].left == 30.0
+            // With the command key the wheel scrolls, until it's allowed to zoom.
+            let size = a.settings.font_size
+            a.wheels(0.0, -200.0, commanding())
+            assert a.settings.font_size == size
+            a.settings = Settings.parse("{ \"editor.mouseWheelZoom\": true }")
+            let top = a.groups[0].tabs[0].top
+            a.wheels(0.0, -200.0, commanding())
+            assert a.text_steps == 1 && a.settings.font_size > size && a.groups[0].tabs[0].top == top
+            a.wheels(0.0, 200.0, commanding())
+            assert a.text_steps == 0
+        }?
+    }
+}

@@ -463,8 +463,14 @@ priv fn App.paint_text(mut a: App, g: u64, i: u64, tab: Tab, f: GroupFrame) {
     let main_line = a.files[i].doc.buf.line_of(sels[std.num.min(main_sel, sels.len() - 1)].head)
     let ty = Type { face: a.code_face(), pt: a.settings.font_size }
     let drop = (lh - line_box(ty)) / 2.0
-    let lit = a.caret_on()
-    let pair: Option<(u64, u64)> = if active && a.files[i].doc.cursor().is_empty() { a.files[i].doc.match_bracket(100_000) } else { .None }
+    let fmt = a.format_of(i)
+    let lit = if fmt.caret_blink == "solid" { a.focused } else { a.caret_on() }
+    let pair: Option<(u64, u64)> = if !active || fmt.match_brackets == "never" || !a.files[i].doc.cursor().is_empty() { .None } else if fmt.match_brackets == "near" { a.files[i].doc.match_bracket(100_000) } else { a.files[i].doc.enclosing_brackets(100_000) }
+    // `editor.renderLineHighlight`: the lines with cursors, beside the text, behind it or both.
+    let marking = !tab.diff && (!fmt.line_mark_focus || active)
+    let mark_side = marking && (fmt.line_mark == "gutter" || fmt.line_mark == "all")
+    let mark_text = marking && (fmt.line_mark == "line" || fmt.line_mark == "all") && sels.all({ (s: codered.core.Sel) -> bool => s.is_empty() })
+    let cursor_lines = [a.files[i].doc.buf.line_of(s.head) for s in sels]
 
     // The rows in view, and the text of their lines.
     let rows: Vec<Strip> = []
@@ -508,7 +514,7 @@ priv fn App.paint_text(mut a: App, g: u64, i: u64, tab: Tab, f: GroupFrame) {
             if paused is .Some(p) && p.0 == r.line { a.canvas.icon(at, "arrowtriangle.right.fill", 9.0, if p.1 { t.number } else { t.string }) }
         }
     }
-    let fmt = a.format_of(i)
+    if mark_side { for r in rows { if cursor_lines.contains(r.line) { a.canvas.fill(rect(f.gutter.x, r.y, f.gutter.w, lh), t.current) } } }
     let arrows = if a.folds(i) && !tab.diff { fmt.fold_arrows.clone() } else { "off" }
     for r in rows {
         if !r.first { continue }
@@ -569,7 +575,7 @@ priv fn App.paint_text(mut a: App, g: u64, i: u64, tab: Tab, f: GroupFrame) {
         let x0 = f.text.x - tab.left + (r.indent.to_f32() - r.col.to_f32()) * a.cell
         let start = r.start + r.lo
         let end = r.start + r.hi
-        if active && r.line == main_line && sels.len() == 1 && sels[0].is_empty() && !tab.diff { a.canvas.fill(rect(f.text.x, y, f.text.w, lh), t.current); a.paint_rulers(fmt.rulers, rect(f.text.x, y, f.text.w, lh), tab.left) }
+        if mark_text && cursor_lines.contains(r.line) { a.canvas.fill(rect(f.text.x, y, f.text.w, lh), t.current); a.paint_rulers(fmt.rulers, rect(f.text.x, y, f.text.w, lh), tab.left) }
         if paused is .Some(p) && p.0 == r.line { a.canvas.fill(rect(f.text.x, y, f.text.w, lh), ui.Color.mix_srgb(t.bg, if p.1 { t.number } else { t.string }, 0.22)) }
         let shut = r.last && !tab.diff && a.files[i].folds.is_shut(r.line)
         if shut { a.canvas.fill(rect(f.text.x, y, f.text.w, lh), t.select.with_alpha(0.25)) }
@@ -647,11 +653,11 @@ priv fn App.paint_text(mut a: App, g: u64, i: u64, tab: Tab, f: GroupFrame) {
                 a.canvas.outline(rect(x, y, w + 2.0, lh), t.panel, t.accent, 2.0)
                 let making = a.preedit.clone()
                 a.canvas.text(x + 1.0, y + drop, making, ty, t.text)
-            } else if active && lit { a.canvas.fill(rect(x, y, 2.0, lh), t.caret) }
+            } else if active && lit { a.paint_caret(fmt, text, head - r.start, rect(x, y, a.cell, lh), drop, ty) }
         }
     }
     if lamp is .Some((line, false)) { for r in rows { if r.first && r.line == line { a.paint_bulb(rect(f.text.x - tab.left, r.y, a.cell * 2.4, lh)) } } }
-    if fmt.bar_down { a.canvas.sheet(f.bar, .None); if !tab.diff { a.paint_ruler(g, i, laid, f.bar, count) }; a.paint_thumb(g, tab, f.bar, count, lh); a.canvas.sheet(f.text, .None) }
+    if fmt.bar_down { a.canvas.sheet(f.bar, .None); if !tab.diff { a.paint_ruler(g, i, laid, f.bar, count) }; a.paint_thumb(g, tab, f.bar, count, lh, fmt.past_end); a.canvas.sheet(f.text, .None) }
     if shape.wrap == 0 && !tab.diff {
         let wide = a.groups[g].laid[laid].wide
         for (_, text) in texts {
@@ -664,6 +670,29 @@ priv fn App.paint_text(mut a: App, g: u64, i: u64, tab: Tab, f: GroupFrame) {
         }
         a.groups[g].laid[laid].wide = wide
         if fmt.bar_across { a.paint_across(g, tab, f.text, laid) }
+    }
+}
+
+/// The cursor before the character at `at` of `text`, in `editor.cursorStyle`. `cell` is one column
+/// of its row.
+priv fn App.paint_caret(mut a: App, fmt: Format, text: str, at: u64, cell: ui.Rect, drop: f32, ty: Type) {
+    let ink = a.theme.caret
+    let style = fmt.caret_style
+    if style == "line" || style == "line-thin" {
+        // `editor.cursorWidth` is only for "line", and never wider than a character.
+        let w: f32 = if style == "line-thin" { 1.0 } else if fmt.caret_width == 0 { 2.0 } else { std.f32.min(fmt.caret_width.to_f32(), a.cell) }
+        a.canvas.fill(rect(cell.x, cell.y, w, cell.h), ink)
+        return
+    }
+    let next = if at < text.len() { std.text.next_grapheme(text, at) } else { at }
+    let under = if next > at && text.byte(at) != '\t' { text[at..next].clone() } else { "" }
+    let wide = a.cell * std.num.max(std.text.grapheme_width(under), 1).to_f32()
+    if style == "block" {
+        a.canvas.fill(rect(cell.x, cell.y, wide, cell.h), ink)
+        if !under.is_empty() && under != " " { a.canvas.text(cell.x, cell.y + drop, under, ty, a.theme.bg) }
+    } else if style == "block-outline" { a.canvas.outline(rect(cell.x, cell.y, wide, cell.h), ink.with_alpha(0.0), ink, 0.0) } else {
+        let h: f32 = if style == "underline" { 2.0 } else { 1.0 }
+        a.canvas.fill(rect(cell.x, cell.y + cell.h - h, wide, h), ink)
     }
 }
 
@@ -740,16 +769,16 @@ pub fn App.paint_line(mut a: App, text: str, spans: Vec<syntax.Span>, inks: Vec<
     }
 }
 
-priv fn App.thumb(a: App, tab: Tab, area: ui.Rect, count: u64, lh: f32) -> Option<ui.Rect> {
-    let all = (count - 1).to_f64() * lh.to_f64() + area.h.to_f64()
+priv fn App.thumb(a: App, tab: Tab, area: ui.Rect, count: u64, lh: f32, past: bool) -> Option<ui.Rect> {
+    let all = scroll_most(count, lh, area.h, past) + area.h.to_f64()
     if count.to_f64() * lh.to_f64() <= area.h.to_f64() { return .None }
     let h = std.f32.max((area.h.to_f64() / all).to_f32() * area.h, 24.0)
     let most = all - area.h.to_f64()
     .Some(rect(area.x + area.w - 11.0, area.y + (tab.top / most).to_f32() * (area.h - h), 9.0, h))
 }
 
-priv fn App.paint_thumb(mut a: App, g: u64, tab: Tab, area: ui.Rect, count: u64, lh: f32) {
-    let .Some(r) = a.thumb(tab, area, count, lh) else { return }
+priv fn App.paint_thumb(mut a: App, g: u64, tab: Tab, area: ui.Rect, count: u64, lh: f32, past: bool) {
+    let .Some(r) = a.thumb(tab, area, count, lh, past) else { return }
     let held = a.grab is .Thumb { .. }
     let hot = a.canvas.spot(rect(r.x - 2.0, r.y, 13.0, r.h), .Thumb { group: g }, .Arrow)
     a.canvas.fill(r, a.theme.dim.with_alpha(if held { 0.6 } else if hot { 0.45 } else { 0.25 }), 4.5)
@@ -791,8 +820,9 @@ pub fn App.drag_thumb(mut a: App, g: u64, y: f32) {
     let .Some((i, k)) = a.lay(g) else { return }
     let count = a.groups[g].laid[k].rows.count(a.files[i].doc)
     let lh = a.line_h()
-    let .Some(r) = a.thumb(tab, area, count, lh) else { return }
-    let most = (count - 1).to_f64() * lh.to_f64()
+    let past = a.format_of(i).past_end
+    let .Some(r) = a.thumb(tab, area, count, lh, past) else { return }
+    let most = scroll_most(count, lh, area.h, past)
     a.groups[g].tabs[n].top = (y - area.y).to_f64() / std.f32.max(area.h - r.h, 1.0).to_f64() * most
     a.clamp(g)
     a.stale = true
