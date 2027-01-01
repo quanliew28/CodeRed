@@ -159,6 +159,7 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # Read, but not all of it does what upstream does.
 PARTLY = {
+    'git.mergeEditor': "The result is the file with Git's conflict marks, not the base with the other changes applied; there is no base view, layout choice, per-side checkbox or Resolve in Merge Editor button.",
     'debug.disassemblyView.showSourceCode': 'Source lines come only from files on disk, not from sources only the adapter has.',
     'files.participants.timeout': "Servers are asked first about what the explorer does, not about files made by saving an untitled one or by a server's own edit; no progress notification cancels the wait.",
     'scm.graph.showIncomingChanges': 'Its row lists the changed files flat and opens one comparison at a time, not all of them together.',
