@@ -15,7 +15,7 @@ pub fn App.input(mut a: App, move e: ui.InputEvent) needs { std.sys.Fs, std.os.L
         .Text { text } => { let composed = !a.preedit.is_empty(); a.preedit = ""; if a.focus is .Term && a.question is .None && a.menu is .None { a.term_type(text) } else if composed || !a.letter_key(text) { a.put(text) } }
         .Composing { text, .. } => { a.preedit = text; a.typed_at = a.now; a.stale = true }
         .Focus => { a.show_self(); a.focused = true; a.stale = true; a.check_disk(); a.load_tree(); a.git_soon() }
-        .Blur => { if a.grab is .Lifted { .. } { a.grab = .None }; a.focused = false; a.pressed = ""; a.preedit = ""; a.stale = true; a.left() }
+        .Blur => { a.stop_quick(); if a.grab is .Lifted { .. } { a.grab = .None }; a.focused = false; a.pressed = ""; a.preedit = ""; a.stale = true; a.left() }
         _ => ()
     }
     a.follow_list()
@@ -26,9 +26,11 @@ pub fn App.put(mut a: App, text: str) {
     if a.question is .Some(_) || text.is_empty() || a.crumbing is .Some(_) { return }
     if a.grab is .Lifted { .. } { a.grab = .None }
     a.hush_tip()
-    if a.focus is .Term { a.term_type(text); return }
+    if a.focus is .Term { a.stop_quick(); a.term_type(text); return }
     // On a notebook's list of cells there's nothing to type into.
-    if a.book_keys() is .Some(k) && !a.books[k].editing { return }
+    if a.book_keys() is .Some(k) && !a.books[k].editing { a.stop_quick(); return }
+    // A commit character accepts the focused suggestion before the character goes in.
+    if a.focus is .Editor && a.commit_accept(text) { () }
     // A snippet can say what the first letter of its name was typed over.
     if a.focus is .Editor && a.here() is .Some(i) {
         if a.files[i].doc.sels.any({ (s: codered.core.Sel) -> bool => s.anchor != s.head }) { a.overtyped = [if s.to() - s.from() < 50_000 { a.files[i].doc.buf.text(s.from(), s.to()) } else { "" } for s in a.files[i].doc.sels] } else if a.list is .None && a.awaited.file == 0 { a.overtyped.clear() }
@@ -79,6 +81,7 @@ priv fn App.letter_key(mut a: App, text: str) -> bool needs { std.sys.Fs, std.os
 pub fn App.press_key(mut a: App, key: ui.KeyIn, m: ui.Mods) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
     // While an input method is composing, the keys are its own.
     if !a.preedit.is_empty() { return }
+    a.stop_quick()
     let had_tip = !a.tip.is_empty()
     a.hush_tip()
     if had_tip && key is .Escape { a.stale = true; return }
@@ -90,6 +93,7 @@ pub fn App.press_key(mut a: App, key: ui.KeyIn, m: ui.Mods) needs { std.sys.Fs, 
         return
     }
     let c = chord(key, m)
+    if c == "escape" { a.suggest_closed = .None }
     // A key lets dragged text go where it was.
     if a.grab is .Lifted { .. } { a.grab = .None; if c == "escape" { return } }
     if a.lift is .Some(_) { if c == "escape" { a.lift = .None }; return }
@@ -139,6 +143,8 @@ pub fn App.press_key(mut a: App, key: ui.KeyIn, m: ui.Mods) needs { std.sys.Fs, 
 
 /// Fields have one line, so only the editor moves by rows.
 priv fn App.go(mut a: App, m: codered.core.Motion, extend: bool) {
+    a.stop_quick()
+    a.suggest_closed = .None
     if extend && a.focus is .Editor && a.here() is .Some(i) && a.format_of(i).boxes {
         let step: Option<codered.core.BoxStep> = match m { .Left => .Some(.Left), .Right => .Some(.Right), .Up { n } => .Some(.Up { n }), .Down { n } => .Some(.Down { n }), _ => .None }
         if step is .Some(s) { a.step_box(s); return }
@@ -170,7 +176,11 @@ priv fn App.edit_key(mut a: App, key: ui.KeyIn, m: ui.Mods, c: str) {
         .Space => if !m.cmd && !m.ctrl { a.put(" ") }
         .Enter => if editor && !m.cmd && !m.ctrl { a.with_doc { mut d => { let _ = d.newline() } }; a.format_typed("\n") }
         .Tab => if editor && !a.tab_key(s) { a.with_doc { mut d => { let _ = if s { d.outdent_lines() } else { d.tab() } } } }
-        .Backspace => a.with_doc { mut d => { let _ = if mac && m.cmd { d.delete_line_left() } else if word { d.delete_word_left() } else { d.backspace() } } }
+        .Backspace => {
+            let plain = !(mac && m.cmd) && !word
+            a.with_doc { mut d => { let _ = if mac && m.cmd { d.delete_line_left() } else if word { d.delete_word_left() } else { d.backspace() } } }
+            if plain { a.reopen_after_delete() }
+        }
         .Delete => a.with_doc { mut d => { let _ = if mac && m.cmd { d.delete_line_right() } else if word { d.delete_word_right() } else { d.delete_right() } } }
         .Escape => if editor {
             let gave = false
@@ -187,7 +197,7 @@ priv fn App.edit_key(mut a: App, key: ui.KeyIn, m: ui.Mods, c: str) {
                 "ctrl+n" => a.go(.Down { n: 1 }, false)
                 "ctrl+p" => a.go(.Up { n: 1 }, false)
                 "ctrl+d" => a.with_doc { mut d => { let _ = d.delete_right() } }
-                "ctrl+h" => a.with_doc { mut d => { let _ = d.backspace() } }
+                "ctrl+h" => { a.with_doc { mut d => { let _ = d.backspace() } }; a.reopen_after_delete() }
                 "ctrl+k" => a.with_doc { mut d => { let _ = d.delete_line_right() } }
                 _ => ()
             }
@@ -288,6 +298,7 @@ pub fn App.offset_at(mut a: App, g: u64, x: f32, y: f32) -> u64 {
 }
 
 priv fn App.press(mut a: App, x: f32, y: f32, m: ui.Mods, clicks: u64, button: ui.Button) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    a.stop_quick()
     a.canvas.mouse_x = x
     a.canvas.mouse_y = y
     if !(a.canvas.hit(x, y) is .Some(over) && over.act is .Tip | .TipLink { .. } | .TipFix) { a.hush_tip() }
@@ -423,6 +434,7 @@ priv fn App.thumb_top(a: App, tab: Tab, area: ui.Rect, i: u64) -> Option<f32> {
 
 priv fn App.press_text(mut a: App, g: u64, x: f32, y: f32, m: ui.Mods, clicks: u64) {
     a.stop_hints()
+    a.suggest_closed = .None
     a.to_group(g)
     a.focus = .Editor
     let at = a.offset_at(g, x, y)

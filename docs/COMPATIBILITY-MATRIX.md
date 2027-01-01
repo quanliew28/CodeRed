@@ -39,7 +39,7 @@ PY
 | extensions | 6 | 0 | 0% |
 | platform | 12 | 3 | 25% |
 | performance | 11 | 11 | 100% |
-| editor | 6 | 6 | 100% |
+| editor | 7 | 7 | 100% |
 
 ## core
 
@@ -258,4 +258,5 @@ PY
 | `editor.settings.suggest-kinds` | P1 | TESTED | editor.suggest.show... for each kind, showDeprecated, showIcons, showInlineDetails and showStatusBar, and editor.snippetSuggestions | editor.suggest.insertMode isn't read; snippetSuggestions top and bottom order within CodeRed's own ranking, not upstream's fuzzy score; There is no separate details pane, so showInlineDetails off hides detail text altogether; The showStatusBar action bar has only Insert/Select: no separate insert/replace ranges or resolvable details for Replace and Show More/Less |
 | `editor.format-as-you-edit` | P1 | TESTED | editor.formatOnPaste and editor.formatOnType via the language server | Only runs when an active language server advertises range or on-type formatting |
 | `editor.tab-completion-and-drag` | P1 | TESTED | editor.tabCompletion and editor.dragAndDrop for selected text |  |
+| `editor.settings.suggest-behavior` | P1 | TESTED | editor.quickSuggestionsDelay, editor.acceptSuggestionOnCommitCharacter, editor.suggest.selectionMode and editor.suggest.reopenOnDelete | Quick suggestions still use CodeRed's word-start and code-only heuristic from editor.quickSuggestions rather than upstream's full token model; Reopened lists use CodeRed's server and word-suggestion fallback rather than filtering to the original providers; There are no inline completions, so editor.quickSuggestionsDelay applies only to CodeRed's completions |
 | `editor.settings.find` | P2 | TESTED | editor.find.findOnType, cursorMoveOnType and closeOnResult |  |

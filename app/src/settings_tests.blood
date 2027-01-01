@@ -967,3 +967,287 @@ test "git.showInlineOpenFileAction shows Open File or Open Changes per openDiffO
         }?
     }
 }
+
+test "quick suggestion and commit settings have their defaults, parse and allow language overrides" {
+    let d = Settings.parse("").base
+    assert d.quick_delay == 10 && d.accept_commit && d.suggest_select == "always" && !d.suggest_reopen
+    let s = Settings.parse("{ \"editor.quickSuggestionsDelay\": 125, \"editor.acceptSuggestionOnCommitCharacter\": false, \"editor.suggest.selectionMode\": \"whenTriggerCharacter\", \"editor.suggest.reopenOnDelete\": true, \"[cpp]\": { \"editor.quickSuggestionsDelay\": 0, \"editor.acceptSuggestionOnCommitCharacter\": true, \"editor.suggest.selectionMode\": \"whenQuickSuggestion\", \"editor.suggest.reopenOnDelete\": false } }")
+    assert s.base.quick_delay == 125 && !s.base.accept_commit && s.base.suggest_select == "whenTriggerCharacter" && s.base.suggest_reopen
+    assert s.of("cpp").quick_delay == 0 && s.of("cpp").accept_commit && s.of("cpp").suggest_select == "whenQuickSuggestion" && !s.of("cpp").suggest_reopen
+    let clamped = Settings.parse("{ \"editor.quickSuggestionsDelay\": -5, \"editor.suggest.selectionMode\": \"nonsense\" }").base
+    assert clamped.quick_delay == 0 && clamped.suggest_select == "always"
+    assert Settings.parse("{ \"editor.quickSuggestionsDelay\": 999999999999 }").base.quick_delay == 1_073_741_824
+    assert unused_settings("{ \"editor.quickSuggestionsDelay\": 10, \"editor.acceptSuggestionOnCommitCharacter\": true, \"[cpp]\": { \"editor.suggest.selectionMode\": \"never\", \"editor.suggest.reopenOnDelete\": true } }", false).is_empty()
+}
+
+priv fn list_labels(a: App) -> str {
+    match a.list { .Some(l) => std.text.join([l.all[l.shown[k]].label.clone() for k in 0..l.shown.len()], " "), .None => "" }
+}
+
+priv fn list_at_focus(a: App) -> u64 {
+    match a.list { .Some(l) => if l.at < l.shown.len() { 1 } else { 0 }, .None => 99 }
+}
+
+test "quickSuggestionsDelay waits before quick suggestions, resets while typing and follows language overrides" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.txt", "alpha\n")).is_ok() && a.open("$dir/a.txt")
+            a.keys("cmd+down")
+            a.types("a")
+            assert a.list is .None
+            a.tick(a.now + 9 * MS)
+            assert a.list is .None
+            a.tick(a.now + 1 * MS)
+            assert a.list is .Some(_) && list_labels(a) == "alpha"
+            // The next character before the delay is gone resets it rather than losing the word.
+            a.keys("escape cmd+z cmd+down")
+            a.types("a")
+            a.tick(a.now + 6 * MS)
+            a.types("l")
+            assert a.list is .None
+            a.tick(a.now + 6 * MS)
+            assert a.list is .None
+            a.tick(a.now + 4 * MS)
+            assert a.list is .Some(_) && list_labels(a) == "alpha"
+            // Moving the cursor cancels the wait.
+            a.keys("escape cmd+z cmd+down")
+            a.types("a")
+            a.keys("left")
+            a.tick(a.now + 100 * MS)
+            assert a.list is .None
+            // A language override says how long this file waits.
+            a.keys("cmd+z cmd+down")
+            a.settings = Settings.parse("{ \"editor.quickSuggestionsDelay\": 50, \"[plaintext]\": { \"editor.quickSuggestionsDelay\": 0 } }")
+            a.types("a")
+            assert a.list is .Some(_) && list_labels(a) == "alpha"
+            // Explicitly asked for, it comes at once regardless of the delay.
+            a.keys("escape cmd+z cmd+down")
+            a.settings = Settings.parse("{ \"editor.quickSuggestionsDelay\": 500 }")
+            a.types("a")
+            assert a.list is .None
+            a.keys("ctrl+space")
+            assert a.list is .Some(_) && list_labels(a) == "alpha"
+            // A trigger character asks at once, with its context.
+            assert (try write("$dir/t.c", "")).is_ok() && a.open("$dir/t.c")
+            a.pretend("c", ["completionProvider"])
+            a.talks[0].session.triggers = ["@"]
+            a.tick(a.now + 1000 * MS)
+            a.talks[0].session.out.clear()
+            a.settings = Settings.parse("{ \"editor.quickSuggestionsDelay\": 500 }")
+            a.types("@")
+            assert std.text.from_utf8_lossy(a.talks[0].session.out).contains("\"context\":{\"triggerKind\":2,\"triggerCharacter\":\"@\"}")
+            a.answers("[{\"label\":\"hit\"}]")
+            assert list_labels(a) == "hit"
+        }?
+    }
+}
+
+test "editor.suggest.selectionMode focuses automatic quick suggestions as the setting says" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            for (mode, focused) in [("always", true), ("never", false), ("whenTriggerCharacter", false), ("whenQuickSuggestion", true)] {
+                assert (try write("$dir/$mode.txt", "alpha\n")).is_ok() && a.open("$dir/$mode.txt")
+                a.go_to(1, 0)
+                a.settings = Settings.parse("{ \"editor.quickSuggestionsDelay\": 0, \"editor.suggest.selectionMode\": \"$mode\" }")
+                a.types("al")
+                assert a.list is .Some(l) && list_labels(a) == "alpha"
+                assert (list_at_focus(a) == 1) == focused
+                if !focused { assert match a.list { .Some(l) => l.at == l.shown.len(), .None => false } }
+                a.keys("escape")
+            }
+            // A language override changes the focus of just that language.
+            assert (try write("$dir/override.txt", "alpha\n")).is_ok() && a.open("$dir/override.txt")
+            a.go_to(1, 0)
+            a.settings = Settings.parse("{ \"editor.quickSuggestionsDelay\": 0, \"editor.suggest.selectionMode\": \"never\", \"[plaintext]\": { \"editor.suggest.selectionMode\": \"whenQuickSuggestion\" } }")
+            a.types("al")
+            assert list_at_focus(a) == 1
+            // With nothing focused, Enter is a newline, Down focuses the first, and manual cycling always focuses.
+            assert (try write("$dir/enter.txt", "alpha\n")).is_ok() && a.open("$dir/enter.txt")
+            a.go_to(1, 0)
+            a.settings = Settings.parse("{ \"editor.quickSuggestionsDelay\": 0, \"editor.suggest.selectionMode\": \"never\" }")
+            a.types("al")
+            assert list_at_focus(a) == 0
+            a.keys("enter")
+            assert a.text() == "alpha\nal\n"
+            assert (try write("$dir/down.txt", "alpha\n")).is_ok() && a.open("$dir/down.txt")
+            a.go_to(1, 0)
+            a.types("al")
+            assert list_at_focus(a) == 0
+            a.keys("down")
+            assert list_at_focus(a) == 1
+            a.keys("enter")
+            assert a.text() == "alpha\nalpha"
+            assert (try write("$dir/manual.txt", "alpha\n")).is_ok() && a.open("$dir/manual.txt")
+            a.go_to(1, 0)
+            a.settings = Settings.parse("{ \"editor.quickSuggestionsDelay\": 500, \"editor.suggest.selectionMode\": \"never\" }")
+            a.types("al")
+            a.keys("ctrl+space")
+            assert list_at_focus(a) == 1
+        }?
+    }
+}
+
+test "selectionMode treats trigger character suggestions by how they were triggered" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.c", "")).is_ok() && a.open("$dir/a.c")
+            a.pretend("c", ["completionProvider"])
+            a.talks[0].session.triggers = ["@"]
+            a.tick(a.now + 1000 * MS)
+            for (mode, focused) in [("always", true), ("never", false), ("whenTriggerCharacter", true), ("whenQuickSuggestion", false)] {
+                if !(mode == "always") {
+                    assert (try write("$dir/$mode.c", "")).is_ok() && a.open("$dir/$mode.c")
+                    a.tick(a.now + 1000 * MS)
+                }
+                a.settings = Settings.parse("{ \"editor.quickSuggestionsDelay\": 0, \"editor.suggest.selectionMode\": \"$mode\" }")
+                a.talks[0].session.out.clear()
+                a.types("@")
+                assert std.text.from_utf8_lossy(a.talks[0].session.out).contains("\"context\":{\"triggerKind\":2,\"triggerCharacter\":\"@\"}")
+                a.answers("[{\"label\":\"hit\"}]")
+                assert list_at_focus(a) == if focused { 1 } else { 0 }
+                a.keys("escape")
+            }
+            // Incomplete lists ask again with trigger kind 3.
+            assert (try write("$dir/i.c", "")).is_ok() && a.open("$dir/i.c")
+            a.tick(a.now + 1000 * MS)
+            a.settings = Settings.parse("{ \"editor.quickSuggestionsDelay\": 0, \"editor.suggest.selectionMode\": \"always\" }")
+            a.talks[0].session.out.clear()
+            a.types("i")
+            assert std.text.from_utf8_lossy(a.talks[0].session.out).contains("\"context\":{\"triggerKind\":1}")
+            a.answers("{\"isIncomplete\":true,\"items\":[{\"label\":\"item\"}]}")
+            a.talks[0].session.out.clear()
+            a.types("t")
+            assert std.text.from_utf8_lossy(a.talks[0].session.out).contains("\"context\":{\"triggerKind\":3}")
+            a.answers("{\"isIncomplete\":false,\"items\":[{\"label\":\"item\"}]}")
+            assert list_labels(a) == "item"
+        }?
+    }
+}
+
+test "commit characters accept the focused suggestion before typing and keep one undo step" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.c", "pr")).is_ok() && a.open("$dir/a.c")
+            a.go_to(0, 3)
+            a.pretend("c", ["completionProvider"])
+            a.tick(a.now + 1000 * MS)
+            let item = "[{\"label\":\"print\",\"insertText\":\"print\",\"commitCharacters\":[\";\"]}]"
+            a.talks[0].session.out.clear()
+            a.suggest(true)
+            assert std.text.from_utf8_lossy(a.talks[0].session.out).contains("\"context\":{\"triggerKind\":1}")
+            a.answers(item)
+            assert a.list is .Some(l) && l.at == 0 && l.all[l.shown[0]].commit.len() == 1 && l.all[l.shown[0]].commit[0] == ";"
+            a.types(";")
+            assert a.text() == "print;" && a.list is .None
+            a.keys("cmd+z")
+            assert a.text() == "pr"
+            // Other characters are only typed.
+            a.suggest(true)
+            a.answers(item)
+            a.types("x")
+            assert a.text() == "prx" && a.list is .None
+            a.keys("cmd+z")
+            assert a.text() == "pr"
+            // Turned off, the commit character is typed instead.
+            a.settings = Settings.parse("{ \"editor.acceptSuggestionOnCommitCharacter\": false }")
+            a.suggest(true)
+            a.answers(item)
+            a.types(";")
+            assert a.text() == "pr;" && a.list is .None
+            a.keys("cmd+z")
+            assert a.text() == "pr"
+            // A language override turns it back on for C.
+            a.settings = Settings.parse("{ \"editor.acceptSuggestionOnCommitCharacter\": false, \"[c]\": { \"editor.acceptSuggestionOnCommitCharacter\": true } }")
+            a.suggest(true)
+            a.answers(item)
+            a.types(";")
+            assert a.text() == "print;"
+        }?
+    }
+}
+
+test "reopenOnDelete brings automatic suggestions back on Backspace, and only then" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            // Quick suggestions.
+            assert (try write("$dir/a.c", "")).is_ok() && a.open("$dir/a.c")
+            a.settings = Settings.parse("{ \"editor.quickSuggestionsDelay\": 0, \"editor.suggest.reopenOnDelete\": true }")
+            a.pretend("c", ["completionProvider"])
+            a.tick(a.now + 1000 * MS)
+            a.talks[0].session.out.clear()
+            a.types("i")
+            assert std.text.from_utf8_lossy(a.talks[0].session.out).contains("\"context\":{\"triggerKind\":1}")
+            a.answers("[{\"label\":\"index\",\"insertText\":\"index\"}]")
+            assert list_labels(a) == "index"
+            a.types("q")
+            assert a.list is .None
+            a.types("r")
+            assert a.list is .None
+            // Even after another character, Backspace back into the word asks again;
+            // at the old word nothing matches, and another Backspace finds them again.
+            a.keys("backspace")
+            assert std.text.from_utf8_lossy(a.talks[0].session.out).contains("\"textDocument/completion\"") && std.text.from_utf8_lossy(a.talks[0].session.out).contains("\"context\":{\"triggerKind\":1}")
+            a.answers("[{\"label\":\"index\",\"insertText\":\"index\"}]")
+            assert a.list is .None
+            a.keys("backspace")
+            assert std.text.from_utf8_lossy(a.talks[0].session.out).contains("\"textDocument/completion\"")
+            a.answers("[{\"label\":\"index\",\"insertText\":\"index\"}]")
+            assert list_labels(a) == "index"
+            a.keys("escape backspace")
+            assert a.list is .None
+            // Trigger characters, with the language override turning reopen on for C only.
+            assert (try write("$dir/b.c", "")).is_ok() && a.open("$dir/b.c")
+            a.settings = Settings.parse("{ \"editor.quickSuggestions\": false, \"editor.suggest.reopenOnDelete\": false, \"[c]\": { \"editor.suggest.reopenOnDelete\": true } }")
+            a.talks[0].session.triggers = ["@"]
+            a.tick(a.now + 1000 * MS)
+            a.talks[0].session.out.clear()
+            a.types("@")
+            assert std.text.from_utf8_lossy(a.talks[0].session.out).contains("\"context\":{\"triggerKind\":2,\"triggerCharacter\":\"@\"}")
+            a.answers("[{\"label\":\"abc\"},{\"label\":\"index\"}]")
+            assert list_labels(a) == "abc index"
+            a.types("iq")
+            assert a.list is .None
+            a.talks[0].session.out.clear()
+            a.keys("backspace")
+            assert std.text.from_utf8_lossy(a.talks[0].session.out).contains("\"context\":{\"triggerKind\":1}")
+            a.answers("[{\"label\":\"index\"}]")
+            assert list_labels(a) == "index"
+            a.talks[0].session.out.clear()
+            a.keys("backspace")
+            assert std.text.from_utf8_lossy(a.talks[0].session.out).contains("\"context\":{\"triggerKind\":2,\"triggerCharacter\":\"@\"}")
+            a.answers("[{\"label\":\"abc\"},{\"label\":\"index\"}]")
+            assert list_labels(a) == "abc index"
+            // Off, Escape, cursor keys and typing past whitespace do not bring suggestions back.
+            assert (try write("$dir/c.c", "")).is_ok() && a.open("$dir/c.c")
+            a.settings = Settings.parse("{ \"editor.quickSuggestions\": false, \"editor.suggest.reopenOnDelete\": true }")
+            a.tick(a.now + 1000 * MS)
+            a.talks[0].session.out.clear()
+            a.types("@")
+            a.answers("[{\"label\":\"abc\"},{\"label\":\"index\"}]")
+            a.types("iq")
+            a.settings = Settings.parse("{ \"editor.quickSuggestions\": false, \"editor.suggest.reopenOnDelete\": false }")
+            a.talks[0].session.out.clear()
+            a.keys("backspace")
+            assert a.list is .None && std.text.from_utf8_lossy(a.talks[0].session.out).is_empty()
+            a.keys("cmd+a backspace")
+            a.settings = Settings.parse("{ \"editor.quickSuggestions\": false, \"editor.suggest.reopenOnDelete\": true }")
+            a.types("@")
+            a.answers("[{\"label\":\"abc\"},{\"label\":\"index\"}]")
+            a.types("iq")
+            a.keys("left right backspace")
+            assert a.list is .None
+            a.keys("cmd+a backspace")
+            a.types("@")
+            a.answers("[{\"label\":\"abc\"},{\"label\":\"index\"}]")
+            a.types("i")
+            a.keys("escape backspace")
+            assert a.list is .None
+            a.keys("cmd+a backspace")
+            a.types("@")
+            a.answers("[{\"label\":\"abc\"},{\"label\":\"index\"}]")
+            a.types("iq ab")
+            a.keys("backspace")
+            assert a.list is .None
+        }?
+    }
+}

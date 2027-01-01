@@ -10,7 +10,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 |---|---|---|---|---|
 | `breadcrumbs` | 33 | 1 | 0 | 0 |
 | `debug` | 0 | 0 | 35 | 0 |
-| `editor` | 128 | 3 | 130 | 35 |
+| `editor` | 132 | 3 | 126 | 35 |
 | `explorer` | 19 | 1 | 7 | 0 |
 | `files` | 15 | 0 | 14 | 0 |
 | `git` | 10 | 0 | 95 | 0 |
@@ -20,7 +20,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `window` | 10 | 1 | 18 | 4 |
 | `workbench` | 21 | 1 | 164 | 0 |
 | `zenMode` | 8 | 1 | 0 | 0 |
-| All | 259 | 8 | 521 | 39 |
+| All | 263 | 8 | 517 | 39 |
 
 ## Partly
 
@@ -123,6 +123,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 
 | Setting | Default |
 |---|---|
+| `editor.acceptSuggestionOnCommitCharacter` | true |
 | `editor.acceptSuggestionOnEnter` | on |
 | `editor.autoClosingBrackets` | languageDefined |
 | `editor.autoClosingDelete` | auto |
@@ -193,6 +194,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.parameterHints.cycle` | true |
 | `editor.parameterHints.enabled` | true |
 | `editor.quickSuggestions` | defaults |
+| `editor.quickSuggestionsDelay` | 10 |
 | `editor.renderControlCharacters` | true |
 | `editor.renderLineHighlight` | line |
 | `editor.renderLineHighlightOnlyWhenFocus` | false |
@@ -214,6 +216,8 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.stickyScroll.enabled` | true |
 | `editor.stickyScroll.maxLineCount` | 5 |
 | `editor.stickyScroll.scrollWithEditor` | true |
+| `editor.suggest.reopenOnDelete` | false |
+| `editor.suggest.selectionMode` | always |
 | `editor.suggest.showClasses` | true |
 | `editor.suggest.showColors` | true |
 | `editor.suggest.showConstants` | true |
@@ -441,7 +445,6 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 
 | Setting | Default |
 |---|---|
-| `editor.acceptSuggestionOnCommitCharacter` | true |
 | `editor.accessibilityPageSize` | 500 |
 | `editor.allowVariableFonts` | true |
 | `editor.allowVariableFontsInAccessibilityMode` | false |
@@ -524,7 +527,6 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.pasteAs.preferences` | [] |
 | `editor.pasteAs.showPasteSelector` | afterPaste |
 | `editor.peekWidgetDefaultFocus` | tree |
-| `editor.quickSuggestionsDelay` | 10 |
 | `editor.rename.enablePreview` | true |
 | `editor.renameOnType` | false |
 | `editor.renderFinalNewline` | dimmed on Linux, else on |
@@ -551,8 +553,6 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.suggest.localityBonus` | false |
 | `editor.suggest.matchOnWordStartOnly` | true |
 | `editor.suggest.preview` | false |
-| `editor.suggest.reopenOnDelete` | false |
-| `editor.suggest.selectionMode` | always |
 | `editor.suggest.shareSuggestSelections` | false |
 | `editor.suggest.showCustomcolors` | true |
 | `editor.suggest.showIssues` | true |

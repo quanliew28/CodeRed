@@ -5,6 +5,13 @@ pub const SUGGEST_ROWS: u64 = 12
 /// How far around the cursor words are looked for.
 priv const WORDS_NEAR: u64 = 100_000
 
+/// How a list was asked for: explicitly, while typing, by a trigger character, or for the rest of an incomplete list.
+@derive(Copy, Eq)
+pub enum SuggestFrom { Manual, Quick, Trigger, Incomplete }
+
+/// Where an automatic list closed because nothing matched any more, for `reopenOnDelete`.
+pub struct ClosedSuggest { pub file: u64, pub line: u64, pub prefix: str }
+
 /// `from` is where the word being completed starts.
 pub struct Suggest {
     /// Where in its line the word begins.
@@ -23,11 +30,13 @@ pub struct Suggest {
     pub partial: bool = false
     /// Where the cursor was when the server was asked.
     pub place: codered.lsp.Pos = codered.lsp.Pos {}
+    /// How the list was asked for, for `editor.suggest.selectionMode` and deleting back to a trigger.
+    pub source: SuggestFrom = .Manual
 }
 
 /// A list the server still owes.
-@derive(Copy)
-pub struct Awaited { pub id: u64 = 0, pub file: u64 = 0, pub from: u64 = 0, pub place: codered.lsp.Pos = codered.lsp.Pos {}, pub asked: bool = false }
+@derive(Eq)
+pub struct Awaited { pub id: u64 = 0, pub file: u64 = 0, pub from: u64 = 0, pub place: codered.lsp.Pos = codered.lsp.Pos {}, pub asked: bool = false, pub source: SuggestFrom = .Manual, pub by: str = "" }
 
 priv fn wordy(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b >= 0x80 }
 
@@ -35,8 +44,8 @@ priv fn word_start(d: codered.core.Doc, at: u64) -> u64 { let i = at; while i > 
 
 /// After a character was typed.
 pub fn App.suggest_typed(mut a: App, text: str) {
-    let .Some(i) = a.here() else { return }
-    if !(a.focus is .Editor) || a.files[i].doc.read_only { return }
+    let .Some(i) = a.here() else { a.stop_quick(); return }
+    if !(a.focus is .Editor) || a.files[i].doc.read_only { a.stop_quick(); return }
     // An open list follows by itself.
     if a.list is .Some(l) && !l.partial && wordy(text.byte(0)) { return }
     let f = a.format_of(i)
@@ -45,11 +54,28 @@ pub fn App.suggest_typed(mut a: App, text: str) {
         let from = word_start(a.files[i].doc, head)
         let first = a.files[i].doc.buf.byte_at(from)
         let going = a.list is .Some(_)
-        // Only as a word begins; one that was closed stays closed until the next word.
-        if !going && (!f.quick || head - from != text.len()) { return }
-        if (first >= '0' && first <= '9') || a.in_text(i, head) { return }
-        a.suggest(false)
-    } else if a.settings.suggest_on_trigger && a.talk_of(i) is .Some(t) && a.talks[t].session.triggers.contains(text) { a.suggest(false) }
+        let waiting = a.quick_due > 0 && a.quick_file == a.files[i].id
+        // Only as a word begins, or while its quick suggestion is still waiting; one that was closed stays closed.
+        if !going && (!f.quick || (head - from != text.len() && !waiting)) { a.stop_quick(); return }
+        if (first >= '0' && first <= '9') || a.in_text(i, head) { a.stop_quick(); return }
+        if going {
+            a.stop_quick()
+            // A list the server said was incomplete is asked again at once.
+            a.suggest(false, .Incomplete, "", true)
+        } else if f.quick_delay == 0 {
+            a.suggest(false, .Quick)
+        } else {
+            a.quick_due = a.now + f.quick_delay * MS
+            a.quick_file = a.files[i].id
+            a.stale = true
+        }
+    } else {
+        a.stop_quick()
+        if a.settings.suggest_on_trigger && a.talk_of(i) is .Some(t) && a.talks[t].session.triggers.contains(text) {
+            let again = a.list is .Some(_)
+            a.suggest(false, .Trigger, text, again)
+        }
+    }
 }
 
 /// Whether the place is inside a comment or a string, where suggestions only get in the way.
@@ -60,8 +86,43 @@ priv fn App.in_text(mut a: App, i: u64, at: u64) -> bool {
     false
 }
 
+/// Stops a quick suggestion that is waiting to come up.
+pub fn App.stop_quick(mut a: App) { a.quick_due = 0; a.quick_file = 0 }
+
+/// How long until a quick suggestion is due, in milliseconds; `.None` when none is waiting.
+pub fn App.quick_nap(a: App) -> Option<u64> {
+    if a.quick_due == 0 { return .None }
+    .Some((a.quick_due - std.num.min(a.quick_due, a.now)) / MS + 1)
+}
+
+/// Brings up the quick suggestion once its delay has gone by, as upstream's `_doTriggerQuickSuggest` callback does.
+pub fn App.quick_tick(mut a: App) {
+    if a.quick_due == 0 || a.now < a.quick_due { return }
+    let file = a.quick_file
+    a.quick_due = 0
+    a.quick_file = 0
+    if a.list is .Some(_) || !(a.focus is .Editor) || !a.focused || a.question is .Some(_) || a.menu is .Some(_) || a.picker is .Some(_) || a.crumbing is .Some(_) { return }
+    let .Some(i) = a.here() else { return }
+    if a.files[i].id != file || a.files[i].doc.read_only { return }
+    let f = a.format_of(i)
+    if !f.quick { return }
+    let head = a.files[i].doc.cursor().head
+    let from = word_start(a.files[i].doc, head)
+    if head <= from || head - from > 200 { return }
+    let first = a.files[i].doc.buf.byte_at(from)
+    if (first >= '0' && first <= '9') || a.in_text(i, head) { return }
+    let len = a.files[i].doc.buf.len()
+    let next = if head < len { a.files[i].doc.buf.byte_at(head) } else { 0 }
+    // As `LineContext.shouldAutoTrigger`: at the end of the word, or one character into a word.
+    if next != 0 && wordy(next) && head - from > 1 { return }
+    a.suggest(false, .Quick)
+}
+
 /// Asks for a list. `asked` when the user wanted one, and so wants to hear that there's none.
-pub fn App.suggest(mut a: App, asked: bool) {
+pub fn App.suggest(mut a: App, asked: bool, source: SuggestFrom = .Manual, by: str = "", again: bool = false) {
+    a.stop_quick()
+    a.suggest_closed = .None
+    if !again { a.suggest_shown = false }
     let .Some(i) = a.here() else { return }
     if a.files[i].doc.read_only { return }
     let head = a.files[i].doc.cursor().head
@@ -70,17 +131,20 @@ pub fn App.suggest(mut a: App, asked: bool) {
     if a.talk_of(i) is .Some(t) {
         a.send_now()
         let path = a.files[i].path.clone()
-        a.awaited = Awaited { id: a.talks[t].session.completion(path, place), file: a.files[i].id, from, place, asked }
+        let trigger = match source { .Trigger => 2u64, .Incomplete => 3u64, _ => 1u64 }
+        let ch = if source is .Trigger { by.clone() } else { "" }
+        let id = a.talks[t].session.completion(path, place, trigger, ch.clone())
+        a.awaited = Awaited { id, file: a.files[i].id, from, place, asked, source, by: ch }
         a.asked_at = a.now
         return
     }
-    a.awaited = Awaited { file: a.files[i].id, from, place, asked }
+    a.awaited = Awaited { file: a.files[i].id, from, place, asked, source, by: if source is .Trigger { by.clone() } else { "" } }
     a.offer([], false)
 }
 
 /// Shows what came back, or the words around when that's nothing.
 pub fn App.offer(mut a: App, move items: Vec<codered.lsp.Choice>, partial: bool) {
-    let w = a.awaited
+    let w = a.awaited.clone()
     a.awaited = Awaited {}
     let .Some(i) = a.here() else { return }
     if a.files[i].id != w.file || !(a.focus is .Editor) { a.list = .None; return }
@@ -96,8 +160,9 @@ pub fn App.offer(mut a: App, move items: Vec<codered.lsp.Choice>, partial: bool)
     let unlisted = if f.snippet_place == "none" { f.unlisted | (1u32 << 15u32) } else { f.unlisted }
     if unlisted != 0 { all.retain({ (c: codered.lsp.Choice) -> bool => c.kind == 0 || c.kind > 25 || (unlisted & (1u32 << c.kind.to_u32())) == 0 }) }
     if !f.suggest_deprecated { all.retain({ (c: codered.lsp.Choice) -> bool => !c.deprecated }) }
-    a.list = .Some(Suggest { file: w.file, from: w.from, typed: "\0", all: move all, partial, place: w.place, col: w.from - a.files[i].doc.buf.line_start(a.files[i].doc.buf.line_of(w.from)) })
+    a.list = .Some(Suggest { file: w.file, from: w.from, typed: "\0", all: move all, partial, place: w.place, col: w.from - a.files[i].doc.buf.line_start(a.files[i].doc.buf.line_of(w.from)), source: w.source })
     a.follow_list()
+    if a.list is .Some(_) { a.suggest_shown = true }
     if a.list is .None && w.asked { a.say("No suggestions.") }
     a.tab_arrived()
 }
@@ -139,7 +204,13 @@ pub fn App.follow_list(mut a: App) {
     }
     if !(a.focus is .Editor) || a.files[i].id != l.file || !c.is_empty() || c.head < l.from || c.head - l.from > 200 { a.stale = true; return }
     let word = a.files[i].doc.buf.text(l.from, c.head)
-    for k in 0..word.len() { if !wordy(word.byte(k)) { a.stale = true; return } }
+    for k in 0..word.len() {
+        if !wordy(word.byte(k)) {
+            a.remember_closed(i, l.source)
+            a.stale = true
+            return
+        }
+    }
     if word == l.typed { a.list = .Some(move l); return }
     a.stale = true
     let q = move l
@@ -153,11 +224,97 @@ pub fn App.follow_list(mut a: App) {
         first.append_move(move then)
         q.shown = move first
     }
+    let initial = q.typed == "\0"
     q.typed = word.clone()
-    q.at = 0
     q.top = 0
-    if q.shown.is_empty() || (q.shown.len() == 1 && q.all[q.shown[0]].insert == word) { return }
+    if q.shown.is_empty() {
+        a.remember_closed(i, q.source)
+        return
+    }
+    if q.shown.len() == 1 && q.all[q.shown[0]].insert == word { return }
+    if suggest_focus(a.format_of(i), q.source, !initial) { q.at = 0 } else { q.at = q.shown.len() }
+    a.suggest_shown = true
     a.list = .Some(move q)
+}
+
+/// Whether a suggestion should be focused for this setting when one comes up on its own.
+fn suggest_focus(f: Format, source: SuggestFrom, refilter: bool) -> bool {
+    if source is .Manual { return true }
+    match f.suggest_select {
+        "never" => false
+        "whenTriggerCharacter" => source is .Trigger
+        "whenQuickSuggestion" => if refilter { true } else { !(source is .Trigger) }
+        _ => true
+    }
+}
+
+/// For `reopenOnDelete`: the start of the last run of spaces, as `leadingLineContent.search(/\S*\s*$/)`.
+priv fn last_word_start(text: str) -> u64 {
+    let i = text.len()
+    while i > 0 && blank(text.byte(i - 1)) { i -= 1 }
+    while i > 0 && !blank(text.byte(i - 1)) { i -= 1 }
+    i
+}
+
+priv fn blank(b: u8) -> bool { b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == 11 || b == 12 }
+
+priv fn has_blank(text: str) -> bool { for b in std.bytes.of_str(text) { if blank(b) { return true } }; false }
+
+/// Remembers where an automatic list closed with nothing matched, so Backspace can ask again.
+priv fn App.remember_closed(mut a: App, i: u64, source: SuggestFrom) {
+    if source is .Manual || !a.suggest_shown || !a.format_of(i).suggest_reopen { return }
+    let head = a.files[i].doc.cursor().head
+    let line = a.files[i].doc.buf.line_of(head)
+    let start = a.files[i].doc.buf.line_start(line)
+    let text = a.files[i].doc.buf.text(start, head)
+    let at = last_word_start(text)
+    a.suggest_closed = .Some(ClosedSuggest { file: a.files[i].id, line, prefix: text[..at].clone() })
+}
+
+/// The last character of `text`, for a trigger character.
+priv fn last_char_of(text: str) -> str {
+    if text.is_empty() { return "" }
+    let at = std.text.prev_grapheme(text, text.len())
+    text[at..].clone()
+}
+
+/// Asks again at a trigger character, as typing it does.
+priv fn App.reopen_trigger(mut a: App, i: u64, text: str) -> bool {
+    if !a.settings.suggest_on_trigger || text.is_empty() { return false }
+    let ch = last_char_of(text)
+    let .Some(t) = a.talk_of(i) else { return false }
+    if !a.talks[t].session.triggers.contains(ch) { return false }
+    a.list = .None
+    a.suggest(false, .Trigger, ch, true)
+    true
+}
+
+/// Brings back automatic suggestions when Backspace keeps the cursor in the word that closed them.
+pub fn App.reopen_after_delete(mut a: App) {
+    let closed = std.mem.take(mut a.suggest_closed)
+    let .Some(i) = a.here() else { return }
+    let f = a.format_of(i)
+    let head = a.files[i].doc.cursor().head
+    let line = a.files[i].doc.buf.line_of(head)
+    let start = a.files[i].doc.buf.line_start(line)
+    let text = a.files[i].doc.buf.text(start, head)
+    let has_word = head > start && wordy(a.files[i].doc.buf.byte_at(head - 1))
+    let reopened = match move closed {
+        .Some(c) => {
+            if !f.suggest_reopen || c.file != a.files[i].id || c.line != line || text.len() < c.prefix.len() || text[..c.prefix.len()] != c.prefix { false } else {
+                let tail = text[c.prefix.len()..].clone()
+                if tail.is_empty() || has_blank(tail) { false } else if has_word { a.suggest(false, .Quick, "", true); true } else { a.reopen_trigger(i, text) }
+            }
+        }
+        .None => false
+    }
+    if reopened { return }
+    if a.list is .Some(_) && !has_word {
+        if !(f.suggest_reopen && a.reopen_trigger(i, text)) {
+            a.list = .None
+            a.stale = true
+        }
+    }
 }
 
 /// Those that start with the word, then those that have its letters in order. Within each, the
@@ -192,23 +349,31 @@ pub fn App.suggest_key(mut a: App, c: str) -> bool {
     // A command from a menu may have moved the cursor away.
     a.follow_list()
     let (n, at) = match a.list { .Some(l) => (l.shown.len(), l.at), .None => return false }
-    if !(a.focus is .Editor) { return false }
+    if !(a.focus is .Editor) || n == 0 { return false }
+    let focused = at < n
     let to = match c {
-        "escape" => { a.list = .None; return true }
-        "enter" => { if !a.settings.accept_on_enter { a.list = .None; return false }; a.accept(at); return true }
-        "tab" => { a.accept(at); return true }
-        "down" | "ctrl+n" => (at + 1) % n
-        "up" | "ctrl+p" => (at + n - 1) % n
-        "pagedown" => std.num.min(at + SUGGEST_ROWS - 1, n - 1)
-        "pageup" => if at >= SUGGEST_ROWS { at + 1 - SUGGEST_ROWS } else { 0 }
+        "escape" => { a.list = .None; a.suggest_closed = .None; a.stale = true; return true }
+        "enter" => {
+            if !focused { a.list = .None; return false }
+            if !a.settings.accept_on_enter { a.list = .None; return false }
+            a.accept(at)
+            return true
+        }
+        "tab" => { if !focused { a.list = .None; return false }; a.accept(at); return true }
+        "down" | "ctrl+n" => if focused { (at + 1) % n } else { 0 }
+        "up" | "ctrl+p" => if focused { (at + n - 1) % n } else { n - 1 }
+        "pagedown" => if focused { std.num.min(at + SUGGEST_ROWS - 1, n - 1) } else { std.num.min(SUGGEST_ROWS - 1, n - 1) }
+        "pageup" => if focused { if at >= SUGGEST_ROWS { at + 1 - SUGGEST_ROWS } else { 0 } } else { 0 }
         _ => return false
     }
     let held = std.mem.take(mut a.list)
     if move held is .Some(l) {
         let q = move l
         q.at = to
-        if to < q.top { q.top = to }
-        if to >= q.top + SUGGEST_ROWS { q.top = to + 1 - SUGGEST_ROWS }
+        if to < q.shown.len() {
+            if to < q.top { q.top = to }
+            if to >= q.top + SUGGEST_ROWS { q.top = to + 1 - SUGGEST_ROWS }
+        }
         a.list = .Some(move q)
     }
     true
@@ -232,8 +397,33 @@ pub fn App.suggest_bar(mut a: App, insert: bool) {
     }
 }
 
+/// Whether typed `text` ends in one of the choice's commit characters, as the first code point.
+priv fn commit_hit(commit: Vec<str>, text: str) -> bool {
+    if text.is_empty() { return false }
+    let last: u32 = 0
+    for ch in text.chars() { let u: u32 = ch; last = u }
+    for s in commit {
+        if s.is_empty() { continue }
+        if std.text.decode_char(s, 0).c == last { return true }
+    }
+    false
+}
+
+/// Accepts the focused suggestion when a commit character is typed, before the character goes in.
+/// True when it did.
+pub fn App.commit_accept(mut a: App, text: str) -> bool {
+    if !(a.focus is .Editor) || text.is_empty() || a.book_keys() is .Some(_) { return false }
+    let .Some(i) = a.here() else { return false }
+    if a.files[i].doc.read_only || !a.format_of(i).accept_commit { return false }
+    let .Some(l) = a.list.clone() else { return false }
+    if l.choosing || l.at >= l.shown.len() || l.file != a.files[i].id { return false }
+    if !commit_hit(l.all[l.shown[l.at]].commit.clone(), text) { return false }
+    a.accept(l.at, true)
+    true
+}
+
 /// Puts the choice in at every cursor that stands after the same text.
-pub fn App.accept(mut a: App, n: u64) {
+pub fn App.accept(mut a: App, n: u64, join_next: bool = false) {
     let typed = match a.list { .Some(l) => l.typed.clone(), .None => return }
     a.follow_list()
     // The list isn't the one that was chosen from any more.
@@ -241,6 +431,7 @@ pub fn App.accept(mut a: App, n: u64) {
     let held = std.mem.take(mut a.list)
     let .Some(l) = move held else { return }
     a.awaited = Awaited {}
+    a.suggest_closed = .None
     let .Some(i) = a.here() else { return }
     if n >= l.shown.len() || a.files[i].id != l.file { return }
     let c = l.all[l.shown[n]].clone()
@@ -269,7 +460,7 @@ pub fn App.accept(mut a: App, n: u64) {
     let also: Vec<(u64, u64, str)> = []
     for (r, t) in c.also { if r.end.line < line || r.start.line > line { let x = a.files[i].offset(r.start); let y = a.files[i].offset(r.end); if x <= y { also.push((x, y, t.clone())) } } }
     a.overtyped.clear()
-    a.insert_snippet(i, spots, a.files[i].doc.main, if c.snippet { c.insert.clone() } else { snippet_plain(c.insert) }, also)
+    a.insert_snippet(i, spots, a.files[i].doc.main, if c.snippet { c.insert.clone() } else { snippet_plain(c.insert) }, also, join_next)
 }
 
 /// The byte a place from the server means.
