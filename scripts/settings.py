@@ -161,8 +161,6 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PARTLY = {
     'workbench.shadows': 'Shadows fall from the title bar and the activity bar only, not from tabs or the panel onto the editor.',
     'window.commandCenter': 'No back and forward arrows beside it and no hover; where Linux and Windows have no painted menu strip (a compact or hidden menu bar) there is no command center.',
-    'window.confirmBeforeClose': 'The question has no "Do not ask me again" box.',
-    'window.confirmSaveUntitledWorkspace': 'The question has no "Always discard untitled workspaces" box.',
     'window.newWindowDimensions': 'Only the Mac tells where a window is, so elsewhere "inherit" and "offset" give the size alone; "maximized" sizes the window to the free screen rather than maximizing it.',
     'window.restoreFullscreen': 'One choice for all windows, that of the last one closed, and not kept when the window is killed.',
     'window.clickThroughInactive': 'The click is told apart by coming within 100 ms of the window getting the keyboard; not tried on a real window.',
