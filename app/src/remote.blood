@@ -435,7 +435,9 @@ sz=$(wc -c < "$f") || exit 4
 sz=$(printf '%s' "$sz" | tr -d ' ')
 if [ "$sz" -gt 5000000 ]; then echo 'It is too large to open from a remote host.' >&2; exit 6; fi
 st=$(stat -c '%Y %s' -- "$f" 2>/dev/null || stat -f '%m %z' -- "$f" 2>/dev/null) || exit 4
-printf 'CODERED1 %s\n' "$st"
+lock=''
+[ -n "$(find "$f" -prune -perm -200 2>/dev/null)" ] || lock=' locked'
+printf 'CODERED1 %s%s\n' "$st" "$lock"
 cat -- "$f" || exit 4
 "#)
     s
@@ -605,7 +607,8 @@ pub struct RemoteLoaded { pub text: Vec<u8>, pub stamp: Stamp }
 
 priv fn numbers_of(header: str) -> Option<(u64, u64)> {
     let ws = split_words(header)
-    if ws.len() != 2 { return .None }
+    // A read may add "locked" for a file its owner may not write.
+    if ws.len() != 2 && !(ws.len() == 3 && ws[2] == "locked") { return .None }
     let a = (try std.num.parse_u64(ws[0])).ok()
     let b = (try std.num.parse_u64(ws[1])).ok()
     match (a, b) { (.Some(x), .Some(y)) => .Some((x, y)), _ => .None }
@@ -614,7 +617,7 @@ priv fn numbers_of(header: str) -> Option<(u64, u64)> {
 fn parse_stamp(header: str) -> Option<(u64, u64)> { numbers_of(header.trim()) }
 
 /// The header line a remote read or write ends with, and what followed it.
-priv fn split_header(out: Vec<u8>, with_body: bool) -> Result<(Stamp, Vec<u8>), str> {
+priv fn split_header(out: Vec<u8>, with_body: bool) -> Result<(Stamp, Vec<u8>, bool), str> {
     let nl: i64 = -1
     let i: u64 = 0
     while i < out.len() { if out[i] == '\n' { nl = i.to_i64(); break }; i += 1 }
@@ -624,17 +627,18 @@ priv fn split_header(out: Vec<u8>, with_body: bool) -> Result<(Stamp, Vec<u8>), 
     if !line.starts_with("CODERED1 ") { return .Err("The host sent an answer that couldn't be read.") }
     let .Some((modified, len)) = parse_stamp(line[9..].clone()) else { return .Err("The host sent an answer that couldn't be read.") }
     let body = if with_body { out[n + 1..].to_vec() } else { [] }
-    .Ok((Stamp { modified: modified.to_i64(), len }, move body))
+    .Ok((Stamp { modified: modified.to_i64(), len }, move body, line.trim().ends_with(" locked")))
 }
 
-pub fn App.remote_read(a: App, target: str, path: str) -> Result<(Vec<u8>, Stamp), str> needs { std.sys.Process } {
+/// The file's bytes, its stamp, and whether its owner may not write it.
+pub fn App.remote_read(a: App, target: str, path: str) -> Result<(Vec<u8>, Stamp, bool), str> needs { std.sys.Process } {
     let r = ssh_capture(a, target, read_script(path), REMOTE_FILE_MAX + 4096)
     if r.timed_out || r.cut { return .Err(ssh_problem(r)) }
     if r.code == 6 { return .Err("It is too large to open from a remote host.") }
     if r.code == 4 { return .Err("It isn't there or can't be read.") }
     if r.code != 0 { return .Err(ssh_problem(r)) }
     match split_header(r.out, true) {
-        .Ok((stamp, body)) => if body.len() != stamp.len { .Err("The file came back shorter than the host said.") } else { .Ok((body, stamp)) }
+        .Ok((stamp, body, locked)) => if body.len() != stamp.len { .Err("The file came back shorter than the host said.") } else { .Ok((body, stamp, locked)) }
         .Err(why) => .Err(why)
     }
 }
@@ -646,7 +650,7 @@ pub fn App.remote_write(a: App, target: str, path: str, bytes: Vec<u8>, overwrit
     if r.code == 3 { return .Err(.Changed) }
     if r.code != 0 { return .Err(.Failed { why: ssh_problem(r) }) }
     match split_header(r.out, false) {
-        .Ok((stamp, _)) => .Ok(stamp)
+        .Ok((stamp, _, _)) => .Ok(stamp)
         .Err(why) => .Err(.Failed { why })
     }
 }
@@ -660,7 +664,7 @@ pub fn App.reload_remote(mut a: App, i: u64) needs { std.sys.Process } {
     let path = a.files[i].path.clone()
     let target = a.remote.target.clone()
     let got = a.remote_read(target, path)
-    let (bytes, stamp) = match got { .Ok(x) => x, .Err(why) => { let n = a.files[i].name.clone(); a.say("Can't read $n from the remote host. $why"); return } }
+    let (bytes, stamp, locked) = match got { .Ok(x) => x, .Err(why) => { let n = a.files[i].name.clone(); a.say("Can't read $n from the remote host. $why"); return } }
     let usual = a.format_of(i).encoding
     let want = if a.files[i].chosen { a.files[i].encoding.clone() } else { "" }
     let encoding = encoding_of(bytes, want, usual)
@@ -672,7 +676,7 @@ pub fn App.reload_remote(mut a: App, i: u64) needs { std.sys.Process } {
         good = fine
     }
     let doc = codered.core.Doc.new(move raw)
-    doc.read_only = !good
+    doc.read_only = a.sealed(path, !good, locked)
     doc.indent = a.files[i].doc.indent
     doc.version = a.files[i].doc.version + 1
     let head = a.files[i].doc.cursor().head
@@ -686,6 +690,7 @@ pub fn App.reload_remote(mut a: App, i: u64) needs { std.sys.Process } {
     a.files[i].encoding = encoding.clone()
     a.files[i].stamp = stamp
     a.files[i].damaged = !good
+    a.files[i].locked = locked
     a.files[i].conflict = false
     a.stale = true
 }
@@ -693,7 +698,7 @@ pub fn App.reload_remote(mut a: App, i: u64) needs { std.sys.Process } {
 pub fn App.load_remote_file(mut a: App, path: str) -> Option<u64> needs { std.sys.Process, std.sys.Fs } {
     let target = a.remote.target.clone()
     let got = a.remote_read(target, path)
-    let (bytes, stamp) = match got { .Ok(x) => x, .Err(why) => { a.say("Can't open ${base_name(path)}. $why"); return .None } }
+    let (bytes, stamp, locked) = match got { .Ok(x) => x, .Err(why) => { a.say("Can't open ${base_name(path)}. $why"); return .None } }
     let usual = a.format_at(path, language_id(a.highlighter(base_name(path), path, "").language)).encoding
     let encoding = encoding_of(bytes, "", usual)
     let good = true
@@ -704,7 +709,7 @@ pub fn App.load_remote_file(mut a: App, path: str) -> Option<u64> needs { std.sy
         good = fine
     }
     let doc = codered.core.Doc.new(move raw)
-    doc.read_only = !good
+    doc.read_only = a.sealed(path, !good, locked)
     let f = a.format_at(path, language_id(a.highlighter(base_name(path), path, first_line(doc.buf)).language))
     if doc.buf.len() == 0 { f.start(mut doc) } else if !f.detect_indentation { doc.indent = f.indent() } else if f.indent() != (codered.core.Indent {}) { doc.guess_indent(f.indent()) }
     let i = a.add(path, base_name(path), move doc)
@@ -713,6 +718,7 @@ pub fn App.load_remote_file(mut a: App, path: str) -> Option<u64> needs { std.sy
     a.files[i].encoding = encoding.clone()
     a.files[i].stamp = stamp
     a.files[i].damaged = !good
+    a.files[i].locked = locked
     if !good { a.say("${base_name(path)} isn't ${encoding_name(encoding)}. It's open read-only, with the unreadable parts shown as \u{FFFD}.") }
     .Some(i)
 }
