@@ -258,8 +258,6 @@ PARTLY = {
     'workbench.list.keyboardNavigation': 'Only the explorer has find in the list, and it looks at the rows that show, not inside closed folders.',
     'workbench.list.typeNavigationMode': 'Only the explorer goes to names by typing.',
     'workbench.list.multiSelectModifier': 'Only the explorer selects several rows; the Open Editors and Source Control views do not.',
-    'workbench.list.scrollByPage': 'The debug console, the breadcrumbs lists, the references beside a peek and the Source Control graph and timeline do not follow it.',
-    'workbench.list.smoothScrolling': 'The debug console, the breadcrumbs lists, the references beside a peek and the Source Control graph and timeline do not follow it.',
     'workbench.list.horizontalScrolling': 'Only the explorer scrolls sideways, and it shows no horizontal scroll bar.',
     'explorer.compactFolders': 'Folders merged into one row cannot be chosen one by one, and they stay merged when a screen reader is in use.',
     'workbench.localHistory.enabled': 'Remote files are not kept, and there is no Timeline view: entries are reached from the Local History commands.',
