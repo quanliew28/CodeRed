@@ -188,7 +188,7 @@ PARTLY = {
     'debug.console.fontFamily': 'Rows with characters outside ASCII in a font of your own are wrapped by an estimate.',
     'editor.rename.enablePreview': 'The Refactor Preview opens the file at a change instead of showing the difference, and has no folding or grouping of its list.',
     'editor.inlayHints.enabled': 'Hints cannot be clicked or hovered.',
-    'editor.suggest.preview': 'Only a suggestion that carries straight on from what is typed is shown ahead, and only its first line.',
+    'editor.suggest.preview': 'Where text follows the cursor on its line, only the first line of a suggestion is shown ahead; upstream takes the text down with the rest.',
     'editor.codeLens': 'A lens takes a whole line of its own; only server commands and showing references can be run from one.',
     'editor.codeLensFontSize': 'The row stays a line high, so large letters overlap the text.',
     'editor.peekWidgetDefaultFocus': 'The code in a peek has no cursor of its own: with "editor" the arrows scroll it.',
