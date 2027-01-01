@@ -271,7 +271,6 @@ PARTLY = {
     'workbench.view.alwaysShowHeaderActions': "Only the explorer's folder header hides its buttons; other views' header buttons always show.",
     'workbench.layoutControl.type': "The layout button opens a list of the layout commands in the command box, not upstream's dropdown or Customize Layout picker with its toggles.",
     'workbench.startupEditor': 'The Welcome page is the start screen, not an editor tab, so the first file opened takes its place; `readme` opens the file as text, not a preview; `terminal` opens in the panel, not in the editor area, and only in a trusted folder.',
-    'workbench.tips.enabled': 'The commands offered are not shuffled, and Open Recent is left out, as CodeRed has no such command.',
     'workbench.secondarySideBar.defaultVisibility': 'The secondary side bar holds the Chat view only; while the setting is not set and no agent is configured it stays closed, and a new installation does not show it in an empty window.',
     'workbench.secondarySideBar.forceMaximized': 'The secondary side bar holds the Chat view only, and the setting takes effect at startup and when the last editor closes, not the moment it is changed.',
     'workbench.commandPalette.showAskInChat': 'Offered whenever an agent is configured, not only with natural language search; what is half written in the Chat view is kept.',
