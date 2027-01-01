@@ -35,7 +35,7 @@ PY
 |---|---|---|---|
 | core | 61 | 57 | 93% |
 | ui | 22 | 17 | 77% |
-| workbench | 53 | 41 | 77% |
+| workbench | 53 | 43 | 81% |
 | extensions | 6 | 0 | 0% |
 | platform | 12 | 3 | 25% |
 | performance | 11 | 10 | 90% |
@@ -167,7 +167,7 @@ PY
 | `workbench.file.watch` | P1 | TESTED | File watching and reload | Only the open folder is watched; files elsewhere are looked at every two seconds and on focus; files.watcherInclude isn't read; On Linux a home folder or / opened as the folder isn't watched, only looked at |
 | `workbench.file.hot-exit` | P1 | VERIFIED | Backup dirty buffers and restore | Undo history isn't kept; one window |
 | `workbench.file.auto-save` | P2 | TESTED | Auto save | A file closed while unsaved still asks, even with onFocusChange |
-| `workbench.file.save-participants` | P2 | PARTIAL | Trim whitespace, final newline, format on save | Of several code actions a server offers for one kind on save, only the first is done; editor.formatOnSaveMode isn't read; the whole file is formatted |
+| `workbench.file.save-participants` | P2 | TESTED | Trim whitespace, final newline, format on save | With formatOnSaveMode, a file that hasn't been on screen since Git's text was read isn't formatted; modificationsIfAvailable formats nothing in a file Git ignores, where upstream formats all of it |
 | `workbench.workspace.folder` | P0 | TESTED | Open folder |  |
 | `workbench.workspace.multi-root` | P3 | TESTED | Multi-root workspaces | Git shows one repository at a time, that of the file being edited; New terminals start in the active file's folder; upstream asks which; The workspace's folders can't be dragged into another order; change the file for that; Search patterns such as ./folder/** aren't taken as a folder's name; Folders on other computers are left out, and then the list has to be changed by hand |
 | `workbench.workspace.session` | P1 | VERIFIED | Restore open editors and window state | Undo history isn't kept; one window |
@@ -185,7 +185,7 @@ PY
 | `workbench.lang.completion` | P1 | TESTED | Completion | No snippets, no documentation beside the list; without a server, words from the open file only |
 | `workbench.lang.hover-signature` | P2 | TESTED | Hover and signature help | No italics, pictures or links to commands in Markdown; The text in the box can't be selected or the box resized; While a program is stopped, hovering doesn't show a variable's value; No Configure Trusted Domains: a website is asked about every time; Accepting a completion doesn't bring hints by itself |
 | `workbench.lang.navigation` | P2 | PARTIAL | Go to definition and references | References are listed in the panel, not shown in place |
-| `workbench.lang.rename-actions` | P2 | PARTIAL | Rename and code actions | Rename without preview or a server's own choice of name to start from; Code actions can't make, move or delete files, and a fix is only offered at the cursor, not from elsewhere on the line; No light bulb |
+| `workbench.lang.rename-actions` | P2 | TESTED | Rename and code actions | No preview of a rename; Code actions can't make, move or delete files; A fix is only offered at the cursor, not from elsewhere on the line |
 | `workbench.lang.format` | P2 | TESTED | Format document and selection | One formatter per language, from its language server |
 | `workbench.lang.snippets` | P2 | TESTED | Snippets | editor.tabCompletion isn't read: a prefix is expanded from the list of suggestions; Folder snippets count for every file in the window; No CURRENT_TIMEZONE_NAME on Windows |
 | `workbench.output.notifications` | P2 | PARTIAL | Notifications and output channels | One short message at a time |

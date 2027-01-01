@@ -1,0 +1,99 @@
+/// The light bulb: says that the server can do something with the code at the cursor. It asks by
+/// itself once the cursor rests, and a click opens the same list as Quick Fix.
+namespace codered
+
+/// How long the cursor has to rest, as upstream's CodeActionOracle has it.
+priv const BULB_WAIT: u64 = 250 * MS
+
+/// The place asked about, when to ask, the question, and what came of it.
+pub struct Bulb { file: u64 = 0, version: u64 = 0, anchor: u64 = 0, head: u64 = 0, due: u64 = 0, id: u64 = 0, language: str = "", pub shown: bool = false, pub best: bool = false }
+
+/// What's wrong with a file is known anew, so what can be done about it may be too.
+pub fn App.bulb_again(mut a: App, file: u64) { if a.bulb.file == file && a.bulb.due == 0 { a.bulb.due = a.now + BULB_WAIT } }
+
+pub fn App.bulb_tick(mut a: App) {
+    let at: Option<u64> = if a.focus is .Editor { a.here() } else { .None }
+    let .Some(i) = at else {
+        if a.bulb.shown { a.stale = true }
+        a.bulb = Bulb {}
+        return
+    }
+    let s = a.files[i].doc.cursor()
+    let (file, version) = (a.files[i].id, a.files[i].doc.version)
+    if a.bulb.file != file || a.bulb.version != version || a.bulb.anchor != s.anchor || a.bulb.head != s.head {
+        if a.bulb.shown { a.stale = true }
+        a.bulb = Bulb { file, version, anchor: s.anchor, head: s.head, due: a.now + BULB_WAIT }
+        return
+    }
+    // Changes that are awaited come first.
+    if a.bulb.due == 0 || a.now < a.bulb.due || a.work is .Some(_) { return }
+    a.bulb.due = 0
+    if a.files[i].doc.read_only || !a.bulb_fits(i) { return }
+    let .Some(t) = a.talk_of(i) else { return }
+    if !(a.talks[t].session.phase is .Ready) || !a.talks[t].session.can.contains("codeActionProvider") { return }
+    a.send_now()
+    a.bulb.language = a.talks[t].language.clone()
+    a.bulb.id = a.request_actions(i, t, s.from(), s.to(), "", true)
+    a.asked_at = a.now
+}
+
+/// How soon it's time to ask, in milliseconds.
+pub fn App.bulb_nap(a: App) -> Option<u64> { if a.bulb.due == 0 { .None } else { .Some((a.bulb.due - std.num.min(a.bulb.due, a.now)) / MS + 1) } }
+
+/// Whether `editor.lightbulb.enabled` wants it here: with "onCode", not among blanks.
+priv fn App.bulb_fits(a: App, i: u64) -> bool {
+    let way = a.format_of(i).bulb
+    let s = a.files[i].doc.cursor()
+    if way != "onCode" || !s.is_empty() { return way != "off" }
+    let line = a.files[i].doc.buf.line_of(s.head)
+    let (from, to) = (a.files[i].doc.buf.line_start(line), a.files[i].doc.buf.line_end(line))
+    if from == to { return false }
+    let left = s.head > from && !(a.files[i].doc.buf.byte_at(s.head - 1) is 32 | 9)
+    let right = s.head < to && !(a.files[i].doc.buf.byte_at(s.head) is 32 | 9)
+    left || right
+}
+
+/// The answer, if it's to this question.
+pub fn App.take_bulb(mut a: App, language: str, id: u64, items: Vec<codered.lsp.Action>) -> bool {
+    if a.bulb.id == 0 || a.bulb.id != id || a.bulb.language != language { return false }
+    a.bulb.id = 0
+    a.bulb.shown = false
+    a.bulb.best = false
+    // Those for the whole file only come when asked for.
+    for x in items { if x.off.is_empty() && !is_kind(x.kind, "source") { a.bulb.shown = true; if x.best && is_kind(x.kind, "quickfix") { a.bulb.best = true } } }
+    a.stale = true
+    true
+}
+
+/// The line it stands on, or beside when it's among the numbers. It never covers code: where the
+/// line starts too far left, a neighbour with room has it, as upstream's LightBulbWidget does.
+pub fn App.bulb_place(a: App, i: u64) -> Option<(u64, bool)> {
+    if !a.bulb.shown || a.bulb.file != a.files[i].id || a.bulb.version != a.files[i].doc.version || a.bulb.head != a.files[i].doc.cursor().head { return .None }
+    let line = a.files[i].doc.buf.line_of(a.bulb.head)
+    let count = a.files[i].doc.buf.line_count()
+    let from = a.files[i].doc.buf.line_start(line)
+    let end = a.files[i].doc.buf.line_end(line)
+    let n = from
+    let wide: u64 = 0
+    while n < end && (a.files[i].doc.buf.byte_at(n) is 32 | 9) { wide += if a.files[i].doc.buf.byte_at(n) == 9 { a.files[i].doc.indent.size - wide % a.files[i].doc.indent.size } else { 1 }; n += 1 }
+    if a.cell * wide.to_f32() > 22.0 { return .Some((line, false)) }
+    let taken = a.halt_at(a.files[i].path, line) is .Some(_)
+    let above = line > 0 && a.roomy(i, line - 1)
+    let below = line + 1 < count && a.roomy(i, line + 1)
+    if above || (line > 0 && line + 1 == count && taken) { return .Some((line - 1, false)) }
+    if below { return .Some((line + 1, false)) }
+    if taken { .None } else { .Some((line, true)) }
+}
+
+/// Whether a line is empty or starts with a blank.
+priv fn App.roomy(a: App, i: u64, line: u64) -> bool {
+    let from = a.files[i].doc.buf.line_start(line)
+    from == a.files[i].doc.buf.line_end(line) || (a.files[i].doc.buf.byte_at(from) is 32 | 9)
+}
+
+pub fn App.paint_bulb(mut a: App, at: ui.Rect) {
+    let hot = a.canvas.spot(at, .Bulb, .Hand)
+    let t = a.theme
+    if hot { a.canvas.fill(at, t.hover, 3.0) }
+    a.canvas.icon(at, if a.bulb.best { "lightbulb.fill" } else { "lightbulb" }, 11.0, t.warn)
+}

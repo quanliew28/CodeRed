@@ -17,6 +17,9 @@ pub struct Work {
     pub save_by: u64 = 0
 }
 
+/// What a server was asked to name before the box opens, and the text and cursor then.
+pub struct NameAsk { pub id: u64, pub language: str, pub file: u64, pub version: u64, pub head: u64 }
+
 /// The box for a symbol's new name.
 pub struct NewName { pub field: codered.core.Doc, pub file: u64, pub place: codered.lsp.Pos, pub was: str }
 
@@ -37,16 +40,55 @@ pub fn App.begin(mut a: App, t: u64, id: u64, job: Job, file: u64, save_by: u64)
 pub fn App.rename_symbol(mut a: App) {
     let .Some(i) = a.here() else { return }
     if a.files[i].doc.read_only { a.say("${a.files[i].name} is read-only."); return }
-    let .Some(_) = a.able(i, "renameProvider", "rename") else { return }
+    let .Some(t) = a.able(i, "renameProvider", "rename") else { return }
+    if a.talks[t].session.can.contains("prepareRename") {
+        a.send_now()
+        let path = a.files[i].path.clone()
+        let place = a.files[i].place()
+        let id = a.talks[t].session.prepare(path, place)
+        a.name_ask = .Some(NameAsk { id, language: a.talks[t].language.clone(), file: a.files[i].id, version: a.files[i].doc.version, head: a.files[i].doc.cursor().head })
+        a.asked_at = a.now
+        return
+    }
+    a.name_word(i)
+}
+
+/// The server's word on what would be renamed. Too late once there's other text or another cursor.
+pub fn App.take_named(mut a: App, language: str, id: u64, range: Option<codered.lsp.Range>, text: str, word: bool) {
+    if !a.is_naming(language, id) { return }
+    let held = std.mem.take(mut a.name_ask)
+    let .Some(n) = move held else { return }
+    let .Some(i) = a.here() else { return }
+    if a.files[i].id != n.file || a.files[i].doc.version != n.version || a.files[i].doc.cursor().head != n.head || !(a.focus is .Editor) { return }
+    if word { a.name_word(i); return }
+    let .Some(r) = range else { a.say("This can't be renamed."); return }
+    let (from, to) = (a.files[i].offset(r.start), a.files[i].offset(r.end))
+    a.name_box(i, if !text.is_empty() { text.clone() } else if from < to { a.files[i].doc.buf.text(from, to) } else { "" })
+}
+pub fn App.named_not(mut a: App, language: str, id: u64, why: str) -> bool {
+    if !a.is_naming(language, id) { return false }
+    a.name_ask = .None
+    a.say(if why.is_empty() { "This can't be renamed." } else { why })
+    true
+}
+priv fn App.is_naming(a: App, language: str, id: u64) -> bool { match a.name_ask { .Some(n) => n.id == id && n.language == language, .None => false } }
+
+/// The box for the word at the cursor.
+priv fn App.name_word(mut a: App, i: u64) {
     let head = a.files[i].doc.cursor().head
     let (from, to) = a.files[i].doc.word_at(head)
     let name = a.files[i].doc.buf.text(from, to)
     let named = false
     for b in std.bytes.of_str(name) { if wordy(b) { named = true } }
     if !named { a.say("There's no name at the cursor."); return }
+    a.name_box(i, name)
+}
+
+priv fn App.name_box(mut a: App, i: u64, name: str) {
+    let head = a.files[i].doc.cursor().head
     let place = a.files[i].place()
     a.files[i].doc.set_cursor(head)
-    a.symbol = .Some(NewName { field: field(name), file: a.files[i].id, place, was: name })
+    a.symbol = .Some(NewName { field: field(name), file: a.files[i].id, place, was: name.clone() })
     a.focus = .In { field: .Symbol }
     a.reveal()
 }
@@ -75,14 +117,14 @@ pub fn App.format(mut a: App, part: bool) needs { std.sys.Fs, std.os.Libc } {
     if a.files[i].doc.read_only { a.say("${a.files[i].name} is read-only."); return }
     let .Some(t) = a.able(i, if part { "documentRangeFormattingProvider" } else { "documentFormattingProvider" }, "format") else { return }
     a.end_work()
-    a.ask_format(i, t, part, 0)
-}
-
-pub fn App.ask_format(mut a: App, i: u64, t: u64, part: bool, save_by: u64) {
-    a.send_now()
-    let path = a.files[i].path.clone()
     let s = a.files[i].doc.cursor()
     let range: Option<codered.lsp.Range> = if part { .Some(codered.lsp.Range { start: a.files[i].place_of(s.from()), end: a.files[i].place_of(s.to()) }) } else { .None }
+    a.ask_format(i, t, range, 0)
+}
+
+pub fn App.ask_format(mut a: App, i: u64, t: u64, range: Option<codered.lsp.Range>, save_by: u64) {
+    a.send_now()
+    let path = a.files[i].path.clone()
     let ind = a.files[i].doc.indent
     let id = a.talks[t].session.format(path, range, ind.size, !ind.tabs)
     let file = a.files[i].id

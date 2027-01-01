@@ -21,7 +21,7 @@ priv fn wanted(cmd: Cmd) -> Wanted {
 }
 
 /// Whether a kind is `only` or one below it, as `refactor.extract` is below `refactor`.
-priv fn is_kind(kind: str, only: str) -> bool { only.is_empty() || kind == only || kind.starts_with("$only.") }
+pub fn is_kind(kind: str, only: str) -> bool { only.is_empty() || kind == only || kind.starts_with("$only.") }
 
 pub fn App.want_actions(mut a: App, cmd: Cmd) needs { std.sys.Fs, std.os.Libc } {
     let .Some(i) = a.here() else { return }
@@ -36,15 +36,20 @@ pub fn App.ask_actions(mut a: App, i: u64, t: u64, all: bool, move w: Wanted, sa
     a.send_now()
     let s = a.files[i].doc.cursor()
     let (from, to) = if all { (0u64, a.files[i].doc.buf.len()) } else { (s.from(), s.to()) }
+    let id = a.request_actions(i, t, from, to, w.only, save_by > 0)
+    let file = a.files[i].id
+    a.begin(t, id, .Fix, file, save_by)
+    a.want = .Some(move w)
+}
+
+/// `auto` when nobody asked for it. Gives the question's number.
+pub fn App.request_actions(mut a: App, i: u64, t: u64, from: u64, to: u64, only: str, auto: bool) -> u64 {
     let range = codered.lsp.Range { start: a.files[i].place_of(from), end: a.files[i].place_of(to) }
     // What's wrong here comes along, for the server to say what would put it right.
     let wrong: Vec<str> = []
     for p in a.files[i].problems { if !before(p.range.end, range.start) && !before(range.end, p.range.start) && !p.raw.is_empty() { wrong.push(p.raw.clone()) } }
     let path = a.files[i].path.clone()
-    let id = a.talks[t].session.actions(path, range, wrong, w.only)
-    let file = a.files[i].id
-    a.begin(t, id, .Fix, file, save_by)
-    a.want = .Some(move w)
+    a.talks[t].session.actions(path, range, wrong, only, auto)
 }
 
 /// The answer to that: a list to choose from, or the only one done at once.
@@ -61,6 +66,7 @@ pub fn App.offer_actions(mut a: App, items: Vec<codered.lsp.Action>) needs { std
         let left_out = false
         for k in w.never { if is_kind(x.kind, k) && !is_kind(w.only, k) { left_out = true } }
         if left_out { continue }
+        if work.save_by > 0 && !a.saves.is_empty() && a.saves[0].done.contains(x.title) { continue }
         if !x.off.is_empty() { why = x.off.clone(); continue }
         all.push(x.clone())
     }
@@ -70,10 +76,19 @@ pub fn App.offer_actions(mut a: App, items: Vec<codered.lsp.Action>) needs { std
     let order = [k for k in 0..all.len()]
     order.sort_by({ (x: u64, y: u64) -> Ordering => match rank_of(all[x]).cmp(rank_of(all[y])) { .Equal => x.cmp(y), o => o } })
     let sorted = [all[k].clone() for k in order]
+    let sorted_first = sorted[0].title.clone()
     let picks: Vec<Pick> = []
     for k in 0..sorted.len() { picks.push(Pick { label: sorted[k].title.replace("\n", " "), detail: "", key: kind_name(sorted[k].kind), choice: .Fix { at: k } }) }
     a.offered = .Some(Offered { items: move sorted, language: work.language.clone(), file: work.file, versions: work.versions.clone() })
-    if work.save_by > 0 { a.run_action(0, work.save_by); return }
+    if work.save_by > 0 {
+        // The others are asked for again once this one is in, since they were for the text before it.
+        if !a.saves.is_empty() {
+            a.saves[0].done.push(sorted_first.clone())
+            if picks.len() > 1 { let _ = try a.saves[0].kinds.insert(0, w.only.clone()) }
+        }
+        a.run_action(0, work.save_by)
+        return
+    }
     if w.once && picks.len() == 1 { a.take_action(0); return }
     // Somebody may have gone on to something else meanwhile.
     if !(a.focus is .Editor) || a.waiting() { a.offered = .None; return }

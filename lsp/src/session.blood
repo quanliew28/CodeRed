@@ -86,6 +86,9 @@ pub enum Event {
     /// Changes to files, for a rename or for formatting; with an empty path, to the file asked about.
     /// Not `whole` when the server also wants files made, moved or deleted, which isn't supported.
     Edits { id: u64, files: Vec<(str, Vec<(Range, str)>)>, whole: bool }
+    /// What would be renamed: this text, by the name `text` if that isn't empty. With `word`, the one at
+    /// the cursor; without either, nothing can be.
+    Named { id: u64, range: Option<Range>, text: str, word: bool }
     Actions { id: u64, items: Vec<Action> }
     Resolved { id: u64, action: Action }
     /// A command has been carried out.
@@ -101,7 +104,7 @@ pub enum Event {
 pub enum Phase { Starting, Ready, Closing, Down }
 
 @derive(Copy, Eq)
-priv enum Ask { Start, Hover, Places, Symbols, Signatures, Actions, Resolve, Execute, Choices, Rename, Format, Stop }
+priv enum Ask { Start, Hover, Places, Symbols, Signatures, Actions, Resolve, Execute, Choices, Prepare, Rename, Format, Stop }
 
 /// Larger messages than this end the conversation, since the length can't be trusted.
 priv const MESSAGE_MAX: u64 = 64_000_000
@@ -161,7 +164,7 @@ pub fn Session.new(root: str, pid: u64, folders: Vec<(str, str)> = []) -> Sessio
     let s = Session {}
     let uri = quote(to_uri(root))
     let all = if folders.is_empty() { folder_list([(root.clone(), root.clone())]) } else { folder_list(folders) }
-    let _ = s.ask(.Start, "initialize", "{\"processId\":${if pid == 0 { "null" } else { "$pid" }},\"clientInfo\":{\"name\":\"CodeRed\"},\"rootUri\":$uri,\"workspaceFolders\":$all,\"capabilities\":{\"general\":{\"positionEncodings\":[\"utf-16\"]},\"workspace\":{\"configuration\":true,\"workspaceFolders\":true,\"symbol\":{},\"applyEdit\":true,\"executeCommand\":{},\"workspaceEdit\":{\"documentChanges\":true}},\"textDocument\":{\"synchronization\":{\"didSave\":true},\"publishDiagnostics\":{\"tagSupport\":{\"valueSet\":[1,2]}},\"hover\":{\"contentFormat\":[\"markdown\",\"plaintext\"]},\"definition\":{},\"declaration\":{},\"typeDefinition\":{},\"implementation\":{},\"codeAction\":{\"codeActionLiteralSupport\":{\"codeActionKind\":{\"valueSet\":[\"\",\"quickfix\",\"refactor\",\"refactor.extract\",\"refactor.inline\",\"refactor.rewrite\",\"source\",\"source.organizeImports\",\"source.fixAll\"]}},\"isPreferredSupport\":true,\"disabledSupport\":true,\"dataSupport\":true,\"resolveSupport\":{\"properties\":[\"edit\"]}},\"signatureHelp\":{\"contextSupport\":true,\"signatureInformation\":{\"documentationFormat\":[\"plaintext\"],\"activeParameterSupport\":true,\"parameterInformation\":{\"labelOffsetSupport\":true}}},\"documentSymbol\":{\"hierarchicalDocumentSymbolSupport\":true},\"references\":{},\"rename\":{},\"formatting\":{},\"rangeFormatting\":{},\"completion\":{\"completionItem\":{\"snippetSupport\":true}}}}}")
+    let _ = s.ask(.Start, "initialize", "{\"processId\":${if pid == 0 { "null" } else { "$pid" }},\"clientInfo\":{\"name\":\"CodeRed\"},\"rootUri\":$uri,\"workspaceFolders\":$all,\"capabilities\":{\"general\":{\"positionEncodings\":[\"utf-16\"]},\"workspace\":{\"configuration\":true,\"workspaceFolders\":true,\"symbol\":{},\"applyEdit\":true,\"executeCommand\":{},\"workspaceEdit\":{\"documentChanges\":true}},\"textDocument\":{\"synchronization\":{\"didSave\":true},\"publishDiagnostics\":{\"tagSupport\":{\"valueSet\":[1,2]}},\"hover\":{\"contentFormat\":[\"markdown\",\"plaintext\"]},\"definition\":{},\"declaration\":{},\"typeDefinition\":{},\"implementation\":{},\"codeAction\":{\"codeActionLiteralSupport\":{\"codeActionKind\":{\"valueSet\":[\"\",\"quickfix\",\"refactor\",\"refactor.extract\",\"refactor.inline\",\"refactor.rewrite\",\"source\",\"source.organizeImports\",\"source.fixAll\"]}},\"isPreferredSupport\":true,\"disabledSupport\":true,\"dataSupport\":true,\"resolveSupport\":{\"properties\":[\"edit\"]}},\"signatureHelp\":{\"contextSupport\":true,\"signatureInformation\":{\"documentationFormat\":[\"plaintext\"],\"activeParameterSupport\":true,\"parameterInformation\":{\"labelOffsetSupport\":true}}},\"documentSymbol\":{\"hierarchicalDocumentSymbolSupport\":true},\"references\":{},\"rename\":{\"prepareSupport\":true,\"prepareSupportDefaultBehavior\":1},\"formatting\":{},\"rangeFormatting\":{},\"completion\":{\"completionItem\":{\"snippetSupport\":true}}}}}")
     s
 }
 
@@ -213,9 +216,9 @@ pub fn Session.completion(mut s: Session, path: str, p: Pos) -> u64 { s.ask(.Cho
 priv fn range_json(r: Range) -> str { "{\"start\":{\"line\":${r.start.line},\"character\":${r.start.ch}},\"end\":{\"line\":${r.end.line},\"character\":${r.end.ch}}}" }
 
 /// What can be done with part of a file. `wrong` has the problems there, as the server put them.
-pub fn Session.actions(mut s: Session, path: str, r: Range, wrong: Vec<str>, only: str) -> u64 {
+pub fn Session.actions(mut s: Session, path: str, r: Range, wrong: Vec<str>, only: str, auto: bool = false) -> u64 {
     let kinds = if only.is_empty() { "" } else { ",\"only\":[${quote(only)}]" }
-    s.ask(.Actions, "textDocument/codeAction", "{\"textDocument\":{\"uri\":${quote(to_uri(path))}},\"range\":${range_json(r)},\"context\":{\"diagnostics\":[${std.text.join(wrong, ",")}],\"triggerKind\":1$kinds}}")
+    s.ask(.Actions, "textDocument/codeAction", "{\"textDocument\":{\"uri\":${quote(to_uri(path))}},\"range\":${range_json(r)},\"context\":{\"diagnostics\":[${std.text.join(wrong, ",")}],\"triggerKind\":${if auto { 2u64 } else { 1 }}$kinds}}")
 }
 /// `raw` as the server gave it.
 pub fn Session.resolve(mut s: Session, raw: str) -> u64 { s.ask(.Resolve, "codeAction/resolve", raw) }
@@ -234,6 +237,8 @@ pub fn Session.references(mut s: Session, path: str, p: Pos) -> u64 {
     let place = at(path, p)
     s.ask(.Places, "textDocument/references", "${place[..place.len() - 1]},\"context\":{\"includeDeclaration\":true}}")
 }
+/// Asks what a rename here would be of.
+pub fn Session.prepare(mut s: Session, path: str, p: Pos) -> u64 { let place = at(path, p); s.ask(.Prepare, "textDocument/prepareRename", place) }
 pub fn Session.rename(mut s: Session, path: str, p: Pos, name: str) -> u64 {
     let place = at(path, p)
     s.ask(.Rename, "textDocument/rename", "${place[..place.len() - 1]},\"newName\":${quote(name)}}")
@@ -324,6 +329,7 @@ priv fn Session.take(mut s: Session, body: str) {
             if v.get_view("result") is .Some(r) && r.get_view("capabilities") is .Some(c) {
                 if c.get_view("workspace") is .Some(w) && w.get_view("workspaceFolders") is .Some(f) && f.get_view("changeNotifications") is .Some(x) { s.roams = x.as_bool() ?? x.as_str() is .Some(_) }
                 if c.get_view("executeCommandProvider") is .Some(p) { s.commands = strings_of(p, "commands") }
+                if c.get_view("renameProvider") is .Some(p) && p.get_view("prepareProvider") is .Some(x) && (x.as_bool() ?? false) { s.can.push("prepareRename") }
                 if c.get_view("codeActionProvider") is .Some(p) && p.get_view("resolveProvider") is .Some(x) && (x.as_bool() ?? false) { s.can.push("codeActionResolve") }
             }
             s.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}")
@@ -335,6 +341,15 @@ priv fn Session.take(mut s: Session, body: str) {
             let (text, plain) = match v.get_view("result") { .Some(r) => match r.get_view("contents") { .Some(c) => hovered(c), .None => ("", true) }, .None => ("", true) }
             let range: Option<Range> = match v.get_view("result") { .Some(r) => if r.get_view("range") is .Some(_) { .Some(range_of(r, "range")) } else { .None }, .None => .None }
             s.events.push(.Hover { id: n, text, plain, range })
+        }
+        .Prepare => {
+            let (range, text, word): (Option<Range>, str, bool) = (.None, "", false)
+            if v.get_view("result") is .Some(r) && r.is_object() {
+                if r.get_view("range") is .Some(_) { range = .Some(range_of(r, "range")); text = text_of(r, "placeholder") }
+                else if r.get_view("start") is .Some(_) { range = .Some(range_of(v, "result")) }
+                else if r.get_view("defaultBehavior") is .Some(x) { word = x.as_bool() ?? false }
+            }
+            s.events.push(.Named { id: n, range, text, word })
         }
         .Rename => {
             let files: Vec<(str, Vec<(Range, str)>)> = []

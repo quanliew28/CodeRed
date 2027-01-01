@@ -1,0 +1,133 @@
+/// The light bulb, names the server chooses, and the finer points of formatting on save.
+namespace codered
+
+priv fn App.lamp(a: App) -> Option<ui.Rect> { for s in a.canvas.spots { if s.act is .Bulb { return .Some(s.at) } }; .None }
+priv fn App.pause_for(mut a: App, n: u64) needs { std.sys.Fs, std.os.Libc } { a.tick(a.now + n * MS) }
+priv fn said_last(a: App) -> str { std.text.from_utf8_lossy(a.talks[0].session.out) }
+priv fn fixing(path: str, title: str, line: u64) -> str { "{\"title\":\"$title\",\"kind\":\"source.fixAll\",\"edit\":{\"changes\":{\"${codered.lsp.to_uri(path)}\":[{\"range\":{\"start\":{\"line\":$line,\"character\":0},\"end\":{\"line\":$line,\"character\":1}},\"newText\":\"$title\"}]}}}" }
+
+test "the light bulb comes where there's something to do, and never over code" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.c", "int a;\nint b;\nint c;\n\n        int deep;\n")).is_ok()
+            a.pretend("c", ["codeActionProvider"])
+            assert a.open("$dir/a.c")
+            a.pause_for(1000)
+            a.keys("cmd+up")
+            a.talks[0].session.out.clear()
+            a.pause_for(1)
+            a.pause_for(100)
+            assert !said_last(a).contains("codeAction")
+            a.pause_for(300)
+            assert said_last(a).contains("\"triggerKind\":2")
+            // What's only for the whole file, or can't be done, lights nothing.
+            a.answers("[{\"title\":\"S\",\"kind\":\"source.fixAll\"},{\"title\":\"D\",\"kind\":\"refactor\",\"disabled\":{\"reason\":\"no\"}}]")
+            a.paint()
+            assert a.lamp() is .None
+            // Code above and below: beside it, among the numbers.
+            a.keys("down")
+            a.pause_for(1)
+            a.pause_for(300)
+            a.answers("[{\"title\":\"R\",\"kind\":\"refactor\"}]")
+            a.paint()
+            let f = a.frame().groups[0]
+            assert a.lamp() is .Some(r) && r.x < f.text.x && r.y > f.text.y
+            // It asks the server again when it's pressed, for a list to choose from.
+            a.press_on(.Bulb)
+            assert said_last(a).contains("\"triggerKind\":1")
+            a.answers("[{\"title\":\"R\",\"kind\":\"refactor\"},{\"title\":\"Q\",\"kind\":\"quickfix\",\"isPreferred\":true}]")
+            assert a.picker is .Some(p) && p.picks.len() == 2 && p.picks[0].label == "Q"
+            a.keys("escape")
+            // An empty line below has room, and a line that starts far in has its own.
+            for (line, want) in [(2u64, 3u64), (4, 4)] {
+                a.files[0].doc.set_cursor(a.files[0].doc.buf.line_end(line))
+                a.pause_for(1)
+                a.paint()
+                assert a.lamp() is .None
+                a.pause_for(300)
+                a.answers("[{\"title\":\"Q\",\"kind\":\"quickfix\",\"isPreferred\":true}]")
+                a.paint()
+                assert a.bulb.best && a.bulb_place(0) == Option<(u64, bool)>.Some((want, false))
+                assert a.lamp() is .Some(r) && r.x >= f.text.x
+            }
+            // Among blanks it only asks with "on", and with "off" never.
+            for (way, at, asks) in [("onCode", 21u64, false), ("on", 21, true), ("off", 2, false)] {
+                a.settings = Settings.parse("{\"editor.lightbulb.enabled\":\"$way\"}")
+                a.files[0].doc.set_cursor(at + 1)
+                a.pause_for(1)
+                a.files[0].doc.set_cursor(at)
+                a.pause_for(1)
+                a.talks[0].session.out.clear()
+                a.pause_for(300)
+                assert said_last(a).contains("codeAction") == asks
+            }
+        }?
+    }
+}
+
+test "a server says what a rename is of, or that it can't be" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.c", "one-two three\n")).is_ok()
+            a.pretend("c", ["renameProvider", "prepareRename"])
+            assert a.open("$dir/a.c")
+            a.pause_for(1000)
+            let place = "{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":7}}"
+            for (answer, name) in [(place.clone(), "one-two"), ("{\"range\":$place,\"placeholder\":\"whole\"}", "whole"), ("{\"defaultBehavior\":true}", "one")] {
+                a.keys("cmd+up f2")
+                assert a.symbol is .None && said_last(a).contains("textDocument/prepareRename")
+                a.answers(answer)
+                assert a.symbol is .Some(_) && a.typing().value == name
+                a.keys("escape")
+            }
+            a.keys("f2")
+            a.answers("null")
+            assert a.symbol is .None && a.toast.contains("can't be renamed")
+            // The cursor has gone on meanwhile.
+            a.keys("f2 right")
+            a.answers(place)
+            assert a.symbol is .None && a.focus is .Editor
+        }?
+    }
+}
+
+test "on save, every action of a kind is done, and only changed lines are formatted when asked" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.c", "one\ntwo\nthree\nfour\nfive\n")).is_ok()
+            a.pretend("c", ["codeActionProvider", "documentFormattingProvider", "documentRangeFormattingProvider"])
+            a.settings = Settings.parse("{\"editor.lightbulb.enabled\":\"off\",\"editor.formatOnSave\":true,\"editor.formatOnSaveMode\":\"modifications\",\"editor.codeActionsOnSave\":{\"source.fixAll\":true}}")
+            assert a.open("$dir/a.c")
+            let path = a.files[0].path.clone()
+            a.files[0].base.known = true
+            a.files[0].base.text = std.bytes.of_str("one\ntwo\nthree\nfour\nfive\n")
+            a.keys("cmd+up =x")
+            a.files[0].doc.set_cursor(a.files[0].doc.buf.line_start(3))
+            a.keys("=y")
+            a.pause_for(1000)
+            a.keys("cmd+s")
+            a.answers("[${fixing(path, "A", 0)},${fixing(path, "B", 3)}]")
+            assert a.files[0].doc.buf.all() == "Aone\ntwo\nthree\nyfour\nfive\n"
+            // It's asked again, and what has been done isn't done twice.
+            a.answers("[${fixing(path, "A", 0)},${fixing(path, "B", 3)}]")
+            assert a.files[0].doc.buf.all() == "Aone\ntwo\nthree\nBfour\nfive\n"
+            // The last changed line first, so the ones before it stay where they are.
+            assert said_last(a).contains("rangeFormatting") && said_last(a).contains("\"start\":{\"line\":3,\"character\":0},\"end\":{\"line\":3,\"character\":5}")
+            a.answers("[{\"range\":{\"start\":{\"line\":3,\"character\":0},\"end\":{\"line\":3,\"character\":0}},\"newText\":\"\\n\"}]")
+            assert said_last(a).contains("\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":4}")
+            a.answers("[]")
+            assert (try got(path)).ok() == .Some("Aone\ntwo\nthree\n\nBfour\nfive\n") && a.saves.is_empty() && a.work is .None
+            // Where Git knows nothing, nothing is formatted, or all of it.
+            a.files[0].base = Base {}
+            for (mode, all) in [("modifications", false), ("modificationsIfAvailable", true)] {
+                a.settings = Settings.parse("{\"editor.formatOnSave\":true,\"editor.formatOnSaveMode\":\"$mode\"}")
+                a.keys("=z")
+                a.talks[0].session.out.clear()
+                a.keys("cmd+s")
+                assert said_last(a).contains("textDocument/formatting") == all
+                if all { a.answers("[]") }
+                assert !a.files[0].doc.dirty()
+            }
+        }?
+    }
+}

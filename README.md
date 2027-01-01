@@ -153,7 +153,7 @@ A server runs only if you name it in your own settings (Cmd+,). A folder you ope
 { "codered.languageServers": { "rust": "rust-analyzer", "c": ["clangd", "--log=error"] } }
 ```
 
-Cmd+Shift+M lists every problem and F8 goes to the next one. At the cursor, Cmd+K Cmd+I explains, F12 goes to the definition, Cmd+Shift+O lists what's in the file by name and Cmd+T what's in the folder, Shift+F12 lists the references and F2 renames. Cmd+. lists what the server offers to fix or refactor. What a call takes shows while it's typed, or with Cmd+Shift+Space. Shift+Option+F formats the file; with `"editor.formatOnSave": true`, so does saving, and `"editor.codeActionsOnSave"` can fix the file or sort its imports first.
+Cmd+Shift+M lists every problem and F8 goes to the next one. At the cursor, Cmd+K Cmd+I explains, F12 goes to the definition, Cmd+Shift+O lists what's in the file by name and Cmd+T what's in the folder, Shift+F12 lists the references and F2 renames. Cmd+. lists what the server offers to fix or refactor. A light bulb shows when there's something to offer. What a call takes shows while it's typed, or with Cmd+Shift+Space. Shift+Option+F formats the file; with `"editor.formatOnSave": true`, so does saving, and `"editor.codeActionsOnSave"` can fix the file or sort its imports first.
 
 ## Tasks
 
