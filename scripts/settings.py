@@ -295,7 +295,6 @@ PARTLY = {
     'workbench.editor.autoLockGroups': 'Only the text editor (`default`) and the notebook editor exist to be listed.',
     'workbench.editor.editorActionsLocation': 'The actions are Split, Unlock and a More Actions menu (Close All, Close Saved, Lock Group), and in the title bar they are missing where no title bar shows.',
     'workbench.editor.newTabButton': 'Its menu has the text file and Markdown entries; CodeRed has no chat editor or integrated browser.',
-    'workbench.editor.splitOnDragAndDrop': 'Applies to tabs and files from the explorer: a whole group cannot be dragged.',
     'workbench.editor.dragToOpenWindow': 'Only a saved file can be dragged out, and it opens in a new window, not where it is dropped or in a window under the pointer.',
     'workbench.editor.newWindowDimensions': 'Maximized windows on macOS only, and only a saved file can be moved or copied into a new window.',
     'workbench.editor.experimental.emptyEditorHintActions': 'The list has no New Chat Editor entry.',
