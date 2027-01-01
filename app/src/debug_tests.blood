@@ -44,14 +44,17 @@ priv fn App.wait_debug(mut a: App, mut live: Vec<LiveBug>, goal: str) -> bool ne
         a.now = std.sys.Clock.now()
         a.pump_debug(mut live)
         if !a.debugging() && live.is_empty() { if goal == "done" { return true }; break }
-        if goal == "local" { for n in a.debug.nodes { if n.name == "x" && n.value == "41" { return true } } }
+        if goal == "local" && a.bug_active() is .Some(k) { for n in a.debug.sessions[k].nodes { if n.name == "x" && n.value == "41" { return true } } }
         if goal == "result" { for (kind, line) in a.debug.lines { if kind == "result" && line.contains("42") { return true } } }
-        if goal == "main" && a.debug.stopped && !a.debug.frames.is_empty() && a.debug.frames[0].name.contains("main") { return true }
+        if goal == "main" && a.debug_stopped() && a.bug_active() is .Some(k) && !a.debug.sessions[k].frames.is_empty() && a.debug.sessions[k].frames[0].name.contains("main") { return true }
         std.sys.Clock.sleep(std.time.millis(3))
     }
-    let info = "$goal ${a.debug_state()} ${a.debug.why}\n"
-    for f in a.debug.frames { info.push("${f.name}\n") }
-    for n in a.debug.nodes { info.push("${n.name}=${n.value}\n") }
+    let info = "$goal ${a.debug_state()}\n"
+    if a.bug_active() is .Some(k) {
+        info.push("${a.debug.sessions[k].why}\n")
+        for f in a.debug.sessions[k].frames { info.push("${f.name}\n") }
+        for n in a.debug.sessions[k].nodes { info.push("${n.name}=${n.value}\n") }
+    }
     for (_, line) in a.debug.lines { info.push("$line\n") }
     let _ = try std.sys.Stdio.write_out(info)
     a.debug_do(.DebugStop)
@@ -97,3 +100,477 @@ test "debug: lldb-dap stops, evaluates, steps out, continues and stops early" {
         }?
     }
 }
+
+// --- fake adapters that speak DAP over standard input and output, on every system ----------------------
+
+priv fn debug_file(path: str) -> str needs { std.sys.Fs } { (try std.sys.Fs.read_text(path)).ok() ?? "" }
+
+priv fn debug_beating(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let before = debug_file(path)
+    std.sys.Clock.sleep(std.time.millis(220))
+    debug_file(path) != before
+}
+
+priv fn App.node_value(a: App, k: u64, name: str) -> str {
+    if k >= a.debug.sessions.len() { return "" }
+    for n in a.debug.sessions[k].nodes { if n.name == name { return n.value.clone() } }
+    ""
+}
+
+priv fn App.active_node(a: App, name: str) -> str { match a.bug_active() { .Some(k) => a.node_value(k, name), .None => "" } }
+
+priv fn App.has_result(a: App, part: str) -> bool {
+    for (kind, line) in a.debug.lines { if kind == "result" && line.contains(part) { return true } }
+    false
+}
+
+priv fn App.wait_bug(mut a: App, mut live: Vec<LiveBug>, goal: (App) -> bool) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.Stdio } {
+    let end = std.sys.Clock.now() + 15_000 * MS
+    while std.sys.Clock.now() < end {
+        a.now = std.sys.Clock.now()
+        a.pump_debug(mut live)
+        if goal(a) { return true }
+        std.sys.Clock.sleep(std.time.millis(3))
+    }
+    let info = "wait_bug timed out: ${a.debug_state()} sessions=${a.debug.sessions.len()} live=${live.len()}\n"
+    for s in a.debug.sessions { info.push("session ${s.name} stopped=${s.stopped} frames=${s.frames.len()} nodes=${s.nodes.len()} why=${s.why}\n") }
+    for (kind, line) in a.debug.lines { info.push("$kind: $line\n") }
+    let _ = try std.sys.Stdio.write_out(info)
+    false
+}
+
+priv fn fake_launch(dir: str) -> str {
+    "{\"configurations\":[{\"name\":\"A\",\"type\":\"fake\",\"request\":\"launch\",\"program\":\"$dir/a.c\"},{\"name\":\"B\",\"type\":\"fake\",\"request\":\"launch\",\"program\":\"$dir/b.c\"}],\"compounds\":[{\"name\":\"Pair\",\"configurations\":[\"A\",\"B\"]},{\"name\":\"All\",\"configurations\":[\"A\",\"B\"],\"stopAll\":true}]}"
+}
+
+priv fn App.use_fake(mut a: App, dir: str) needs { std.sys.Fs } {
+    if std.os.target() is .Windows {
+        let _ = try std.sys.Fs.write_atomic("$dir/../fake.ps1", std.bytes.of_str(FAKE_DAP_PS))
+        a.settings.debuggers = [("fake", ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "$dir/../fake.ps1", "-LogPath", "$dir/../log", "-BeatPath", "$dir/../beat"])]
+    } else {
+        let _ = try std.sys.Fs.write_atomic("$dir/../fake.sh", std.bytes.of_str(FAKE_DAP_SH))
+        a.settings.debuggers = [("fake", ["/bin/sh", "$dir/../fake.sh", "$dir/../log", "$dir/../beat"])]
+    }
+}
+
+priv fn App.fake_ready(mut a: App, dir: str) needs { std.sys.Fs } {
+    let _ = try write("$dir/a.c", "one\ntwo\n")
+    let _ = try write("$dir/b.c", "one\ntwo\n")
+    let _ = try std.sys.Fs.make_dir_all("$dir/.vscode")
+    let _ = try write("$dir/.vscode/launch.json", fake_launch(dir))
+    a.use_fake(dir)
+    a.trust.all = true
+}
+
+test "debug: compounds are parsed, listed with configurations, and need trust" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            let text = fake_launch(dir)
+            let (all, wrong) = read_launch(text)
+            assert wrong.is_empty() && [x.0.clone() for x in all] == ["A", "B"]
+            let (comps, wrong2) = read_compounds(text)
+            assert wrong2.is_empty() && [c.name.clone() for c in comps] == ["Pair", "All"]
+            assert comps[0].configurations == ["A", "B"] && !comps[0].stop_all
+            assert comps[1].configurations == ["A", "B"] && comps[1].stop_all
+            a.fake_ready(dir)
+            assert [c.0.name.clone() for c in a.compounds()] == ["Pair", "All"]
+            a.pick_launch(false)
+            assert a.picker is .Some(p) && [x.label.clone() for x in p.picks] == ["A", "B", "Pair", "All"] && p.picks[2].detail == "compound"
+            a.picker = .None
+            a.trust.all = false
+            a.start_debug("Pair", false)
+            assert !a.debugging() && a.question is .Some(q) && q.title.contains("trust")
+            a.question = .None
+            a.start_debug("All", false)
+            assert !a.debugging() && a.question is .Some(q) && q.title.contains("trust")
+        }?
+    }
+}
+
+test "debug: two sessions from a compound switch variables, watch, console and stepping" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.fake_ready(dir)
+            assert a.open("$dir/a.c")
+            a.debug.watches.push(Watch { text: "who" })
+            let live: Vec<LiveBug> = []
+            a.start_debug("Pair", false)
+            assert a.debugging() && a.debug.sessions.len() == 2
+            assert a.debug.sessions[0].name == "A" && a.debug.sessions[1].name == "B"
+            assert a.debug.active == a.debug.sessions[0].id
+            assert a.wait_bug(mut live) { x => x.debug.sessions.len() == 2 && x.debug.sessions[0].stopped && x.debug.sessions[1].stopped && x.debug.sessions[0].threads.len() == 1 && x.debug.sessions[1].threads.len() == 1 && x.debug.sessions[0].threads[0].1 == "main A" && x.debug.sessions[1].threads[0].1 == "main B" && x.debug.sessions[0].frames.len() > 0 && x.debug.sessions[1].frames.len() > 0 && x.debug.sessions[0].frames[0].name == "main A" && x.debug.sessions[1].frames[0].name == "main B" && x.node_value(0, "who") == "A" && x.node_value(1, "who") == "B" && x.node_value(0, "x") == "41" && x.node_value(1, "x") == "42" && x.debug.watches[0].value == "A:who" }
+            assert a.bug_rows().any({ (r: BugRow) -> bool => r is .Session { .. } })
+            let rows = a.bug_rows()
+            let sessions: u64 = 0
+            for r in rows { if r is .Session { .. } { sessions += 1 } }
+            assert sessions == 2
+            assert a.say_session(0).contains("Session A") && a.say_session(0).contains("active") && a.say_session(0).contains("paused")
+            assert a.say_session(1).contains("Session B") && !a.say_session(1).contains("active")
+            a.debug_do(.Debug)
+            a.paint()
+            let words = a.canvas.words()
+            assert words.contains("A") && words.contains("B") && words.contains("RUN AND DEBUG")
+            // Clicking session B's row in Call Stack switches the active session.
+            let b_row: u64 = 0
+            for i in 0..rows.len() { if rows[i] is .Session { at } && at == 1 { b_row = i } }
+            assert a.press_on(.Bug { at: b_row })
+            assert a.debug.active == a.debug.sessions[1].id
+            assert a.wait_bug(mut live) { x => x.debug.sessions.len() == 2 && x.debug.active == x.debug.sessions[1].id && x.debug.watches[0].value == "B:who" && x.active_node("who") == "B" && x.active_node("x") == "42" }
+            a.paint()
+            let named = false
+            for n in a.names() { if n.label.contains("Session B") && n.label.contains("active") { named = true } }
+            assert named
+            a.console_ask("ping")
+            assert a.wait_bug(mut live) { x => x.has_result("B:ping") }
+            // Clicking session A's chip in the toolbar goes back to A.
+            assert a.press_on(.BugSession { id: a.debug.sessions[0].id })
+            assert a.debug.active == a.debug.sessions[0].id
+            assert a.wait_bug(mut live) { x => x.debug.active == x.debug.sessions[0].id && x.debug.watches[0].value == "A:who" && x.active_node("who") == "A" && !x.has_result("A:ping") }
+            // The next- and previous-session commands cycle and evaluate there.
+            a.debug_do(.DebugNextSession)
+            assert a.wait_bug(mut live) { x => x.debug.active == x.debug.sessions[1].id && x.debug.watches[0].value == "B:who" }
+            a.debug_do(.DebugPrevSession)
+            assert a.debug.active == a.debug.sessions[0].id
+            assert a.wait_bug(mut live) { x => x.debug.active == x.debug.sessions[0].id && x.debug.watches[0].value == "A:who" && x.active_node("who") == "A" }
+            a.console_ask("ping")
+            assert a.wait_bug(mut live) { x => x.has_result("A:ping") }
+            a.debug_do(.DebugNextSession)
+            assert a.wait_bug(mut live) { x => x.debug.active == x.debug.sessions[1].id && x.debug.watches[0].value == "B:who" }
+            // Stepping goes to B alone.
+            a.debug_do(.StepOver)
+            assert a.wait_bug(mut live) { x => x.debug.sessions[1].why == "step: B" }
+            let log = debug_file("$dir/../log")
+            assert log.contains("B:next:") && !log.contains("A:next:")
+            // Stopping B leaves A running and working.
+            a.debug_do(.DebugStop)
+            assert a.wait_bug(mut live) { x => x.debug.sessions.len() == 1 && x.debug.sessions[0].name == "A" && x.debug.active == x.debug.sessions[0].id }
+            assert debug_file("$dir/../log").contains("B:disconnect")
+            a.console_ask("still")
+            assert a.wait_bug(mut live) { x => x.has_result("A:still") }
+            a.stop_debug_all()
+            assert a.wait_bug(mut live) { x => !x.debugging() }
+            assert live.is_empty()
+            assert debug_file("$dir/../log").contains("A:disconnect")
+            end_bugs(move live)
+        }?
+    }
+}
+
+test "debug: starting a second configuration beside a running one keeps both" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.fake_ready(dir)
+            assert a.open("$dir/a.c")
+            a.debug.watches.push(Watch { text: "who" })
+            let live: Vec<LiveBug> = []
+            a.start_debug("A", false)
+            assert a.wait_bug(mut live) { x => x.debug.sessions.len() == 1 && x.node_value(0, "who") == "A" && x.debug.watches[0].value == "A:who" }
+            a.start_debug("B", false)
+            assert a.debugging() && a.debug.sessions.len() == 2 && a.debug.sessions[1].name == "B" && a.debug.active == a.debug.sessions[1].id
+            assert a.wait_bug(mut live) { x => x.debug.sessions.len() == 2 && x.debug.sessions[0].stopped && x.debug.sessions[1].stopped && x.node_value(0, "who") == "A" && x.node_value(1, "who") == "B" && x.debug.watches[0].value == "B:who" }
+            let log = debug_file("$dir/../log")
+            assert log.contains("A:launch:A:") && log.contains("B:launch:B:")
+            a.stop_debug_all()
+            assert a.wait_bug(mut live) { x => !x.debugging() }
+            assert live.is_empty()
+            end_bugs(move live)
+        }?
+    }
+}
+
+test "debug: a compound's stopAll ends every session and its adapter" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.fake_ready(dir)
+            let live: Vec<LiveBug> = []
+            a.start_debug("All", false)
+            assert a.wait_bug(mut live) { x => x.debug.sessions.len() == 2 && x.debug.sessions[0].stopped && x.debug.sessions[1].stopped && x.node_value(0, "who") == "A" && x.node_value(1, "who") == "B" }
+            assert debug_file("$dir/../beat").len() > 0
+            assert debug_beating("$dir/../beat")
+            // The active session is A, whose compound says stop all.
+            a.debug_do(.DebugStop)
+            assert a.wait_bug(mut live) { x => !x.debugging() }
+            assert live.is_empty()
+            let log = debug_file("$dir/../log")
+            assert log.contains("A:disconnect") && log.contains("B:disconnect")
+            assert !debug_beating("$dir/../beat")
+            end_bugs(move live)
+        }?
+    }
+}
+
+test "debug: quitting or revoking trust ends every adapter and child process" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.fake_ready(dir)
+            let live: Vec<LiveBug> = []
+            a.start_debug("Pair", false)
+            assert a.wait_bug(mut live) { x => x.debug.sessions.len() == 2 && x.debug.sessions[0].stopped && x.debug.sessions[1].stopped && x.node_value(0, "who") == "A" && x.node_value(1, "who") == "B" }
+            assert debug_beating("$dir/../beat")
+            a.close_debug(mut live)
+            assert !a.debugging() && live.is_empty()
+            assert !debug_beating("$dir/../beat")
+            a.start_debug("All", false)
+            assert a.wait_bug(mut live) { x => x.debug.sessions.len() == 2 && x.debug.sessions[0].stopped && x.debug.sessions[1].stopped && x.node_value(0, "who") == "A" && x.node_value(1, "who") == "B" }
+            assert debug_beating("$dir/../beat")
+            a.trust.all = false
+            a.set_trust(false)
+            assert !a.trusted()
+            assert a.wait_bug(mut live) { x => !x.debugging() }
+            assert live.is_empty()
+            assert !debug_beating("$dir/../beat")
+            end_bugs(move live)
+            a.start_debug("All", false)
+            assert !a.debugging() && a.question is .Some(q) && q.title.contains("trust")
+        }?
+    }
+}
+
+priv const FAKE_DAP_SH: str = r#"#!/bin/sh
+LOG="$1"
+BEAT="$2"
+( trap '' HUP INT TERM; while :; do printf '.\n' >> "$BEAT"; sleep 0.02; done ) &
+seqn=0
+marker="?"
+prog=""
+command_log() {
+  printf '%s:%s:%s:%s\n' "$marker" "$1" "$2" "$3" >> "$LOG"
+}
+send() {
+  body="$1"
+  len=$(printf '%s' "$body" | wc -c | tr -d ' ')
+  printf 'Content-Length: %s\r\n\r\n%s' "$len" "$body"
+}
+next() { seqn=$((seqn + 1)); }
+respond() {
+  next
+  send "{\"seq\":$seqn,\"type\":\"response\",\"request_seq\":$1,\"success\":true,\"body\":$2}"
+}
+event() {
+  next
+  send "{\"seq\":$seqn,\"type\":\"event\",\"event\":\"$1\",\"body\":$2}"
+}
+while :; do
+  len=""
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=$(printf '%s' "$line" | tr -d '\r')
+    [ -z "$line" ] && break
+    case "$line" in
+      Content-Length:*) len=$(printf '%s' "$line" | tr -d ' ' | sed 's/Content-Length://') ;;
+    esac
+  done
+  [ -z "$len" ] && exit 0
+  body=$(dd bs=1 count="$len" 2>/dev/null)
+  [ -z "$body" ] && exit 0
+  rid=$(printf '%s' "$body" | sed -n 's/.*"seq":\([0-9]*\).*/\1/p')
+  cmd=$(printf '%s' "$body" | sed -n 's/.*"command":"\([^"]*\)".*/\1/p')
+  case "$cmd" in
+    initialize)
+      command_log "$cmd" "" ""
+      respond "$rid" '{"supportsConfigurationDoneRequest":true,"supportsTerminateRequest":true,"supportTerminateDebuggee":true}'
+      ;;
+    launch)
+      marker=$(printf '%s' "$body" | sed -n 's/.*"name":"\([^"]*\)".*/\1/p')
+      prog=$(printf '%s' "$body" | sed -n 's/.*"program":"\([^"]*\)".*/\1/p')
+      [ -z "$marker" ] && marker="?"
+      command_log "$cmd" "$marker" "$prog"
+      respond "$rid" '{}'
+      event initialized '{}'
+      ;;
+    setBreakpoints)
+      command_log "$cmd" "" ""
+      ln=$(printf '%s' "$body" | sed -n 's/.*"line":\([0-9]*\).*/\1/p')
+      if [ -z "$ln" ]; then respond "$rid" '{"breakpoints":[]}'; else respond "$rid" "{\"breakpoints\":[{\"verified\":true,\"line\":$ln}]}"; fi
+      ;;
+    configurationDone)
+      command_log "$cmd" "" ""
+      respond "$rid" '{}'
+      event stopped "{\"reason\":\"entry\",\"threadId\":1,\"text\":\"$marker\"}"
+      ;;
+    threads)
+      command_log "$cmd" "" ""
+      respond "$rid" "{\"threads\":[{\"id\":1,\"name\":\"main $marker\"}]}"
+      ;;
+    stackTrace)
+      command_log "$cmd" "" ""
+      respond "$rid" "{\"stackFrames\":[{\"id\":100,\"name\":\"main $marker\",\"line\":2,\"column\":1,\"source\":{\"path\":\"$prog\"}}]}"
+      ;;
+    scopes)
+      command_log "$cmd" "" ""
+      respond "$rid" '{"scopes":[{"name":"Locals","variablesReference":7,"expensive":false}]}'
+      ;;
+    variables)
+      command_log "$cmd" "" ""
+      xv=7
+      case "$marker" in A) xv=41;; B) xv=42;; esac
+      respond "$rid" "{\"variables\":[{\"name\":\"who\",\"value\":\"$marker\",\"variablesReference\":0},{\"name\":\"x\",\"value\":\"$xv\",\"variablesReference\":0}]}"
+      ;;
+    evaluate)
+      cmdarg=$(printf '%s' "$body" | sed -n 's/.*"expression":"\([^"]*\)".*/\1/p')
+      command_log "$cmd" "$cmdarg" ""
+      next
+      send "{\"seq\":$seqn,\"type\":\"response\",\"request_seq\":$rid,\"success\":true,\"body\":{\"result\":\"$marker:$cmdarg\",\"variablesReference\":0}}"
+      ;;
+    continue)
+      th=$(printf '%s' "$body" | sed -n 's/.*"threadId":\([0-9]*\).*/\1/p')
+      command_log "$cmd" "$th" ""
+      respond "$rid" '{}'
+      event continued '{"allThreadsContinued":true}'
+      ;;
+    next|stepIn|stepOut|pause)
+      th=$(printf '%s' "$body" | sed -n 's/.*"threadId":\([0-9]*\).*/\1/p')
+      command_log "$cmd" "$th" ""
+      respond "$rid" '{}'
+      if [ "$cmd" != "pause" ]; then event stopped "{\"reason\":\"step\",\"threadId\":1,\"text\":\"$marker\"}"; fi
+      ;;
+    terminate)
+      command_log "$cmd" "" ""
+      respond "$rid" '{}'
+      event terminated '{}'
+      ;;
+    disconnect)
+      command_log "$cmd" "" ""
+      respond "$rid" '{}'
+      while :; do sleep 1; done
+      ;;
+    *)
+      command_log "$cmd" "" ""
+      respond "$rid" '{}'
+      ;;
+  esac
+done
+"#
+
+priv const FAKE_DAP_PS: str = r#"param([string]$LogPath, [string]$BeatPath, [string]$BeatOnly = "")
+if ($BeatOnly -eq "beat") {
+  while ($true) {
+    Add-Content -LiteralPath $BeatPath -Value "."
+    Start-Sleep -Milliseconds 20
+  }
+}
+$in = [Console]::OpenStandardInput()
+$out = [Console]::OpenStandardOutput()
+$enc = [System.Text.Encoding]::UTF8
+$seqn = 0
+$marker = "?"
+$prog = ""
+$self = $PSCommandPath
+$argsLine = "-NoProfile -ExecutionPolicy Bypass -File `"$self`" -LogPath `"$LogPath`" -BeatPath `"$BeatPath`" -BeatOnly beat"
+Start-Process -FilePath "powershell.exe" -ArgumentList $argsLine -WindowStyle Hidden | Out-Null
+function Log([string]$c, [string]$a, [string]$b) {
+  Add-Content -LiteralPath $LogPath -Value "$marker`:$c`:$a`:$b"
+}
+function Send([string]$body) {
+  $bytes = $enc.GetBytes($body)
+  $head = $enc.GetBytes("Content-Length: $($bytes.Length)`r`n`r`n")
+  $out.Write($head, 0, $head.Length)
+  $out.Write($bytes, 0, $bytes.Length)
+  $out.Flush()
+}
+function Respond([int]$rid, [string]$body) {
+  $script:seqn++
+  Send "{`"seq`":$($script:seqn),`"type`":`"response`",`"request_seq`":$rid,`"success`":true,`"body`":$body}"
+}
+function Event([string]$name, [string]$body) {
+  $script:seqn++
+  Send "{`"seq`":$($script:seqn),`"type`":`"event`",`"event`":`"$name`",`"body`":$body}"
+}
+while ($true) {
+  $header = New-Object System.Collections.Generic.List[byte]
+  while ($true) {
+    $b = $in.ReadByte()
+    if ($b -lt 0) { exit 0 }
+    $header.Add([byte]$b)
+    $n = $header.Count
+    if ($n -ge 4 -and $header[$n - 4] -eq 13 -and $header[$n - 3] -eq 10 -and $header[$n - 2] -eq 13 -and $header[$n - 1] -eq 10) { break }
+  }
+  $hdr = $enc.GetString($header.ToArray())
+  if ($hdr -match "Content-Length:\s*(\d+)") { $len = [int]$Matches[1] } else { exit 0 }
+  $buf = New-Object byte[] $len
+  $got = 0
+  while ($got -lt $len) {
+    $r = $in.Read($buf, $got, $len - $got)
+    if ($r -le 0) { exit 0 }
+    $got += $r
+  }
+  $body = $enc.GetString($buf)
+  $msg = $body | ConvertFrom-Json
+  $rid = [int]$msg.seq
+  $cmd = [string]$msg.command
+  switch ($cmd) {
+    "initialize" {
+      Log $cmd "" ""
+      Respond $rid '{"supportsConfigurationDoneRequest":true,"supportsTerminateRequest":true,"supportTerminateDebuggee":true}'
+    }
+    "launch" {
+      $marker = [string]$msg.arguments.name
+      $prog = [string]$msg.arguments.program
+      if ([string]::IsNullOrEmpty($marker)) { $marker = "?" }
+      Log $cmd $marker $prog
+      Respond $rid '{}'
+      Event "initialized" '{}'
+    }
+    "setBreakpoints" {
+      Log $cmd "" ""
+      $ln = ""
+      if ($msg.arguments.breakpoints -and $msg.arguments.breakpoints.Count -gt 0) { $ln = [string]$msg.arguments.breakpoints[0].line }
+      if ($ln -eq "") { Respond $rid '{"breakpoints":[]}' } else { Respond $rid "{`"breakpoints`":[{`"verified`":true,`"line`":$ln}]}" }
+    }
+    "configurationDone" {
+      Log $cmd "" ""
+      Respond $rid '{}'
+      Event "stopped" "{`"reason`":`"entry`",`"threadId`":1,`"text`":`"$marker`"}"
+    }
+    "threads" {
+      Log $cmd "" ""
+      Respond $rid "{`"threads`":[{`"id`":1,`"name`":`"main $marker`"}]}"
+    }
+    "stackTrace" {
+      Log $cmd "" ""
+      Respond $rid "{`"stackFrames`":[{`"id`":100,`"name`":`"main $marker`",`"line`":2,`"column`":1,`"source`":{`"path`":`"$prog`"}}]}"
+    }
+    "scopes" {
+      Log $cmd "" ""
+      Respond $rid '{"scopes":[{"name":"Locals","variablesReference":7,"expensive":false}]}'
+    }
+    "variables" {
+      Log $cmd "" ""
+      $xv = 7
+      if ($marker -eq "A") { $xv = 41 } elseif ($marker -eq "B") { $xv = 42 }
+      Respond $rid "{`"variables`":[{`"name`":`"who`",`"value`":`"$marker`",`"variablesReference`":0},{`"name`":`"x`",`"value`":`"$xv`",`"variablesReference`":0}]}"
+    }
+    "evaluate" {
+      $cmdarg = [string]$msg.arguments.expression
+      Log $cmd $cmdarg ""
+      $script:seqn++
+      Send "{`"seq`":$($script:seqn),`"type`":`"response`",`"request_seq`":$rid,`"success`":true,`"body`":{`"result`":`"$marker`:$cmdarg`",`"variablesReference`":0}}"
+    }
+    "continue" {
+      $th = [string]$msg.arguments.threadId
+      Log $cmd $th ""
+      Respond $rid '{}'
+      Event "continued" '{"allThreadsContinued":true}'
+    }
+    { $_ -in "next", "stepIn", "stepOut", "pause" } {
+      $th = [string]$msg.arguments.threadId
+      Log $cmd $th ""
+      Respond $rid '{}'
+      if ($cmd -ne "pause") { Event "stopped" "{`"reason`":`"step`",`"threadId`":1,`"text`":`"$marker`"}" }
+    }
+    "terminate" {
+      Log $cmd "" ""
+      Respond $rid '{}'
+      Event "terminated" '{}'
+    }
+    "disconnect" {
+      Log $cmd "" ""
+      Respond $rid '{}'
+      while ($true) { Start-Sleep -Seconds 1 }
+    }
+    default {
+      Log $cmd "" ""
+      Respond $rid '{}'
+    }
+  }
+}
+"#

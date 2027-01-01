@@ -13,7 +13,7 @@ Testing has a first version (`testing.*` in `docs/compat/features.json`) with bu
 
 Known problems:
 
-- Debugging supports one configuration at a time and requires a standard I/O adapter. Test live adapters on Linux and Windows.
+- Debugging supports several sessions at once and `compounds` from `launch.json`, tried with fake adapters; it requires a standard I/O adapter and shows the active session's call stack. Test live adapters on Linux and Windows.
 
 - Once, in a scripted run of the real window, nothing after the first save arrived. Six repeats of the same steps passed. The cause isn't known; if keys or saves ever go missing, start here.
 - A shortcut on a shifted symbol, such as `shift+/`, isn't found when typed without Cmd, Option or Control.

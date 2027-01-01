@@ -9,6 +9,8 @@ pub fn Adapter.start(command: Vec<str>, dir: str) -> Adapter needs { std.sys.Pro
     let c = std.sys.argv_command(command.clone())
     c.cwd = dir.clone()
     let how = std.sys.SpawnOptions.piped()
+    // A process group of its own (a job on Windows), so that ending it ends what it started.
+    how.own_group = true
     // Adapters log there, and nobody would read it.
     how.stderr = .Null
     Adapter { child: std.sys.spawn_io(c, how)? }
@@ -21,13 +23,25 @@ pub fn Adapter.pump(mut v: Adapter, mut s: Session) {
         let rest = s.out.view_of()[n..].to_vec()
         s.out = move rest
     }
+    // Something it started can hold its pipes open after it has gone, so that's asked as well.
+    let left = (try v.child.try_wait()).ok() is .Some(.Some(_))
+    let dry = false
     // Bounded, so a program that prints a lot can't hold up a frame.
     for _ in 0..16 {
+        if s.phase is .Down { return }
         let got = std.bytes.Bytes.new()
-        let n = try { v.child.read_stdout_within(mut got, 0)? } catch { e => { if !(e.kind is .TimedOut | .WouldBlock) { s.fail("The debugger stopped.") }; return } }
+        let n = try { v.child.read_stdout_within(mut got, 0)? } catch { e => { if !(e.kind is .TimedOut | .WouldBlock) { s.fail("The debugger stopped."); return }; dry = true; break } }
         if n == 0 { s.fail("The debugger stopped."); return }
         s.receive(got)
     }
+    if left && dry { s.fail("The debugger stopped.") }
 }
 
-pub fn Adapter.end(move v: Adapter) needs { std.sys.Process } { std.sys.IoChild.abort(move v.child) }
+/// Closes its input, asks it to leave, then ends it and whatever it started.
+pub fn Adapter.end(move v: Adapter) needs { std.sys.Process } {
+    let Adapter { child } = move v
+    let held = move child
+    held.close_stdin()
+    let _ = try held.wait_within(300_000_000)
+    std.sys.IoChild.abort(move held)
+}
