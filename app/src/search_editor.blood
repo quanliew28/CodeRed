@@ -1,0 +1,464 @@
+/// The search editor: a search over the folder whose results are a text of their own, in
+/// upstream's `.code-search` layout, with the boxes for the search above it.
+namespace codered
+
+pub const SEARCH_BAR_H: f32 = 62.0
+
+/// `search.mode` and the `search.searchEditor.*` settings.
+pub struct SearchEdSettings {
+    /// "view", "reuseEditor" or "newEditor".
+    pub mode: str = "view"
+    /// "selectWord", "goToLocation" or "openLocationToSide".
+    pub double: str = "goToLocation"
+    /// `singleClickBehaviour` is "peekDefinition".
+    pub single_peeks: bool = false
+    pub reuse: bool = false
+    /// `defaultNumberOfContextLines`; nothing for null.
+    pub context: Option<u64> = .Some(1)
+    pub focus_results: bool = false
+}
+
+pub fn SearchEdSettings.take(mut s: SearchEdSettings, v: std.json.Value) {
+    if v.get_view("search.mode") is .Some(x) && x.as_str() is .Some(w) && (w == "view" || w == "reuseEditor" || w == "newEditor") { s.mode = w.clone() }
+    if v.get_view("search.searchEditor.doubleClickBehaviour") is .Some(x) && x.as_str() is .Some(w) && (w == "selectWord" || w == "goToLocation" || w == "openLocationToSide") { s.double = w.clone() }
+    if v.get_view("search.searchEditor.singleClickBehaviour") is .Some(x) && x.as_str() is .Some(w) && (w == "default" || w == "peekDefinition") { s.single_peeks = w == "peekDefinition" }
+    if v.get_view("search.searchEditor.reusePriorSearchConfiguration") is .Some(x) && x.as_bool() is .Some(b) { s.reuse = b }
+    if v.get_view("search.searchEditor.focusResultsOnSearch") is .Some(x) && x.as_bool() is .Some(b) { s.focus_results = b }
+    if v.get_view("search.searchEditor.defaultNumberOfContextLines") is .Some(x) {
+        if x is .Null { s.context = .None } else if x.as_i64() is .Some(n) && n >= 0 { s.context = .Some(std.num.min(n.to_u64(), 100)) }
+    }
+}
+
+/// One search editor: the file that shows it, and what it looks for.
+pub struct SearchEd { pub file: u64, pub look: Look, pub context: u64
+    /// What each file's line of the results stands for.
+    pub labels: Vec<(str, str)> = [] }
+
+/// What `reusePriorSearchConfiguration` takes from the last search editor.
+pub struct SearchPrior { pub only: str, pub but: str, pub case: bool, pub word: bool, pub regex: bool, pub context: u64 }
+
+@derive(Copy, Eq, Show)
+pub enum SearchEdAct { New, Reuse, Side, FromView, Rerun, Case, Word, Regex, Context, More, Less }
+
+pub fn App.search_ed_of(a: App, file: u64) -> Option<u64> {
+    for k in 0..a.search_eds.len() { if a.search_eds[k].file == file { return .Some(k) } }
+    .None
+}
+
+/// The search editor in front, if that's what is there.
+pub fn App.search_ed_here(a: App) -> Option<u64> {
+    let .Some(i) = a.here() else { return .None }
+    a.search_ed_of(a.files[i].id)
+}
+
+pub fn App.search_ed_in(a: App, g: u64) -> Option<u64> {
+    if g >= a.groups.len() || a.groups[g].tabs.is_empty() { return .None }
+    a.search_ed_of(a.groups[g].tabs[a.groups[g].at].file)
+}
+
+/// The selection, or with `search.seedWithNearestWord` the word at the cursor.
+priv fn App.search_seed(mut a: App) -> str {
+    if !(a.focus is .Editor) { return "" }
+    let .Some(i) = a.here() else { return "" }
+    let s = a.files[i].doc.cursor()
+    let b = a.files[i].doc.buf
+    if !s.is_empty() { return if b.line_of(s.from()) == b.line_of(s.to()) { b.text(s.from(), s.to()) } else { "" } }
+    if a.settings.search_word && a.files[i].doc.word_there(s.head) is .Some(w) { return w }
+    ""
+}
+
+/// The search editor used last, by where its tab is.
+priv fn App.search_ed_open(a: App) -> Option<u64> {
+    if a.search_ed_here() is .Some(k) { return .Some(k) }
+    let k = a.search_eds.len()
+    while k > 0 { k -= 1; if a.index(a.search_eds[k].file) is .Some(_) { return .Some(k) } }
+    .None
+}
+
+/// `search.action.openNewEditor`, and with `reuse` `search.action.openEditor`.
+pub fn App.open_search_editor(mut a: App, reuse: bool, side: bool) {
+    let seed = a.search_seed()
+    if reuse && a.search_ed_open() is .Some(k) {
+        let id = a.search_eds[k].file
+        a.show(id)
+        if !seed.is_empty() { a.search_eds[k].look.what = field(seed) }
+        a.search_eds[k].look.what.select_all()
+        a.focus = .In { field: .SearchQuery }
+        if !seed.is_empty() && a.settings.search_typing { a.run_search_editor(k) }
+        a.stale = true
+        return
+    }
+    if side {
+        let way = a.side_way()
+        a.split_to(way)
+    }
+    let set = a.settings.search_editor.context
+    let look = blank_look()
+    look.details = true
+    let context = set ?? 0
+    if a.settings.search_editor.reuse && a.search_prior is .Some(p) {
+        look.only = field(p.only)
+        look.but = field(p.but)
+        look.case = p.case
+        look.word = p.word
+        look.regex = p.regex
+        if set is .None { context = p.context }
+    }
+    look.what = field(seed)
+    look.what.select_all()
+    let i = a.add("", "Search", codered.core.Doc.from_str(""))
+    let id = a.files[i].id
+    let gone = [x.file for x in a.search_eds if a.index(x.file) is .None]
+    a.search_eds.retain({ (x: SearchEd) -> bool => !gone.contains(x.file) })
+    a.search_eds.push(SearchEd { file: id, look: move look, context })
+    a.show(id)
+    a.pin()
+    a.focus = .In { field: .SearchQuery }
+    let k = a.search_eds.len() - 1
+    if !seed.is_empty() && a.settings.search_typing { a.run_search_editor(k) }
+    a.stale = true
+}
+
+/// `search.action.openInEditor`: the Search view's search in a search editor.
+pub fn App.search_view_to_editor(mut a: App) {
+    let (what, only, but) = (a.look.what.buf.all(), a.look.only.buf.all(), a.look.but.buf.all())
+    if what.is_empty() { return }
+    let (case, word, regex, details) = (a.look.case, a.look.word, a.look.regex, a.look.details)
+    a.focus = .Tree
+    a.open_search_editor(false, false)
+    let k = a.search_eds.len() - 1
+    a.search_eds[k].look.what = field(what)
+    a.search_eds[k].look.only = field(if details { only } else { "" })
+    a.search_eds[k].look.but = field(if details { but } else { "" })
+    a.search_eds[k].look.case = case
+    a.search_eds[k].look.word = word
+    a.search_eds[k].look.regex = regex
+    a.run_search_editor(k)
+}
+
+/// Starts the search over; the results replace the text when it's done.
+pub fn App.run_search_editor(mut a: App, k: u64) {
+    if a.search_eds[k].look.what.buf.len() == 0 { a.search_eds[k].look.due = 0; return }
+    a.search_eds[k].look.due = std.num.max(a.now, 1)
+    let l = a.search_eds[k].look
+    a.search_prior = .Some(SearchPrior { only: l.only.buf.all(), but: l.but.buf.all(), case: l.case, word: l.word, regex: l.regex, context: a.search_eds[k].context })
+}
+
+/// Typing in one of the boxes: `search.searchOnType` and its wait.
+pub fn App.search_ed_typed(mut a: App, k: u64) {
+    if !a.settings.search_typing { return }
+    a.search_eds[k].look.due = if a.search_eds[k].look.what.buf.len() == 0 { 0 } else { std.num.max(a.now + a.settings.search_wait * MS, 1) }
+}
+
+pub fn App.search_ed_edit(mut a: App, which: Field, f: (mut codered.core.Doc) -> ()) {
+    let .Some(k) = a.search_ed_here() else { return }
+    let v = (a.search_eds[k].look.what.version, a.search_eds[k].look.only.version, a.search_eds[k].look.but.version)
+    match which {
+        .SearchOnly => f(mut a.search_eds[k].look.only)
+        .SearchBut => f(mut a.search_eds[k].look.but)
+        _ => f(mut a.search_eds[k].look.what)
+    }
+    if (a.search_eds[k].look.what.version, a.search_eds[k].look.only.version, a.search_eds[k].look.but.version) != v { a.search_ed_typed(k) }
+}
+
+pub fn App.search_ed_text(a: App, which: Field) -> (str, codered.core.Sel) {
+    let .Some(k) = a.search_ed_here() else { return ("", codered.core.Sel {}) }
+    match which {
+        .SearchOnly => (a.search_eds[k].look.only.buf.all(), a.search_eds[k].look.only.cursor())
+        .SearchBut => (a.search_eds[k].look.but.buf.all(), a.search_eds[k].look.but.cursor())
+        _ => (a.search_eds[k].look.what.buf.all(), a.search_eds[k].look.what.cursor())
+    }
+}
+
+pub fn App.search_ed_busy(a: App) -> bool {
+    for e in a.search_eds { if e.look.running || e.look.due > 0 { return true } }
+    false
+}
+
+/// Goes on with the search editors' searches for a slice, and writes out what has finished.
+pub fn App.seek_search_editor(mut a: App) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process } {
+    for k in 0..a.search_eds.len() {
+        if !(a.search_eds[k].look.running || a.search_eds[k].look.due > 0) { continue }
+        // The one search there is works on `a.look`, so this one stands there for the slice.
+        let mine = std.mem.replace(mut a.search_eds[k].look, blank_look())
+        let panel = std.mem.replace(mut a.look, move mine)
+        a.seek()
+        a.search_eds[k].look = std.mem.replace(mut a.look, move panel)
+        if !a.search_eds[k].look.running && a.search_eds[k].look.due == 0 { a.write_search_results(k) }
+    }
+}
+
+priv fn counted(n: u64, one: str) -> str { if n == 1 { "1 $one" } else { "$n ${one}s" } }
+
+/// The lines of a file as the search read it.
+priv fn App.search_lines(mut a: App, path: str) -> Vec<str> needs { std.sys.Fs } {
+    let d: Vec<u8> = []
+    let open: Option<u64> = .None
+    for i in 0..a.files.len() { if a.files[i].path == path && a.files[i].doc.dirty() { open = .Some(i) } }
+    if open is .Some(i) { d = a.files[i].doc.buf.read(0, a.files[i].doc.buf.len()) } else {
+        d = (try std.sys.Fs.read(path)).ok() ?? Vec.new<u8>()
+        d = a.readable(path, move d)
+    }
+    let text = std.text.from_utf8_lossy(d)
+    let out: Vec<str> = []
+    for line in text.split("\n") { out.push(line.strip_suffix("\r") ?? line.clone()) }
+    if !out.is_empty() && out[out.len() - 1].is_empty() { let _ = try out.pop() }
+    out
+}
+
+priv fn App.write_search_results(mut a: App, k: u64) needs { std.sys.Fs } {
+    let .Some(i) = a.index(a.search_eds[k].file) else { return }
+    let context = a.search_eds[k].context
+    let what = a.search_eds[k].look.what.buf.all()
+    let only = a.search_eds[k].look.only.buf.all()
+    let but = a.search_eds[k].look.but.buf.all()
+    let flags: Vec<str> = []
+    if a.search_eds[k].look.case { flags.push("CaseSensitive") }
+    if a.search_eds[k].look.word { flags.push("WordMatch") }
+    if a.search_eds[k].look.regex { flags.push("RegExp") }
+    let out: Vec<str> = ["# Query: ${what.replace("\\", "\\\\").replace("\n", "\\n")}"]
+    if !flags.is_empty() { out.push("# Flags: ${std.text.join(flags, " ")}") }
+    if !only.is_empty() { out.push("# Including: $only") }
+    if !but.is_empty() { out.push("# Excluding: $but") }
+    if context > 0 { out.push("# ContextLines: $context") }
+    out.push("")
+    let files = a.search_eds[k].look.found.len()
+    let total = a.search_eds[k].look.total
+    let problem = a.search_eds[k].look.problem.clone()
+    out.push(if !problem.is_empty() { problem } else if total == 0 { "No Results" } else { "${counted(total, "result")} - ${counted(files, "file")}" })
+    if a.search_eds[k].look.cut { out.push("The result set only contains a subset of all matches. Be more specific in your search to narrow down the results.") }
+    out.push("")
+    let labels: Vec<(str, str)> = []
+    for f in 0..files {
+        let path = a.search_eds[k].look.found[f].path.clone()
+        let label = if a.folders.len() > 1 { a.dir_label(path) } else { a.inside(path) }
+        labels.push((label.clone(), path.clone()))
+        out.push("$label:")
+        let hits: Set<u64> = Set.new()
+        let last: u64 = 0
+        for h in a.search_eds[k].look.found[f].hits { let _ = hits.insert(h.line); last = std.num.max(last, h.line) }
+        let lines = a.search_lines(path)
+        let wide = "${std.num.min(last + context + 1, lines.len())}".len()
+        let shown: Option<u64> = .None
+        for h in a.search_eds[k].look.found[f].hits {
+            let from = h.line - std.num.min(h.line, context)
+            let to = std.num.min(h.line + context + 1, lines.len())
+            for n in from..to {
+                if shown is .Some(was) && n <= was { continue }
+                if shown is .Some(was) && n > was + 1 && !hits.contains(n) { out.push("") }
+                shown = .Some(n)
+                let number = "${n + 1}"
+                let pad = " ".repeat(wide - std.num.min(wide, number.len()))
+                out.push("  $pad$number${if hits.contains(n) { ": " } else { "  " }}${lines[n]}")
+            }
+        }
+        out.push("")
+    }
+    a.search_eds[k].labels = move labels
+    a.files[i].name = "Search: ${what.replace("\n", " ")}"
+    // Through the document, so that what had been changed by hand comes back with undo.
+    a.files[i].doc.seal()
+    a.files[i].doc.select_all()
+    let _ = a.files[i].doc.insert(std.text.join(out, "\n"))
+    a.files[i].doc.mark_saved()
+    a.files[i].doc.set_cursor(0)
+    a.edited(i)
+    if a.search_ed_here() == Option<u64>.Some(k) {
+        a.center()
+        if a.settings.search_editor.focus_results { a.focus = .Editor }
+    }
+    a.stale = true
+}
+
+pub fn App.search_ed_do(mut a: App, act: SearchEdAct) {
+    match act {
+        .New => { a.open_search_editor(false, false); return }
+        .Reuse => { a.open_search_editor(true, false); return }
+        .Side => { a.open_search_editor(false, true); return }
+        .FromView => { a.search_view_to_editor(); return }
+        _ => ()
+    }
+    let .Some(k) = a.search_ed_here() else { return }
+    match act {
+        .Case => a.search_eds[k].look.case = !a.search_eds[k].look.case
+        .Word => a.search_eds[k].look.word = !a.search_eds[k].look.word
+        .Regex => a.search_eds[k].look.regex = !a.search_eds[k].look.regex
+        .Context => a.search_eds[k].context = if a.search_eds[k].context > 0 { 0 } else { std.num.max(a.settings.search_editor.context ?? 1, 1) }
+        .More => a.search_eds[k].context = std.num.min(a.search_eds[k].context + 1, 100)
+        .Less => a.search_eds[k].context = a.search_eds[k].context - std.num.min(a.search_eds[k].context, 1)
+        _ => ()
+    }
+    a.run_search_editor(k)
+    a.stale = true
+}
+
+/// The keys of the search editor, in its boxes and in its results.
+pub fn App.search_ed_key(mut a: App, c: str) -> bool {
+    let .Some(k) = a.search_ed_here() else { return false }
+    let boxed = a.focus is .In { field: .SearchQuery | .SearchOnly | .SearchBut }
+    if !boxed && !(a.focus is .Editor) { return false }
+    let mac = std.os.target() is .MacOs
+    let act: Option<SearchEdAct> = match c {
+        "alt+cmd+c" => if mac { .Some(.Case) } else { .None }
+        "alt+cmd+w" => if mac { .Some(.Word) } else { .None }
+        "alt+cmd+r" => if mac { .Some(.Regex) } else { .None }
+        "alt+c" => if mac { .None } else { .Some(.Case) }
+        "alt+w" => if mac { .None } else { .Some(.Word) }
+        "alt+r" => if mac { .None } else { .Some(.Regex) }
+        "alt+=" => .Some(.More)
+        "alt+-" => .Some(.Less)
+        "alt+cmd+l" => if mac { .Some(.Context) } else { .None }
+        "alt+l" => if mac { .None } else { .Some(.Context) }
+        "shift+cmd+r" => if mac { .Some(.Rerun) } else { .None }
+        "ctrl+shift+r" => if mac { .None } else { .Some(.Rerun) }
+        _ => .None
+    }
+    if act is .Some(x) { a.search_ed_do(x); return true }
+    if boxed {
+        match c {
+            "enter" => { a.run_search_editor(k); return true }
+            "escape" => { a.focus = .Editor; return true }
+            "tab" | "shift+tab" => {
+                let all: Vec<Field> = [.SearchQuery, .SearchOnly, .SearchBut]
+                let at: u64 = 0
+                for i in 0..all.len() { if a.focus == (Focus.In { field: all[i] }) { at = i } }
+                a.focus = .In { field: all[(at + if c == "tab" { 1 } else { 2 }) % 3] }
+                return true
+            }
+            _ => return false
+        }
+    }
+    // `search.action.focusQueryEditorWidget`.
+    let .Some(i) = a.here() else { return false }
+    if c == "escape" && a.peeked is .None && a.files[i].doc.sels.len() == 1 && a.files[i].doc.cursor().is_empty() { a.focus = .In { field: .SearchQuery }; return true }
+    false
+}
+
+/// The place a line of the results stands for: the file, and for a line of it which line and byte.
+pub fn App.search_place(a: App, at: u64) -> Option<(str, Option<(u64, u64)>)> {
+    let .Some(k) = a.search_ed_here() else { return .None }
+    let .Some(i) = a.here() else { return .None }
+    let b = a.files[i].doc.buf
+    let row = b.line_of(at)
+    let line = b.line(row)
+    let spot: Option<(u64, u64)> = .None
+    if line.starts_with(" ") {
+        let rest = line.trim_start()
+        let digits: u64 = 0
+        let bytes = std.bytes.of_str(rest)
+        while digits < rest.len() && bytes[digits] >= '0' && bytes[digits] <= '9' { digits += 1 }
+        let after = rest[digits..]
+        if digits == 0 || !(after.starts_with(": ") || after.starts_with("  ")) { return .None }
+        let n = (try std.num.parse_u64(rest[..digits])).ok() ?? 0
+        let prefix = line.len() - rest.len() + digits + 2
+        let col = at - b.line_start(row)
+        spot = .Some((n - std.num.min(n, 1), col - std.num.min(col, prefix)))
+    }
+    let head = row
+    while true {
+        let l = b.line(head)
+        if !l.is_empty() && !l.starts_with(" ") && !l.starts_with("#") && l.ends_with(":") {
+            let label = l.strip_suffix(":") ?? l.clone()
+            for (said, path) in a.search_eds[k].labels { if said == label { return .Some((path.clone(), spot)) } }
+            return .Some((join(a.base_root(), label), spot))
+        }
+        if head == 0 || l.is_empty() && spot is .None { break }
+        head -= 1
+    }
+    .None
+}
+
+/// Goes to what the line at `at` stands for, here or to the side.
+pub fn App.search_goto(mut a: App, at: u64, side: bool) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let .Some((path, spot)) = a.search_place(at) else { return false }
+    if side {
+        let was = a.here() ?? 0
+        let file = a.files[was].id
+        let way = a.side_way()
+        let groups = a.groups.len()
+        if a.group_to(way) is .Some(g) { a.to_group(g) } else { a.split_to(way) }
+        if !a.open(path) { return true }
+        // The new group has no use for a second view of the search editor.
+        if a.groups.len() > groups { let g = a.group; for t in 0..a.groups[g].tabs.len() { if a.groups[g].tabs[t].file == file { a.drop_tab(g, t); break } } }
+    } else if !a.open(path) { return true }
+    a.focus = .Editor
+    if spot is .Some((line, col)) {
+        if a.here() is .Some(i) {
+            let d = a.files[i].doc.buf
+            let l = std.num.min(line, d.line_count() - 1)
+            a.files[i].doc.set_cursor(d.line_start(l) + std.num.min(col, d.line(l).len()))
+            a.center()
+        }
+    }
+    true
+}
+
+/// A click in the results: `singleClickBehaviour` and `doubleClickBehaviour`. True when the click
+/// has been dealt with.
+pub fn App.search_ed_click(mut a: App, at: u64, clicks: u64) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if a.search_ed_here() is .None || a.search_place(at) is .None { return false }
+    let on_line = match a.search_place(at) { .Some(p) => p.1 is .Some(_), .None => false }
+    let .Some(i) = a.here() else { return false }
+    let on_file = !on_line && a.files[i].doc.buf.line(a.files[i].doc.buf.line_of(at)).ends_with(":")
+    if !on_line && !on_file { return false }
+    if clicks == 1 {
+        if !a.settings.search_editor.single_peeks { return false }
+        a.files[i].doc.set_cursor(at)
+        a.search_peek(at)
+        return true
+    }
+    if clicks != 2 || a.settings.search_editor.double == "selectWord" { return false }
+    a.files[i].doc.set_cursor(at)
+    if on_file { a.search_peek(at); return true }
+    a.search_goto(at, a.settings.search_editor.double == "openLocationToSide")
+}
+
+pub fn App.search_peek(mut a: App, at: u64) needs { std.sys.Fs } {
+    let .Some((path, spot)) = a.search_place(at) else { return }
+    let (line, col) = spot ?? (0, 0)
+    let lines = a.search_lines(path)
+    let ch: u64 = 0
+    if line < lines.len() {
+        let end: u64 = 0
+        while end < lines[line].len() && end < col { end = std.text.next_grapheme(lines[line], end) }
+        ch = codered.core.utf16_len(lines[line][..end])
+    }
+    let pos = codered.lsp.Pos { line, ch }
+    let places = a.found_places([codered.lsp.Place { path: path.clone(), range: codered.lsp.Range { start: pos, end: pos } }])
+    a.open_peek("Definition", places, true)
+}
+
+/// The boxes above the results.
+pub fn App.paint_search_bar(mut a: App, g: u64, at: ui.Rect) {
+    let .Some(k) = a.search_ed_in(g) else { return }
+    let t = a.skin(.Side)
+    a.canvas.sheet(at, .Some(a.theme.bg))
+    let front = g == a.group
+    let right = at.x + at.w - 10.0
+    let tools: [(str, SearchEdAct, bool); 3] = [("Aa", SearchEdAct.Case, a.search_eds[k].look.case), ("ab", SearchEdAct.Word, a.search_eds[k].look.word), (".*", SearchEdAct.Regex, a.search_eds[k].look.regex)]
+    let context: [(str, SearchEdAct, bool); 3] = [("\u{2212}", SearchEdAct.Less, false), ("${a.search_eds[k].context}", SearchEdAct.Context, a.search_eds[k].context > 0), ("+", SearchEdAct.More, false)]
+    let x = right - 150.0
+    let row = rect(at.x + 10.0, at.y + 4.0, std.f32.max(x - at.x - 16.0, 40.0), 26.0)
+    for (says, act, on) in tools { a.search_button(rect(x, row.y + 2.0, 22.0, 22.0), says, act, on, front); x += 24.0 }
+    x += 6.0
+    for (says, act, on) in context { a.search_button(rect(x, row.y + 2.0, 22.0, 22.0), says, act, on, front); x += 24.0 }
+    let half = std.f32.max((at.w - 26.0) / 2.0, 40.0)
+    let low = rect(at.x + 10.0, at.y + 33.0, half, 24.0)
+    let other = rect(low.x + half + 6.0, low.y, half, 24.0)
+    for (r, which, hint) in [(row, Field.SearchQuery, "Search"), (low, Field.SearchOnly, "Files to include"), (other, Field.SearchBut, "Files to exclude")] {
+        if front { a.paint_field(r, which, hint) } else {
+            let said = match which { .SearchOnly => a.search_eds[k].look.only.buf.all(), .SearchBut => a.search_eds[k].look.but.buf.all(), _ => a.search_eds[k].look.what.buf.all() }
+            a.canvas.outline(r, t.bg, t.line, 4.0)
+            let _ = a.canvas.label(rect(r.x + 8.0, r.y, r.w - 16.0, r.h), if said.is_empty() { hint } else { said }, T_UI, t.dim)
+        }
+    }
+    a.canvas.fill(rect(at.x, at.y + at.h - 1.0, at.w, 1.0), t.line)
+}
+
+priv fn App.search_button(mut a: App, r: ui.Rect, says: str, act: SearchEdAct, on: bool, live: bool) {
+    let t = a.skin(.Side)
+    let hot = live && a.canvas.spot(r, .Run { cmd: .SearchEditor { act } }, .Hand)
+    if on { a.canvas.fill(r, t.active, 4.0) } else if hot { a.canvas.fill(r, t.hover, 4.0) }
+    let w = a.canvas.width(says, T_SMALL)
+    let _ = a.canvas.label(rect(r.x + std.f32.max((r.w - w) / 2.0, 0.0), r.y, w + 1.0, r.h), says, T_SMALL, if on { t.text } else { t.dim })
+}

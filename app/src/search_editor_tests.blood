@@ -1,0 +1,175 @@
+namespace codered
+
+priv fn App.se_wait(mut a: App) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process } {
+    a.now += 5_000_000_000
+    for _ in 0..500 { a.seek_search_editor(); if !a.search_ed_busy() { break } }
+}
+priv fn App.se_text(a: App) -> str {
+    let .Some(i) = a.here() else { return "" }
+    a.files[i].doc.buf.text(0, a.files[i].doc.buf.len())
+}
+priv fn App.se_search(mut a: App, what: str) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process } {
+    a.run(.SearchEditor { act: .New })
+    a.types(what)
+    a.keys("enter")
+    a.se_wait()
+}
+priv fn App.se_editors(a: App) -> u64 {
+    let n: u64 = 0
+    for e in a.search_eds { if a.index(e.file) is .Some(_) { n += 1 } }
+    n
+}
+priv fn App.se_at(a: App, what: str) -> u64 {
+    let text = a.se_text()
+    (try text.find(what)).ok() ?? text.len()
+}
+priv fn App.se_cursor_line(a: App) -> str {
+    let .Some(i) = a.here() else { return "" }
+    let b = a.files[i].doc.buf
+    b.line(b.line_of(a.files[i].doc.cursor().head))
+}
+priv fn se_files(dir: str) needs { std.sys.Fs } {
+    assert (try write("$dir/a.txt", "one\ntwo\nneedle here\nfour\nfive\nsix\nseven needle\n")).is_ok()
+}
+
+test "the search editor writes results with the default number of context lines" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            se_files(dir)
+            a.se_search("needle")
+            assert a.se_text() == "# Query: needle\n# ContextLines: 1\n\n2 results - 1 file\n\na.txt:\n  2  two\n  3: needle here\n  4  four\n\n  6  six\n  7: seven needle\n"
+            assert a.files[a.here() ?? 0].name == "Search: needle"
+            a.paint()
+            // Fewer and more, from the editor.
+            a.keys("alt+- ")
+            a.settings = Settings.parse("{ \"search.searchEditor.defaultNumberOfContextLines\": 0 }")
+            a.se_search("needle")
+            assert a.se_text() == "# Query: needle\n\n2 results - 1 file\n\na.txt:\n  3: needle here\n  7: seven needle\n"
+            a.run(.SearchEditor { act: .More })
+            a.se_wait()
+            assert a.se_text().starts_with("# Query: needle\n# ContextLines: 1\n")
+            a.settings = Settings.parse("{ \"search.searchEditor.defaultNumberOfContextLines\": null }")
+            assert a.settings.search_editor.context is .None
+            a.se_search("needle")
+            assert !a.se_text().contains("ContextLines")
+            a.settings = Settings.parse("{ \"search.searchEditor.defaultNumberOfContextLines\": -2 }")
+            assert a.settings.search_editor.context == Option<u64>.Some(1)
+        }?
+    }
+}
+
+test "reusePriorSearchConfiguration carries the flags, the files and the context" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            se_files(dir)
+            let set = "{ \"search.searchEditor.defaultNumberOfContextLines\": null, \"search.searchEditor.reusePriorSearchConfiguration\": REUSE }"
+            a.run(.SearchEditor { act: .New })
+            a.types("needle")
+            a.run(.SearchEditor { act: .Case })
+            a.run(.SearchEditor { act: .More })
+            a.keys("tab")
+            a.types("a.txt")
+            a.keys("enter")
+            a.se_wait()
+            a.settings = Settings.parse(set.replace("REUSE", "false"))
+            a.run(.SearchEditor { act: .New })
+            let k = a.search_ed_here() ?? 99
+            assert !a.search_eds[k].look.case && a.search_eds[k].context == 0 && a.search_eds[k].look.only.buf.len() == 0
+            // The search just above is now the prior one only once it has run.
+            a.settings = Settings.parse(set.replace("REUSE", "true"))
+            a.run(.SearchEditor { act: .New })
+            let j = a.search_ed_here() ?? 99
+            assert a.search_eds[j].look.case && a.search_eds[j].context == 2 && a.search_eds[j].look.only.buf.all() == "a.txt"
+            assert a.search_eds[j].look.what.buf.len() == 0
+        }?
+    }
+}
+
+test "search.mode sends Find in Files to the view, a reused editor or a new one" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            se_files(dir)
+            a.run(.FindInFiles)
+            assert a.se_editors() == 0 && a.focus == (Focus.In { field: .Look })
+            a.settings = Settings.parse("{ \"search.mode\": \"newEditor\" }")
+            a.run(.FindInFiles)
+            a.run(.FindInFiles)
+            assert a.se_editors() == 2 && a.focus == (Focus.In { field: .SearchQuery })
+            a.settings = Settings.parse("{ \"search.mode\": \"reuseEditor\" }")
+            a.run(.FindInFiles)
+            assert a.se_editors() == 2
+            a.settings = Settings.parse("{ \"search.mode\": \"elsewhere\" }")
+            assert a.settings.search_editor.mode == "view"
+        }?
+    }
+}
+
+test "focusResultsOnSearch moves to the results" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            se_files(dir)
+            a.se_search("needle")
+            assert a.focus == (Focus.In { field: .SearchQuery })
+            a.settings = Settings.parse("{ \"search.searchEditor.focusResultsOnSearch\": true }")
+            a.se_search("needle")
+            assert a.focus is .Editor
+            a.keys("escape")
+            assert a.focus == (Focus.In { field: .SearchQuery })
+        }?
+    }
+}
+
+test "clicks in a search editor go by singleClickBehaviour and doubleClickBehaviour" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            se_files(dir)
+            a.se_search("needle")
+            let results = a.here() ?? 0
+            let id = a.files[results].id
+            let on = a.se_at("needle here")
+            assert !a.search_ed_click(on, 1) && a.peeked is .None
+            a.settings = Settings.parse("{ \"search.searchEditor.doubleClickBehaviour\": \"selectWord\" }")
+            assert !a.search_ed_click(on, 2)
+            a.settings = Settings.parse("{ \"search.searchEditor.singleClickBehaviour\": \"peekDefinition\" }")
+            assert a.search_ed_click(on, 1) && a.peeked is .Some(_)
+            a.close_peek(true)
+            // The default goes to the line, in this group.
+            a.settings = Settings.parse("{}")
+            a.paint()
+            assert a.search_ed_click(on + 3, 2)
+            assert a.files[a.here() ?? 0].name == "a.txt" && a.se_cursor_line() == "needle here" && a.groups.len() == 1
+            a.show(id)
+            a.paint()
+            a.settings = Settings.parse("{ \"search.searchEditor.doubleClickBehaviour\": \"openLocationToSide\" }")
+            assert a.search_ed_click(a.se_at("seven"), 2)
+            assert a.groups.len() == 2 && a.groups[1].tabs.len() == 1 && a.se_cursor_line() == "seven needle"
+            a.settings = Settings.parse("{ \"search.searchEditor.doubleClickBehaviour\": \"nothing\" }")
+            assert a.settings.search_editor.double == "goToLocation"
+        }?
+    }
+}
+
+test "closing a search editor asks only when its results were changed by hand" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            se_files(dir)
+            a.se_search("needle")
+            a.keys("cmd+w")
+            assert a.question is .None && a.se_editors() == 0
+            a.se_search("needle")
+            let found = a.se_text()
+            a.focus = .Editor
+            a.put("kept ")
+            a.keys("cmd+w")
+            assert a.question is .Some(_) && a.se_editors() == 1
+            a.keys("escape")
+            // Searching again writes over them, and undo brings them back.
+            a.run(.SearchEditor { act: .Rerun })
+            a.se_wait()
+            assert a.se_text() == found
+            a.focus = .Editor
+            a.run(.Undo)
+            assert a.se_text().starts_with("kept ")
+        }?
+    }
+}

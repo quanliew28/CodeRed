@@ -159,6 +159,7 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # Read, but not all of it does what upstream does.
 PARTLY = {
+    'search.searchEditor.reusePriorSearchConfiguration': 'What the prior search editor had is remembered until the window closes, not across restarts.',
     'problems.defaultViewMode': 'The table has no quick-fix light bulb, code links or column resizing, and does not interleave two servers problems for one file by place.',
     'search.defaultViewMode': 'Folder rows of the tree cannot be replaced, and the tree does not follow search.sortOrder.',
     'search.followSymlinks': 'A folder that several links lead to is searched through one of them only.',
