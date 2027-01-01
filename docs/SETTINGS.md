@@ -10,7 +10,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 |---|---|---|---|---|
 | `breadcrumbs` | 33 | 1 | 0 | 0 |
 | `debug` | 31 | 4 | 0 | 0 |
-| `editor` | 215 | 26 | 20 | 35 |
+| `editor` | 224 | 19 | 18 | 35 |
 | `explorer` | 24 | 2 | 1 | 0 |
 | `files` | 25 | 4 | 0 | 0 |
 | `git` | 87 | 13 | 5 | 0 |
@@ -20,7 +20,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `window` | 17 | 7 | 5 | 4 |
 | `workbench` | 90 | 39 | 57 | 0 |
 | `zenMode` | 9 | 0 | 0 | 0 |
-| All | 591 | 103 | 94 | 39 |
+| All | 600 | 96 | 92 | 39 |
 
 ## Partly
 
@@ -33,20 +33,15 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `debug.disassemblyView.showSourceCode` | true | Source lines come only from files on disk, not from sources only the adapter has. |
 | `editor.accessibilityPageSize` | 500 | A page of more than 20,000 bytes is cut round the cursor. |
 | `editor.codeLens` | true | A lens takes a whole line of its own; only server commands and showing references can be run from one. |
-| `editor.codeLensFontFamily` | "" | One family for the window, not one per language. |
 | `editor.codeLensFontSize` | 0 | The row stays a line high, so large letters overlap the text. |
-| `editor.colorDecorators` | true | The squares open no colour picker, wrapping does not count their room, and they keep their own border whatever the theme says. |
-| `editor.cursorBlinking` | blink | `smooth`, `phase` and `expand` blink as `blink` does |
-| `editor.definitionLinkOpensInPeek` | false | The word is not underlined while the key is held. |
+| `editor.colorDecorators` | true | Wrapping does not count the squares' room, they keep their own border whatever the theme says, and the picker writes only hex, rgb and hsl, without asking the server for other ways of writing a colour. |
+| `editor.colorDecoratorsActivatedOn` | clickAndHover | Pointing at a square opens the picker at once rather than after the hover delay. |
 | `editor.dropIntoEditor.enabled` | true | Only files dragged from the explorer can be dropped into text, not ones from other programs. |
-| `editor.foldingMaximumRegions` | 5000 | Nothing says that the limit was reached. |
 | `editor.fontLigatures` | EditorFontLigatures.OFF | Only macOS turns ligatures and other font features on or off, and one setting holds for every language. |
 | `editor.fontWeight` | normal | Only four weights (regular, medium, semibold and bold), so lighter ones are drawn regular, and one weight for every language. |
 | `editor.fullwidthCharacterWidth` | font | `font` still gives a full-width character two columns, and `twoCells` centres it as if its glyph were one em wide. |
 | `editor.guides.bracketPairs` | false | Pairs that open more than 500 lines above the view aren't drawn, and a theme's `editorBracketPairGuide` colours aren't read. |
 | `editor.inlayHints.enabled` | on | Wrapping does not count the room hints take, and they cannot be clicked or hovered. |
-| `editor.inlayHints.fontFamily` | "" | One family for the window, not one per language. |
-| `editor.language.colorizedBracketPairs` | null | Pairs of more than one character, such as `begin` and `end`, are left out. |
 | `editor.letterSpacing` | 0 on macOS, else 0 | One value for every language. |
 | `editor.minimap.markSectionHeaderRegex` | see source | The expression is run by PCRE, whose syntax differs from JavaScript's in places. |
 | `editor.peekWidgetDefaultFocus` | tree | The code in a peek has no cursor of its own: with "editor" the arrows scroll it. |
@@ -54,8 +49,6 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.scrollOnMiddleClick` | false | The pointer doesn't change shape to show the direction. |
 | `editor.selectionClipboard` | true | On Linux, as upstream, but what's selected is kept within CodeRed's window rather than in the system's primary selection. |
 | `editor.suggest.preview` | false | Only a suggestion that carries straight on from what is typed is shown ahead, and only its first line. |
-| `editor.suggest.showInlineDetails` | true | There is no separate details pane, so turning inline details off hides details altogether. |
-| `editor.suggest.showStatusBar` | false | Shows the Insert, Replace or Select action only; there is no details pane, so no Show More or Show Less. |
 | `editor.tabFocusMode` | false | Tab only goes to the side bar or the panel, not through every control. |
 | `explorer.autoRevealExclude` | an object | A [set] in a pattern matches ASCII characters only, and braces expand to at most 64 patterns. |
 | `explorer.compactFolders` | true | Folders merged into one row cannot be chosen one by one, and they stay merged when a screen reader is in use. |
@@ -271,10 +264,12 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.codeActionWidget.showHeaders` | true |
 | `editor.codeActions.triggerOnFocusChange` | false |
 | `editor.codeActionsOnSave` | {} |
+| `editor.codeLensFontFamily` | "" |
 | `editor.colorDecoratorsLimit` | 500 |
 | `editor.columnSelection` | false |
 | `editor.comments.ignoreEmptyLines` | true |
 | `editor.comments.insertSpace` | true |
+| `editor.cursorBlinking` | blink |
 | `editor.cursorHeight` | 0 |
 | `editor.cursorShape` | square |
 | `editor.cursorSmoothCaretAnimation` | off |
@@ -283,6 +278,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.cursorSurroundingLinesStyle` | default |
 | `editor.cursorWidth` | 0 |
 | `editor.defaultColorDecorators` | auto |
+| `editor.definitionLinkOpensInPeek` | false |
 | `editor.detectIndentation` | true |
 | `editor.doubleClickSelectsBlock` | true |
 | `editor.dragAndDrop` | true |
@@ -302,6 +298,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.folding` | true |
 | `editor.foldingHighlight` | true |
 | `editor.foldingImportsByDefault` | false |
+| `editor.foldingMaximumRegions` | 5000 |
 | `editor.foldingStrategy` | auto |
 | `editor.fontFamily` | by platform |
 | `editor.fontSize` | 12 on macOS, else 14 |
@@ -333,10 +330,12 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.hover.sticky` | true |
 | `editor.indentSize` | tabSize |
 | `editor.inertialScroll` | false |
+| `editor.inlayHints.fontFamily` | "" |
 | `editor.inlayHints.fontSize` | 0 |
 | `editor.inlayHints.maximumLength` | 43 |
 | `editor.inlayHints.padding` | false |
 | `editor.insertSpaces` | true |
+| `editor.language.colorizedBracketPairs` | null |
 | `editor.largeFileOptimizations` | true |
 | `editor.lightbulb.enabled` | ShowLightbulbIconMode.OnCode |
 | `editor.lineHeight` | 0 |
@@ -361,6 +360,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.mouseWheelScrollSensitivity` | 1 |
 | `editor.mouseWheelZoom` | false |
 | `editor.multiCursorLimit` | 10000 |
+| `editor.multiCursorMergeOverlapping` | true |
 | `editor.multiCursorModifier` | altKey |
 | `editor.multiCursorPaste` | spread |
 | `editor.occurrencesHighlight` | singleFile |
@@ -434,6 +434,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.suggest.showFolders` | true |
 | `editor.suggest.showFunctions` | true |
 | `editor.suggest.showIcons` | true |
+| `editor.suggest.showInlineDetails` | true |
 | `editor.suggest.showInterfaces` | true |
 | `editor.suggest.showKeywords` | true |
 | `editor.suggest.showMethods` | true |
@@ -442,6 +443,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.suggest.showProperties` | true |
 | `editor.suggest.showReferences` | true |
 | `editor.suggest.showSnippets` | true |
+| `editor.suggest.showStatusBar` | false |
 | `editor.suggest.showStructs` | true |
 | `editor.suggest.showTypeParameters` | true |
 | `editor.suggest.showUnits` | true |
@@ -836,14 +838,12 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.allowVariableFonts` | true |
 | `editor.allowVariableFontsInAccessibilityMode` | false |
 | `editor.allowVariableLineHeights` | true |
-| `editor.colorDecoratorsActivatedOn` | clickAndHover |
 | `editor.copyWithSyntaxHighlighting` | true |
 | `editor.dropIntoEditor.showDropSelector` | afterDrop |
 | `editor.fontVariations` | EditorFontVariations.OFF |
 | `editor.inlineCompletionsAccessibilityVerbose` | false |
 | `editor.language.brackets` | null |
 | `editor.minimap.renderCharacters` | true |
-| `editor.multiCursorMergeOverlapping` | true |
 | `editor.pasteAs.enabled` | true |
 | `editor.pasteAs.preferences` | [] |
 | `editor.pasteAs.showPasteSelector` | afterPaste |

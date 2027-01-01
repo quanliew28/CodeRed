@@ -706,7 +706,8 @@ test "colours found in the text move with typing and are looked for again once i
 }
 
 test "each font of its own has its own number" {
-    let all = [FACE_TERM, FACE_CONSOLE, FACE_LENS, FACE_INLAY, FACE_SCM]
+    // `FACE_USER` and the three after it are the code font and its bold and italic.
+    let all = [ui.FACE_USER, ui.FACE_USER + ITALIC, ui.FACE_USER + BOLD, ui.FACE_USER + (BOLD | ITALIC), FACE_TERM, FACE_CONSOLE, FACE_LENS, FACE_INLAY, FACE_SCM]
     for x in 0..all.len() { for y in 0..x { assert all[x] != all[y] } }
 }
 
@@ -735,6 +736,103 @@ test "a server's links are underlined, named on hover, resolved on a click, and 
                 } else {
                     assert a.link_words(0, 5) == ""
                 }
+            }?
+        }
+    }
+}
+
+priv fn App.underlined(a: App, y: f32, w: f32) -> bool {
+    for l in a.canvas.layers { for r in l.rects { if std.f32.abs(r.at.y - y) < 0.5 && r.at.h == 1.0 && std.f32.abs(r.at.w - w) < 0.5 { return true } } }
+    false
+}
+
+test "the word a definition click would follow is underlined while the key is held" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        lang_at("{}", "int one;\nint use =   one;\n", ["definitionProvider"]) { mut a, dir =>
+            a.paint()
+            let f = a.frame().groups[0].text
+            let (x, y) = (f.x + 13.0 * a.cell, f.y + a.line_h() * 1.5)
+            let held = if std.os.target() is .MacOs { ui.Mods { cmd: true } } else { ui.Mods { ctrl: true } }
+            // Without the key nothing is asked.
+            a.point_define(x, y, ui.Mods {})
+            assert a.link_word.file == 0
+            a.talks[0].session.out.clear()
+            a.point_define(x, y, held)
+            assert a.link_word.from == 21 && a.link_word.to == 24 && !a.link_word.found
+            assert std.text.from_utf8_lossy(a.talks[0].session.out).contains("textDocument/definition")
+            // No definition, no line.
+            a.answers("[]")
+            assert !a.link_word.found && a.groups.len() == 1 && a.files[0].doc.cursor().head == 0
+            a.point_define(x, y, ui.Mods {})
+            a.point_define(x, y, held)
+            a.answers("[${lang_spot("$dir/a.c", 0, 4, 7)}]")
+            assert a.link_word.found && a.files[0].doc.cursor().head == 0
+            a.paint()
+            assert a.underlined(f.y + 2.0 * a.line_h() - 3.0, 3.0 * a.cell)
+            // Letting go of the key takes it away.
+            a.point_define(x, y, ui.Mods {})
+            a.paint()
+            assert a.link_word.file == 0 && !a.underlined(f.y + 2.0 * a.line_h() - 3.0, 3.0 * a.cell)
+        }?
+    }
+}
+
+test "a language can name its own font for lenses and inlay hints" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        lang_at("{ \"editor.codeLensFontFamily\": \"Menlo\", \"[c]\": { \"editor.codeLensFontFamily\": \"Monaco\", \"editor.inlayHints.fontFamily\": \"Courier\" }, \"[rust]\": { \"editor.inlayHints.fontFamily\": 3 } }", "x\n", []) { mut a, dir =>
+            let c = a.settings.of("c")
+            let rust = a.settings.of("rust")
+            // Each family that only a language names has a face of its own, and is loaded.
+            assert a.own_faces().len() == 2 && a.own_faces()[0].1 == "Monaco" && a.own_faces()[1].1 == "Courier"
+            assert a.lens_type(c).face == a.own_faces()[0].0 && a.inlay_type(c).face == a.own_faces()[1].0
+            // Other languages have what's set for all, and a value that isn't a name changes nothing.
+            assert a.lens_type(rust).face == FACE_LENS && a.inlay_type(rust).face == a.code_face()
+            a.settings = Settings.parse("")
+            assert a.own_faces().is_empty() && a.lens_type(a.settings.of("c")).face == a.code_face()
+        }?
+    }
+}
+
+test "a colour's square opens a picker as colorDecoratorsActivatedOn says, and what's picked is written back" {
+    // Each way of writing a colour keeps to itself.
+    let (h, s, v) = hsv_of_rgb(0xff8000u32)
+    assert rgb_of_hsv(h, s, v) == 0xff8000u32
+    assert color_text("hex", h, s, v, 1.0) == "#ff8000" && color_text("hex", h, s, v, 0.5) == "#ff800080"
+    assert color_text("rgb", h, s, v, 1.0) == "rgb(255, 128, 0)" && color_text("rgb", h, s, v, 0.25) == "rgba(255, 128, 0, 0.25)"
+    assert color_text("hsl", h, s, v, 1.0) == "hsl(30, 100%, 50%)"
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        for (settings, click, hover) in [("{}", true, true), ("{\"editor.colorDecoratorsActivatedOn\":\"click\"}", true, false), ("{\"editor.colorDecoratorsActivatedOn\":\"hover\"}", false, true), ("{\"editor.colorDecoratorsActivatedOn\":7}", true, true)] {
+            lang_at(settings, "x '#ff0000' y\n", []) { mut a, _ =>
+                a.tick(a.now + 1000 * MS)
+                a.paint()
+                let found = [s.at for s in a.canvas.spots if s.act is .Swatch { .. }]
+                assert found.len() == 1
+                let r = found[0]
+                a.point_color(r.x + r.w / 2.0, r.y + r.h / 2.0)
+                assert (a.colorbox is .Some(_)) == hover
+                // Moving away shuts what pointing opened.
+                a.point_color(r.x + 600.0, r.y + 400.0)
+                assert a.colorbox is .None
+                assert a.press_on(.Swatch { at: 3 })
+                assert (a.colorbox is .Some(_)) == click
+                if !click { a.point_color(r.x + r.w / 2.0, r.y + r.h / 2.0) }
+                a.paint()
+                // A drag along the hue changes nothing until it's let go, and one undo takes it back.
+                let hue = [s.at for s in a.canvas.spots if s.act == (Act.ColorPart { part: 2 })]
+                assert hue.len() == 1
+                let q = hue[0]
+                a.press_color(2, q.x + q.w / 3.0, q.y + q.h / 2.0)
+                assert a.text() == "x '#ff0000' y\n"
+                a.drop_color()
+                assert a.text() == "x '#00ff00' y\n"
+                // The header writes it another way.
+                a.paint()
+                assert a.press_on(.ColorForm)
+                assert a.text() == "x 'rgb(0, 255, 0)' y\n"
+                a.keys("escape")
+                assert a.colorbox is .None
+                a.keys("cmd+z cmd+z")
+                assert a.text() == "x '#ff0000' y\n"
             }?
         }
     }

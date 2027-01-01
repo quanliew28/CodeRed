@@ -118,6 +118,7 @@ pub fn App.paint(mut a: App) {
     if a.debugging() { a.paint_debug_bar(f.groups[a.group].text) }
     a.paint_merge_bar()
     if !a.tip.is_empty() { a.paint_over() }
+    a.paint_color_box()
     a.paint_change()
     a.paint_blame_box()
     a.paint_value_tip()
@@ -613,7 +614,7 @@ priv fn App.paint_text(mut a: App, g: u64, i: u64, tab: Tab, f: GroupFrame) {
     let ty = Type { face: a.code_face(), pt: a.settings.font_size }
     let drop = (lh - line_box(ty)) / 2.0
     let fmt = a.format_of(i)
-    let lit = if fmt.caret_blink == "solid" { a.focused } else { a.caret_on() }
+    let lit = if fmt.caret_blink == "blink" { a.caret_on() } else { a.focused }
     let pair: Option<(u64, u64)> = if !active || fmt.match_brackets == "never" || !a.files[i].doc.cursor().is_empty() { .None } else if fmt.match_brackets == "near" { a.files[i].doc.match_bracket(100_000) } else { a.files[i].doc.enclosing_brackets(100_000) }
     // `editor.renderLineHighlight`: the lines with cursors, beside the text, behind it or both.
     let marking = !tab.diff && (!fmt.line_mark_focus || active)
@@ -829,6 +830,7 @@ priv fn App.paint_text(mut a: App, g: u64, i: u64, tab: Tab, f: GroupFrame) {
         let fades: Vec<(u64, u64)> = []
         for x in marked { if x.idle && fmt.lang.fade_unused && r.line >= x.range.start.line && r.line <= x.range.end.line { fades.push((if r.line == x.range.start.line { codered.core.utf16_to_byte(text, x.range.start.ch) } else { 0 }, if r.line == x.range.end.line { codered.core.utf16_to_byte(text, x.range.end.ch) } else { text.len() })) } }
         if fmt.lang.links { a.paint_links(text, r, x0, y, size, t.text); a.paint_doc_links(i, text, r, x0, y, size, t.text) }
+            a.paint_link_word(i, text, r, x0, y, size, t.accent)
         a.paint_ghosts(text, r, x0, y, drop, size)
         a.paint_line(text, spans[at], a.dyed(i, r.start, r.lo, r.hi, if fmt.tints { a.inks(tints[at], fmt.apart) } else { [] }, meant), r, x0, y + drop, shown, r.col + to_col, size, ty, fades, a.dress(i, scoped[at]))
         for x in marked {
@@ -912,8 +914,12 @@ priv fn App.paint_text(mut a: App, g: u64, i: u64, tab: Tab, f: GroupFrame) {
 
 /// The cursor before the character at `at` of `text`, in `editor.cursorStyle`. `cell` is one column
 /// of its row.
-priv fn App.paint_caret(mut a: App, fmt: Format, text: str, at: u64, cell: ui.Rect, drop: f32, ty: Type) {
-    let ink = a.theme.caret
+priv fn App.paint_caret(mut a: App, fmt: Format, text: str, at: u64, whole: ui.Rect, drop: f32, ty: Type) {
+    // `editor.cursorBlinking` fades it, or draws it shorter about its middle.
+    let (shows, tall) = a.caret_look(fmt.caret_blink)
+    if shows <= 0.0 || tall <= 0.0 { return }
+    let ink = a.theme.caret.with_alpha(shows)
+    let cell = rect(whole.x, whole.y + whole.h * (1.0 - tall) / 2.0, whole.w, whole.h * tall)
     let style = if a.overtype { fmt.over_caret.clone() } else { fmt.caret_style.clone() }
     if style == "line" || style == "line-thin" {
         // `editor.cursorWidth` is only for "line", and never wider than a character.
@@ -994,7 +1000,7 @@ priv fn joins(c: u32) -> bool { (c >= 0x590 && c < 0x1100) || (c >= 0x1780 && c 
 /// The colour of each bracket in a line.
 pub fn App.dress(mut a: App, i: u64, parts: Vec<Scoped>) -> Vec<Cloth> { a.files[i].paint.dress(a.tokens, a.dressed, parts) }
 
-pub fn App.inks(a: App, tints: Vec<Tint>, apart: bool) -> Vec<(u64, u64, ui.Color)> { [(t.at, t.at + 1, a.theme.tint(t, apart)) for t in tints] }
+pub fn App.inks(a: App, tints: Vec<Tint>, apart: bool) -> Vec<(u64, u64, ui.Color)> { [(t.at, t.at + t.len, a.theme.tint(t, apart)) for t in tints] }
 
 /// Paints the part of a line in view. Plain runs go out whole; every wide or combined character is
 /// put on its own cell, so columns stay true whatever font it comes from.
@@ -1190,6 +1196,8 @@ priv fn App.paint_status(mut a: App, at: ui.Rect) {
     ]
     // Right to left, so this lands after the language's name.
     if a.tongue_offer(i) is .Some(name) { items.push(("Detected: $name?", .Some(Cmd.AutoLanguage))) }
+    // `editor.foldingMaximumRegions`: upstream's "Folding ranges" status, shown once the limit is reached.
+    if a.files[i].folds.limited && a.format_of(i).folding { items.push(("Folding ranges: ${a.files[i].folds.most} shown", .Some(Cmd.Settings))) }
     if a.overtype { items.push(("OVR", .Some(Cmd.Overtype))) }
     if a.tab_leaves() { items.push(("Tab Moves Focus", .Some(Cmd.TabFocusMode))) }
     if a.book_here() is .Some(k) { items = a.nb_status(k) }
@@ -1443,6 +1451,7 @@ priv fn App.paint_list(mut a: App) {
         let dw: f32 = if inline && !c.detail.is_empty() { std.f32.min(a.canvas.width(c.detail, small), 220.0) } else { 0.0 }
         w = std.f32.max(w, a.canvas.width(c.label, ty) + dw + lead + 34.0)
     }
+    if status { w = std.f32.max(w, 340.0) }
     w = std.f32.min(w, std.f32.min(520.0, a.w - 20.0))
     let bar_h: f32 = if status { ROW_H } else { 0.0 }
     let h = n.to_f32() * row_h + 6.0 + bar_h
@@ -1480,6 +1489,7 @@ priv fn App.paint_list(mut a: App) {
             let _ = a.canvas.label(rect(r.x + r.w - dw - 8.0, r.y, dw + 1.0, row_h), one.detail, small, dim)
         }
     }
+    a.paint_suggest_details(mut l, at)
     if status {
         let by = at.y + 3.0 + n.to_f32() * row_h
         a.canvas.fill(rect(at.x + 1.0, by, w - 2.0, 1.0), t.faint.with_alpha(0.4))
@@ -1487,7 +1497,28 @@ priv fn App.paint_list(mut a: App) {
         let label = if !focused { "Select" } else if fmt.lang.insert_mode == "replace" { "Replace" } else { "Insert" }
         let br = rect(at.x + 6.0, by + 1.0, a.canvas.width(label, T_SMALL) + 12.0, ROW_H - 1.0)
         let bh = a.canvas.spot(br, .SuggestBar { insert: focused }, .Hand)
-        let _ = a.canvas.label(rect(br.x + 4.0, br.y, br.w - 4.0, br.h), label, T_SMALL, t.dim.with_alpha(if bh { 0.8 } else { 0.5 }))
+        let ink = t.dim.with_alpha(if bh { 0.8 } else { 0.5 })
+        let _ = a.canvas.label(rect(br.x + 4.0, br.y, br.w - 4.0, br.h), label, T_SMALL, ink)
+        let x = br.x + br.w
+        if focused {
+            // As upstream: each action with its key, and the other way when the word runs on past the cursor.
+            let key = "(${pretty("enter")})"
+            let _ = a.canvas.label(rect(x - 6.0, br.y, a.canvas.width(key, T_SMALL) + 2.0, br.h), key, T_SMALL, ink)
+            x += a.canvas.width(key, T_SMALL) + 6.0
+            if a.insert_and_replace(l) {
+                let second = "${if fmt.lang.insert_mode == "replace" { "Insert" } else { "Replace" }} (${pretty("shift+enter")})"
+                let r = rect(x, br.y, a.canvas.width(second, T_SMALL) + 8.0, br.h)
+                let hot = a.canvas.spot(r, .SuggestAlt, .Hand)
+                let _ = a.canvas.label(rect(r.x + 4.0, r.y, r.w - 4.0, r.h), second, T_SMALL, t.dim.with_alpha(if hot { 0.8 } else { 0.5 }))
+            }
+        }
+        if l.can_expand() {
+            let more = if a.suggest_docs { "Show Less" } else { "Show More" }
+            let mw = a.canvas.width(more, T_SMALL) + 12.0
+            let r = rect(at.x + at.w - mw - 4.0, br.y, mw, br.h)
+            let hot = a.canvas.spot(r, .SuggestMore, .Hand)
+            let _ = a.canvas.label(rect(r.x + 4.0, r.y, r.w - 4.0, r.h), more, T_SMALL, t.dim.with_alpha(if hot { 0.8 } else { 0.5 }))
+        }
     }
     a.list = .Some(move l)
 }

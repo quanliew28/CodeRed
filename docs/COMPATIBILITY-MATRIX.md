@@ -39,7 +39,7 @@ PY
 | extensions | 6 | 0 | 0% |
 | platform | 12 | 3 | 25% |
 | performance | 11 | 11 | 100% |
-| editor | 14 | 13 | 92% |
+| editor | 17 | 16 | 94% |
 | scm | 4 | 4 | 100% |
 | lsp | 1 | 1 | 100% |
 | debug | 2 | 2 | 100% |
@@ -314,6 +314,9 @@ PY
 | `editor.settings.find` | P2 | TESTED | editor.find.findOnType, cursorMoveOnType and closeOnResult |  |
 | `editor.settings.language-features` | P1 | PARTIAL | The editor.* settings of language features: going to definitions and peeks, code actions, the suggestion list, links, linked editing, code lenses, inlay hints, colour decorators, rename preview, occurrences and the long line warning | Where it differs from upstream is said per setting in docs/SETTINGS.md (PARTLY in scripts/settings.py); colorDecoratorsActivatedOn, suggest.showCustomcolors, showIssues, showUsers and the inline suggestion accessibility settings are not read |
 | `editor.settings.gaps-language-aware` | P2 | TESTED | Editor settings that go by token types (auto closing comments, paste, double click, locality, MARK headers), server document links, folding range refresh, unusual line terminators, huge files, find pasteboard | The find pasteboard is macOS only, as upstream |
+| `editor.suggest.details` | P2 | TESTED | Suggestion details pane, completionItem/resolve, status bar labels | The pane cannot be resized, and whether it is open is forgotten when the window closes. |
+| `editor.cursor.overlap` | P2 | TESTED | multiCursorMergeOverlapping: the losing cursor is dropped at edit time |  |
+| `editor.color-picker` | P2 | TESTED | Colour picker on colour decorators | Writes hex, rgb and hsl only; textDocument/colorPresentation is not asked. |
 
 ## scm
 
