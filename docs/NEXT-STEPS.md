@@ -6,6 +6,8 @@ The agents panel has a first version, tried only with fake agents. Next: run rea
 
 Notebooks have a first version (`notebooks.*` in `docs/compat/features.json`). Next: run cells on a real ipykernel on Linux and Windows (done once on macOS); try a large real notebook by hand in the window, with pictures scrolling; then Find in notebooks, selecting several cells, a kernel picker, and suggestions in cells.
 
+Testing has a first version (`testing.*` in `docs/compat/features.json`) with built-in runners for Python (`unittest`/`pytest`), Rust (`cargo test`), Go (`go test -json`), Vitest, Jest and Blood. Next: verify real `pytest`, `go`, `vitest` and `jest` projects, plus Linux and Windows runs (verified so far with real `python3` unittest, `blood test` and `cargo test` on macOS); then test debugging integration, coverage, and continuous test runs.
+
 1. **By hand, in the window:** Cmd+O, Cmd+K Cmd+O and Cmd+Shift+S panels, a Japanese or Chinese input method, selecting by dragging, trackpad scrolling, full screen, rust-analyzer, copying files between the explorer and Finder.
 2. **Accessibility.** Use it with VoiceOver on. What it's told is in `app/src/speech.blood`; look there first if something is silent or said twice.
 

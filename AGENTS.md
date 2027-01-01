@@ -57,6 +57,7 @@ Blood 0.0.28, pinned in `workspace.blood`. `scripts/dev` lists every command; it
 - `app/src/title.blood` what the window is called: `window.title`.
 - `app/src/textmate.blood` grammars from extensions, `oniguruma.blood` their expressions in our engine's terms, `snippet_text.blood` and `snippets.blood` snippets.
 - `app/src/agents.blood` the Chat view's agent: settings, starting and stopping, what it may read and write, what it changed; `agents_paint.blood` paints it. Only `pump_chat` has the process. Check `App.trusted()` before starting one.
+- `app/src/testing.blood` test tree, filter, counts and plain-data state; `testing_run.blood` discovery, process queue (`pump_tests` in `main.blood`) and cancellation; `testing_view.blood` commands, keys, clicks and speech; `testing_paint.blood` Test Explorer sidebar, editor gutter marks, inline failure messages and Test Results dock tab; `runner.blood`, `runner_scan.blood` and `runner_{python,python_helper,cargo,go,js,blood}.blood` built-in test runners. Check `App.trusted()` before discovering or running anything.
 - `menubar/` the Mac's menu bar, the only native code of our own; what's in the menus is `app/src/menubar.blood`. Elsewhere the same menus are painted in the window; `a.bar_here` turns that on in a test.
 - `assets/icon.svg` the icon. After a change, make `icon.png` from it with `sips -s format png`.
 - `probes/` a separate package that proves what the compiler can do.

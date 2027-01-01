@@ -1,0 +1,778 @@
+/// Tests for Testing: runner parsers & scanners, tree/filter/counts, trust gating,
+/// saveBeforeTest, cancellation, gutter marks, inline failure notes, and real tool runs.
+namespace codered
+
+priv fn test_at_work(f: (mut App, str) -> ()) needs { std.sys.Fs, std.sys.Env, std.os.Libc } fails { std.sys.IoError } {
+    let td = std.r#test.TempDir.with_prefix("codered-testing")?
+    defer std.r#test.TempDir.close_quiet(move td)
+    let root = clean(std.sys.Fs.resolve(std.r#test.TempDir.path(td))?)
+    std.sys.Fs.make_dir_all("$root/work")?
+    let a = App.new("$root/home")
+    a.environ = [(k.clone(), v.clone()) for (k, v) in std.sys.Env.vars()]
+    a.trust.all = true
+    a.now = 1000 * MS
+    a.set_root("$root/work")
+    f(mut a, "$root/work")
+}
+
+priv fn t_write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(parent_of(path))?
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(text))?
+}
+
+priv fn t_read(path: str) -> str needs { std.sys.Fs } {
+    std.text.from_utf8_lossy((try std.sys.Fs.read(path)).ok() ?? [])
+}
+
+/// Pumps `pump_tests` until all queued/running test jobs finish, or timeout in ms.
+priv fn App.pump_tests_until_done(mut a: App, mut live: Vec<LiveTest>, timeout_ms: u64) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let end = std.sys.Clock.now() + timeout_ms * MS
+    while std.sys.Clock.now() < end {
+        a.now = std.sys.Clock.now()
+        a.pump_tests(mut live)
+        if !a.tests_busy() && live.is_empty() { return true }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    false
+}
+
+// --- 1. Plain-data runner scanners & parsers -------------------------------------------------------------
+
+test "testing: python scanner and pytest/unittest event parser" {
+    let r = python_runner()
+    let p = TestProject { runner: 0, dir: "/proj", tool: "python3", about: "pytest" }
+    assert (r.set_up)(Marks { names: ["pytest.ini"] })
+    assert (r.about)(Marks { names: ["pyproject.toml"], text: [("pyproject.toml", "[tool.pytest.ini_options]\n")] }) == "pytest"
+    assert !(r.set_up)(Marks { names: ["pyproject.toml"], text: [("pyproject.toml", "[project]\nname='x'\n")] })
+    assert (r.wants)("tests/test_math.py") && (r.wants)("math_test.py") && !(r.wants)("helper.py")
+
+    let src = """
+        import unittest
+
+        def helper():
+            def test_nested_ignored():
+                pass
+
+        def test_top():
+            assert 1 == 1
+
+        async def test_async_top():
+            pass
+
+        class TestMath(unittest.TestCase):
+            def test_add(self):
+                \"\"\"
+                def test_in_docstring():
+                    pass
+                \"\"\"
+                self.assertEqual(1 + 1, 2)
+
+            def helper_method(self):
+                pass
+        """
+    let found = (r.scan)(p, "tests/test_math.py", src)
+    assert found.len() == 3
+    assert found[0].key == "tests/test_math.py::test_top" && found[0].names == ["test_top"]
+    assert found[1].key == "tests/test_math.py::test_async_top"
+    assert found[2].key == "tests/test_math.py::TestMath::test_add" && found[2].names == ["TestMath", "test_add"]
+
+    // Parse recorded helper protocol events (pytest & unittest share the marked JSON protocol).
+    let reader = ToolRead.new("/proj", "pytest", "run")
+    let mark = "\u{1e}codered "
+    let ev1 = (r.read)(mut reader, "plain stdout line")
+    assert ev1.len() == 1 && ev1[0] is .Wrote { .. }
+    let ev2 = (r.read)(mut reader, "${mark}{\"e\":\"have\",\"file\":\"tests/test_math.py\",\"names\":[\"TestMath\",\"test_add\"],\"key\":\"tests/test_math.py::TestMath::test_add\",\"line\":14}")
+    assert ev2.len() == 1 && ev2[0] is .Have { line: 14, .. }
+    let ev3 = (r.read)(mut reader, "${mark}{\"e\":\"began\",\"key\":\"tests/test_math.py::TestMath::test_add\"}")
+    assert ev3.len() == 1 && ev3[0] is .Began { .. }
+    let ev4 = (r.read)(mut reader, "${mark}{\"e\":\"end\",\"file\":\"tests/test_math.py\",\"names\":[\"TestMath\",\"test_add\"],\"key\":\"tests/test_math.py::TestMath::test_add\",\"state\":\"failed\",\"ms\":4.2,\"message\":\"AssertionError: 2 != 3\",\"at_file\":\"tests/test_math.py\",\"at_line\":19,\"out\":\"debug\\n\"}")
+    assert ev4.len() == 1
+    match ev4[0] {
+        .Ended { state: .Failed, at_file, at_line: 19, message, output, .. } => {
+            assert at_file == "tests/test_math.py" && message.contains("AssertionError") && output.contains("debug")
+        }
+        _ => assert false
+    }
+    let ev5 = (r.read)(mut reader, "${mark}{\"e\":\"end\",\"file\":\"tests/test_math.py\",\"names\":[\"test_top\"],\"key\":\"tests/test_math.py::test_top\",\"state\":\"skipped\",\"ms\":0.1,\"message\":\"not ready\",\"at_file\":\"\",\"at_line\":0,\"out\":\"\"}")
+    assert ev5.len() == 1 && ev5[0] is .Ended { state: .Skipped, .. }
+    let ev6 = (r.read)(mut reader, "${mark}{\"e\":\"broken\",\"file\":\"tests/bad.py\",\"message\":\"SyntaxError\"}")
+    assert ev6.len() == 1 && ev6[0] is .Broken { file: "tests/bad.py", .. }
+    let ev7 = (r.read)(mut reader, "${mark}{\"e\":\"done\"}")
+    assert ev7.is_empty() && reader.told >= 4
+}
+
+test "testing: cargo scanner and cargo test text parser" {
+    let r = cargo_runner()
+    let toml = "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n"
+    let marks = Marks { names: ["Cargo.toml"], text: [("Cargo.toml", toml)], has: ["src/lib.rs"] }
+    assert (r.set_up)(marks) && (r.about)(marks) == "demo"
+    assert (r.wants)("src/lib.rs") && (r.wants)("tests/it.rs") && !(r.wants)("build.rs")
+
+    let p = TestProject { runner: 1, dir: "/demo", tool: "cargo", about: "demo", has: ["src/lib.rs"] }
+    let rs = """
+        // #[test] fn commented_out() {}
+        const S: &str = r#"#[test] fn in_raw_string() {}"#;
+        #[cfg(test)]
+        mod tests {
+            #[test]
+            fn adds() { assert_eq!(1 + 1, 2); }
+
+            #[tokio::test]
+            async fn fails() { assert_eq!(1, 2); }
+        }
+        """
+    let found = (r.scan)(p, "src/lib.rs", rs)
+    assert found.len() == 2
+    assert found[0].key == "lib|tests::adds" && found[0].names == ["tests", "adds"]
+    assert found[1].key == "lib|tests::fails"
+
+    // Parse recorded `cargo test` output.
+    let reader = ToolRead.new("/demo", "demo", "lib")
+    let lines = [
+        "running 3 tests"
+        "test tests::adds ... ok"
+        "test tests::slow ... ignored"
+        "test tests::fails ... FAILED"
+        ""
+        "failures:"
+        ""
+        "---- tests::fails stdout ----"
+        "some debug print"
+        "thread 'tests::fails' panicked at src/lib.rs:9:24:"
+        "assertion `left == right` failed"
+        "  left: 1"
+        " right: 2"
+        "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace"
+        ""
+        "failures:"
+        "    tests::fails"
+        ""
+        "test result: FAILED. 1 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.01s"
+    ]
+    let all: Vec<ToolSays> = []
+    for l in lines { for ev in (r.read)(mut reader, l) { all.push(ev.clone()) } }
+    for ev in (r.end)(mut reader, 101, "") { all.push(ev.clone()) }
+
+    let passed = false
+    let skipped = false
+    let failed_with_place = false
+    for ev in all {
+        match ev {
+            .Ended { key: "lib|tests::adds", state: .Passed, .. } => passed = true
+            .Ended { key: "lib|tests::slow", state: .Skipped, .. } => skipped = true
+            .Ended { key: "lib|tests::fails", state: .Failed, at_file, at_line: 9, message, .. } if at_file == "src/lib.rs" && message.contains("left: 1") => failed_with_place = true
+            _ => ()
+        }
+    }
+    assert passed && skipped && failed_with_place
+}
+
+test "testing: go scanner, run args, and go test -json parser" {
+    let r = go_runner()
+    let marks = Marks { names: ["go.mod"], text: [("go.mod", "module example.com/demo\n\ngo 1.22\n")] }
+    assert (r.set_up)(marks) && (r.about)(marks) == "example.com/demo"
+    assert (r.wants)("pkg/calc_test.go") && !(r.wants)("pkg/calc.go")
+
+    let p = TestProject { runner: 2, dir: "/demo", tool: "go", about: "example.com/demo" }
+    let src = """
+        package calc
+        import "testing"
+        func TestMain(m *testing.M) {}
+        func Testimony() {}
+        func TestAdd(t *testing.T) {}
+        func FuzzParse(f *testing.F) {}
+        """
+    let found = (r.scan)(p, "pkg/calc_test.go", src)
+    assert found.len() == 2
+    assert found[0].key == "pkg|TestAdd"
+    assert found[1].key == "pkg|FuzzParse"
+
+    let jobs = (r.run)(p, Picked { tests: [
+        Chosen { file: "pkg/calc_test.go", names: ["TestAdd"], key: "pkg|TestAdd" }
+        Chosen { file: "pkg/calc_test.go", names: ["TestAdd", "case/1"], key: "pkg|TestAdd/case" }
+    ] })
+    assert jobs.len() == 2 && jobs[0].argv.contains("-json") && jobs[1].argv.contains("^TestAdd$$/^case$$")
+
+    // Parse recorded `go test -json` lines.
+    let reader = ToolRead.new("/demo", "example.com/demo", "")
+    let json_lines = [
+        "{\"Action\":\"run\",\"Package\":\"example.com/demo/pkg\",\"Test\":\"TestAdd\"}"
+        "{\"Action\":\"output\",\"Package\":\"example.com/demo/pkg\",\"Test\":\"TestAdd\",\"Output\":\"=== RUN   TestAdd\\n\"}"
+        "{\"Action\":\"output\",\"Package\":\"example.com/demo/pkg\",\"Test\":\"TestAdd\",\"Output\":\"    calc_test.go:16: got 2, want 3\\n\"}"
+        "{\"Action\":\"fail\",\"Package\":\"example.com/demo/pkg\",\"Test\":\"TestAdd\",\"Elapsed\":0.015}"
+        "{\"Action\":\"pass\",\"Package\":\"example.com/demo/pkg\",\"Test\":\"TestOk\",\"Elapsed\":0.002}"
+        "{\"Action\":\"skip\",\"Package\":\"example.com/demo/pkg\",\"Test\":\"TestSkip\",\"Elapsed\":0.0}"
+        "{\"Action\":\"build-output\",\"Output\":\"# example.com/demo/bad\\nbad.go:3: undefined: x\\n\"}"
+        "{\"Action\":\"fail\",\"Package\":\"example.com/demo/bad\",\"FailedBuild\":\"example.com/demo/bad\"}"
+    ]
+    let all: Vec<ToolSays> = []
+    for l in json_lines { for ev in (r.read)(mut reader, l) { all.push(ev.clone()) } }
+
+    let began = false
+    let failed = false
+    let passed = false
+    let skipped = false
+    let broken = false
+    for ev in all {
+        match ev {
+            .Began { key: "pkg|TestAdd" } => began = true
+            .Ended { key: "pkg|TestAdd", state: .Failed, at_file: "pkg/calc_test.go", at_line: 16, message, .. } if message.contains("got 2, want 3") => failed = true
+            .Ended { key: "pkg|TestOk", state: .Passed, .. } => passed = true
+            .Ended { key: "pkg|TestSkip", state: .Skipped, .. } => skipped = true
+            .Broken { file: "bad/", message } if message.contains("undefined: x") => broken = true
+            _ => ()
+        }
+    }
+    assert began && failed && passed && skipped && broken
+}
+
+test "testing: vitest and jest scanners, patterns, and JSON report parser" {
+    let vr = vitest_runner()
+    let jr = jest_runner()
+    let vpkg = "{\"devDependencies\":{\"vitest\":\"^2.0.0\"}}"
+    let jpkg = "{\"devDependencies\":{\"jest\":\"^29.0.0\"}}"
+    assert (vr.set_up)(Marks { names: ["package.json"], text: [("package.json", vpkg.clone())], has: ["node_modules/vitest/vitest.mjs"] })
+    assert !(vr.set_up)(Marks { names: ["package.json"], text: [("package.json", vpkg)], has: [] })
+    assert (jr.set_up)(Marks { names: ["package.json"], text: [("package.json", jpkg)], has: ["node_modules/jest/bin/jest.js"] })
+    assert (vr.wants)("src/math.test.ts") && (vr.wants)("__tests__/a.js") && !(vr.wants)("src/math.ts")
+
+    let p = TestProject { runner: 3, dir: "/app", tool: "node" }
+    let src = """
+        // it('commented', () => {})
+        describe('math', () => {
+          it('adds', () => { expect(1 + 1).toBe(2) })
+          test.each([[1, 2]])('adds %s', (a, b) => {})
+        })
+        """
+    let found = (vr.scan)(p, "src/math.test.ts", src)
+    assert found.len() == 3
+    assert found[0].suite && found[0].names == ["math"]
+    assert !found[1].suite && found[1].key == "src/math.test.ts::math::adds"
+    assert found[2].names == ["math", "adds %s"]
+
+    let pat = js_pattern([Chosen { file: "src/math.test.ts", names: ["math", "adds %s"], key: "k" }])
+    assert pat.contains("math( >)? adds .*")
+
+    // Parse recorded Vitest/Jest JSON report.
+    let report = """
+        {"testResults":[{"name":"/app/src/math.test.ts","status":"failed","assertionResults":[
+          {"ancestorTitles":["math"],"title":"adds","status":"passed","duration":3,"location":{"line":3}},
+          {"ancestorTitles":["math"],"title":"subs","status":"failed","duration":5,"location":{"line":4},"failureMessages":["Error: expected 1 to be 2\\n    at /app/src/math.test.ts:4:18"]}
+        ]},{"name":"/app/src/broken.test.ts","status":"failed","message":"SyntaxError: Unexpected token","assertionResults":[]}]}
+        """
+    let reader = ToolRead.new("/app", "", "")
+    let evs = (vr.read)(mut reader, report)
+    let passed = false
+    let failed = false
+    let broken = false
+    for ev in evs {
+        match ev {
+            .Ended { key: "src/math.test.ts::math::adds", state: .Passed, .. } => passed = true
+            .Ended { key: "src/math.test.ts::math::subs", state: .Failed, at_file: "src/math.test.ts", at_line: 4, message, .. } if message.contains("expected 1 to be 2") => failed = true
+            .Broken { file: "src/broken.test.ts", message } if message.contains("SyntaxError") => broken = true
+            _ => ()
+        }
+    }
+    assert passed && failed && broken
+}
+
+test "testing: blood scanner and JSON list/run parser" {
+    let r = blood_runner()
+    assert (r.set_up)(Marks { names: ["workspace.blood"] })
+    assert (r.wants)("core/src/a_tests.blood") && !(r.wants)("package.blood")
+
+    let p = TestProject { runner: 5, dir: "/repo", tool: "blood" }
+    let src = """
+        namespace demo.sub
+        const DOC: str = \"\"\"
+        test "not a test"
+        \"\"\"
+        test "adds two" { assert 1 + 1 == 2 }
+        test "fails one" { assert false }
+        """
+    let found = (r.scan)(p, "src/t.blood", src)
+    assert found.len() == 2
+    assert found[0].key == "demo.sub.adds two" && found[0].names == ["adds two"]
+    assert found[1].key == "demo.sub.fails one"
+
+    // List output
+    let lr = ToolRead.new("/repo", "", "list")
+    let list_json = "{\"listing\":true,\"choices\":[{\"name\":\"demo.sub.adds two\",\"path\":\"src/t.blood\"}]}"
+    let levs = (r.read)(mut lr, list_json)
+    assert levs.len() == 1 && levs[0] is .Have { file: "src/t.blood", key: "demo.sub.adds two", .. }
+
+    // Run output: passed, failed with file:line, refused/errored, excluded/skipped
+    let rr = ToolRead.new("/repo", "", "")
+    let run_json = "{\"choices\":[{\"name\":\"demo.sub.adds two\",\"path\":\"src/t.blood\",\"refusal\":\"\",\"observation\":{\"stop\":\"Complete\",\"detail\":\"\",\"stdout\":\"\",\"stderr\":\"\"}},{\"name\":\"demo.sub.fails one\",\"path\":\"src/t.blood\",\"refusal\":\"\",\"observation\":{\"stop\":\"Failed\",\"detail\":\"assertion failed at src/t.blood:7:20\",\"stdout\":\"hi\\n\",\"stderr\":\"\"}},{\"name\":\"demo.sub.bad\",\"path\":\"src/t.blood\",\"refusal\":\"type error\",\"observation\":null}],\"exclusions\":[{\"name\":\"demo.sub.skipped\"}],\"refusals\":[]}"
+    let revs = (r.read)(mut rr, run_json)
+    let (ok, fail, err, skip) = (false, false, false, false)
+    for ev in revs {
+        match ev {
+            .Ended { key: "demo.sub.adds two", state: .Passed, .. } => ok = true
+            .Ended { key: "demo.sub.fails one", state: .Failed, at_file: "src/t.blood", at_line: 7, output: "hi\n", .. } => fail = true
+            .Ended { key: "demo.sub.bad", state: .Errored, message: "type error", .. } => err = true
+            .Ended { key: "demo.sub.skipped", state: .Skipped, .. } => skip = true
+            _ => ()
+        }
+    }
+    assert ok && fail && err && skip
+}
+
+// --- 2. Tree building, filtering, sorting, counts & formatting -------------------------------------------
+
+test "testing: tree rollup, sorting, list mode, filtering and counts" {
+    assert format_ms(1.24) == "1.2ms"
+    assert format_ms(42.4) == "42ms"
+    assert format_ms(2340.0) == "2.3s"
+    assert plain_output("\x1b[31mred\x1b[0m\r\nok", 100) == "red\nok"
+    assert cut_middle("abcdefghij", 4).contains("cut")
+    assert first_said("\n  \nAssertionError: bad\nmore") == "AssertionError: bad"
+
+    let files: Vec<TestFile> = [
+        TestFile {
+            project: 0, rel: "tests/test_a.py", path: "/w/tests/test_a.py"
+            found: [
+                FoundTest { names: ["Suite", "test_fast"], key: "k1", line: .Some(10) }
+                FoundTest { names: ["Suite", "test_slow_fail"], key: "k2", line: .Some(2) }
+            ]
+        }
+    ]
+    let results: Map<str, TestResult> = Map.new()
+    results.insert(result_key(0, "k1"), TestResult { state: .Passed, ms: .Some(2.0), run: 1 })
+    results.insert(result_key(0, "k2"), TestResult { state: .Failed, ms: .Some(15.0), run: 1 })
+
+    // Tree mode (single project elided): Folder "tests" -> File -> Suite -> 2 tests.
+    let tree = test_tree(["work (Python)"], files, results, .Location, false)
+    assert tree.len() == 5
+    // Folder & File nodes inherit worst state (.Failed) and summed duration (17ms).
+    assert tree[0].kind is .Folder && tree[0].state is .Failed && tree[0].ms == Option<f64>.Some(17.0)
+    assert tree[1].kind is .File && tree[1].state is .Failed && tree[1].ms == Option<f64>.Some(17.0)
+    // Location sort puts line 2 before line 10.
+    assert tree[3].label == "test_slow_fail" && tree[4].label == "test_fast"
+
+    // List mode flattens to leaves only.
+    let flat = test_tree(["work (Python)"], files, results, .Duration, true)
+    assert flat.len() == 2 && flat[0].label == "test_slow_fail"
+
+    // Filtering: @failed, word, !exclude, @doc.
+    let f_fail = filtered(tree, files, read_filter("@failed"), "")
+    assert f_fail[0] && f_fail[1] && f_fail[2] && f_fail[3] && !f_fail[4]
+    let f_not = filtered(tree, files, read_filter("!slow"), "")
+    assert !f_not[3] && f_not[4]
+    let f_doc_other = filtered(tree, files, read_filter("@doc"), "/w/other.py")
+    assert !f_doc_other[3] && !f_doc_other[4]
+    let f_doc_here = filtered(tree, files, read_filter("@doc"), "/w/tests/test_a.py")
+    assert f_doc_here[3] && f_doc_here[4]
+
+    // Counts and progress text never round up to 100% when any test failed.
+    let c = TestCounts { passed: 999, failed: 1, skipped: 0 }
+    assert progress_text(c, false).contains("99.9%")
+    let c2 = TestCounts { passed: 1, failed: 1, skipped: 1 }
+    assert progress_text(c2, false) == "1/2 tests passed (50.0%, 1 skipped)"
+}
+
+// --- 3. Trust gating, saveBeforeTest, cursor resolution, gutter & inline failure notes -------------------
+
+test "testing: untrusted folder never discovers or runs tests, and untrust stops runs" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        test_at_work { mut a, dir =>
+            assert (try t_write("$dir/test_demo.py", "def test_ok():\n    assert True\n")).is_ok()
+            a.trust.all = false
+            a.trust.said = [(dir.clone(), false)]
+            assert !a.trusted()
+
+            // Opening Testing view or invoking discovery does nothing when untrusted.
+            a.run(.Test { act: .View })
+            assert !a.tests.discovered && a.tests.projects.is_empty() && a.tests.jobs.is_empty()
+
+            // Attempting to run asks for trust and queues nothing.
+            a.run(.Test { act: .RunAll })
+            assert a.question is .Some(_) && a.tests.jobs.is_empty()
+            a.answer(1) // Distrust
+            assert !a.trusted() && a.tests.jobs.is_empty()
+
+            // Trusting now discovers tests.
+            a.set_trust(true)
+            assert a.trusted() && a.tests.discovered && a.tests.files.len() == 1
+
+            // Revoking trust clears queued jobs immediately.
+            a.set_trust(false)
+            assert a.tests.jobs.is_empty()
+        }?
+    }
+}
+
+test "testing: testing.saveBeforeTest saves or preserves dirty files without discarding" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        test_at_work { mut a, dir =>
+            let p = "$dir/test_save.py"
+            assert (try t_write(p, "def test_one():\n    assert 1 == 1\n")).is_ok()
+            assert a.open(p)
+            // Also open an untitled dirty file: must never be discarded or lost.
+            a.new_file()
+            a.types("keep me")
+            assert a.files[1].doc.dirty() && a.files[1].path.is_empty()
+            // Switch back to test_save.py and edit it.
+            let id0 = a.files[0].id
+            a.show(id0)
+            a.keys("cmd+end")
+            a.types("\n# edited")
+            assert a.files[0].doc.dirty()
+
+            // With testing.saveBeforeTest = false, dirty file is NOT written to disk and NOT discarded.
+            a.settings = Settings.parse("{\"testing.saveBeforeTest\": false}")
+            a.run(.Test { act: .RunAll })
+            assert !t_read(p).contains("# edited")
+            assert a.files[0].doc.dirty() && a.files[0].doc.buf.all().contains("# edited")
+            assert a.files[1].doc.buf.all() == "keep me"
+            a.cancel_tests()
+
+            // With testing.saveBeforeTest = true (default), dirty named file IS saved; untitled stays intact.
+            a.settings = Settings.parse("{\"testing.saveBeforeTest\": true}")
+            a.run(.Test { act: .RunAll })
+            assert t_read(p).contains("# edited")
+            assert !a.files[0].doc.dirty()
+            assert a.files[1].doc.dirty() && a.files[1].doc.buf.all() == "keep me"
+            a.cancel_tests()
+        }?
+    }
+}
+
+test "testing: cursor test resolution, gutter marks, inline failure notes and stale clearing" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        test_at_work { mut a, dir =>
+            let p = "$dir/test_notes.py"
+            let code = "def test_first():\n    assert 1 == 1\n\ndef test_second():\n    assert 1 == 2\n"
+            assert (try t_write(p, code)).is_ok()
+            assert a.open(p)
+            a.discover_tests(false)
+            assert a.tests.files.len() == 1 && a.tests.files[0].found.len() == 2
+
+            // Cursor resolution: line 1 -> test_first, line 4 -> test_second.
+            assert a.test_at_line(p, 1) is .Some(id1) && id1.contains("test_first")
+            assert a.test_at_line(p, 4) is .Some(id2) && id2.contains("test_second")
+
+            // Gutter marks appear in painted canvas spots.
+            a.paint()
+            let has_gutter = a.canvas.spots.any({ (s: Spot) -> bool => s.act is .Test { act: .Gutter { .. } } })
+            assert has_gutter
+
+            // Disabling testing.gutterEnabled removes gutter marks.
+            a.settings = Settings.parse("{\"testing.gutterEnabled\": false}")
+            a.paint()
+            assert !a.canvas.spots.any({ (s: Spot) -> bool => s.act is .Test { act: .Gutter { .. } } })
+            a.settings = Settings.parse("{\"testing.gutterEnabled\": true}")
+
+            // Inject a failure on line 5 (1-based) -> inline note appears under line 4 (0-based).
+            a.apply_test_says(0, 1, false, [
+                .Ended { file: "test_notes.py", names: ["test_second"], key: "test_notes.py::test_second", state: .Failed, ms: .Some(3.5), message: "AssertionError: 1 != 2\nExtra detail", at_file: "test_notes.py", at_line: 5, output: "out" }
+            ])
+            assert a.inline_notes_for(0).len() == 1
+            assert a.test_gaps(0) == [(5, 1)]
+            a.paint()
+            assert a.canvas.words().contains("AssertionError: 1 != 2")
+
+            // Clicking NoteToggle expands to show detail lines.
+            a.test_press(.NoteToggle { file: 0, found: 1 }, 1)
+            assert a.test_gaps(0)[0].1 >= 2
+            a.paint()
+            assert a.canvas.words().contains("Extra detail")
+
+            // Editing the failing line clears the stale inline failure message immediately.
+            a.go_to(4, 1)
+            a.types("# ")
+            assert a.inline_notes_for(0).is_empty()
+            assert a.test_gaps(0).is_empty()
+
+            // Screen reader names for Testing view & results.
+            a.run(.Test { act: .View })
+            a.paint()
+            let names = a.names()
+            assert names.any({ (n: Named) -> bool => n.label.contains("test_second") && n.label.contains("Failed") })
+        }?
+    }
+}
+
+test "testing: settings are recognized and not reported as unused" {
+    let raw = """
+        {
+            "testing.saveBeforeTest": false,
+            "testing.automaticallyOpenResults": "openOnTestStart",
+            "testing.openTesting": "neverOpen",
+            "testing.gutterEnabled": false,
+            "testing.showAllMessages": true,
+            "testing.countBadge": "passed",
+            "testing.defaultGutterClickAction": "contextMenu"
+        }
+        """
+    assert unused_settings(raw, false).is_empty()
+    let s = Settings.parse(raw)
+    assert !s.test_save && s.test_open == "openOnTestStart" && !s.test_gutter && s.test_all_messages && s.test_badge == "passed" && s.test_gutter_click == "contextMenu"
+}
+
+// --- 4. Real process execution & cancellation ------------------------------------------------------------
+
+test "testing: real python3 unittest discovery, execution, results and failure notes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        test_at_work { mut a, dir =>
+            let py = a.python()
+            let tool = find_on_path(py, a.environ)
+            if tool == py && (try std.sys.Fs.stat("/usr/bin/python3")).is_err() { return }
+            let p = "$dir/test_real.py"
+            let code = """
+                import unittest
+
+                class TestReal(unittest.TestCase):
+                    def test_pass(self):
+                        self.assertEqual(2 + 2, 4)
+
+                    def test_fail(self):
+                        print("hello from failing test")
+                        self.assertEqual(2 + 2, 5)
+
+                    @unittest.skip("not now")
+                    def test_skip(self):
+                        pass
+                """
+            assert (try t_write(p, code)).is_ok()
+            assert a.open(p)
+
+            let live: Vec<LiveTest> = []
+            defer end_tests(move live)
+
+            // Discover via real python3 helper.
+            a.discover_tests(true)
+            assert a.pump_tests_until_done(mut live, 15_000)
+            assert a.tests.files.len() == 1 && a.tests.files[0].found.len() == 3
+
+            // Run all tests for real.
+            a.run(.Test { act: .RunAll })
+            assert a.pump_tests_until_done(mut live, 15_000)
+            assert !a.tests.runs.is_empty() && a.tests.runs[0].saw_failure
+            // Auto-opened Test Results panel on failure.
+            assert a.dock.open && a.dock.tab is .TestResults
+
+            let pass_ok = false
+            let fail_ok = false
+            let skip_ok = false
+            for ft in a.tests.files[0].found {
+                let .Some(res) = a.tests.results.lookup(result_key(0, ft.key)) else { continue }
+                if ft.names[ft.names.len() - 1] == "test_pass" && res.state is .Passed { pass_ok = true }
+                if ft.names[ft.names.len() - 1] == "test_fail" && res.state is .Failed && !res.notes.is_empty() && res.notes[0].head.contains("4 != 5") { fail_ok = true }
+                if ft.names[ft.names.len() - 1] == "test_skip" && res.state is .Skipped { skip_ok = true }
+            }
+            assert pass_ok
+            assert fail_ok
+            assert skip_ok
+            // Inline failure note is attached in the open file.
+            assert a.inline_notes_for(0).len() == 1
+        }?
+    }
+}
+
+test "testing: cancelling a running test kills its process and restores state" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        test_at_work { mut a, dir =>
+            let py = a.python()
+            let tool = find_on_path(py, a.environ)
+            if tool == py && (try std.sys.Fs.stat("/usr/bin/python3")).is_err() { return }
+            let p = "$dir/test_slow.py"
+            assert (try t_write(p, "import time, unittest\nclass TestSlow(unittest.TestCase):\n    def test_sleep(self):\n        time.sleep(30)\n")).is_ok()
+            a.discover_tests(false)
+            assert a.tests.files.len() == 1
+
+            let live: Vec<LiveTest> = []
+            defer end_tests(move live)
+
+            a.run(.Test { act: .RunAll })
+            assert a.tests_running()
+            // Pump once to spawn the child process.
+            a.pump_tests(mut live)
+            assert live.len() == 1
+
+            // Cancel via command; next pump aborts the child process group immediately.
+            a.run(.Test { act: .Cancel })
+            assert !a.tests_running()
+            a.pump_tests(mut live)
+            assert live.is_empty()
+            assert a.tests.runs[a.tests.runs.len() - 1].cancelled
+            let rk = result_key(0, a.tests.files[0].found[0].key)
+            assert a.tests.results.lookup(rk) is .Some(r) && r.state is .Unset
+        }?
+    }
+}
+
+test "testing: real blood project discovery, run all and run at cursor" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        test_at_work { mut a, dir =>
+            if find_on_path("blood", a.environ) == "blood" { return }
+            assert (try t_write("$dir/package.blood", "Package {\n    name: \"demo\"\n    version: \"0.1.0\"\n    src: \"src\"\n    caps: []\n    test_caps: []\n    deps: []\n}\n")).is_ok()
+            let src = "namespace demo\n\ntest \"adds\" {\n    assert 1 + 1 == 2\n}\n\ntest \"breaks\" {\n    assert 1 == 2\n}\n"
+            let p = "$dir/src/demo_tests.blood"
+            assert (try t_write(p, src)).is_ok()
+            assert a.open(p)
+
+            let live: Vec<LiveTest> = []
+            defer end_tests(move live)
+
+            a.discover_tests(true)
+            assert a.pump_tests_until_done(mut live, 20_000)
+            assert a.tests.files.len() == 1 && a.tests.files[0].found.len() == 2
+
+            // Run all tests with real `blood test --format=json`.
+            a.run(.Test { act: .RunAll })
+            assert a.pump_tests_until_done(mut live, 20_000)
+            let ok_pass = false
+            let ok_fail = false
+            for ft in a.tests.files[0].found {
+                let .Some(res) = a.tests.results.lookup(result_key(0, ft.key)) else { continue }
+                if ft.key == "demo.adds" && res.state is .Passed { ok_pass = true }
+                if ft.key == "demo.breaks" && res.state is .Failed && !res.notes.is_empty() { ok_fail = true }
+            }
+            assert ok_pass && ok_fail
+            assert a.inline_notes_for(0).len() == 1
+
+            // Clear results, move cursor into `test "adds"`, and run just the test at cursor.
+            a.run(.Test { act: .Clear })
+            a.go_to(3, 1)
+            a.run(.Test { act: .RunCursor })
+            assert a.pump_tests_until_done(mut live, 20_000)
+            assert a.tests.results.lookup(result_key(0, "demo.adds")) is .Some(r1) && r1.state is .Passed
+            assert a.tests.results.lookup(result_key(0, "demo.breaks")) is .None
+        }?
+    }
+}
+
+test "testing: real cargo project discovery, execution and rerun failed" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        test_at_work { mut a, dir =>
+            if find_on_path("cargo", a.environ) == "cargo" { return }
+            assert (try t_write("$dir/Cargo.toml", "[package]\nname = \"tiny_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")).is_ok()
+            let rs = """
+                #[cfg(test)]
+                mod tests {
+                    #[test]
+                    fn good() { assert_eq!(2 + 2, 4); }
+
+                    #[test]
+                    fn bad() { assert_eq!(2 + 2, 5); }
+
+                    #[test]
+                    #[ignore]
+                    fn later() {}
+                }
+                """
+            let p = "$dir/src/lib.rs"
+            assert (try t_write(p, rs)).is_ok()
+            assert a.open(p)
+
+            let live: Vec<LiveTest> = []
+            defer end_tests(move live)
+
+            a.discover_tests(false)
+            assert a.tests.files.len() == 1 && a.tests.files[0].found.len() == 3
+
+            a.run(.Test { act: .RunAll })
+            assert a.pump_tests_until_done(mut live, 30_000)
+
+            let (ok_p, ok_f, ok_s) = (false, false, false)
+            for ft in a.tests.files[0].found {
+                let .Some(res) = a.tests.results.lookup(result_key(0, ft.key)) else { continue }
+                if ft.key == "lib|tests::good" && res.state is .Passed { ok_p = true }
+                if ft.key == "lib|tests::bad" && res.state is .Failed && !res.notes.is_empty() && res.notes[0].path == p { ok_f = true }
+                if ft.key == "lib|tests::later" && res.state is .Skipped { ok_s = true }
+            }
+            assert ok_p && ok_f && ok_s
+            assert a.inline_notes_for(0).len() == 1
+
+            // Rerun Failed runs only `bad`.
+            a.run(.Test { act: .RunFailed })
+            assert a.pump_tests_until_done(mut live, 30_000)
+            assert a.tests.runs.len() == 2 && a.tests.runs[1].waiting.len() == 1
+        }?
+    }
+}
+
+test "testing: watcher rescans only changed files after discovery and ignores before" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        test_at_work { mut a, dir =>
+            let p = "$dir/test_watch.py"
+            assert (try t_write(p, "def test_a():\n    pass\n")).is_ok()
+            // Before discovery, watcher events do nothing (no process flood).
+            a.heard(p, true)
+            assert a.tests.dirty_files.is_empty() && !a.tests.discovered
+
+            // Discover once.
+            a.discover_tests(false)
+            assert a.tests.files.len() == 1 && a.tests.files[0].found.len() == 1
+
+            // Modify file on disk and notify watcher.
+            assert (try t_write(p, "def test_a():\n    pass\n\ndef test_b():\n    pass\n")).is_ok()
+            a.heard(p, true)
+            assert a.tests.dirty_files.contains(p)
+            a.now += 500 * MS
+            a.test_tick()
+            assert a.tests.files[0].found.len() == 2
+        }?
+    }
+}
+
+test "testing: sidebar keyboard navigation, filter chips, sort, view mode and results dock" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        test_at_work { mut a, dir =>
+            let p = "$dir/test_ui.py"
+            assert (try t_write(p, "def test_alpha():\n    pass\n\ndef test_beta():\n    assert False\n")).is_ok()
+            assert a.open(p)
+            a.run(.Test { act: .View })
+            a.tests.jobs.clear() // keep synchronous
+            assert a.side_open && a.panel is .Tests && a.focus is .Tests
+
+            // Apply results directly.
+            a.apply_test_says(0, 1, false, [
+                .Ended { file: "test_ui.py", names: ["test_alpha"], key: "test_ui.py::test_alpha", state: .Passed, ms: .Some(1.0), message: "", at_file: "", at_line: 0, output: "" }
+                .Ended { file: "test_ui.py", names: ["test_beta"], key: "test_ui.py::test_beta", state: .Failed, ms: .Some(5.0), message: "AssertionError", at_file: "test_ui.py", at_line: 5, output: "boom" }
+            ])
+
+            // Toggle @failed filter chip -> only test_beta (and its file node) remain visible.
+            a.test_press(.FilterFlag { n: 0 }, 1)
+            assert a.tests.filter.buf.all().contains("@failed")
+            assert a.visible_test_nodes().len() == 2
+
+            // Toggle @failed off -> all 3 nodes (file + 2 tests) visible.
+            a.test_press(.FilterFlag { n: 0 }, 1)
+            assert a.visible_test_nodes().len() == 3
+
+            // Cycle sort & toggle flat list mode.
+            a.run(.Test { act: .Sort })
+            assert a.tests.sort is .Status
+            a.run(.Test { act: .ViewMode })
+            assert a.tests.list && a.visible_test_nodes().len() == 2
+            a.run(.Test { act: .ViewMode })
+            assert !a.tests.list
+
+            // Keyboard navigation: down/up/left collapses file node.
+            a.tests.at = .Some(0)
+            assert a.test_key("left")
+            assert a.visible_test_nodes().len() == 1
+            assert a.test_key("right")
+            assert a.visible_test_nodes().len() == 3
+
+            // NextFail jumps to failing line in editor.
+            a.go_to(0, 1)
+            a.run(.Test { act: .NextFail })
+            assert a.files[0].doc.buf.line_of(a.files[0].doc.cursor().head) == 4
+
+            // Test Results dock paints and lists results.
+            a.run(.Test { act: .Results })
+            assert a.dock.open && a.dock.tab is .TestResults
+            a.paint()
+            assert a.canvas.words().contains("test_beta")
+            assert a.test_results_key("down")
+
+            // Clear resets results.
+            a.run(.Test { act: .Clear })
+            assert a.tests.results.is_empty() && a.test_result_rows().is_empty()
+        }?
+    }
+}
+

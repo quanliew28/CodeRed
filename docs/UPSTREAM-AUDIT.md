@@ -323,6 +323,19 @@ Read at commit 2b340e8, and the nbformat 4 documentation and schema from nbforma
 
 Not upstream's: the editor keeps the file's own text as the document and splices it, so there is one undo list, and what a run puts out is a step in it. "Jupyter: Restart Kernel" is the Jupyter extension's command, which was not read. Upstream's tests were not ported.
 
+## Testing
+
+From `workbench/contrib/testing`:
+
+- States and rollup priority (`statePriority`): `Unset < Skipped < Passed < Queued < Failed < Errored < Running`.
+- Progress wording (`getTestProgressText`) never rounds up to 100% when any test failed, and durations follow `formatDuration` (`1.2ms`, `42ms`, `2.3s`).
+- Tree sorting (`TreeSorter`): by duration or status when chosen, then by file line, then name. Single-folder paths collapse and a single project root is elided.
+- Filter syntax: plain words, `!word` exclusions (later word wins), `@failed`, `@executed`, and `@doc`.
+- Commands and chords: `testing.runAll` (`Cmd+; A` / `Ctrl+; A`), `testing.runCurrentFile` (`Cmd+; F`), `testing.runAtCursor` (`Cmd+; C`), `testing.reRunFailTests` (`Cmd+; E`), `testing.reRunLastRun` (`Cmd+; L`), `testing.cancelRun` (`Cmd+; Cmd+X`), `testing.refreshTests` (`Cmd+; Cmd+R`), `testing.showMostRecentOutput` (`Cmd+; Cmd+O`), `testing.openOutputPeek` (`Cmd+; M`), plus `workbench.view.testing.focus` and `workbench.panel.testResults.view.focus`.
+- Settings: `testing.saveBeforeTest`, `testing.automaticallyOpenResults` (and `testing.openTesting`), `testing.gutterEnabled`, `testing.showAllMessages`, `testing.countBadge`, `testing.defaultGutterClickAction`.
+
+Not upstream's: CodeRed ships built-in runners (Python `unittest`/`pytest`, Rust `cargo test`, Go `go test -json`, Vitest, Jest, Blood `blood test`) instead of extension test controllers. Discovery and execution stay off in untrusted folders, wait until Testing is opened or a test command is used, and kill child process groups on cancel or untrust. Debugging individual tests is omitted because `app/src/debug.blood` launches only explicit `launch.json` configurations.
+
 ## Upstream tests to port
 
 Paths relative to `src/vs/editor/`. Porting these copies MIT code: keep the notice (see `THIRD_PARTY_NOTICES.md`). Convert columns from UTF-16 to bytes for non-ASCII cases.
