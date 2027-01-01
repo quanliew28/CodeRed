@@ -156,3 +156,153 @@ test "the bar's keys and clicks open lists, unfold them and go where they say" {
         }?
     }
 }
+
+priv fn kinds_said(all: Vec<EditorKind>) -> str { std.text.join([k.label() for k in all], " > ") }
+
+test "breadcrumbs settings have their defaults, parse in every layer and allow language overrides" {
+    let d = Settings.parse("")
+    assert d.crumbs_editor_type && !d.crumbs_untitled && d.of("cpp").crumbs_separator == "."
+    let s = Settings.parse("{ \"breadcrumbs.showEditorType\": false, \"breadcrumbs.showInUntitledFiles\": true, \"breadcrumbs.symbolPathSeparator\": \"::\", \"[rust]\": { \"breadcrumbs.symbolPathSeparator\": \" -> \" } }")
+    assert !s.crumbs_editor_type && s.crumbs_untitled
+    assert s.of("cpp").crumbs_separator == "::" && s.of("rust").crumbs_separator == " -> "
+    assert unused_settings("{ \"breadcrumbs.showEditorType\": false, \"breadcrumbs.showInUntitledFiles\": true, \"breadcrumbs.symbolPathSeparator\": \".\" }", false).is_empty()
+}
+
+test "breadcrumbs on untitled files follow showInUntitledFiles and navigate their symbols" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, _dir =>
+            a.w = 1200.0
+            a.h = 800.0
+            a.run(.NewFile)
+            a.pasted("class Box {\n    void open() {\n        int n = 0;\n    }\n};\n")
+            let i = a.here() ?? 0
+            a.files[i].symbols = [sym("Box", 5, 0, 4), sym("open", 6, 1, 3)]
+            a.files[i].doc.set_cursor(a.files[i].doc.buf.line_start(1) + 4)
+            // Off by default, even with symbols.
+            assert a.crumbs_h(0) == 0.0 && a.crumbs_of(0).is_empty()
+            a.settings = Settings.parse("{ \"breadcrumbs.showInUntitledFiles\": true }")
+            assert a.can_crumb(i) && a.crumbs_h(0) == CRUMBS_H
+            assert labels(a.crumbs_of(0)) == "Box > open"
+            a.paint()
+            let f = a.frame().groups[0]
+            assert f.text.y == f.crumbs.y + CRUMBS_H && a.canvas.words().contains("open")
+            // The symbols' list works from the bar as it does for saved files.
+            a.keys("cmd+shift+.")
+            assert rows_now(a) == "0Box 1open" && row_on(a) == "open"
+            a.keys("up enter")
+            assert a.crumbing is .None && a.files[i].doc.buf.line_of(a.files[i].doc.cursor().head) == 0
+            // Copying the symbol path works here too.
+            a.files[i].doc.set_cursor(a.files[i].doc.buf.line_start(1) + 4)
+            a.run(.CrumbsCopyPath)
+            assert a.wants.len() == 1 && a.wants[0] is .ClipSet { text } && text == "Box.open"
+        }?
+    }
+}
+
+test "Copy Breadcrumbs Path joins shown symbols by symbolPathSeparator and its override" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            let text = "class Box {\n    void open() {\n        int n = 0;\n    }\n    void close() {}\n};\n"
+            assert (try write("$dir/a.cpp", text)).is_ok()
+            assert a.open("$dir/a.cpp")
+            let i = a.here() ?? 0
+            a.files[i].symbols = [sym("Box", 5, 0, 5), sym("open", 6, 1, 3), sym("n", 13, 2, 2), sym("close", 6, 4, 4)]
+            a.go_to(2, 0)
+            assert labels(a.crumbs_of(0)) == "a.cpp > Box > open > n"
+            // Default separator, and the command's id.
+            assert a.commands.any({ (c: Command) -> bool => c.id == "breadcrumbs.copyPath" })
+            a.run(.CrumbsCopyPath)
+            assert a.wants.len() == 1 && a.wants[0] is .ClipSet { text } && text == "Box.open.n"
+            // A language override is used for a file of that language.
+            a.settings = Settings.parse("{ \"[cpp]\": { \"breadcrumbs.symbolPathSeparator\": \"::\" } }")
+            a.run(.CrumbsCopyPath)
+            assert a.wants.len() == 2 && a.wants[1] is .ClipSet { text } && text == "Box::open::n"
+            // Hidden kinds stop the chain, as they do for the bar.
+            a.settings = Settings.parse("{ \"[cpp]\": { \"breadcrumbs.symbolPathSeparator\": \"::\", \"breadcrumbs.showMethods\": false } }")
+            assert a.crumb_symbol_path() == Option<str>.Some("Box")
+            a.settings = Settings.parse("{ \"[cpp]\": { \"breadcrumbs.symbolPathSeparator\": \"::\", \"breadcrumbs.showClasses\": false } }")
+            assert a.crumb_symbol_path() is .None
+            // Turning symbol breadcrumbs or the bar off leaves nothing to copy.
+            a.settings = Settings.parse("{ \"breadcrumbs.symbolPath\": \"off\" }")
+            assert a.crumb_symbol_path() is .None
+            a.settings = Settings.parse("{ \"breadcrumbs.enabled\": false }")
+            assert a.crumb_symbol_path() is .None
+            a.settings = Settings.parse("")
+            // A cursor outside any symbol has only the ellipsis placeholder.
+            a.go_to(6, 0)
+            assert labels(a.crumbs_of(0)) == "a.cpp > \u{2026}" && a.crumb_symbol_path() is .None
+            let before = a.wants.len()
+            a.run(.CrumbsCopyPath)
+            assert a.wants.len() == before
+            // symbolPath=last only shortens the bar; copying still copies the whole shown chain.
+            a.go_to(2, 0)
+            a.settings = Settings.parse("{ \"breadcrumbs.symbolPath\": \"last\" }")
+            assert labels(a.crumbs_of(0)) == "a.cpp > n" && a.crumb_symbol_path() == Option<str>.Some("Box.open.n")
+        }?
+    }
+}
+
+test "the breadcrumbs editor type button switches supported editors and follows showEditorType" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.w = 1200.0
+            a.h = 800.0
+            assert (try write("$dir/a.txt", "one\n")).is_ok()
+            assert a.open("$dir/a.txt")
+            // One editor type: no button, as upstream shows it only for a more specialized editor.
+            a.paint()
+            assert kinds_said(a.editor_kinds(0)) == "Text Editor"
+            assert !a.canvas.spots.any({ (s: Spot) -> bool => s.act == (Act.CrumbType { group: 0 }) })
+            assert !a.canvas.words().contains("Text Editor")
+
+            // A notebook can be shown as cells or as its JSON text.
+            let json = "{\"cells\": [{\"cell_type\": \"code\", \"execution_count\": null, \"metadata\": {}, \"outputs\": [], \"source\": [\"x = 1\"]}], \"metadata\": {\"language_info\": {\"name\": \"python\"}}, \"nbformat\": 4, \"nbformat_minor\": 5}"
+            assert (try write("$dir/a.ipynb", json)).is_ok()
+            assert a.open("$dir/a.ipynb") && a.book_here() is .Some(_)
+            let ni = a.here() ?? 0
+            a.paint()
+            assert kinds_said(a.editor_kinds(0)) == "Text Editor > Notebook Editor"
+            assert a.current_editor_kind(0) == .Notebook
+            assert a.canvas.spots.any({ (s: Spot) -> bool => s.act == (Act.CrumbType { group: 0 }) }) && a.canvas.words().contains("Notebook Editor")
+            assert a.names().any({ (n: Named) -> bool => n.label == "Editor: Notebook Editor" })
+            // The dropdown lists the available editors with the current one ticked.
+            assert a.press_on(.CrumbType { group: 0 })
+            assert a.menu is .Some(_)
+            if a.menu is .Some(m) {
+                assert m.items.len() == 2 && m.items[0].0 == "Text Editor" && m.items[1].0 == "Notebook Editor"
+                assert m.ticks == [1u64]
+            }
+            a.keys("down enter")
+            assert a.menu is .None && a.current_editor_kind(0) == .Text && a.book_here() is .None
+            assert a.groups[0].tabs[a.groups[0].at].raw_text && !a.files[ni].doc.read_only && a.text() == json
+            a.paint()
+            assert a.canvas.words().contains("Text Editor") && !a.canvas.words().contains("Notebook Editor")
+            assert a.press_on(.CrumbType { group: 0 })
+            a.keys("up enter")
+            assert a.current_editor_kind(0) == .Notebook && a.book_here() is .Some(_) && a.files[ni].doc.read_only && !a.groups[0].tabs[a.groups[0].at].raw_text
+            // Off hides the button; on brings it back.
+            a.settings = Settings.parse("{ \"breadcrumbs.showEditorType\": false }")
+            a.paint()
+            assert !a.canvas.spots.any({ (s: Spot) -> bool => s.act == (Act.CrumbType { group: 0 }) }) && !a.canvas.words().contains("Notebook Editor")
+            a.settings = Settings.parse("")
+            a.paint()
+            assert a.canvas.spots.any({ (s: Spot) -> bool => s.act == (Act.CrumbType { group: 0 }) })
+
+            // A diff view can go back to the plain text editor.
+            assert (try write("$dir/b.txt", "one\ntwo\n")).is_ok()
+            assert a.open("$dir/b.txt")
+            a.set_diff(true)
+            a.paint()
+            assert kinds_said(a.editor_kinds(0)) == "Text Editor > Text Diff Editor" && a.current_editor_kind(0) == .Diff
+            assert a.canvas.words().contains("Text Diff Editor")
+            assert a.press_on(.CrumbType { group: 0 })
+            a.keys("down enter")
+            assert a.current_editor_kind(0) == .Text && !a.groups[0].tabs[a.groups[0].at].diff
+            a.paint()
+            assert kinds_said(a.editor_kinds(0)) == "Text Editor > Text Diff Editor" && a.canvas.words().contains("Text Editor")
+            assert a.press_on(.CrumbType { group: 0 })
+            a.keys("up enter")
+            assert a.current_editor_kind(0) == .Diff && a.groups[0].tabs[a.groups[0].at].diff
+        }?
+    }
+}

@@ -8,7 +8,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 
 | Namespace | Supported | Partly | Not yet | Doesn't apply |
 |---|---|---|---|---|
-| `breadcrumbs` | 31 | 0 | 3 | 0 |
+| `breadcrumbs` | 33 | 1 | 0 | 0 |
 | `debug` | 0 | 0 | 35 | 0 |
 | `editor` | 126 | 1 | 134 | 35 |
 | `explorer` | 13 | 0 | 14 | 0 |
@@ -19,16 +19,18 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `search` | 12 | 0 | 23 | 0 |
 | `window` | 10 | 1 | 18 | 4 |
 | `workbench` | 21 | 1 | 164 | 0 |
-| `zenMode` | 9 | 0 | 0 | 0 |
-| All | 245 | 3 | 540 | 39 |
+| `zenMode` | 8 | 1 | 0 | 0 |
+| All | 246 | 5 | 537 | 39 |
 
 ## Partly
 
 | Setting | Default | What differs |
 |---|---|---|
+| `breadcrumbs.showEditorType` | true | The picker covers built-in editors only and lacks default and open-to-side choices. |
 | `editor.cursorBlinking` | blink | `smooth`, `phase` and `expand` blink as `blink` does |
 | `window.title` | by platform | `${remoteName}` and `${folderLocation}` are empty |
 | `workbench.tree.indent` | 8 | the explorer only; its folder marks take the room they always did |
+| `zenMode.silentNotifications` | true | Hides non-prompt messages including errors because notifications lack severity. |
 
 ## Doesn't apply
 
@@ -94,6 +96,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `breadcrumbs.showFields` | true |
 | `breadcrumbs.showFiles` | true |
 | `breadcrumbs.showFunctions` | true |
+| `breadcrumbs.showInUntitledFiles` | false |
 | `breadcrumbs.showInterfaces` | true |
 | `breadcrumbs.showKeys` | true |
 | `breadcrumbs.showMethods` | true |
@@ -110,6 +113,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `breadcrumbs.showTypeParameters` | true |
 | `breadcrumbs.showVariables` | true |
 | `breadcrumbs.symbolPath` | on |
+| `breadcrumbs.symbolPathSeparator` | . |
 | `breadcrumbs.symbolSortOrder` | position |
 
 ### editor
@@ -374,17 +378,8 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `zenMode.hideStatusBar` | true |
 | `zenMode.restore` | true |
 | `zenMode.showTabs` | multiple |
-| `zenMode.silentNotifications` | true |
 
 ## Not yet
-
-### breadcrumbs
-
-| Setting | Default |
-|---|---|
-| `breadcrumbs.showEditorType` | true |
-| `breadcrumbs.showInUntitledFiles` | false |
-| `breadcrumbs.symbolPathSeparator` | . |
 
 ### debug
 

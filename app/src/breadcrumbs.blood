@@ -24,12 +24,19 @@ pub struct CrumbList { pub rows: Vec<CrumbRow> = [], pub at: u64 = 0, pub top: u
 /// The bar of group `group` has the keyboard, on part `at` of it.
 pub struct Crumbing { pub group: u64, pub file: u64, pub at: u64, pub list: Option<CrumbList> = .None }
 
+/// Whether file `i` can have breadcrumbs: a saved file can; an untitled text can when
+/// `breadcrumbs.showInUntitledFiles` is on; a Git view or other pathless view can't.
+pub fn App.can_crumb(a: App, i: u64) -> bool {
+    if !a.files[i].path.is_empty() { return true }
+    if !a.files[i].view.is_empty() { return false }
+    a.settings.crumbs_untitled
+}
+
 /// The file in front of group `g`, if a bar goes with it.
 priv fn App.crumbed(a: App, g: u64) -> Option<u64> {
     if g >= a.groups.len() || a.groups[g].tabs.is_empty() { return .None }
     let .Some(i) = a.index(a.groups[g].tabs[a.groups[g].at].file) else { return .None }
-    // A text that belongs to no file has none, as upstream has it for untitled ones.
-    if a.files[i].path.is_empty() { .None } else { .Some(i) }
+    if a.can_crumb(i) { .Some(i) } else { .None }
 }
 
 /// Whether breadcrumbs are shown: `breadcrumbs.enabled`, unless zen mode is hiding them.
@@ -116,6 +123,38 @@ priv fn rows_below(items: Vec<codered.lsp.Symbol>, order: Vec<u64>, up: Vec<Opti
 
 // --- the bar ------------------------------------------------------------------------------------------------
 
+/// The symbol chain the bar shows for file `i` in group `g`, stopping before the first hidden kind.
+priv fn App.shown_symbols(a: App, g: u64, i: u64) -> Vec<u64> {
+    let (sels, main) = a.sels_of(g, i)
+    let head = std.num.min(sels[std.num.min(main, sels.len() - 1)].head, a.files[i].doc.buf.len())
+    let chain = symbol_chain(a.files[i].symbols, a.files[i].place_of(head))
+    let hidden = a.format_of(i).crumbs_hidden
+    let shown: Vec<u64> = []
+    // Nothing inside one that's left out shows either.
+    for k in chain { if !shows(hidden, a.files[i].symbols[k].kind) { break }; shown.push(k) }
+    shown
+}
+
+/// The text `breadcrumbs.copyPath` puts on the clipboard: the shown symbol labels joined by
+/// `breadcrumbs.symbolPathSeparator`, for the active file's language. None when there is nothing
+/// to copy: no visible bar, no symbols shown, or no symbol under the cursor.
+pub fn App.crumb_symbol_path(a: App) -> Option<str> {
+    if !a.settings.crumbs || a.crumbs_h(a.group) <= 0.0 { return .None }
+    let .Some(i) = a.crumbed(a.group) else { return .None }
+    if a.settings.crumbs_symbols == "off" { return .None }
+    if !a.crumbs_of(a.group).any({ (c: Crumb) -> bool => c.symbol }) { return .None }
+    let shown = a.shown_symbols(a.group, i)
+    let labels: Vec<str> = []
+    for k in shown { let name = a.files[i].symbols[k].name.trim(); if !name.is_empty() { labels.push(name.clone()) } }
+    if labels.is_empty() { return .None }
+    .Some(std.text.join(labels, a.format_of(i).crumbs_separator.clone()))
+}
+
+pub fn App.copy_crumb_path(mut a: App) {
+    let .Some(path) = a.crumb_symbol_path() else { return }
+    a.wants.push(.ClipSet { text: path })
+}
+
 /// The parts of the bar of group `g`.
 pub fn App.crumbs_of(a: App, g: u64) -> Vec<Crumb> {
     let out: Vec<Crumb> = []
@@ -139,17 +178,83 @@ pub fn App.crumbs_of(a: App, g: u64) -> Vec<Crumb> {
         if a.settings.crumbs_file == "last" && out.len() > 1 { let last = out[out.len() - 1].clone(); out = [last] }
     }
     if a.settings.crumbs_symbols == "off" || a.files[i].symbols.is_empty() { return out }
-    let (sels, main) = a.sels_of(g, i)
-    let head = std.num.min(sels[std.num.min(main, sels.len() - 1)].head, a.files[i].doc.buf.len())
-    let chain = symbol_chain(a.files[i].symbols, a.files[i].place_of(head))
-    let hidden = a.format_of(i).crumbs_hidden
-    let shown: Vec<u64> = []
-    // Nothing inside one that's left out shows either.
-    for k in chain { if !shows(hidden, a.files[i].symbols[k].kind) { break }; shown.push(k) }
+    let shown = a.shown_symbols(g, i)
     let from = if a.settings.crumbs_symbols == "last" && shown.len() > 0 { shown.len() - 1 } else { 0 }
     for n in from..shown.len() { let k = shown[n]; out.push(Crumb { label: a.files[i].symbols[k].name.trim().clone(), symbol: true, at: .Some(k) }) }
     if shown.is_empty() { out.push(Crumb { label: "\u{2026}", symbol: true }) }
     out
+}
+
+/// The editor types that can show the file in group `g`, as CodeRed has them. The picker only
+/// appears when there is more than one: a valid notebook can be shown as a notebook or raw text,
+/// and a diff view can be shown as text. Other files have only the text editor.
+pub fn EditorKind.label(k: EditorKind) -> str {
+    match k { .Text => "Text Editor", .Notebook => "Notebook Editor", .Diff => "Text Diff Editor" }
+}
+
+pub fn App.valid_book(a: App, file: u64) -> bool {
+    match a.book_of(file) { .Some(k) => a.books[k].bad.is_empty(), .None => false }
+}
+
+pub fn App.editor_kinds(a: App, g: u64) -> Vec<EditorKind> {
+    let out: Vec<EditorKind> = []
+    let .Some(i) = a.crumbed(g) else { return out }
+    let t = a.groups[g].tabs[a.groups[g].at]
+    out.push(.Text)
+    if a.valid_book(t.file) { out.push(.Notebook) }
+    if t.diff || t.diff_ready || !a.files[i].view.is_empty() || !a.files[i].base.marks.is_empty() { out.push(.Diff) }
+    out
+}
+
+pub fn App.current_editor_kind(a: App, g: u64) -> EditorKind {
+    if g >= a.groups.len() || a.groups[g].tabs.is_empty() { return .Text }
+    let t = a.groups[g].tabs[a.groups[g].at]
+    if t.diff { return .Diff }
+    if a.valid_book(t.file) && !t.raw_text { return .Notebook }
+    .Text
+}
+
+/// Switches the file in group `g` to another of CodeRed's editor types.
+pub fn App.set_editor_kind(mut a: App, g: u64, kind: EditorKind) needs { std.sys.Fs, std.sys.Process } {
+    if g >= a.groups.len() || a.groups[g].tabs.is_empty() { return }
+    let at = a.groups[g].at
+    let file = a.groups[g].tabs[at].file
+    let .Some(i) = a.index(file) else { return }
+    let book = a.valid_book(file)
+    match kind {
+        .Text => { a.groups[g].tabs[at].diff = false; a.groups[g].tabs[at].raw_text = book }
+        .Notebook => { if !book { return }; a.groups[g].tabs[at].diff = false; a.groups[g].tabs[at].raw_text = false }
+        .Diff => {
+            let t = a.groups[g].tabs[at]
+            if !(t.diff || t.diff_ready || !a.files[i].view.is_empty() || !a.files[i].base.marks.is_empty()) { return }
+            a.groups[g].tabs[at].diff = true
+            a.groups[g].tabs[at].diff_ready = true
+            a.groups[g].tabs[at].raw_text = false
+        }
+    }
+    a.to_group(g)
+    a.sync_books()
+    a.focus = .Editor
+    a.menu = .None
+    a.stale = true
+}
+
+/// Opens the menu of the editor types available in group `g`, beside its button.
+pub fn App.open_editor_menu(mut a: App, g: u64) needs { std.sys.Fs } {
+    let kinds = a.editor_kinds(g)
+    if kinds.len() <= 1 || !a.settings.crumbs_editor_type || !a.settings.crumbs { return }
+    let cur = a.current_editor_kind(g)
+    let items: Vec<(str, Cmd)> = []
+    let ticks: Vec<u64> = []
+    for k in 0..kinds.len() {
+        items.push((kinds[k].label(), .EditorType { kind: kinds[k] }))
+        if kinds[k] == cur { ticks.push(k) }
+    }
+    let x: f32 = 0.0
+    let y: f32 = 0.0
+    for s in a.canvas.spots { if s.act == (Act.CrumbType { group: g }) { x = s.at.x; y = s.at.y + s.at.h } }
+    a.menu = .Some(Menu { x, y, items: move items, ticks: move ticks })
+    a.stale = true
 }
 
 pub fn App.paint_crumbs(mut a: App, g: u64, at: ui.Rect) {
@@ -159,6 +264,11 @@ pub fn App.paint_crumbs(mut a: App, g: u64, at: ui.Rect) {
     let .Some(i) = a.crumbed(g) else { return }
     let parts = a.crumbs_of(g)
     let focused: Option<u64> = match a.crumbing { .Some(c) => if c.group == g && c.file == a.files[i].id && !parts.is_empty() { .Some(std.num.min(c.at, parts.len() - 1)) } else { .None }, .None => .None }
+    let kinds = a.editor_kinds(g)
+    let show_type = a.settings.crumbs_editor_type && kinds.len() > 1
+    let type_label = a.current_editor_kind(g).label()
+    let type_w: f32 = if show_type { a.canvas.width(type_label, T_UI) + 30.0 } else { 0.0 }
+    let room = std.f32.max(at.w - type_w, 0.0)
     let icons = a.settings.crumbs_icons
     let widths: Vec<f32> = []
     for k in 0..parts.len() {
@@ -169,13 +279,13 @@ pub fn App.paint_crumbs(mut a: App, g: u64, at: ui.Rect) {
     let end: f32 = 8.0
     let last = focused ?? if parts.is_empty() { 0 } else { parts.len() - 1 }
     for k in 0..parts.len() { if k <= last { end += widths[k] + if k > 0 { 14.0 } else { 0.0 } } }
-    let x = at.x + 8.0 - std.f32.max(end - (at.w - 8.0), 0.0)
+    let x = at.x + 8.0 - std.f32.max(end - (room - 8.0), 0.0)
     for k in 0..parts.len() {
         if k > 0 { a.canvas.icon(rect(x, at.y, 14.0, at.h), "chevron.right", 8.0, t.faint); x += 14.0 }
         let r = rect(x, at.y, widths[k], at.h)
         x += widths[k]
         if r.x + r.w <= at.x { continue }
-        if r.x >= at.x + at.w { break }
+        if r.x >= at.x + room { break }
         let hot = a.canvas.spot(r, .Crumb { group: g, at: k }, .Hand)
         let on = focused == Option<u64>.Some(k)
         if on { a.canvas.fill(r, t.select, 3.0) }
@@ -190,6 +300,13 @@ pub fn App.paint_crumbs(mut a: App, g: u64, at: ui.Rect) {
             from += a.file_glyph(parts[k].path.clone(), parts[k].label.clone(), false, false, from, r.y, r.h)
         }
         let _ = a.canvas.label(rect(from, r.y, r.x + r.w - from, r.h), parts[k].label, T_UI, ink)
+    }
+    if show_type {
+        let r = rect(at.x + at.w - type_w - 4.0, at.y + 2.0, type_w, at.h - 4.0)
+        let hot = a.canvas.spot(r, .CrumbType { group: g }, .Hand)
+        if hot { a.canvas.fill(r, t.active, 3.0) }
+        let _ = a.canvas.label(rect(r.x + 6.0, r.y, r.w - 24.0, r.h), type_label, T_UI, if hot { t.text } else { t.dim })
+        a.canvas.icon(rect(r.x + r.w - 18.0, r.y, 16.0, r.h), "chevron.down", 8.5, if hot { t.text } else { t.dim })
     }
 }
 
