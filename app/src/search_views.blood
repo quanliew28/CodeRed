@@ -1,0 +1,253 @@
+/// `search.*` settings of the Search view, and following links while walking a folder.
+namespace codered
+
+pub struct SearchViews {
+    /// `search.useReplacePreview`.
+    pub preview: bool = true
+    /// `search.seedOnFocus`.
+    pub seed_focus: bool = false
+    /// `search.decorations.colors` and `badges`.
+    pub colours: bool = true
+    pub badges: bool = true
+    /// `search.actionsPosition` is "auto".
+    pub actions_auto: bool = false
+    /// `search.followSymlinks`.
+    pub follow: bool = true
+    /// `search.defaultViewMode` is "tree".
+    pub tree: bool = false
+    /// `search.quickOpen.includeSymbols`.
+    pub quick_symbols: bool = false
+    /// `search.globalFindClipboard`.
+    pub find_board: bool = false
+}
+
+pub fn SearchViews.take(mut s: SearchViews, v: std.json.Value) {
+    if v.get_view("search.useReplacePreview") is .Some(x) && x.as_bool() is .Some(b) { s.preview = b }
+    if v.get_view("search.seedOnFocus") is .Some(x) && x.as_bool() is .Some(b) { s.seed_focus = b }
+    if v.get_view("search.decorations.colors") is .Some(x) && x.as_bool() is .Some(b) { s.colours = b }
+    if v.get_view("search.decorations.badges") is .Some(x) && x.as_bool() is .Some(b) { s.badges = b }
+    if v.get_view("search.actionsPosition") is .Some(x) && x.as_str() is .Some(w) && (w == "auto" || w == "right") { s.actions_auto = w == "auto" }
+    if v.get_view("search.followSymlinks") is .Some(x) && x.as_bool() is .Some(b) { s.follow = b }
+    if v.get_view("search.quickOpen.includeSymbols") is .Some(x) && x.as_bool() is .Some(b) { s.quick_symbols = b }
+    if v.get_view("search.globalFindClipboard") is .Some(x) && x.as_bool() is .Some(b) { s.find_board = b }
+    if v.get_view("search.defaultViewMode") is .Some(x) && x.as_str() is .Some(w) && (w == "tree" || w == "list") { s.tree = w == "tree" }
+}
+
+/// What a walk does with the link at `path` in `dir`: `.Some(true)` goes into the folder it leads
+/// to, `.Some(false)` reads the file, and nothing leaves it. `seen` has the folders that links
+/// already led to, so that however they point at each other the walk ends.
+pub fn followed(path: str, dir: str, mut seen: Set<str>) -> Option<bool> needs { std.sys.Fs } {
+    // `stat` says what the link is, so where it leads is found first.
+    let real = match try std.sys.Fs.resolve(path) { .Ok(p) => clean(p), .Err(_) => return .None }
+    let there = try std.sys.Fs.stat(real)
+    let .Ok(st) = there else { return .None }
+    if st.kind is .File { return .Some(false) }
+    if !(st.kind is .Dir) { return .None }
+    let here = match try std.sys.Fs.resolve(dir) { .Ok(p) => clean(p), .Err(_) => return .None }
+    // A link back to a folder it is inside would never end.
+    if real == here || within(here, real) || seen.contains(real) { return .None }
+    let _ = seen.insert(real)
+    .Some(true)
+}
+
+/// The colour and badge of file `path` in the search results, from problems and Git.
+pub fn App.found_marks(a: App, path: str, wrong: Vec<(str, u64, u64)>) -> (Option<ui.Color>, str) {
+    let s = a.settings.searching
+    if !s.colours && !s.badges { return (.None, "") }
+    let git = if a.settings.git_marks { a.git.marks.lookup(path) ?? "" } else { "" }
+    let (bad, warned) = trouble_at(wrong, path, false)
+    let found = badge_of(bad, warned, git, false)
+    if found.is_empty() { return (.None, "") }
+    let ink: Option<ui.Color> = if !s.colours { .None } else if bad > 0 { .Some(a.theme.bad) } else if warned > 0 { .Some(a.theme.warn) } else { .Some(a.git_ink(git)) }
+    (ink, if s.badges { found } else { "" })
+}
+
+/// Where the buttons of a result row end: at the right, or with `search.actionsPosition` "auto"
+/// in a wide view, just after what the row says.
+pub fn App.actions_edge(a: App, r: ui.Rect, says: f32, buttons: u64) -> f32 {
+    let right = r.x + r.w - 6.0
+    if !a.settings.searching.actions_auto || r.w <= 640.0 { return right }
+    std.f32.min(right, r.x + says + 8.0 + buttons.to_f32() * 20.0)
+}
+
+/// `workbench.view.search`: shows the view, with the selection in the box only when
+/// `search.seedOnFocus` says so.
+pub fn App.show_search_view(mut a: App) {
+    if a.settings.searching.seed_focus { a.open_look(false); return }
+    a.side_open = true
+    a.panel = .Search
+    a.look.what.select_all()
+    a.focus = .In { field: .Look }
+    a.stale = true
+}
+
+// --- the results as a tree ---------------------------------------------------------------------------
+
+/// A row of the results: a folder in the tree view, else a file or one of its matches.
+pub struct LookRow { pub folder: str = "", pub label: str = "", pub depth: u64 = 0, pub file: u64 = 0, pub hit: Option<u64> = .None }
+
+/// Folders before files at each level, each by name.
+pub fn found_order(x: str, y: str) -> Ordering {
+    let p = [s.clone() for s in x.split("/")]
+    let q = [s.clone() for s in y.split("/")]
+    for i in 0..std.num.min(p.len(), q.len()) {
+        if p[i] == q[i] { continue }
+        let (one, two) = (i + 1 < p.len(), i + 1 < q.len())
+        if one != two { return if one { Ordering.Less } else { Ordering.Greater } }
+        return codered.core.name_order(p[i], q[i], .Mixed)
+    }
+    p.len().cmp(q.len())
+}
+
+/// The folders above `path` that are rows of the tree, the outermost first. With one folder open it
+/// isn't one of them.
+priv fn Look.folders_of(l: Look, path: str) -> Vec<str> {
+    let base = ""
+    for r in l.bases { if within(path, r) && r.len() > base.len() { base = r.clone() } }
+    let up: Vec<str> = []
+    let d = parent_of(path)
+    while d.len() > base.len() && within(d, base) { up.push(d.clone()); d = parent_of(d) }
+    if l.bases.len() > 1 && !base.is_empty() { up.push(base) }
+    [up[up.len() - 1 - i].clone() for i in 0..up.len()]
+}
+
+/// The rows of the results. A folder with nothing in it but one folder shares that one's row.
+pub fn Look.rows(l: Look) -> Vec<LookRow> {
+    let out: Vec<LookRow> = []
+    let direct: Set<str> = Set.new()
+    let many: Set<str> = Set.new()
+    let kid: Map<str, str> = Map.new()
+    if l.tree {
+        for f in l.found {
+            let chain = l.folders_of(f.path)
+            for i in 1..chain.len() {
+                let above = chain[i - 1].clone()
+                if kid.lookup(above) is .Some(was) { if was != chain[i] { let _ = many.insert(above) } } else { kid.insert(above, chain[i].clone()) }
+            }
+            if !chain.is_empty() { let _ = direct.insert(chain[chain.len() - 1].clone()) }
+        }
+    }
+    let before: Vec<str> = []
+    for k in 0..l.found.len() {
+        let depth: u64 = 0
+        let hidden = false
+        if l.tree {
+            let chain = l.folders_of(l.found[k].path)
+            let same: u64 = 0
+            while same < chain.len() && same < before.len() && chain[same] == before[same] { same += 1 }
+            let i: u64 = 0
+            while i < chain.len() {
+                let j = i
+                while j + 1 < chain.len() && !l.bases.contains(chain[j]) && !direct.contains(chain[j]) && !many.contains(chain[j]) { j += 1 }
+                if !hidden && j >= same {
+                    let label = base_name(chain[i])
+                    for n in i + 1..j + 1 { label = "$label${path_slash()}${base_name(chain[n])}" }
+                    out.push(LookRow { folder: chain[j].clone(), label, depth, file: k })
+                }
+                if l.shut.contains(chain[j]) { hidden = true }
+                depth += 1
+                i = j + 1
+            }
+            before = move chain
+        }
+        if hidden { continue }
+        out.push(LookRow { depth, file: k })
+        if l.found[k].open { for m in 0..l.found[k].hits.len() { out.push(LookRow { depth, file: k, hit: .Some(m) }) } }
+    }
+    out
+}
+
+/// The folder on line `n`, when a folder is there.
+pub fn Look.folder(l: Look, n: u64) -> Option<str> {
+    if !l.tree { return .None }
+    let rows = l.rows()
+    if n < rows.len() && !rows[n].folder.is_empty() { .Some(rows[n].folder.clone()) } else { .None }
+}
+
+/// Opens or shuts the folder on line `n`.
+pub fn App.fold_found(mut a: App, n: u64) {
+    let .Some(d) = a.look.folder(n) else { return }
+    if a.look.shut.contains(d) { let _ = a.look.shut.remove(d) } else { let _ = a.look.shut.insert(d.clone()) }
+    a.look.at = .Some(n)
+    a.stale = true
+}
+
+/// Takes every file under folder `d` off the list.
+pub fn App.drop_found_folder(mut a: App, d: str) {
+    let k = a.look.found.len()
+    while k > 0 {
+        k -= 1
+        if !within(a.look.found[k].path, d) { continue }
+        a.look.total -= a.look.found[k].hits.len()
+        let _ = try a.look.found.remove(k)
+    }
+    let n = a.look.lines()
+    if a.look.at is .Some(at) { a.look.at = if n == 0 { .None } else { .Some(std.num.min(at, n - 1)) } }
+    a.stale = true
+}
+
+/// Puts what was found in the order of the tree, or back in the order of the walk.
+pub fn App.order_found(mut a: App) {
+    let keys = [f.path.clone() for f in a.look.found]
+    let order = [i for i in 0..keys.len()]
+    let tree = a.look.tree
+    order.sort_by({ (x: u64, y: u64) -> Ordering => {
+        if tree { found_order(keys[x], keys[y]) } else { [s.clone() for s in keys[x].split("/")].cmp([s.clone() for s in keys[y].split("/")]) }
+    } })
+    let found = std.mem.take(mut a.look.found)
+    let spots: Vec<Option<LookFile>> = []
+    for f in move found { spots.push(.Some(move f)) }
+    for i in order { if std.mem.replace(mut spots[i], .None) is .Some(f) { a.look.found.push(move f) } }
+    a.look.at = .None
+}
+
+/// `search.action.viewAsTree` and `viewAsList`, which hold for the window over
+/// `search.defaultViewMode`.
+pub fn App.view_found(mut a: App, tree: bool) {
+    a.look.chosen_view = .Some(tree)
+    a.look.tree = tree
+    if !a.look.running { a.order_found() }
+    a.stale = true
+}
+
+// --- the Mac's find pasteboard ---------------------------------------------------------------------
+
+/// What `search.globalFindClipboard` last saw, and the errand reading it.
+pub struct FindBoard { pub reading: u64 = 0, pub seen: str = "", pub focused: bool = false, pub here: bool = false }
+
+pub fn FindBoard.new() -> FindBoard { FindBoard { here: std.os.target() is .MacOs } }
+
+priv fn App.board_errand(mut a: App, program: str, input: str) -> u64 {
+    a.errand_ids += 1
+    a.errands.push(Errand { id: a.errand_ids, lane: "find".clone(), argv: ["/usr/bin/$program", "-pboard", "find"], dir: "/", env: [("LC_CTYPE", "UTF-8")], input: std.bytes.of_str(input) })
+    a.errand_ids
+}
+
+/// As the search box gets the keyboard, reads what other programs last looked for.
+pub fn App.watch_find_board(mut a: App) {
+    let focused = a.focus == (Focus.In { field: .Look })
+    if focused && !a.find_board.focused && a.find_board.here && a.settings.searching.find_board { a.find_board.reading = a.board_errand("pbpaste", "") }
+    a.find_board.focused = focused
+}
+
+/// Hands what was looked for to other programs.
+pub fn App.write_find_board(mut a: App) {
+    let what = a.look.what.buf.all()
+    if !a.find_board.here || !a.settings.searching.find_board || what.is_empty() || a.focus != (Focus.In { field: .Look }) || what == a.find_board.seen { return }
+    a.find_board.seen = what.clone()
+    let _ = a.board_errand("pbcopy", what)
+}
+
+/// Takes the answer of an errand when it was ours.
+pub fn App.take_find_board(mut a: App, d: Done) -> bool {
+    if a.find_board.reading != d.id || d.id == 0 { return false }
+    a.find_board.reading = 0
+    let text = std.text.from_utf8_lossy(d.out)
+    if d.code != 0 || text.is_empty() || text == a.find_board.seen { return true }
+    a.find_board.seen = text.clone()
+    a.look.what = field(text)
+    a.look.what.select_all()
+    a.look_again(true)
+    a.stale = true
+    true
+}

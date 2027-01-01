@@ -1,0 +1,223 @@
+/// Typing in the explorer: going to a name by its first letters, and finding in the list.
+/// `workbench.list.typeNavigationMode`, `defaultFindMode`, `defaultFindMatchType` and
+/// `keyboardNavigation`.
+namespace codered
+
+pub struct FindSettings {
+    /// `workbench.list.typeNavigationMode` is "trigger".
+    pub on_asking: bool = false
+    /// `workbench.list.defaultFindMode`, empty when not set, and the older `keyboardNavigation`.
+    pub mode: str = ""
+    pub older: str = ""
+    /// `workbench.list.defaultFindMatchType` is "contiguous".
+    pub contiguous: bool = false
+}
+
+pub fn FindSettings.take(mut f: FindSettings, v: std.json.Value) {
+    if v.get_view("workbench.list.typeNavigationMode") is .Some(x) && x.as_str() is .Some(s) && (s == "automatic" || s == "trigger") { f.on_asking = s == "trigger" }
+    if v.get_view("workbench.list.defaultFindMode") is .Some(x) && x.as_str() is .Some(s) && (s == "highlight" || s == "filter") { f.mode = s.clone() }
+    if v.get_view("workbench.list.keyboardNavigation") is .Some(x) && x.as_str() is .Some(s) && (s == "simple" || s == "highlight" || s == "filter") { f.older = s.clone() }
+    if v.get_view("workbench.list.defaultFindMatchType") is .Some(x) && x.as_str() is .Some(s) && (s == "fuzzy" || s == "contiguous") { f.contiguous = s == "contiguous" }
+}
+
+/// Whether finding hides what doesn't match. The older setting counts where the new one is unset.
+pub fn FindSettings.filters(f: FindSettings) -> bool { (if f.mode.is_empty() { f.older } else { f.mode }) == "filter" }
+
+/// How long after a letter the next one still adds to it.
+const TYPING_NS: u64 = 800_000_000
+
+@derive(std.Default)
+pub struct TreeFind {
+    /// The find box over the explorer, and what's in it.
+    pub open: bool = false
+    pub text: str = ""
+    pub filter: bool = false
+    pub contiguous: bool = false
+    /// What's been typed to go to a name, and when the last of it was.
+    priv typed: str = ""
+    priv typed_at: u64 = 0
+    /// `list.triggerTypeNavigation` was run, and typing goes to names until it stops.
+    priv asked: bool = false
+}
+
+/// The bytes of `name` that `pattern` matches, whatever their case: one stretch, or its letters in
+/// order when `contiguous` is off.
+pub fn found_in(name: str, pattern: str, contiguous: bool) -> Option<Vec<u64>> {
+    let have = std.text.ascii_lower_str(name)
+    let want = std.text.ascii_lower_str(pattern)
+    if want.is_empty() { return .None }
+    // A stretch is shown as one where there is one.
+    let at = have.find(want) ?? have.len()
+    if at < have.len() { return .Some([i for i in at..at + want.len()]) }
+    if contiguous { return .None }
+    let out: Vec<u64> = []
+    let h: u64 = 0
+    for w in 0..want.len() {
+        while h < have.len() && have.byte(h) != want.byte(w) { h += 1 }
+        if h == have.len() { return .None }
+        out.push(h)
+        h += 1
+    }
+    .Some(move out)
+}
+
+/// `list.find`.
+pub fn App.tree_find_open(mut a: App) needs { std.sys.Fs, std.sys.Process } {
+    a.side_open = true
+    a.panel = .Files
+    a.focus = .Tree
+    a.open_view.keys = false
+    a.tree_find.open = true
+    a.tree_find.text = ""
+    a.tree_find.filter = a.settings.find_in_lists.filters()
+    a.tree_find.contiguous = a.settings.find_in_lists.contiguous
+    a.stale = true
+}
+
+pub fn App.tree_find_shut(mut a: App) needs { std.sys.Fs, std.sys.Process } {
+    a.tree_find.open = false
+    a.tree_find.text = ""
+    a.load_tree()
+}
+
+/// `list.triggerTypeNavigation`.
+pub fn App.tree_typing_asked(mut a: App) { a.tree_find.asked = !a.tree_find.asked; a.tree_find.typed = "" }
+
+pub fn App.tree_find_matches(a: App, i: u64) -> bool { found_in(a.rows[i].name, a.tree_find.text, a.tree_find.contiguous) is .Some(_) }
+
+/// Filtering keeps what matches and the folders it's in.
+pub fn App.tree_filter(mut a: App) {
+    if !a.tree_find.open || !a.tree_find.filter || a.tree_find.text.is_empty() { return }
+    let keep = [a.tree_find_matches(i) for i in 0..a.rows.len()]
+    let i = a.rows.len()
+    // From the end, so that a folder knows what it holds.
+    let wanted: u64 = 0
+    while i > 0 {
+        i -= 1
+        let depth = a.rows[i].depth
+        if keep[i] { wanted = depth } else if depth < wanted { keep[i] = true; wanted = depth }
+    }
+    let was: Option<str> = match a.chosen() { .Some(r) => .Some(r.path), .None => .None }
+    let rows = [a.rows[k].clone() for k in 0..a.rows.len() if keep[k]]
+    a.rows = move rows
+    a.row = .None
+    if was is .Some(p) { for k in 0..a.rows.len() { if a.rows[k].path == p { a.row = .Some(k) } } }
+}
+
+/// Goes to the first match at or after row `from`, going round.
+priv fn App.tree_find_from(mut a: App, from: u64, back: bool) {
+    let n = a.rows.len()
+    for k in 0..n {
+        let i = (from + if back { n - k } else { k }) % n
+        if a.tree_find_matches(i) { a.row = .Some(i); a.pick_one(); a.show_row(); return }
+    }
+}
+
+priv fn App.tree_find_changed(mut a: App) needs { std.sys.Fs, std.sys.Process } {
+    a.load_tree()
+    let n = a.rows.len()
+    if n > 0 && !a.tree_find.text.is_empty() { a.tree_find_from(a.row ?? 0, false) }
+    a.stale = true
+}
+
+/// Text typed while the explorer has the keys.
+pub fn App.tree_typed(mut a: App, text: str) needs { std.sys.Fs, std.sys.Process } {
+    if a.tree_find.open {
+        a.tree_find.text = "${a.tree_find.text}$text"
+        a.tree_find_changed()
+        return
+    }
+    let fresh = a.tree_find.typed.is_empty() || a.now >= a.tree_find.typed_at + TYPING_NS
+    if fresh && !a.tree_find.typed.is_empty() { a.tree_find.typed = ""; a.tree_find.asked = false }
+    if a.settings.find_in_lists.on_asking && !a.tree_find.asked { return }
+    let first = a.tree_find.typed.is_empty()
+    a.tree_find.typed = "${a.tree_find.typed}$text"
+    a.tree_find.typed_at = a.now
+    let n = a.rows.len()
+    if n == 0 { return }
+    let want = std.text.ascii_lower_str(a.tree_find.typed)
+    // The first letter goes on from the chosen row; more of them may stay on it.
+    let from = match a.row { .Some(i) => i + if first { 1 } else { 0 }, .None => 0 }
+    for k in 0..n {
+        let i = (from + k) % n
+        if std.text.ascii_lower_str(a.rows[i].name).starts_with(want) { a.row = .Some(i); a.pick_one(); a.show_row(); break }
+    }
+    a.stale = true
+}
+
+/// The keys the find box takes. Says whether `c` was one.
+pub fn App.tree_find_key(mut a: App, c: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let opens = c == "f3" || c == (if std.os.target() is .MacOs { "alt+cmd+f" } else { "ctrl+alt+f" })
+    if !a.tree_find.open {
+        if opens { a.tree_find_open() }
+        return opens
+    }
+    let n = a.rows.len()
+    match c {
+        "escape" => a.tree_find_shut()
+        "backspace" => {
+            let t = a.tree_find.text.clone()
+            let end = t.len()
+            while end > 0 { end -= 1; if !(t.byte(end) >= 0x80 && t.byte(end) < 0xC0) { break } }
+            a.tree_find.text = t[..end].clone()
+            a.tree_find_changed()
+        }
+        // While something is looked for, the arrows go from match to match.
+        "down" | "up" if !a.tree_find.text.is_empty() => {
+            if n > 0 { let at = a.row ?? 0; a.tree_find_from(if c == "down" { at + 1 } else { at + n - 1 }, c == "up"); a.stale = true }
+        }
+        _ => return opens
+    }
+    true
+}
+
+/// The two switches in the find box.
+pub fn App.tree_find_switch(mut a: App, filter: bool) needs { std.sys.Fs, std.sys.Process } {
+    if filter { a.tree_find.filter = !a.tree_find.filter } else { a.tree_find.contiguous = !a.tree_find.contiguous }
+    a.tree_find_changed()
+}
+
+/// The find box, over the top of the list.
+pub fn App.paint_tree_find(mut a: App, list: ui.Rect) {
+    if !a.tree_find.open { return }
+    let t = a.skin(.Side)
+    let box = rect(list.x + 6.0, list.y, std.f32.max(list.w - 18.0, 0.0), ROW_H + 4.0)
+    a.canvas.sheet(box, .None)
+    a.canvas.outline(box, t.side, t.accent, 4.0)
+    let _ = a.canvas.spot(box, .TreeSpace, .Arrow)
+    let x = box.x + box.w - 4.0
+    for k in 0..2 {
+        let (name, on, filter) = if k == 0 { ("Filter", a.tree_find.filter, true) } else { ("Fuzzy", !a.tree_find.contiguous, false) }
+        let w = a.canvas.width(name, T_SMALL) + 8.0
+        x -= w
+        let r = rect(x, box.y + 4.0, w, box.h - 8.0)
+        let hot = a.canvas.spot(r, .TreeFindSwitch { filter }, .Hand)
+        if on || hot { a.canvas.fill(r, t.active, 3.0) }
+        let _ = a.canvas.label(rect(r.x + 4.0, r.y, w, r.h), name, T_SMALL, if on { t.text } else { t.dim })
+        x -= 4.0
+    }
+    let shown = if a.tree_find.text.is_empty() { "Find" } else { a.tree_find.text.clone() }
+    let _ = a.canvas.label(rect(box.x + 8.0, box.y, std.f32.max(x - box.x - 8.0, 0.0), box.h), shown, T_UI, if a.tree_find.text.is_empty() { t.dim } else { t.text })
+}
+
+/// Marks behind the letters of row `i`'s name that match, the name being drawn from `x`.
+pub fn App.paint_tree_found(mut a: App, i: u64, x: f32, y: f32, most: f32) {
+    if !a.tree_find.open { return }
+    let name = a.rows[i].name.clone()
+    let .Some(at) = found_in(name, a.tree_find.text, a.tree_find.contiguous) else { return }
+    let t = a.skin(.Side)
+    let tint = ui.Color { r: t.accent.r, g: t.accent.g, b: t.accent.b, a: 0.3 }
+    let k: u64 = 0
+    while k < at.len() {
+        let from = at[k]
+        let to = from + 1
+        while k + 1 < at.len() && at[k + 1] == to { k += 1; to += 1 }
+        k += 1
+        // A stretch never starts or ends inside a letter.
+        while to < name.len() && name.byte(to) >= 0x80 && name.byte(to) < 0xC0 { to += 1 }
+        if name.byte(from) >= 0x80 && name.byte(from) < 0xC0 { continue }
+        let left = a.canvas.width(name[..from], T_UI)
+        let wide = a.canvas.width(name[..to], T_UI) - left
+        if left < most { a.canvas.fill(rect(x + left, y + 3.0, std.f32.min(wide, most - left), ROW_H - 6.0), tint, 2.0) }
+    }
+}

@@ -1,0 +1,136 @@
+/// `explorer.compactFolders`, `expandSingleFolderWorkspaces`, `focusEditorOnSingleClick` and
+/// `openEditors.*`.
+namespace codered
+
+priv fn App.view_rows(a: App) -> str { std.text.join([x.name.clone() for x in a.rows], " ") }
+priv fn App.view_open(a: App) -> str {
+    let rows = a.open_rows()
+    std.text.join([match r.tab { .Some(k) => a.tab_name(r.group, k), .None => "#${r.group + 1}" } for r in rows], " ")
+}
+priv fn App.view_set(mut a: App, json: str) needs { std.sys.Fs, std.sys.Process } { a.settings = Settings.parse(json); a.load_tree() }
+priv fn App.view_row_at(mut a: App, name: str) -> u64 { for i in 0..a.rows.len() { if a.rows[i].name == name { return i } }; 999 }
+priv fn App.view_click(mut a: App, want: Act, clicks: u64) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    a.paint()
+    let at: Option<ui.Rect> = .None
+    for s in a.canvas.spots { if s.act == want { at = .Some(s.at) } }
+    assert at is .Some(_)
+    let r = at ?? rect(0.0, 0.0, 0.0, 0.0)
+    let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0)
+    a.input(ui.InputEvent { kind: .Down { button: .Left, clicks: clicks.to_u32() }, x, y, rect: rect(0.0, 0.0, 0.0, 0.0), mods: ui.Mods {}, time_ns: 0 })
+    a.input(ui.InputEvent { kind: .Up { button: .Left }, x, y, rect: rect(0.0, 0.0, 0.0, 0.0), mods: ui.Mods {}, time_ns: 0 })
+}
+
+test "compactFolders puts a chain of lone folders on one row, and opens and shuts them together" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try std.sys.Fs.make_dir_all("$dir/src/main/java")).is_ok()
+            assert (try write("$dir/src/main/java/A.java", "")).is_ok()
+            a.view_set("{}")
+            let joined = std.text.join(["src", "main", "java"], path_slash())
+            assert a.view_rows() == "$joined sub"
+            a.pick_row(0)
+            assert a.view_rows() == "$joined A.java sub"
+            // Something new in the middle splits the row, and what was open stays open.
+            assert (try write("$dir/src/main/B.txt", "")).is_ok()
+            a.load_tree()
+            assert a.view_rows() == "${std.text.join(["src", "main"], path_slash())} java A.java B.txt sub"
+            a.view_set("{ \"explorer.compactFolders\": false }")
+            assert a.view_rows() == "src main java A.java B.txt sub"
+            a.view_set("{ \"explorer.compactFolders\": \"no\" }")
+            assert a.view_rows() == "${std.text.join(["src", "main"], path_slash())} java A.java B.txt sub"
+            // A hidden file still counts, as upstream counts it.
+            assert (try write("$dir/src/.hidden", "")).is_ok()
+            a.view_set("{ \"files.exclude\": { \"**/.hidden\": true } }")
+            assert a.view_rows().starts_with("src main")
+        }?
+    }
+}
+
+test "expandSingleFolderWorkspaces says whether a workspace of one folder starts unfolded" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.txt", "")).is_ok()
+            assert (try write("$dir/../one.code-workspace", "{ \"folders\": [ { \"path\": \"work\" } ] }")).is_ok()
+            a.set_root("$dir/../one.code-workspace")
+            assert a.view_rows() == "work sub a.txt"
+            assert (try std.sys.Fs.make_dir_all(a.home)).is_ok()
+            assert (try write(a.config("settings.json"), "{ \"explorer.expandSingleFolderWorkspaces\": false }")).is_ok()
+            a.set_root("$dir/../one.code-workspace")
+            assert a.view_rows() == "work"
+        }?
+    }
+}
+
+test "focusEditorOnSingleClick moves the keys to the editor without keeping the file" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.txt", "")).is_ok()
+            a.view_set("{}")
+            let row = a.view_row_at("a.txt")
+            a.view_click(.Row { at: row }, 1)
+            assert a.focus is .Tree
+            assert a.groups[0].tabs[0].preview
+            a.view_set("{ \"explorer.focusEditorOnSingleClick\": true }")
+            a.view_click(.Row { at: row }, 1)
+            assert a.focus is .Editor
+            assert a.groups[0].tabs[0].preview
+        }?
+    }
+}
+
+test "the open editors view orders and sizes its list as the settings say" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try std.sys.Fs.make_dir_all("$dir/z")).is_ok()
+            for f in ["$dir/c.txt", "$dir/z/a.txt", "$dir/b.txt"] { assert (try write(f, "")).is_ok(); assert a.open(f) }
+            assert a.open_h() == 0.0
+            a.run(.OpenEditors { focus: false })
+            assert a.view_open() == "c.txt a.txt b.txt"
+            assert a.open_slots() == 3
+            a.view_set("{ \"explorer.openEditors.sortOrder\": \"alphabetical\" }")
+            assert a.view_open() == "a.txt b.txt c.txt"
+            a.view_set("{ \"explorer.openEditors.sortOrder\": \"fullPath\" }")
+            assert a.view_open() == "b.txt c.txt a.txt"
+            a.view_set("{ \"explorer.openEditors.sortOrder\": \"newest\" }")
+            assert a.view_open() == "c.txt a.txt b.txt"
+            a.view_set("{ \"explorer.openEditors.visible\": 2 }")
+            assert a.open_slots() == 2
+            a.view_set("{ \"explorer.openEditors.visible\": 0 }")
+            assert a.open_slots() == 1
+            a.view_set("{ \"explorer.openEditors.minVisible\": 5 }")
+            assert a.open_slots() == 5
+            a.view_set("{ \"explorer.openEditors.minVisible\": -1, \"explorer.openEditors.visible\": \"2\" }")
+            assert a.open_slots() == 3
+            // It's remembered that the view is shown.
+            let again = App.new(a.home)
+            again.set_root(dir)
+            assert again.open_view.shown
+        }?
+    }
+}
+
+test "the open editors view chooses editors, and asks before closing an unsaved one" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            for f in ["$dir/a.txt", "$dir/b.txt"] { assert (try write(f, "")).is_ok(); assert a.open(f) }
+            a.run(.OpenEditors { focus: true })
+            assert a.focus is .Tree
+            a.keys("up enter")
+            assert a.focus is .Editor
+            a.types("unsaved")
+            a.view_click(.OpenClose { at: 0 }, 1)
+            assert a.question is .Some(_)
+            assert a.view_open() == "a.txt b.txt"
+            a.keys("escape")
+            a.view_click(.OpenClose { at: 1 }, 1)
+            assert a.view_open() == "a.txt"
+            a.run(.OpenEditors { focus: false })
+            assert a.open_h() == 0.0
+        }?
+    }
+}
+
+test "a question mark in a pattern is one character, not one byte" {
+    assert hidden(rules("?.txt", ""), "é.txt", [])
+    assert !hidden(rules("??.txt", ""), "é.txt", [])
+}

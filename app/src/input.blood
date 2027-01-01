@@ -14,10 +14,10 @@ pub fn App.input(mut a: App, move e: ui.InputEvent) needs { std.sys.Fs, std.os.L
         .Leave => { a.point_away(); a.canvas.mouse_x = -1.0; a.canvas.mouse_y = -1.0; a.stale = true }
         .Wheel { dx, dy, precise } => { a.wheel_precise = precise; let k: f32 = if precise { 1.0 } else { a.line_h() * 3.0 }; a.wheel(e.x, e.y, dx * k, dy * k, e.mods) }
         .Key { key, .. } => a.press_key(key, e.mods)
-        .Text { text } => { let composed = !a.preedit.is_empty(); a.preedit = ""; if a.focus is .Term && a.question is .None && a.menu is .None { a.term_type(text) } else if composed || !a.letter_key(text) { a.put(text) } }
+        .Text { text } => { let composed = !a.preedit.is_empty(); a.preedit = ""; if a.focus is .Term && a.question is .None && a.menu is .None { a.term_type(text) } else if composed || !a.letter_key(text) { if a.typing_in_tree() { a.tree_typed(text) } else { a.put(text) } } }
         .Composing { text, .. } => { a.preedit = text; a.typed_at = a.now; a.stale = true }
         .Focus => { a.show_self(); a.focused = true; a.stale = true; a.focus_actions(); a.check_disk(); a.load_tree(); a.git_soon() }
-        .Blur => { a.stop_quick(); if a.grab is .Lifted { .. } { a.grab = .None }; a.focused = false; a.pressed = ""; a.preedit = ""; a.stale = true; a.left() }
+        .Blur => { a.stop_quick(); if a.settings.picking.close_on_blur && a.picker is .Some(p) && p.browse is .None { a.cancel_picker() }; if a.grab is .Lifted { .. } { a.grab = .None }; a.focused = false; a.pressed = ""; a.preedit = ""; a.stale = true; a.left() }
         _ => ()
     }
     a.follow_list()
@@ -69,6 +69,9 @@ priv fn App.bound(mut a: App, c: str) -> bool needs { std.sys.Fs, std.os.Libc, s
 }
 
 /// A key without Cmd, Option or Control never comes as a key, only as the text it types.
+/// Whether typed text is for the explorer's names.
+priv fn App.typing_in_tree(a: App) -> bool { a.focus is .Tree && a.panel is .Files && a.side_open && !a.open_view.keys && a.question is .None && a.menu is .None && a.picker is .None }
+
 priv fn App.letter_key(mut a: App, text: str) -> bool needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
     if a.question is .Some(_) || text.len() != 1 { return false }
     a.stale = true
@@ -116,6 +119,8 @@ pub fn App.press_key(mut a: App, key: ui.KeyIn, m: ui.Mods) needs { std.sys.Fs, 
     if !a.waiting() && a.focus is .Editor && a.snippet_key(c) { return }
     if !a.waiting() && a.focus == (Focus.In { field: .Message }) && c == commit_key() { a.commit(false, false); return }
     if !a.waiting() && a.focus == (Focus.In { field: .Chat }) && a.chat_key(c) { return }
+    // The list's find box comes before the editor's own F3.
+    if a.typing_in_tree() && a.tree_find_key(c) { return }
     if a.bound(c) { return }
     // A shortcut comes before a menu's letter, as upstream has it.
     if a.bar_key(c) { return }
@@ -130,6 +135,8 @@ pub fn App.press_key(mut a: App, key: ui.KeyIn, m: ui.Mods) needs { std.sys.Fs, 
     if (a.focus is .Tests || a.focus == (Focus.In { field: .TestFilter })) && a.test_key(c) { return }
     if a.focus == (Focus.In { field: .Console }) && a.console_key(c) { return }
     if (a.focus is .Scm || a.focus == (Focus.In { field: .Message })) && a.scm_key(c) { return }
+    if a.in_look() && c == (if std.os.target() is .MacOs { "cmd+enter" } else { "alt+enter" }) { a.search_view_to_editor(); return }
+    if a.search_ed_key(c) { return }
     if a.in_look() && a.look_key(c) { return }
     let find = a.focus == (Focus.In { field: .Find })
     let with = a.focus == (Focus.In { field: .Replace })
@@ -249,7 +256,8 @@ pub fn App.point_pick(mut a: App, to: u64) {
     a.picker = .Some(move q)
 }
 
-priv fn App.tree_key(mut a: App, c: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+priv fn App.tree_key(mut a: App, c: str) -> bool needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    if a.panel is .Files && a.open_view.shown && a.open_view.keys { return a.open_key(c) }
     let n = a.rows.len()
     let at = a.row ?? 0
     if n == 0 { return false }
@@ -285,11 +293,12 @@ priv fn App.tree_key(mut a: App, c: str) -> bool needs { std.sys.Fs, std.sys.Pro
     true
 }
 
-priv fn App.show_row(mut a: App) {
+pub fn App.show_row(mut a: App) {
     let y = (a.row ?? 0).to_f32() * ROW_H
     let side = a.frame().side.h
-    let h = side - TABS_H - a.timeline_h(side)
-    if y < a.tree_top { a.tree_top = y } else if y + ROW_H > a.tree_top + h { a.tree_top = y + ROW_H - h }
+    let h = side - TABS_H - a.open_h() - a.timeline_h(side)
+    let over = match a.row { .Some(k) if k < a.rows.len() => a.sticky_over(a.rows[k].depth, h), _ => 0.0 }
+    if y - over < a.tree_top { a.tree_top = std.f32.max(y - over, 0.0) } else if y + ROW_H > a.tree_top + h { a.tree_top = y + ROW_H - h }
 }
 
 // --- the mouse -------------------------------------------------------------------------------------------
@@ -325,6 +334,7 @@ priv fn App.press(mut a: App, x: f32, y: f32, m: ui.Mods, clicks: u64, button: u
     let .Some(s) = a.canvas.hit(x, y) else { return }
     if button is .Middle {
         if s.act is .Tab { group, at } | .CloseTab { group, at } | .UnpinTab { group, at } { a.close_by_mouse(group, at) }
+        if s.act is .OpenLine { at } { let rows = a.open_rows(); if at < rows.len() && rows[at].tab is .Some(t) { a.close_by_mouse(rows[at].group, t) } }
         // `debug.gutterMiddleClickAction`.
         if s.act is .Dots { group } { a.to_group(group); let at = a.offset_at(group, x, y); if a.here() is .Some(i) { let l = a.files[i].doc.buf.line_of(at); a.middle_dot(i, l) } }
         if s.act is .Text { group } { a.middle_text(group, x, y, m) }
@@ -338,6 +348,12 @@ priv fn App.press(mut a: App, x: f32, y: f32, m: ui.Mods, clicks: u64, button: u
     if button is .Right || (button is .Left && m.ctrl && std.os.target() is .MacOs) { a.open_menu(x, y, s.act); return }
     if !(button is .Left) { return }
     match s.act {
+        .ListTrack { which } => a.press_bar(which, s.at, y, false)
+        .ListThumb { which } => for s2 in a.canvas.spots { if s2.act == (Act.ListTrack { which }) { a.press_bar(which, s2.at, y, true) } }
+        .StickyRow { at } => a.press_tree_sticky(at, x)
+        .LookLine { at } => a.click_look(at, x - s.at.x, clicks)
+        .Scm { at } => a.click_scm(at, x - s.at.x, clicks)
+        .DockLine { at } => a.click_dock(at, x - s.at.x, clicks)
         .SideEdge => a.grab = .Side
         .DockEdge => a.grab = .Dock
         .GroupEdge { row, part, down } => if clicks > 1 { a.run(.EvenGroups) } else { a.grab = .Edge { row, part, down } }
@@ -360,7 +376,7 @@ priv fn App.press(mut a: App, x: f32, y: f32, m: ui.Mods, clicks: u64, button: u
         .Track { group, across } => a.press_track(group, across, x, y)
         .TabScroll { group, upper } => a.grab_tab_scroll(group, upper, x)
         .Across { group } => for s2 in a.canvas.spots { if s2.act == (Act.Across { group }) { a.grab = .Across { group, by: x - s2.at.x } } }
-        .Row { at } => a.press_row(at, x, y, m, clicks)
+        .Row { at } => { a.open_view.keys = false; a.press_row(at, x, y, m, clicks) }
         // A notebook's spots don't name their group.
         .Nb { hit } => {
             let f = a.frame()
@@ -385,7 +401,7 @@ pub fn App.do_act(mut a: App, act: Act, clicks: u64) needs { std.sys.Fs, std.os.
         .None | .PeekBody | .GroupEdge { .. } | .SideEdge | .DockEdge | .TermText | .TermEdge { .. } | .Text { .. } | .Gutter { .. } | .Thumb { .. } | .Map { .. } | .Across { .. } | .TabScroll { .. } | .Track { .. } => ()
         .UnpinTab { group, at } => a.unpin_tab(group, at)
         .EmptyGroup { group } => { a.to_group(group); a.focus = .Editor }
-        .Shade => a.cancel_picker()
+        .Shade => if a.settings.picking.close_on_blur || a.picker is .Some(p) && p.browse is .Some(_) { a.cancel_picker() }
         .Tip => ()
         .TipLink { at } => a.take_link(at)
         .Lens { file, at } => a.run_lens(file, at)
@@ -407,7 +423,7 @@ pub fn App.do_act(mut a: App, act: Act, clicks: u64) needs { std.sys.Fs, std.os.
         .Row { at } => if at < a.rows.len() {
             let dir = a.rows[at].dir
             if clicks < 2 || dir { a.pick_row(at) }
-            a.focus = if clicks < 2 || dir { .Tree } else { .Editor }
+            a.focus = if (clicks < 2 && !a.settings.views.click_focuses) || dir { .Tree } else { .Editor }
             if clicks > 1 && !dir { a.pin() }
         }
         .Pick { at } => a.take_pick(at)
@@ -415,6 +431,13 @@ pub fn App.do_act(mut a: App, act: Act, clicks: u64) needs { std.sys.Fs, std.os.
         .SuggestBar { insert } => a.suggest_bar(insert)
         .Item { at } => a.take_item(at)
         .TreeSpace => { a.focus = .Tree; a.row = .None; a.pick_one() }
+        // Reached by pressing, which knows where.
+        .StickyRow { at } => a.press_tree_sticky(at, 0.0)
+        .ListTrack { .. } | .ListThumb { .. } => ()
+        .TreeFindSwitch { filter } => a.tree_find_switch(filter)
+        .OpenHead => { a.open_view.collapsed = !a.open_view.collapsed }
+        .OpenLine { at } => if a.click_opens(clicks) { a.take_open(at, clicks > 1, clicks < 2) } else { a.open_view.at = at; a.open_view.keys = true; a.focus = .Tree }
+        .OpenClose { at } => { let rows = a.open_rows(); if at < rows.len() && rows[at].tab is .Some(t) { a.close_tab(rows[at].group, t) } }
         .EndMenu => ()
         .Run { cmd } => a.run(cmd)
         .Field { field } => { a.focus = .In { field }; if field is .Chat { a.point_in_chat() } }
@@ -481,6 +504,7 @@ priv fn App.press_text(mut a: App, g: u64, x: f32, y: f32, m: ui.Mods, clicks: u
     let .Some(i) = a.here() else { return }
     if a.book_here() is .Some(_) { return }
     let gutter = x < a.frame().groups[g].text.x
+    if !gutter && !m.shift && !m.opt && !m.cmd && !m.ctrl && a.search_ed_click(at, clicks) { return }
     if clicks == 1 && !gutter && !m.shift && !m.opt && a.format_of(i).unfold_after && a.past_fold(g, i, x, y) { a.files[i].doc.set_cursor(at); a.click_fold(g, a.files[i].doc.buf.line_of(at)); return }
     let unit = if gutter { 3 } else { (clicks + 2) % 3 + 1 }
     let (from, to) = a.unit_at(i, at, unit)
@@ -548,6 +572,7 @@ priv fn App.drag(mut a: App, x: f32, y: f32) {
         .TermMouse => a.drag_mouse(x, y)
         .TermEdge { part, by } => a.drag_term_edge(part, x - by)
         .Thumb { group, by } => if group >= a.groups.len() || a.groups[group].tabs.is_empty() { a.grab = .None } else { a.drag_thumb(group, y - by) }
+        .List { which, by, track_y, track_h } => a.drag_bar(which, y - by, track_y, track_h)
         .Map { group, y: from, top } => if group >= a.groups.len() || a.groups[group].tabs.is_empty() { a.grab = .None } else { a.drag_map(group, from, top, y) }
         .Across { group, by } => if group >= a.groups.len() || a.groups[group].tabs.is_empty() { a.grab = .None } else { a.drag_across(group, x - by) }
         .TabScroll { group, upper, by } => if group >= a.groups.len() || a.groups[group].tabs.is_empty() { a.grab = .None } else { a.drag_tab_scroll(group, upper, x - by) }
@@ -574,8 +599,10 @@ priv fn App.wheel(mut a: App, x: f32, y: f32, dx: f32, dy: f32, m: ui.Mods) need
     if move held is .Some(m) && m.room > 0.0 && m.high() > m.room + 1.0 { let q = move m; q.top += dy; a.menu = .Some(move q); a.stale = true; return }
     if a.crumbing is .Some(c) && c.list is .Some(_) && a.canvas.hit(x, y) is .Some(s) && s.act is .CrumbRow { .. } | .CrumbSpace { a.wheel_crumbs(dy); return }
     if a.chat.open && inside(f.chat, x, y) { a.wheel_chat(x, y, dy); return }
-    if a.side_open && inside(f.side, x, y) { match a.panel { .Search => a.look.top += dy, .Scm => if inside(a.graph.area, x, y) { a.scroll_graph(dy) } else { a.git.top += dy }, .Debug => a.debug.top += dy, .Tests => a.tests.top += dy, .Files => if inside(a.timeline.area, x, y) { a.timeline.top += dy } else { a.tree_top += dy } }; a.stale = true; return }
-    if a.dock.open && inside(f.dock, x, y) { if a.dock.tab is .Terminal { a.wheel_term(x, y, dy); return }; if a.dock.tab is .Console { a.debug.back -= dy }; if a.dock.tab is .Output { a.scroll_log(0.0 - dy) }; if a.dock.tab is .TestResults { let split = f.dock.x + std.f32.clamp(f.dock.w * 0.38, 180.0, std.f32.max(f.dock.w - 160.0, 180.0)); if x <= split { a.tests.results_top += dy } else { a.tests.results_out_top += dy }; a.stale = true; return }; a.dock.top += dy; a.stale = true; return }
+    if a.side_open && inside(f.side, x, y) && a.panel is .Scm && inside(a.graph.area, x, y) { a.scroll_graph(a.list_step(dy, m)); a.stale = true; return }
+    if a.side_open && inside(f.side, x, y) && a.panel is .Files && inside(a.timeline.area, x, y) { a.timeline.top += a.list_step(dy, m); a.stale = true; return }
+    if a.side_open && inside(f.side, x, y) { a.list_wheel(match a.panel { .Search => .Search, .Scm => .Scm, .Debug => .Debug, .Tests => .Tests, .Files => if a.open_view.shown && y < f.side.y + TABS_H + a.open_h() { .Open } else { .Tree } }, dx, dy, m); return }
+    if a.dock.open && inside(f.dock, x, y) { if a.dock.tab is .Terminal { a.wheel_term(x, y, dy); return }; if a.dock.tab is .Console { a.debug.back -= dy }; if a.dock.tab is .Output { a.scroll_log(0.0 - dy) }; if a.dock.tab is .TestResults { let split = f.dock.x + std.f32.clamp(f.dock.w * 0.38, 180.0, std.f32.max(f.dock.w - 160.0, 180.0)); if x <= split { a.tests.results_top += dy } else { a.tests.results_out_top += dy }; a.stale = true; return }; a.list_wheel(.Dock, dx, dy, m); return }
     if a.tabs_mode() == "multiple" { for g in 0..f.groups.len() { if inside(f.groups[g].tabs, x, y) && !a.groups[g].tabs.is_empty() && !a.group_hidden(g) { a.wheel_tabs(g, y, dx, dy, m.shift); return } } }
     for g in 0..f.groups.len() {
         if !inside(f.groups[g].all, x, y) || a.groups[g].tabs.is_empty() || a.group_hidden(g) { continue }
@@ -601,7 +628,7 @@ priv fn App.wheel(mut a: App, x: f32, y: f32, dx: f32, dy: f32, m: ui.Mods) need
 
 pub fn App.pointer(a: App) -> Pointer {
     match a.grab {
-        .Side => .Across, .Chat => .Across, .TermEdge { .. } => .Across, .Edge { down, .. } => if down { .Down } else { .Across }, .Dock => if a.dock_at() is .Left | .Right { .Across } else { .Down }, .Text { .. } | .Box { .. } | .Term { .. } | .Cell | .ChatText { .. } => .Beam, .Thumb { .. } | .Map { .. } | .Across { .. } | .TermMouse | .Lifted { .. } | .TabScroll { .. } => .Arrow
+        .Side => .Across, .Chat => .Across, .TermEdge { .. } => .Across, .Edge { down, .. } => if down { .Down } else { .Across }, .Dock => if a.dock_at() is .Left | .Right { .Across } else { .Down }, .Text { .. } | .Box { .. } | .Term { .. } | .Cell | .ChatText { .. } => .Beam, .Thumb { .. } | .Map { .. } | .Across { .. } | .TermMouse | .Lifted { .. } | .TabScroll { .. } | .List { .. } => .Arrow
         .None => match a.canvas.hit(a.canvas.mouse_x, a.canvas.mouse_y) { .Some(s) => if s.act is .TermText && a.term_link is .Some(_) { .Hand } else { s.pointer }, .None => .Arrow }
     }
 }
@@ -612,7 +639,7 @@ priv fn key_named(name: str) -> ui.KeyIn {
     match name {
         "enter" => .Enter, "escape" => .Escape, "tab" => .Tab, "backspace" => .Backspace, "delete" => .Delete, "space" => .Space
         "left" => .Left, "right" => .Right, "up" => .Up, "down" => .Down, "home" => .Home, "end" => .End, "pageup" => .PageUp, "pagedown" => .PageDown
-        "insert" => .Insert, "f2" => .F { n: 2 }, "f4" => .F { n: 4 }, "f5" => .F { n: 5 }, "f6" => .F { n: 6 }, "f8" => .F { n: 8 }, "f9" => .F { n: 9 }, "f10" => .F { n: 10 }, "f11" => .F { n: 11 }, "f12" => .F { n: 12 }
+        "insert" => .Insert, "f2" => .F { n: 2 }, "f3" => .F { n: 3 }, "f4" => .F { n: 4 }, "f5" => .F { n: 5 }, "f6" => .F { n: 6 }, "f8" => .F { n: 8 }, "f9" => .F { n: 9 }, "f10" => .F { n: 10 }, "f11" => .F { n: 11 }, "f12" => .F { n: 12 }
         _ => .Char { ch: std.text.decode_char(name, 0).c }
     }
 }

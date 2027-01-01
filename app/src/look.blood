@@ -53,6 +53,14 @@ pub struct Look {
     priv ignores: Ignores = Ignores {}
     priv only_rules: Vec<Rule> = []
     priv but_rules: Vec<Rule> = []
+    /// Folders that links led to in this search.
+    priv followed: Set<str> = Set.new()
+    /// Whether the results are a tree, what was last asked for by command, the folders shut in it,
+    /// and the folders that were searched.
+    pub tree: bool = false
+    pub chosen_view: Option<bool> = .None
+    pub shut: Set<str> = Set.new()
+    pub bases: Vec<str> = []
 }
 
 /// `smart` is `search.smartCase`: a capital in what's looked for means that case counts.
@@ -80,10 +88,20 @@ pub fn App.in_look(a: App) -> bool { a.focus is .In { field: .Look | .LookWith |
 pub fn App.drop_look(mut a: App) { a.look.swapping = .None; a.look.said = ""; a.look.found.clear(); a.look.todo.clear(); a.look.total = 0; a.look.cut = false; a.look.skipped = 0; a.look.running = false; a.look.at = .None; a.look.top = 0.0 }
 
 /// How many lines the list has.
-pub fn Look.lines(l: Look) -> u64 { let n: u64 = 0; for f in l.found { n += 1 + if f.open { f.hits.len() } else { 0 } }; n }
+pub fn Look.lines(l: Look) -> u64 {
+    if l.tree { return l.rows().len() }
+    let n: u64 = 0
+    for f in l.found { n += 1 + if f.open { f.hits.len() } else { 0 } }
+    n
+}
 
-/// What's on line `n`: a file, and one of its matches unless it's the file's own line.
+/// What's on line `n`: a file, and one of its matches unless it's the file's own line. Nothing for
+/// a folder's line.
 pub fn Look.line(l: Look, n: u64) -> Option<(u64, Option<u64>)> {
+    if l.tree {
+        let rows = l.rows()
+        return if n < rows.len() && rows[n].folder.is_empty() { .Some((rows[n].file, rows[n].hit)) } else { .None }
+    }
     let left = n
     for k in 0..l.found.len() {
         if left == 0 { return .Some((k, .None)) }
@@ -145,6 +163,11 @@ priv fn App.start_look(mut a: App) {
     a.look.top = 0.0
     a.look.at = .None
     a.look.todo.clear()
+    a.look.followed = Set.new()
+    a.look.tree = a.look.chosen_view ?? a.settings.searching.tree
+    a.look.shut = Set.new()
+    a.look.bases = a.roots()
+    a.write_find_board()
     let s = a.look.query(a.settings.smart_case).compile()
     a.look.problem = match s { .Bad { why } => why.clone(), _ => "" }
     a.look.running = !a.roots().is_empty() && !(s is .Empty | .Bad { .. })
@@ -181,12 +204,14 @@ priv fn App.look_in(mut a: App, dir: str, up: Option<u64>) needs { std.sys.Fs } 
     for e in items {
         let path = join(dir, e.name)
         let below = a.inside(path)
-        if g.has(layer, path.clone(), e.kind is .Dir) || a.passed_by(path.clone(), below, names) || hidden(a.look.but_rules, below, names) { continue }
-        if e.kind is .File && !a.look.only_rules.is_empty() && !hidden(a.look.only_rules, below, names) { continue }
+        // `search.followSymlinks`.
+        let folder: Option<bool> = match e.kind { .Dir => .Some(true), .File => .Some(false), .Symlink => if a.settings.searching.follow { followed(path, dir, mut a.look.followed) } else { .None }, _ => .None }
+        let .Some(is_dir) = folder else { continue }
+        if g.has(layer, path.clone(), is_dir) || a.passed_by(path.clone(), below, names) || hidden(a.look.but_rules, below, names) { continue }
+        if !is_dir && !a.look.only_rules.is_empty() && !hidden(a.look.only_rules, below, names) { continue }
         // A folder of the workspace inside another has a walk of its own.
-        if e.kind is .Dir && a.is_root(path) { continue }
-        // Links aren't followed, so this ends.
-        match e.kind { .Dir => some.push((path, true, layer)), .File => some.push((path, false, layer)), _ => () }
+        if is_dir && a.is_root(path) { continue }
+        some.push((path, is_dir, layer))
     }
     some.sort_by({ (x: (str, bool, Option<u64>), y: (str, bool, Option<u64>)) -> Ordering => y.0.cmp(x.0) })
     a.look.ignores = move g
@@ -234,6 +259,7 @@ priv fn App.look_at(mut a: App, path: str, s: codered.core.Searcher) needs { std
 /// `search.sortOrder`, once everything's in; and a lone file with few matches is unfolded.
 priv fn App.look_done(mut a: App) {
     if a.look.found.len() == 1 && a.look.found[0].hits.len() < 50 && a.settings.search_folds != "alwaysCollapse" { a.look.found[0].open = true }
+    if a.look.tree { a.order_found(); return }
     let how = a.settings.search_order.clone()
     if how == "default" { return }
     let keys = [(base_name(f.path), f.path.clone(), f.hits.len(), f.written) for f in a.look.found]
@@ -272,6 +298,7 @@ pub fn look_hit(d: [u8], line: u64, start: u64, h: codered.core.Hit, groups: Vec
 
 /// Opens line `n` of the list at its match, or folds the file there.
 pub fn App.take_look(mut a: App, n: u64) needs { std.sys.Fs, std.sys.Process } {
+    if a.look.folder(n) is .Some(_) { a.fold_found(n); return }
     let .Some(x) = a.look.line(n) else { return }
     let (k, m) = x
     a.look.at = .Some(n)
@@ -279,7 +306,7 @@ pub fn App.take_look(mut a: App, n: u64) needs { std.sys.Fs, std.sys.Process } {
     let .Some(j) = m else { a.look.found[k].open = !a.look.found[k].open; return }
     let path = a.look.found[k].path.clone()
     let h = a.look.found[k].hits[j].clone()
-    if a.look.replacing && a.show_swap(k, j) { return }
+    if a.look.replacing && a.settings.searching.preview && a.show_swap(k, j) { return }
     a.show_hit(path, h)
 }
 

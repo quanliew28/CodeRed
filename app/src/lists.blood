@@ -1,0 +1,350 @@
+/// What every list and tree shares: `workbench.list.*` and `workbench.tree.*`, scrolling them and
+/// clicking in them.
+namespace codered
+
+pub struct ListSettings {
+    /// `workbench.list.multiSelectModifier` is "alt".
+    pub alt_picks: bool = false
+    /// `workbench.list.openMode` is "doubleClick".
+    pub double_opens: bool = false
+    /// `workbench.tree.expandMode` is "doubleClick".
+    pub double_expands: bool = false
+    /// `workbench.tree.collapseRecursive`.
+    pub collapse_all: bool = false
+    /// `workbench.list.scrollByPage`, `smoothScrolling`, `mouseWheelScrollSensitivity` and
+    /// `fastScrollSensitivity`.
+    pub page: bool = false
+    pub smooth: bool = false
+    pub wheel: f32 = 1.0
+    pub fast: f32 = 5.0
+    /// `workbench.list.horizontalScrolling`.
+    pub across: bool = false
+    /// `workbench.tree.renderIndentGuides`: "none", "onHover" or "always".
+    pub guides: str = "onHover"
+    /// `workbench.tree.enableStickyScroll` and `stickyScrollMaxItemCount`.
+    pub sticky: bool = true
+    pub sticky_most: u64 = 7
+}
+
+pub fn ListSettings.take(mut l: ListSettings, v: std.json.Value) {
+    if v.get_view("workbench.list.multiSelectModifier") is .Some(x) && x.as_str() is .Some(s) && (s == "alt" || s == "ctrlCmd") { l.alt_picks = s == "alt" }
+    if v.get_view("workbench.list.openMode") is .Some(x) && x.as_str() is .Some(s) && (s == "singleClick" || s == "doubleClick") { l.double_opens = s == "doubleClick" }
+    if v.get_view("workbench.tree.expandMode") is .Some(x) && x.as_str() is .Some(s) && (s == "singleClick" || s == "doubleClick") { l.double_expands = s == "doubleClick" }
+    if v.get_view("workbench.tree.collapseRecursive") is .Some(x) && x.as_bool() is .Some(b) { l.collapse_all = b }
+    if v.get_view("workbench.list.scrollByPage") is .Some(x) && x.as_bool() is .Some(b) { l.page = b }
+    if v.get_view("workbench.list.smoothScrolling") is .Some(x) && x.as_bool() is .Some(b) { l.smooth = b }
+    if v.get_view("workbench.list.mouseWheelScrollSensitivity") is .Some(x) && x.as_f64() is .Some(n) && n == n { l.wheel = std.f32.clamp(n.to_f32(), -1000.0, 1000.0) }
+    if v.get_view("workbench.list.fastScrollSensitivity") is .Some(x) && x.as_f64() is .Some(n) && n == n { l.fast = std.f32.clamp(n.to_f32(), -1000.0, 1000.0) }
+    if v.get_view("workbench.list.horizontalScrolling") is .Some(x) && x.as_bool() is .Some(b) { l.across = b }
+    if v.get_view("workbench.tree.renderIndentGuides") is .Some(x) && x.as_str() is .Some(s) && (s == "none" || s == "onHover" || s == "always") { l.guides = s.clone() }
+    if v.get_view("workbench.tree.enableStickyScroll") is .Some(x) && x.as_bool() is .Some(b) { l.sticky = b }
+    if v.get_view("workbench.tree.stickyScrollMaxItemCount") is .Some(x) && x.as_f64() is .Some(n) && n == n { l.sticky_most = std.f64.clamp(n, 1.0, 100.0).to_u64() }
+}
+
+/// The lists that scroll.
+@derive(Copy, Eq, Show)
+pub enum ListId { Tree, Open, Search, Scm, Debug, Tests, Dock }
+
+/// How long a smooth scroll takes, as upstream's.
+const GLIDE_NS: u64 = 125_000_000
+
+@derive(std.Default)
+pub struct ListState {
+    /// A smooth scroll under way: the list, where it began and ends, and when it began.
+    pub glide: Option<(ListId, f32, f32, u64)> = .None
+    /// How far the explorer is scrolled sideways.
+    pub tree_left: f32 = 0.0
+}
+
+pub fn App.list_top(a: App, l: ListId) -> f32 {
+    match l { .Tree => a.tree_top, .Open => a.open_view.top, .Search => a.look.top, .Scm => a.git.top, .Debug => a.debug.top, .Tests => a.tests.top, .Dock => a.dock.top }
+}
+
+/// Painting keeps it within the list, so what's set here may be past the end.
+pub fn App.set_list_top(mut a: App, l: ListId, to: f32) {
+    let to = std.f32.max(to, 0.0)
+    match l { .Tree => a.tree_top = to, .Open => a.open_view.top = to, .Search => a.look.top = to, .Scm => a.git.top = to, .Debug => a.debug.top = to, .Tests => a.tests.top = to, .Dock => a.dock.top = to }
+    a.stale = true
+}
+
+/// What a turn of the wheel comes to, by `workbench.list.mouseWheelScrollSensitivity` and
+/// `fastScrollSensitivity`.
+pub fn App.list_step(a: App, by: f32, m: ui.Mods) -> f32 { by * a.settings.lists.wheel * if m.opt { a.settings.lists.fast } else { 1.0 } }
+
+/// The wheel over a list, by `dy` points before the settings have their say.
+pub fn App.list_wheel(mut a: App, l: ListId, dx: f32, dy: f32, m: ui.Mods) {
+    let by = a.settings.lists.wheel * if m.opt { a.settings.lists.fast } else { 1.0 }
+    // With sideways scrolling, Shift turns the wheel on its side.
+    if l == .Tree && a.settings.lists.across {
+        let side = if m.shift && dx == 0.0 { dy } else { dx }
+        a.lists.tree_left = std.f32.max(a.lists.tree_left + side * by, 0.0)
+        a.stale = true
+        if m.shift && dx == 0.0 { return }
+    }
+    let going = match a.lists.glide { .Some(g) if g.0 == l => g.2, _ => a.list_top(l) }
+    let to = std.f32.max(going + dy * by, 0.0)
+    if !a.settings.lists.smooth { a.lists.glide = .None; a.set_list_top(l, to); return }
+    a.lists.glide = .Some((l, a.list_top(l), to, a.now))
+    a.stale = true
+}
+
+/// Takes a smooth scroll as far as it has got by now.
+pub fn App.list_glide_tick(mut a: App) {
+    let .Some(g) = a.lists.glide else { return }
+    let (l, from, to, began) = g
+    let t = std.f32.min((a.now - std.num.min(began, a.now)).to_f32() / GLIDE_NS.to_f32(), 1.0)
+    // Slowing down at the end.
+    let left = 1.0 - t
+    let at = from + (to - from) * (1.0 - left * left * left)
+    a.set_list_top(l, at)
+    // Painting may have stopped it short of where it was going.
+    if t >= 1.0 { a.lists.glide = .None }
+}
+
+// --- the scroll bar ----------------------------------------------------------------------------------
+
+const BAR_W: f32 = 10.0
+
+priv fn thumb_of(list: ui.Rect, high: f32, top: f32) -> (f32, f32) {
+    let h = std.f32.min(std.f32.max(list.h * list.h / high, 20.0), list.h)
+    let room = list.h - h
+    let most = std.f32.max(high - list.h, 1.0)
+    (list.y + room * std.f32.clamp(top / most, 0.0, 1.0), h)
+}
+
+/// The bar of list `l`, which shows `high` points of rows in `list`: there while the pointer is
+/// over the list or the bar is held.
+pub fn App.list_bar(mut a: App, l: ListId, list: ui.Rect, high: f32) {
+    if high <= list.h + 0.5 || list.h < 30.0 { return }
+    let held = match a.grab { .List { which, .. } => which == l, _ => false }
+    if !held && !inside(list, a.canvas.mouse_x, a.canvas.mouse_y) { return }
+    let t = a.skin(.Side)
+    let (y, h) = thumb_of(list, high, a.list_top(l))
+    let track = rect(list.x + list.w - BAR_W, list.y, BAR_W, list.h)
+    a.canvas.sheet(track, .None)
+    let _ = a.canvas.spot(track, .ListTrack { which: l }, .Arrow)
+    let thumb = rect(track.x, y, BAR_W, h)
+    let hot = a.canvas.spot(thumb, .ListThumb { which: l }, .Arrow)
+    let dim = t.dim
+    a.canvas.fill(thumb, ui.Color { r: dim.r, g: dim.g, b: dim.b, a: if hot || held { 0.6 } else { 0.35 } })
+}
+
+/// A press on the bar: on the thumb it's held, and elsewhere the list goes a page that way
+/// (`workbench.list.scrollByPage`) or to there.
+pub fn App.press_bar(mut a: App, l: ListId, track: ui.Rect, y: f32, on_thumb: bool) {
+    a.lists.glide = .None
+    let high = a.list_high(l)
+    let (at, h) = thumb_of(track, high, a.list_top(l))
+    if on_thumb { a.grab = .List { which: l, by: y - at, track_y: track.y, track_h: track.h }; return }
+    if a.settings.lists.page {
+        a.set_list_top(l, std.f32.min(a.list_top(l) + if y < at { -track.h } else { track.h }, std.f32.max(high - track.h, 0.0)))
+        return
+    }
+    a.grab = .List { which: l, by: h / 2.0, track_y: track.y, track_h: track.h }
+    a.drag_bar(l, y - h / 2.0, track.y, track.h)
+}
+
+/// The thumb's top was dragged to `y`.
+pub fn App.drag_bar(mut a: App, l: ListId, y: f32, track_y: f32, track_h: f32) {
+    let high = a.list_high(l)
+    let h = std.f32.min(std.f32.max(track_h * track_h / std.f32.max(high, 1.0), 20.0), track_h)
+    let room = std.f32.max(track_h - h, 1.0)
+    a.set_list_top(l, std.f32.clamp((y - track_y) / room, 0.0, 1.0) * std.f32.max(high - track_h, 0.0))
+}
+
+/// The height of all a list's rows, with the spare one the side lists leave under the last.
+pub fn App.list_high(a: App, l: ListId) -> f32 {
+    let rows = match l {
+        .Tree => a.rows.len() + 1
+        .Open => a.open_rows().len()
+        .Search => a.look.lines() + 1
+        .Scm => a.git_rows().len() + 1
+        .Debug => a.bug_rows().len() + 1
+        .Tests => a.visible_test_nodes().len() + 1
+        .Dock => a.dock_lines()
+    }
+    rows.to_f32() * ROW_H
+}
+
+// --- clicking ----------------------------------------------------------------------------------------
+
+/// Whether this many clicks open what they are on.
+pub fn App.click_opens(a: App, clicks: u64) -> bool { !a.settings.lists.double_opens || clicks >= 2 }
+
+/// Whether this many clicks fold or unfold a row, `twist` being a click on its arrow.
+pub fn App.click_folds(a: App, clicks: u64, twist: bool) -> bool { twist || !a.settings.lists.double_expands || clicks == 2 }
+
+/// A click on row `at` of the explorer, `x` being where across.
+pub fn App.click_tree(mut a: App, at: u64, x: f32, clicks: u64, m: ui.Mods) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    if at >= a.rows.len() { return }
+    let f = a.frame().side
+    let arrow = f.x + 12.0 - a.lists.tree_left + a.rows[at].depth.to_f32() * a.settings.tree_indent
+    let twist = x >= arrow - 2.0 && x <= arrow + 14.0
+    let row = a.rows[at].clone()
+    if row.nest && twist { a.toggle_tree_row(at); return }
+    if row.dir {
+        a.row = .Some(at)
+        a.focus = .Tree
+        if !a.click_folds(clicks, twist) { return }
+        // `workbench.tree.collapseRecursive`, turned round by Alt.
+        let all = if a.settings.lists.collapse_all && row.open { !m.opt } else { m.opt }
+        if all { a.fold_all(at) } else { a.fold_row(at) }
+        a.load_tree()
+        return
+    }
+    if !a.click_opens(clicks) { a.row = .Some(at); a.focus = .Tree; return }
+    // A double click finds the file already shown by the single click, unless that only chose it.
+    if a.settings.lists.double_opens { a.pick_row(at) }
+    a.do_act(.Row { at }, clicks)
+}
+
+/// Folds or unfolds the folder on row `at` with every folder in it.
+pub fn App.fold_all(mut a: App, at: u64) needs { std.sys.Fs } {
+    let path = a.rows[at].path.clone()
+    if a.rows[at].open {
+        let within_it = [d.clone() for d in a.opened.items_view() if within(d, path)]
+        for d in within_it { let _ = a.opened.remove(d) }
+        a.fold_row(at)
+        return
+    }
+    a.fold_row(at)
+    let todo: Vec<str> = [path.clone()]
+    let k: u64 = 0
+    // A large tree is not read in one go.
+    while k < todo.len() && todo.len() < 2000 {
+        let dir = todo[k].clone()
+        k += 1
+        let items = (try std.sys.Fs.list(dir)).ok() ?? Vec.new<std.sys.DirEntry>()
+        let names = [e.name.clone() for e in items]
+        for e in items {
+            if !(e.kind is .Dir) { continue }
+            let next = join(dir, e.name)
+            if a.left_out(a.root_of(path), below_dir(next, a.root_of(path)), names) { continue }
+            let _ = a.opened.insert(next.clone())
+            todo.push(next)
+        }
+    }
+}
+
+/// A click on a line of the search results.
+pub fn App.click_look(mut a: App, at: u64, x: f32, clicks: u64) needs { std.sys.Fs, std.sys.Process } {
+    let rows = if a.look.tree { a.look.rows() } else { [] }
+    let depth = if at < rows.len() { rows[at].depth } else { 0 }
+    let x = x - depth.to_f32() * a.settings.tree_indent
+    if at < rows.len() && !rows[at].folder.is_empty() {
+        if a.click_folds(clicks, x < 24.0) { a.fold_found(at) } else { a.look.at = .Some(at); a.stale = true }
+        return
+    }
+    let .Some(line) = a.look.line(at) else { return }
+    let heading = line.1 is .None
+    let goes = if heading { a.click_folds(clicks, x < 24.0) } else { a.click_opens(clicks) }
+    if !goes { a.look.at = .Some(at); a.stale = true; return }
+    a.take_look(at)
+    if !heading && a.settings.lists.double_opens { a.focus = .Editor; a.pin() }
+}
+
+/// A click on a line of the Source Control view.
+pub fn App.click_scm(mut a: App, at: u64, x: f32, clicks: u64) needs { std.sys.Fs, std.sys.Process } {
+    let rows = a.git_rows()
+    if at >= rows.len() { return }
+    let goes = if rows[at].change is .None { a.click_folds(clicks, x < 24.0) } else { a.click_opens(clicks) }
+    if !goes { a.git.at = .Some(at); a.focus = .Scm; a.stale = true; return }
+    a.take_scm(at)
+}
+
+/// A click on a line of Problems or References.
+pub fn App.click_dock(mut a: App, at: u64, x: f32, clicks: u64) needs { std.sys.Fs, std.sys.Process } {
+    let .Some(line) = a.dock_line(at) else { return }
+    let heading = line.1 is .None
+    let goes = if heading { a.click_folds(clicks, x < 24.0) } else { a.click_opens(clicks) }
+    if !goes { a.dock.at = .Some(at); a.focus = .Dock; a.stale = true; return }
+    a.take_dock(at, false)
+    if !heading && a.settings.lists.double_opens { a.pin() }
+}
+
+// --- indent guides and sticky scroll -----------------------------------------------------------------
+
+/// The folder whose guide stands out: the chosen one if open, else the one the chosen row is in.
+priv fn App.active_guide(a: App) -> str {
+    let .Some(r) = a.chosen() else { return "" }
+    if r.dir && r.open { r.path } else { parent_of(r.path) }
+}
+
+/// The lines down the explorer under each folder that's open, for row `i` painted at `y`.
+pub fn App.paint_tree_guides(mut a: App, i: u64, x: f32, y: f32, over: bool) {
+    let how = a.settings.lists.guides.clone()
+    if how == "none" || a.rows[i].depth == 0 { return }
+    let t = a.skin(.Side)
+    let active = a.active_guide()
+    let dir = a.rows[i].path.clone()
+    let level = a.rows[i].depth
+    while level > 0 {
+        level -= 1
+        dir = parent_of(dir)
+        // A compacted row stands for several folders, and only rows have guides.
+        let holder = a.rows_above(i, level)
+        let lit = match holder { .Some(h) => !active.is_empty() && a.rows[h].path == active, .None => false }
+        if !lit && !(how == "always" || over) { continue }
+        let ink = if lit { t.dim } else { t.line }
+        a.canvas.fill(rect(x + level.to_f32() * a.settings.tree_indent + 4.0, y, 1.0, ROW_H), ink)
+    }
+}
+
+/// The row at depth `depth` that row `i` is inside.
+pub fn App.rows_above(a: App, i: u64, depth: u64) -> Option<u64> {
+    let k = i
+    while k > 0 {
+        k -= 1
+        if a.rows[k].depth == depth { return .Some(k) }
+        if a.rows[k].depth < depth { break }
+    }
+    .None
+}
+
+/// The folders kept at the top of the explorer in a list `h` points high: each row, and how far
+/// down it is drawn.
+pub fn App.tree_sticky(a: App, h: f32) -> Vec<(u64, f32)> {
+    let out: Vec<(u64, f32)> = []
+    if !a.settings.lists.sticky || a.tree_top <= 0.0 { return out }
+    // No more than asked for, and no more than two fifths of the list.
+    let most = std.num.min(a.settings.lists.sticky_most, (h * 0.4 / ROW_H).to_u64())
+    let depth: u64 = 0
+    while depth < most {
+        let slot = depth.to_f32() * ROW_H
+        let i = ((a.tree_top + slot) / ROW_H).to_u64()
+        if i >= a.rows.len() || a.rows[i].depth < depth { break }
+        let holder: u64 = if a.rows[i].depth == depth { i } else { match a.rows_above(i, depth) { .Some(k) => k, .None => break } }
+        // Only an open folder that has scrolled past its place stays.
+        if !a.rows[holder].dir || !a.rows[holder].open || holder.to_f32() * ROW_H - a.tree_top >= slot { break }
+        let last = holder
+        while last + 1 < a.rows.len() && a.rows[last + 1].depth > depth { last += 1 }
+        if last == holder { break }
+        // The end of what it holds pushes it out.
+        let y = std.f32.min(slot, (last + 1).to_f32() * ROW_H - a.tree_top - ROW_H)
+        if y + ROW_H <= 0.0 { break }
+        out.push((holder, y))
+        depth += 1
+    }
+    out
+}
+
+/// A press on a folder kept at the top: its arrow folds it, and elsewhere the list goes to it.
+pub fn App.press_tree_sticky(mut a: App, at: u64, x: f32) needs { std.sys.Fs, std.sys.Process } {
+    if at >= a.rows.len() { return }
+    let f = a.frame().side
+    let arrow = f.x + 12.0 - a.lists.tree_left + a.rows[at].depth.to_f32() * a.settings.tree_indent
+    let depth = a.rows[at].depth
+    a.row = .Some(at)
+    a.pick_one()
+    a.focus = .Tree
+    a.tree_top = std.f32.max((at.to_f32() - depth.to_f32()) * ROW_H, 0.0)
+    if x >= arrow - 2.0 && x <= arrow + 14.0 { a.fold_row(at); a.load_tree() }
+    a.stale = true
+}
+
+/// The room the folders kept at the top take over a row this deep, once it's scrolled to there.
+pub fn App.sticky_over(a: App, depth: u64, h: f32) -> f32 {
+    if !a.settings.lists.sticky { return 0.0 }
+    let most = std.num.min(a.settings.lists.sticky_most, (h * 0.4 / ROW_H).to_u64())
+    std.num.min(depth, most).to_f32() * ROW_H
+}

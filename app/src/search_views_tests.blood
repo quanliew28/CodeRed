@@ -1,0 +1,252 @@
+/// `search.useReplacePreview`, `seedOnFocus`, `decorations.*`, `actionsPosition` and
+/// `followSymlinks`.
+namespace codered
+
+priv fn App.sv_search(mut a: App, what: str) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process } {
+    a.run(.FindInFiles)
+    a.look.what = field(what)
+    a.look_again(false)
+    a.now += 1_000_000_000
+    for _ in 0..200 { a.seek(); if !a.look.running && a.look.due == 0 { break } }
+}
+priv fn App.sv_files(a: App) -> str { std.text.join([a.inside(f.path) for f in a.look.found], " ") }
+
+test "useReplacePreview opens the replacement beside the file, or just the file" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.txt", "one two\n")).is_ok()
+            a.sv_search("two")
+            a.look.replacing = true
+            a.look.with = field("three")
+            a.take_look(1)
+            assert a.here() is .Some(_)
+            assert !a.files[a.here() ?? 0].view.is_empty()
+            a.run(.CloseTab)
+            a.settings = Settings.parse("{ \"search.useReplacePreview\": false }")
+            a.take_look(1)
+            assert a.files[a.here() ?? 0].view.is_empty()
+            assert a.text() == "one two\n"
+        }?
+    }
+}
+
+test "seedOnFocus says whether showing the Search view takes the selection" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.txt", "picked\n")).is_ok()
+            assert a.open("$dir/a.txt")
+            a.keys("cmd+up shift+cmd+right")
+            a.run(.SearchView)
+            assert a.panel is .Search && a.look.what.buf.all() == ""
+            a.focus = .Editor
+            a.settings = Settings.parse("{ \"search.seedOnFocus\": true }")
+            a.run(.SearchView)
+            assert a.look.what.buf.all() == "picked"
+            a.settings = Settings.parse("{ \"search.seedOnFocus\": 1 }")
+            assert !a.settings.searching.seed_focus
+        }?
+    }
+}
+
+priv fn App.sv_marked(mut a: App, json: str) -> (bool, bool) {
+    a.settings = Settings.parse(json)
+    let (ink, badge) = a.found_marks(a.look.found[0].path, a.marks_of_trouble())
+    (ink is .Some(_), !badge.is_empty())
+}
+
+test "search decorations show a file's problems by colour and badge" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.txt", "two\n")).is_ok()
+            a.sv_search("two")
+            a.troubles = [Trouble { path: a.look.found[0].path.clone(), language: "plaintext", items: [codered.lsp.Problem { range: codered.lsp.Range { start: codered.lsp.Pos { line: 0, ch: 0 }, end: codered.lsp.Pos { line: 0, ch: 1 } }, severity: .Error, message: "no", source: "" }] }]
+            assert a.sv_marked("{}") == (true, true)
+            assert a.sv_marked("{ \"search.decorations.colors\": false }") == (false, true)
+            assert a.sv_marked("{ \"search.decorations.badges\": false }") == (true, false)
+            assert a.sv_marked("{ \"search.decorations.badges\": false, \"search.decorations.colors\": false }") == (false, false)
+            a.paint()
+        }?
+    }
+}
+
+test "actionsPosition auto puts a wide view's buttons after the text" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            let wide = rect(0.0, 0.0, 900.0, ROW_H)
+            let narrow = rect(0.0, 0.0, 300.0, ROW_H)
+            assert a.actions_edge(wide, 100.0, 1) == 894.0
+            a.settings = Settings.parse("{ \"search.actionsPosition\": \"auto\" }")
+            assert a.actions_edge(wide, 100.0, 1) == 128.0
+            assert a.actions_edge(narrow, 100.0, 1) == 294.0
+            a.settings = Settings.parse("{ \"search.actionsPosition\": \"left\" }")
+            assert a.actions_edge(wide, 100.0, 1) == 894.0
+        }?
+    }
+}
+
+test "followSymlinks searches and lists what links lead to, and ends when they go round" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            // Where links can't be made there's nothing to follow.
+            if !(std.os.target() is .Windows) {
+                assert (try std.sys.Fs.make_dir_all("$dir/../far")).is_ok()
+                assert (try write("$dir/../far/x.txt", "needle\n")).is_ok()
+                assert (try std.sys.Fs.symlink("$dir/../far", "$dir/link")).is_ok()
+                assert (try std.sys.Fs.symlink("$dir", "$dir/sub/back")).is_ok()
+                assert (try std.sys.Fs.symlink("$dir/link", "$dir/../far/again")).is_ok()
+                a.sv_search("needle")
+                assert !a.look.running
+                assert a.sv_files() == "link/x.txt"
+                a.keys("cmd+p")
+                for _ in 0..200 { a.quick() }
+                assert a.lister.files.contains("link/x.txt")
+                a.keys("escape")
+                a.settings = Settings.parse("{ \"search.followSymlinks\": false }")
+                a.sv_search("needle")
+                assert a.sv_files() == ""
+            }
+        }?
+    }
+}
+
+priv fn App.sv_rows(a: App) -> str {
+    let out: Vec<str> = []
+    for n in 0..a.look.lines() {
+        if a.look.folder(n) is .Some(_) { let rows = a.look.rows(); out.push("[${rows[n].label}]") }
+        else if a.look.line(n) is .Some((k, .None)) { out.push(base_name(a.look.found[k].path)) }
+        else { out.push("-") }
+    }
+    std.text.join(out, " ")
+}
+
+test "defaultViewMode tree groups the results under their folders" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try std.sys.Fs.make_dir_all("$dir/src/deep")).is_ok()
+            assert (try write("$dir/src/deep/b.txt", "needle\n")).is_ok()
+            assert (try write("$dir/src/deep/c.txt", "needle\n")).is_ok()
+            assert (try write("$dir/a.txt", "needle\n")).is_ok()
+            a.sv_search("needle")
+            assert a.sv_rows() == "a.txt - b.txt - c.txt -"
+            a.settings = Settings.parse("{ \"search.defaultViewMode\": \"tree\" }")
+            a.sv_search("needle")
+            let deep = std.text.join(["src", "deep"], path_slash())
+            assert a.sv_rows() == "[$deep] b.txt - c.txt - a.txt -"
+            a.paint()
+            // A folder's line shuts it, and dismissing it takes all it holds.
+            a.take_look(0)
+            assert a.sv_rows() == "[$deep] a.txt -"
+            a.take_look(0)
+            a.drop_line(0)
+            assert a.sv_rows() == "a.txt -"
+            assert a.look.total == 1
+            a.run(.SearchTree { on: false })
+            assert a.sv_rows() == "a.txt -"
+            // What was asked for by command holds over the setting.
+            a.sv_search("needle")
+            assert a.sv_rows() == "a.txt - b.txt - c.txt -"
+            a.run(.SearchTree { on: true })
+            assert a.sv_rows() == "[$deep] b.txt - c.txt - a.txt -"
+            a.settings = Settings.parse("{ \"search.defaultViewMode\": \"grid\" }")
+            assert !a.settings.searching.tree
+        }?
+    }
+}
+
+priv fn App.sv_offered(a: App) -> u64 {
+    let n: u64 = 0
+    if a.picker is .Some(p) { for k in p.picks { if k.choice is .Symbol { .. } { n += 1 } } }
+    n
+}
+
+test "quickOpen.includeSymbols adds the folder's symbols after the files" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/far.c", "int far_off;\n")).is_ok()
+            a.pretend("c", ["workspaceSymbolProvider"])
+            let found = "[{\"name\":\"far_off\",\"kind\":13,\"location\":{\"uri\":\"${codered.lsp.to_uri("$dir/far.c")}\",\"range\":{\"start\":{\"line\":0,\"character\":4},\"end\":{\"line\":0,\"character\":11}}}}]"
+            a.keys("cmd+p =far")
+            for _ in 0..200 { a.quick() }
+            assert a.symbols.due.is_empty()
+            assert a.sv_offered() == 0
+            a.keys("escape")
+            a.settings = Settings.parse("{ \"search.quickOpen.includeSymbols\": true }")
+            a.keys("cmd+p =far")
+            for _ in 0..200 { a.quick() }
+            assert !a.symbols.due.is_empty()
+            a.answers(found)
+            assert a.sv_offered() == 1
+            assert a.picker is .Some(p) && p.picks[0].choice is .File { .. }
+        }?
+    }
+}
+
+priv fn App.sv_quick(mut a: App) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process } {
+    a.now += 1_000_000_000
+    for _ in 0..200 { a.seek_quick_text() }
+}
+priv fn App.sv_typed(a: App) -> str { match a.picker { .Some(p) => p.field.buf.all(), .None => "closed" } }
+
+test "Quick Search finds text, and quickAccess.preserveInput brings the last one back" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.txt", "one\nsome needle here\n")).is_ok()
+            a.run(.QuickText)
+            a.types("needle")
+            a.sv_quick()
+            assert a.picker is .Some(p) && p.picks.len() == 1 && p.picks[0].detail == "a.txt:2"
+            a.paint()
+            a.keys("enter")
+            assert a.picker is .None
+            let s = a.files[a.here() ?? 0].doc.cursor()
+            assert a.files[a.here() ?? 0].doc.buf.text(s.from(), s.to()) == "needle"
+            // The Search view's own results aren't touched.
+            assert a.look.found.is_empty()
+            a.run(.QuickText)
+            assert a.sv_typed() == "%"
+            a.keys("escape")
+            a.settings = Settings.parse("{ \"search.quickAccess.preserveInput\": true }")
+            a.run(.QuickText)
+            assert a.sv_typed() == "%needle"
+            a.keys("escape")
+            a.settings = Settings.parse("{ \"search.quickAccess.preserveInput\": \"on\" }")
+            a.run(.QuickText)
+            assert a.sv_typed() == "%"
+        }?
+    }
+}
+
+priv fn App.sv_boards(a: App) -> str { std.text.join(["${base_name(e.argv[0])}:${std.text.from_utf8_lossy(e.input)}" for e in a.errands if e.lane == "find"], " ") }
+
+test "globalFindClipboard shares what's looked for through the find pasteboard" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.txt", "needle\n")).is_ok()
+            // Nothing is run: only what would be is looked at.
+            a.find_board.here = true
+            a.run(.FindInFiles)
+            a.tick(a.now + 20 * MS)
+            a.types("one")
+            a.sv_search("one")
+            assert a.sv_boards() == ""
+            a.keys("escape")
+            a.tick(a.now + 20 * MS)
+            a.settings = Settings.parse("{ \"search.globalFindClipboard\": true }")
+            a.run(.FindInFiles)
+            a.tick(a.now + 20 * MS)
+            assert a.sv_boards() == "pbpaste:"
+            a.errand_done(Done { id: a.find_board.reading, code: 0, out: [b for b in std.bytes.of_str("needle")], err: "" })
+            assert a.look.what.buf.all() == "needle"
+            a.errands.clear()
+            a.sv_search("needle")
+            assert a.sv_boards() == ""
+            a.sv_search("other")
+            assert a.sv_boards() == "pbcopy:other"
+            // Off the Mac there's no such pasteboard.
+            a.errands.clear()
+            a.find_board.here = false
+            a.sv_search("third")
+            assert a.sv_boards() == ""
+        }?
+    }
+}

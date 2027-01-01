@@ -1,0 +1,147 @@
+/// Local history: what's kept on saving, and how `workbench.localHistory.*` changes it.
+namespace codered
+
+priv fn hist_set(mut a: App, json: str) { a.settings = Settings.parse(json) }
+
+/// Writes `text` into the open file and saves it, `secs` after the start.
+priv fn hist_save(mut a: App, secs: u64, text: str) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    a.wall = std.time.Timestamp { ns: 1_000_000_000_000_000 + secs.to_i64() * 1_000_000_000 }
+    a.keys("cmd+a")
+    a.types(text)
+    a.keys("cmd+s")
+}
+
+priv fn hist_texts(a: App, path: str) -> str needs { std.sys.Fs } {
+    std.text.join([std.text.from_utf8_lossy(a.history_text(path, e.id) ?? []) for e in a.history_of(path)], " ")
+}
+
+test "saving keeps a copy that only its owner can read, and mergeWindow joins quick saves" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            let path = "$dir/a.txt"
+            assert (try write(path, "")).is_ok()
+            assert a.open(path)
+            hist_save(mut a, 0, "one")
+            hist_save(mut a, 60, "two")
+            // Within ten seconds the last entry is replaced.
+            hist_save(mut a, 70, "three")
+            hist_save(mut a, 81, "four")
+            assert hist_texts(a, path) == "one three four"
+            assert a.history_of(path)[0].source == "File Saved"
+            // Saving what's saved already adds nothing.
+            a.keys("cmd+s")
+            assert a.history_of(path).len() == 3
+            if !(std.os.target() is .Windows) {
+                assert (try std.sys.Fs.stat(join(a.shared(), "history"))).ok() is .Some(d) && d.mode % 512 == 448
+            }
+            hist_set(mut a, "{ \"workbench.localHistory.mergeWindow\": 100 }")
+            hist_save(mut a, 150, "five")
+            assert hist_texts(a, path) == "one three five"
+            // Nonsense keeps the default.
+            hist_set(mut a, "{ \"workbench.localHistory.mergeWindow\": -3 }")
+            assert a.settings.history.merge == 10
+        }?
+    }
+}
+
+test "localHistory enabled, maxFileSize, maxFileEntries and exclude" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            let path = "$dir/a.txt"
+            assert (try write(path, "")).is_ok()
+            assert a.open(path)
+            hist_set(mut a, "{ \"workbench.localHistory.enabled\": false }")
+            hist_save(mut a, 0, "off")
+            assert a.history_of(path).is_empty()
+            hist_set(mut a, "{ \"workbench.localHistory.exclude\": { \"**/*.txt\": true } }")
+            hist_save(mut a, 100, "left-out")
+            assert a.history_of(path).is_empty()
+            hist_set(mut a, "{ \"workbench.localHistory.exclude\": { \"**/*.txt\": false } }")
+            hist_save(mut a, 200, "in")
+            assert hist_texts(a, path) == "in"
+            hist_set(mut a, "{ \"workbench.localHistory.maxFileSize\": 1 }")
+            hist_save(mut a, 300, "x".repeat(1025))
+            assert hist_texts(a, path) == "in"
+            hist_set(mut a, "{ \"workbench.localHistory.maxFileEntries\": 2 }")
+            hist_save(mut a, 400, "b")
+            hist_save(mut a, 500, "c")
+            assert hist_texts(a, path) == "b c"
+            // The one dropped is gone from the disk too.
+            let folders = (try std.sys.Fs.list(join(a.shared(), "history"))).ok() ?? []
+            assert folders.len() == 1
+            let files = (try std.sys.Fs.list(join(join(a.shared(), "history"), folders[0].name))).ok() ?? []
+            assert files.len() == 3
+            hist_set(mut a, "{ \"workbench.localHistory.maxFileEntries\": 0 }")
+            hist_save(mut a, 600, "d")
+            assert a.history_of(path).is_empty()
+            assert (try std.sys.Fs.list(join(a.shared(), "history"))).ok() is .Some(gone) && gone.is_empty()
+        }?
+    }
+}
+
+test "an entry is compared with the file, and restoring asks first and can be undone" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            let path = "$dir/a.txt"
+            assert (try write(path, "")).is_ok()
+            assert a.open(path)
+            hist_save(mut a, 0, "first")
+            hist_save(mut a, 60, "second")
+            a.run(.History { act: .Find })
+            assert a.picker is .Some(p) && p.picks.len() == 1 && p.picks[0].label == "a.txt"
+            a.keys("enter")
+            assert a.picker is .Some(q) && q.picks.len() == 2 && q.picks[0].label == "File Saved"
+            a.keys("down enter")
+            let i = a.here() ?? 0
+            assert a.files[i].view.starts_with("history ")
+            assert std.text.from_utf8_lossy(a.files[i].base.text) == "first" && a.text() == "second"
+            // Typed and not saved.
+            assert a.open(path)
+            a.keys("cmd+a")
+            a.types("unsaved")
+            a.keys("cmd+p")
+            a.keys("escape")
+            a.run(.History { act: .Find })
+            a.keys("enter down enter")
+            a.run(.History { act: .Restore })
+            assert a.question is .Some(ask) && ask.title == "Do you want to restore the contents of 'a.txt'?"
+            assert (try got(path)).ok() == .Some("second")
+            a.answer(1)
+            assert (try got(path)).ok() == .Some("second")
+            a.run(.History { act: .Restore })
+            a.wall = std.time.Timestamp { ns: 1_000_000_000_000_000 + 900_000_000_000 }
+            a.answer(0)
+            assert (try got(path)).ok() == .Some("first")
+            assert a.history_of(path)[a.history_of(path).len() - 1].source == "File Restored"
+            a.keys("cmd+z")
+            assert a.text() == "unsaved"
+        }?
+    }
+}
+
+test "history follows a renamed file, entries can be named, and deleting all asks" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            let path = "$dir/a.txt"
+            assert (try write(path, "")).is_ok()
+            assert a.open(path)
+            hist_save(mut a, 0, "one")
+            a.run(.History { act: .Create })
+            a.types("before")
+            a.keys("enter")
+            assert std.text.join([e.source.clone() for e in a.history_of(path)], ",") == "File Saved,before"
+            assert (try std.sys.Fs.rename(path, "$dir/b.txt")).is_ok()
+            a.wall = std.time.Timestamp { ns: 1_000_000_000_000_000 + 60_000_000_000 }
+            a.moved(path, "$dir/b.txt")
+            assert a.history_of(path).is_empty()
+            assert std.text.join([e.source.clone() for e in a.history_of("$dir/b.txt")], ",") == "File Saved,before,Renamed"
+            a.run(.History { act: .DeleteAll })
+            assert a.question is .Some(_)
+            a.answer(1)
+            assert a.history_of("$dir/b.txt").len() == 3
+            a.run(.History { act: .DeleteAll })
+            a.answer(0)
+            assert a.history_of("$dir/b.txt").is_empty()
+        }?
+    }
+}
