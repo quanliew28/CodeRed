@@ -53,6 +53,8 @@ pub struct BugSession {
     pub warned: bool = false
     /// The breakpoints hit in this session that others wait for.
     pub triggered: Vec<u64> = []
+    /// The session whose adapter asked for this one; 0 for one started here.
+    pub parent: u64 = 0
 }
 
 /// A compound configuration: several configurations started together.
@@ -481,6 +483,71 @@ priv fn App.start_plan(mut a: App, name: str, p: Plan, compound: u64, stop_all: 
     id
 }
 
+/// `startDebugging`: the configuration comes from an adapter, so it goes through the same trust
+/// check as any other start, and runs with the parent's own adapter (upstream's rawDebugSession.ts).
+priv fn App.start_child(mut a: App, k: u64, wish: u64, how: str, config: str) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    if !a.trusted() { a.debug.sessions[k].talk.child(wish, "The folder isn't trusted."); return }
+    if a.debug.sessions[k].talk.phase is .Closing | .Down { a.debug.sessions[k].talk.child(wish, "Failed to start debugging"); return }
+    let v = try { std.json.Value.parse(config)? } catch { std.json.Bad { .. } => { a.debug.sessions[k].talk.child(wish, "Failed to start debugging"); return } }
+    let kind = a.debug.sessions[k].kind.clone()
+    let named = json_s(v, "name")
+    let name = if named.is_empty() { a.debug.sessions[k].name.clone() } else { named.clone() }
+    let plain = a.debug.sessions[k].plain
+    let why = ""
+    let text = a.launch_text(v, kind, plain, mut why)
+    if !why.is_empty() { a.debug.sessions[k].talk.child(wish, why); a.say("\"$name\" can't start: $why."); return }
+    a.debug.sessions[k].talk.child(wish, "")
+    let parent = a.debug.sessions[k].id
+    let p = Plan { kind, command: a.debug.sessions[k].command.clone(), dir: a.debug.sessions[k].dir.clone(), text, how: how.clone(), after: json_s(v, "postDebugTask"), first: json_s(v, "preLaunchTask"), plain }
+    a.add_child(parent, name, p)
+}
+
+priv fn App.add_child(mut a: App, parent: u64, name: str, p: Plan) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    a.debug.gen += 1
+    let id = a.debug.gen
+    let talk = codered.dap.Session.new(p.kind.clone(), p.how.clone(), p.text.clone())
+    let first = p.first.clone()
+    // After the parent and what's already below it, so the list reads as a tree.
+    let at = a.debug.sessions.len()
+    if a.bug_index(parent) is .Some(k) {
+        at = k + 1
+        while at < a.debug.sessions.len() && a.is_below(a.debug.sessions[at].id, parent) { at += 1 }
+    }
+    let s = BugSession { id, talk, command: p.command.clone(), dir: p.dir.clone(), name: name.clone(), kind: p.kind.clone(), plain: p.plain, config: p.text.clone(), how: p.how.clone(), after: p.after.clone(), first: first.clone(), since: a.now, parent }
+    let _ = try a.debug.sessions.insert(at, move s)
+    // The one in view stays in view until the child stops.
+    if !first.is_empty() { a.run_task(first) }
+    a.stale = true
+}
+
+/// Whether session `id` was asked for by `above`, directly or through others.
+priv fn App.is_below(a: App, id: u64, above: u64) -> bool {
+    let at = id
+    while a.bug_index(at) is .Some(k) {
+        at = a.debug.sessions[k].parent
+        if at == above { return true }
+        if at == 0 { break }
+    }
+    false
+}
+
+/// How far down the tree a session is.
+pub fn App.bug_depth(a: App, k: u64) -> u64 {
+    let n: u64 = 0
+    let at = a.debug.sessions[k].parent
+    while at != 0 && a.bug_index(at) is .Some(p) { n += 1; at = a.debug.sessions[p].parent }
+    n
+}
+
+/// `debug.showSubSessionsInToolBar`: the sessions the floating bar lists, and which of them stands
+/// for the one in view.
+priv fn App.bar_session(a: App, id: u64) -> u64 {
+    let at = id
+    if a.settings.debugging.sub_sessions { return at }
+    while a.bug_index(at) is .Some(k) && a.debug.sessions[k].parent != 0 { at = a.debug.sessions[k].parent }
+    at
+}
+
 priv fn App.open_talk_ui(mut a: App) {
     let was = a.focus
     a.open_dock(.Console)
@@ -718,6 +785,7 @@ priv fn App.bug_event(mut a: App, k: u64, e: codered.dap.Event) -> bool needs { 
             a.debug_terminal(shown, if dir.is_empty() { a.root.clone() } else { dir.clone() }, argv, env)
             a.debug.sessions[k].talk.started(id, "")
         }
+        .Child { id, how, config } => a.start_child(k, id, how, config)
         .Down { why } => { a.end_bug(k, why.clone()); return true }
     }
     false
@@ -732,7 +800,7 @@ priv fn App.now_runs(mut a: App, k: u64) {
     a.stale = true
 }
 
-priv struct Gone { pub was_active: bool, pub again: bool, pub name: str, pub plain: bool, pub after: str, pub compound: u64, pub stop_all: bool }
+priv struct Gone { pub parent: u64 = 0, pub command: Vec<str> = [], pub dir: str = "", pub kind: str = "", pub config: str = "", pub how: str = "", pub was_active: bool, pub again: bool, pub name: str, pub plain: bool, pub after: str, pub compound: u64, pub stop_all: bool }
 
 priv fn App.clear_watches(mut a: App) {
     for k in 0..a.debug.watches.len() { a.debug.watches[k].value = ""; a.debug.watches[k].asked = 0; a.debug.watches[k].bad = false; a.debug.watches[k].whose = 0 }
@@ -754,7 +822,10 @@ priv fn App.freshen_active(mut a: App) {
 priv fn App.remove_bug(mut a: App, k: u64) -> Gone {
     let id = a.debug.sessions[k].id
     let was_active = a.debug.active == id
-    let gone = Gone { was_active, again: a.debug.sessions[k].again, name: a.debug.sessions[k].name.clone(), plain: a.debug.sessions[k].plain, after: a.debug.sessions[k].after.clone(), compound: a.debug.sessions[k].compound, stop_all: a.debug.sessions[k].stop_all }
+    let parent = a.debug.sessions[k].parent
+    // Children of one that ends by itself go on alone.
+    for n in 0..a.debug.sessions.len() { if a.debug.sessions[n].parent == id { a.debug.sessions[n].parent = parent } }
+    let gone = Gone { parent, command: a.debug.sessions[k].command.clone(), dir: a.debug.sessions[k].dir.clone(), kind: a.debug.sessions[k].kind.clone(), config: a.debug.sessions[k].config.clone(), how: a.debug.sessions[k].how.clone(), was_active, again: a.debug.sessions[k].again, name: a.debug.sessions[k].name.clone(), plain: a.debug.sessions[k].plain, after: a.debug.sessions[k].after.clone(), compound: a.debug.sessions[k].compound, stop_all: a.debug.sessions[k].stop_all }
     let _ = try a.debug.sessions.remove(k)
     if was_active {
         if a.debug.sessions.is_empty() {
@@ -773,6 +844,9 @@ priv fn App.remove_bug(mut a: App, k: u64) -> Gone {
 
 /// Stops one session: a waiting task is let go, otherwise its adapter is told to disconnect.
 priv fn App.stop_bug(mut a: App, id: u64) {
+    let below: Vec<u64> = []
+    for s in a.debug.sessions { if s.parent == id { below.push(s.id) } }
+    for child in below { a.stop_bug(child) }
     let .Some(k) = a.bug_index(id) else { return }
     a.debug.sessions[k].again = false
     if !a.debug.sessions[k].first.is_empty() { let _ = a.remove_bug(k) }
@@ -811,6 +885,11 @@ priv fn App.end_bug(mut a: App, k: u64, why: str) needs { std.sys.Fs, std.os.Lib
         let ids: Vec<u64> = []
         for s in a.debug.sessions { if s.compound == gone.compound { ids.push(s.id) } }
         for id in ids { a.stop_bug(id) }
+    }
+    // A child has no configuration of its own in launch.json.
+    if gone.again && gone.parent != 0 {
+        if a.trusted() { a.add_child(gone.parent, gone.name.clone(), Plan { kind: gone.kind.clone(), command: gone.command.clone(), dir: gone.dir.clone(), text: gone.config.clone(), how: gone.how.clone(), after: gone.after.clone(), first: "", plain: gone.plain }) }
+        return
     }
     if gone.again { a.start_debug(gone.name.clone(), gone.plain); return }
     if !gone.after.is_empty() { a.run_task(gone.after) }
@@ -983,7 +1062,15 @@ pub fn App.debug_do(mut a: App, cmd: Cmd) needs { std.sys.Fs, std.os.Libc, std.s
         .DebugAgain => {
             if a.bug_active() is .Some(k) {
                 if !a.debug.sessions[k].first.is_empty() { let id = a.debug.sessions[k].id; a.stop_bug(id); a.start_debug(a.debug.last.clone(), a.debug.plain) }
-                else { a.debug.sessions[k].again = true; a.debug.sessions[k].talk.stop() }
+                else {
+                    // A new run asks for its own children.
+                    let parent = a.debug.sessions[k].id
+                    let below = [s.id for s in a.debug.sessions if s.parent == parent]
+                    for id in below { a.stop_bug(id) }
+                    let .Some(k) = a.bug_index(parent) else { return }
+                    a.debug.sessions[k].again = true
+                    a.debug.sessions[k].talk.stop()
+                }
             } else { let (n, plain) = (a.debug.last.clone(), a.debug.plain); a.start_debug(n, plain) }
         }
         .DebugNextSession => a.step_bug(true)
@@ -1239,7 +1326,7 @@ pub fn App.paint_debug(mut a: App, at: ui.Rect) {
                 }
             }
             .Hint { .. } => ink = t.dim
-            .Session { at: k } => if k < a.debug.sessions.len() { if a.debug.sessions[k].id == a.debug.active { ty = T_BOLD; ink = t.text } else { ink = t.dim } }
+            .Session { at: k } => if k < a.debug.sessions.len() { x += a.bug_depth(k).to_f32() * 12.0; if a.debug.sessions[k].id == a.debug.active { ty = T_BOLD; ink = t.text } else { ink = t.dim } }
             .Node { at: k } => if a.bug_active() is .Some(si) {
                 x += a.debug.sessions[si].nodes[k].depth.to_f32() * 12.0
                 if a.debug.sessions[si].nodes[k].lazy { a.canvas.icon(rect(x - 16.0, r.y, 14.0, ROW_H), "eye", 9.0, t.dim) }
@@ -1299,6 +1386,7 @@ pub fn App.paint_debug_bar(mut a: App, over: ui.Rect) {
     if a.bug_active() is .None || a.settings.debugging.toolbar != "floating" { return }
     let chips_w = 0.0
     for k in 0..a.debug.sessions.len() {
+        if a.bar_session(a.debug.sessions[k].id) != a.debug.sessions[k].id { continue }
         let cw = std.f32.min(std.f32.max(a.canvas.width(a.debug.sessions[k].name.clone(), T_SMALL) + 24.0, 48.0), 140.0)
         chips_w += cw + 4.0
     }
@@ -1310,10 +1398,11 @@ pub fn App.paint_debug_bar(mut a: App, over: ui.Rect) {
     let off = 0.0
     for k in 0..a.debug.sessions.len() {
         let id = a.debug.sessions[k].id
+        if a.bar_session(id) != id { continue }
         let name = a.debug.sessions[k].name.clone()
         let cw = std.f32.min(std.f32.max(a.canvas.width(name, T_SMALL) + 24.0, 48.0), 140.0)
         let r = rect(box.x + 6.0 + off, box.y + 3.0, cw, 24.0)
-        let on = id == a.debug.active
+        let on = id == a.bar_session(a.debug.active)
         let hover = a.canvas.spot(r, .BugSession { id }, .Hand)
         if on { a.canvas.fill(r, t.active, 4.0) } else if hover { a.canvas.fill(r, t.hover, 4.0) }
         let _ = a.canvas.label(rect(r.x + 10.0, r.y, cw - 16.0, r.h), name, T_SMALL, if on || hover { t.text } else { t.dim })

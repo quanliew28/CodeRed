@@ -1,0 +1,91 @@
+/// Child debug sessions, asked for by an adapter, with no adapter running.
+namespace codered
+
+priv fn App.adapter_said(mut a: App, id: u64, body: str) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let .Some(k) = a.bug_index(id) else { return }
+    a.debug.sessions[k].talk.receive(std.bytes.of_str("Content-Length: ${body.len()}\r\n\r\n$body"))
+    a.step_debug()
+}
+priv fn App.child_wish(mut a: App, id: u64, name: str) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    a.adapter_said(id, "{\"seq\":7,\"type\":\"request\",\"command\":\"startDebugging\",\"arguments\":{\"request\":\"attach\",\"configuration\":{\"name\":\"$name\",\"pid\":1}}}")
+}
+priv fn App.tree_names(a: App) -> str { std.text.join(["${a.bug_depth(k)}${a.debug.sessions[k].name}" for k in 0..a.debug.sessions.len()], " ") }
+priv fn App.told_adapter(a: App, id: u64) -> str { match a.bug_index(id) { .Some(k) => std.text.from_utf8_lossy(a.debug.sessions[k].talk.out), .None => "" } }
+priv fn at_tree(f: (mut App) -> ()) needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Process } fails { std.sys.IoError } {
+    let td = std.r#test.TempDir.with_prefix("codered-bugtree")?
+    defer std.r#test.TempDir.close_quiet(move td)
+    let root = clean(std.sys.Fs.resolve(std.r#test.TempDir.path(td))?)
+    std.sys.Fs.make_dir_all("$root/work/.vscode")?
+    std.sys.Fs.write("$root/work/.vscode/launch.json", std.bytes.of_str("{\"configurations\":[{\"name\":\"top\",\"type\":\"pretend\",\"request\":\"launch\"}]}"))?
+    let a = App.new("$root/home")
+    a.trust.all = true
+    a.now = 1000 * MS
+    a.set_root("$root/work")
+    a.settings.debuggers = [("pretend", ["no-such-adapter"])]
+    a.start_debug("top", false)
+    f(mut a)
+}
+
+test "debug: an adapter's child sessions form a tree that stops with its parent" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_tree { mut a =>
+            assert a.debug.sessions.len() == 1
+            let top = a.debug.sessions[0].id
+            assert a.told_adapter(top).contains("\"supportsStartDebuggingRequest\":true")
+            a.child_wish(top, "one")
+            assert a.told_adapter(top).contains("\"command\":\"startDebugging\",\"success\":true")
+            let one = a.debug.sessions[1].id
+            assert a.debug.active == top && a.debug.sessions[1].how == "attach" && a.debug.sessions[1].command == ["no-such-adapter"]
+            assert a.debug.sessions[1].config.contains("\"type\":\"pretend\"") || a.debug.sessions[1].config.contains("\"pid\":1")
+            a.child_wish(top, "two")
+            a.child_wish(one, "inner")
+            assert a.tree_names() == "0top 1one 2inner 1two"
+            assert a.say_session(1).contains("one")
+            // Stopping a child ends what's below it and nothing else.
+            a.switch_bug(one)
+            a.debug_do(.DebugStop)
+            assert a.bug_index(top) is .Some(_) && a.debug.sessions.all({ (s: BugSession) -> bool => s.name == "top" || s.name == "two" || s.talk.phase is .Closing })
+            assert a.debug.sessions[3].talk.phase is .Starting
+            a.switch_bug(top)
+            a.debug_do(.DebugStop)
+            assert a.debug.sessions.all({ (s: BugSession) -> bool => s.talk.phase is .Closing })
+        }?
+    }
+}
+
+test "debug: a child is refused where the folder isn't trusted, and outlives a parent that ends by itself" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_tree { mut a =>
+            let top = a.debug.sessions[0].id
+            a.trust.all = false
+            a.child_wish(top, "one")
+            assert a.debug.sessions.len() == 1 && a.told_adapter(top).contains("\"success\":false")
+            a.trust.all = true
+            a.child_wish(top, "one")
+            assert a.debug.sessions.len() == 2
+            let k = a.bug_index(top) ?? 0
+            a.debug.sessions[k].talk.fail("")
+            a.step_debug()
+            assert a.tree_names() == "0one" && a.debug.sessions[0].talk.phase is .Starting
+        }?
+    }
+}
+
+test "debug.showSubSessionsInToolBar lists children beside their parent" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_tree { mut a =>
+            let top = a.debug.sessions[0].id
+            a.child_wish(top, "kidsession")
+            let child = a.debug.sessions[1].id
+            a.switch_bug(child)
+            a.side_open = false
+            a.dock.open = false
+            for (text, shown) in [("", false), ("true", true), ("\"yes\"", false)] {
+                a.settings = Settings.parse(if text.is_empty() { "" } else { "{\"debug.showSubSessionsInToolBar\":$text}" })
+                a.settings.debuggers = [("pretend", ["no-such-adapter"])]
+                a.paint()
+                assert a.canvas.words().contains("kidsession") == shown
+            }
+        }?
+    }
+}
