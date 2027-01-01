@@ -261,7 +261,6 @@ PARTLY = {
     'workbench.editorAssociations': 'Only the text editor (`default`) and the notebook editor can be named.',
     'workbench.editor.defaultBinaryEditor': 'Only `default` and `jupyter-notebook` can open a binary file without asking.',
     'workbench.editorLargeFileConfirmation': 'Comparisons and remote files do not ask.',
-    'workbench.activityBar.location': '"top" and "bottom" show the bar at the side, as "default" does.',
     'workbench.navigationControl.enabled': 'Where Linux and Windows have no painted menu strip (a compact or hidden menu bar) there are no arrows.',
 }
 # Where CodeRed has nothing for the setting to act on: a name or a prefix ending in a dot, and why.
