@@ -66,3 +66,81 @@ test "a change to the system's own settings file is asked about at once" {
         }?
     }
 }
+
+test "Windows says whether its animations are off in UserPreferencesMask" {
+    let line = "HKEY_CURRENT_USER\\Control Panel\\Desktop\n    UserPreferencesMask    REG_BINARY    "
+    for (hex, off) in [("9E3E078012000000", false), ("9012038010000000", true), ("9e1e07801a000000", false)] {
+        let l = SystemLook { still: !off }
+        l.answer(.Windows, .Motion, true, "$line$hex\n")
+        assert l.still == off
+    }
+    for bad in ["", "9012", "REG_BINARY 12", "REG_BINARY 901203801x000000"] {
+        let l = SystemLook { still: true }
+        l.answer(.Windows, .Motion, true, bad)
+        assert l.still
+    }
+}
+
+test "Windows' registry is read every few seconds with the keyboard, its programs every half minute" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        shell_work("") { mut a, dir =>
+            let all = look_questions(.Windows).len()
+            a.focused = true
+            a.errands.clear()
+            a.look_watch.seen = SystemLook { known: true, reader: true }
+            a.look_watch.due = 0
+            a.look_watch.reader_due = 0
+            a.ask_system_look_on(.Windows)
+            assert a.look_watch.asked.len() == all && a.look_watch.due == a.now + 3_000 * MS
+            a.look_watch.asked.clear()
+            a.now += 3_001 * MS
+            a.ask_system_look_on(.Windows)
+            // The reader stays as it was while the programs are not asked.
+            assert a.look_watch.asked.len() == all - 1 && a.look_watch.next.reader
+            a.look_watch.asked.clear()
+            a.ask_look_soon()
+            a.ask_system_look_on(.Windows)
+            assert a.look_watch.asked.len() == all
+            a.look_watch.asked.clear()
+            a.focused = false
+            a.now += 30_001 * MS
+            a.ask_system_look_on(.Windows)
+            assert a.look_watch.due == a.now + 30_000 * MS
+            // The others have files to watch.
+            a.look_watch.asked.clear()
+            a.focused = true
+            a.look_watch.due = 0
+            a.ask_system_look_on(.Linux)
+            assert a.look_watch.due == a.now + 30_000 * MS
+        }?
+    }
+}
+
+test "on Windows itself each program's answer is understood" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        if !(std.os.target() is .Windows) { return }
+        shell_work("") { mut a, dir =>
+            let live: Vec<Running> = []
+            for (ask, argv) in look_questions(.Windows) {
+                // A value that was never written says nothing, as `AppsUseLightTheme` on a server.
+                if ask is .Scheme { continue }
+                // Whatever is there before, a read answer puts the same thing over it.
+                let got: Vec<SystemLook> = []
+                for before in [false, true] {
+                    a.errands.clear()
+                    a.errand_ids += 1
+                    a.look_watch.asked = [(a.errand_ids, ask)]
+                    a.look_watch.next = SystemLook { contrast: before, still: before, reader: before }
+                    a.errands.push(Errand { id: a.errand_ids, lane: "look", argv: argv.clone(), dir: parent_of(argv[0]) })
+                    let end = std.sys.Clock.now() + 20_000 * MS
+                    while !a.look_watch.asked.is_empty() && std.sys.Clock.now() < end { a.run_errands(mut live) }
+                    assert a.look_watch.asked.is_empty()
+                    got.push(a.look_watch.next)
+                }
+                let (x, y) = (got[0], got[1])
+                match ask { .Contrast => assert x.contrast == y.contrast, .Motion => assert x.still == y.still, .Reader => assert x.reader == y.reader, _ => () }
+            }
+            end_errands(move live)
+        }?
+    }
+}
