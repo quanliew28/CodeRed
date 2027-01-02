@@ -180,7 +180,7 @@ PARTLY = {
     'editor.scrollOnMiddleClick': "The pointer keeps its shape: Blood's ui.PointerCursor has no all-scroll.",
     'editor.tabFocusMode': 'The panel\'s tabs and its buttons are one stop, and buttons inside a view or the Chat view, other than its box, are not reached by Tab.',
     'editor.accessibilityPageSize': 'A page of more than 20,000 bytes is cut round the cursor.',
-    'breadcrumbs.showEditorType': 'The picker covers built-in editors only, and a comparison of pictures has no breadcrumbs, so its Set Default (Diff Only) is under Reopen Editor With.',
+    'breadcrumbs.showEditorType': 'The picker covers built-in editors only.',
     'workbench.tree.indent': 'the explorer only; its folder marks take the room they always did',
     'window.title': '`${folderLocation}` is empty: upstream fills it from a label that a remote or an extension provides',
     'editor.suggest.preview': 'Inlay hints, colour squares and other decorations after the cursor are not shown on text a suggestion has taken down in a wrapped line.',
@@ -214,7 +214,6 @@ PARTLY = {
     'terminal.integrated.enablePersistentSessions': "Only terminals in the editor area come back, as plain text with no colours and with no shell until Enter; the panel's do not.",
     'terminal.integrated.persistentSessionReviveProcess': '`onExit` and `onExitAndWindowClose` act alike, and the process is only started on Enter.',
     'terminal.integrated.persistentSessionScrollback': 'Only for terminals in the editor area.',
-    'workbench.diffEditorAssociations': 'Only Git changes of pictures have a second comparison editor (`imagePreview.previewEditor` or `default`); comparisons from the history and elsewhere are of text.',
 }
 # Where CodeRed has nothing for the setting to act on: a name or a prefix ending in a dot, and why.
 NA = [
