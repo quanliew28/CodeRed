@@ -184,6 +184,7 @@ PARTLY = {
     'window.title': '`${folderLocation}` is empty: upstream fills it from a label that a remote or an extension provides',
     'editor.codeLens': "A lens can run the server's commands, CodeRed's own and going to places it names; not a command only the server's VS Code extension has.",
     'editor.peekWidgetDefaultFocus': "In a peek's code the keys that move, type and edit lines, comment, trim, copy, undo and save work; suggestions, find, formatting, rename and other commands that ask a language server don't.",
+    'editor.tabFocusMode': 'The buttons on a row of a list, such as staging a change, and those in the find box are not reached by Tab.',
     'git.blame.editorDecoration.enabled': "The hover has no avatar and no link to the commit on the web, which upstream's GitHub extension adds.",
     'git.blame.editorDecoration.template': 'Dates are written as upstream writes them for the locales in app/src/locale_dates.blood; others, Pashto, Dzongkha, Assamese and Central Kurdish among them, get year-month-day.',
     'git.blame.statusBarItem.template': 'Dates are written as upstream writes them for the locales in app/src/locale_dates.blood; others, Pashto, Dzongkha, Assamese and Central Kurdish among them, get year-month-day.',

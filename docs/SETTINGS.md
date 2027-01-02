@@ -10,7 +10,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 |---|---|---|---|---|
 | `breadcrumbs` | 33 | 1 | 0 | 0 |
 | `debug` | 33 | 2 | 0 | 0 |
-| `editor` | 238 | 15 | 3 | 40 |
+| `editor` | 237 | 16 | 3 | 40 |
 | `explorer` | 25 | 1 | 1 | 0 |
 | `files` | 26 | 3 | 0 | 0 |
 | `git` | 93 | 7 | 4 | 1 |
@@ -20,7 +20,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `window` | 18 | 6 | 5 | 4 |
 | `workbench` | 122 | 13 | 14 | 37 |
 | `zenMode` | 9 | 0 | 0 | 0 |
-| All | 663 | 50 | 27 | 87 |
+| All | 662 | 51 | 27 | 87 |
 
 ## Partly
 
@@ -43,6 +43,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.peekWidgetDefaultFocus` | tree | In a peek's code the keys that move, type and edit lines, comment, trim, copy, undo and save work; suggestions, find, formatting, rename and other commands that ask a language server don't. |
 | `editor.scrollOnMiddleClick` | false | The pointer keeps its shape: Blood's ui.PointerCursor has no all-scroll. |
 | `editor.selectionClipboard` | true | On Linux, as upstream, but what's selected is kept within CodeRed's window rather than in the system's primary selection. |
+| `editor.tabFocusMode` | false | The buttons on a row of a list, such as staging a change, and those in the find box are not reached by Tab. |
 | `editor.wrappingStrategy` | simple | `advanced` counts a character by columns until it has been on screen and measured; notebook cells always wrap by columns. |
 | `explorer.compactFolders` | true | A screen reader turned on or off is noticed within a second or two on a Mac and Linux (not tried with a real one), and within 30 seconds on Windows. |
 | `files.autoGuessEncoding` | false | CodeRed guesses with its own detector, not upstream's jschardet, so the two can differ on short or unusual text. |
@@ -473,7 +474,6 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.suggestOnTriggerCharacters` | true |
 | `editor.suggestSelection` | first |
 | `editor.tabCompletion` | off |
-| `editor.tabFocusMode` | false |
 | `editor.tabSize` | 4 |
 | `editor.tokenColorCustomizations` | {} |
 | `editor.trimAutoWhitespace` | true |
