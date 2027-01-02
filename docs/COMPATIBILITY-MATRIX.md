@@ -272,7 +272,7 @@ PY
 |---|---|---|---|---|
 | `extensions.host.process` | P2 | PARTIAL | Isolated extension host with RPC | Needs Bun, which is not shipped; One host for each window, not restarted by itself if it fails |
 | `extensions.host.activation` | P3 | PARTIAL | Activation events | onLanguage, onCommand, onStartupFinished, workspaceContains and * only |
-| `extensions.api.vscode-js` | P3 | PARTIAL | Run VS Code JavaScript extensions | No tree views, web views, debuggers, source control, terminals or decorations; Beside a configured language server, extensions only add problems and format; Secrets are kept for one run only |
+| `extensions.api.vscode-js` | P3 | PARTIAL | Run VS Code JavaScript extensions | No tree views, web views, debuggers, source control, terminals or decorations; Beside a configured language server, extensions only add problems, quick fixes and formatting; Secrets are kept for one run only |
 | `extensions.api.declarative` | P2 | PARTIAL | Declarative contributions: themes, grammars, snippets, keymaps | Partial theme, snippet and grammar support; Icon themes: no WOFF2 fonts or bitmap pictures, no product icons; Shortcuts for built-in commands without arguments only |
 | `extensions.api.native-plugins` | P3 | NOT STARTED | Sandboxed WebAssembly or process plugins |  |
 | `extensions.marketplace.openvsx` | P3 | PARTIAL | Install from Open VSX | Separate Python 3.9+ CLI; JSON themes, icon themes with their SVG files and fonts, snippets, grammars and opt-in keymaps; No update or uninstall UI |

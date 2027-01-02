@@ -11,6 +11,9 @@ exports.activate = c => {
 		v.languages.registerDefinitionProvider(on, { provideDefinition: d => new v.Location(d.uri, new v.Position(1, 2)) }),
 		v.commands.registerCommand('probe.text', async () => { const d = v.workspace.textDocuments.find(d => d.fileName.endsWith('a.js')); await v.workspace.fs.writeFile(v.Uri.joinPath(v.workspace.workspaceFolders[0].uri, 'seen.txt'), Buffer.from(d.getText())); }),
 		v.commands.registerCommand('probe.edit', async () => { const e = new v.WorkspaceEdit(); e.insert(v.workspace.textDocuments[0].uri, new v.Position(0, 0), v.workspace.getConfiguration('probe').get('word')); v.window.showInformationMessage('applied ' + await v.workspace.applyEdit(e)); }),
+		// An argument that can't be sent as JSON: it has to come back as it was.
+		v.languages.registerCodeActionsProvider(on, { provideCodeActions: () => [{ title: 'Run it', kind: v.CodeActionKind.QuickFix, command: { title: 'Run it', command: 'probe.given', arguments: [{ say: () => 'kept' }] } }] }),
+		v.commands.registerCommand('probe.given', x => { v.window.showInformationMessage('argument ' + x.say()); }),
 		v.commands.registerCommand('probe.ask', async () => { await c.globalState.update('n', (c.globalState.get('n') ?? 0) + 1); v.window.showInformationMessage('chose ' + await v.window.showWarningMessage('Sure?', 'Yes', 'No') + ' ' + c.globalState.get('n')); }));
 	const s = v.window.createStatusBarItem(); s.text = '$(check) probe'; s.command = 'probe.ask'; s.show();
 };

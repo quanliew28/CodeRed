@@ -6,7 +6,9 @@ namespace codered
 /// `never` has kinds to leave out.
 pub struct Wanted { pub only: str, pub best: bool, pub once: bool, pub none: str, pub never: Vec<str> = []
     /// A Quick Fix, which may look nearby: where still to ask, and what's been found so far.
-    pub near: bool = false, pub asking: bool = false, pub more: Vec<u64> = [], pub had: Vec<codered.lsp.Action> = [] }
+    pub near: bool = false, pub asking: bool = false, pub more: Vec<u64> = [], pub had: Vec<codered.lsp.Action> = []
+    /// The stretch asked about, and what the language's own server said while extensions are asked too.
+    pub from: u64 = 0, pub to: u64 = 0, pub own: Option<(str, Vec<codered.lsp.Action>)> = .None }
 
 /// What the server offered, for the text as it was then.
 pub struct Offered { pub items: Vec<codered.lsp.Action>, pub language: str, pub file: u64, pub versions: Vec<(u64, u64)>
@@ -32,7 +34,8 @@ pub fn App.want_actions(mut a: App, cmd: Cmd) needs { std.sys.Fs, std.os.Libc, s
     if a.files[i].doc.read_only { a.say("${a.files[i].name} is read-only."); return }
     let w = wanted(cmd)
     w.near = cmd is .QuickFix | .AutoFix
-    let serves = a.talk_of(i) is .Some(t) && a.talks[t].session.can.contains("codeActionProvider")
+    let fixer = a.fixer(i)
+    let serves = fixer is .Some(_)
     // Snippets need no server.
     if !serves && a.snippet_actions(i).any({ (x: codered.lsp.Action) -> bool => is_kind(x.kind, w.only) }) && !w.best {
         a.end_work()
@@ -41,7 +44,7 @@ pub fn App.want_actions(mut a: App, cmd: Cmd) needs { std.sys.Fs, std.os.Libc, s
         a.offer_actions([])
         return
     }
-    let .Some(t) = a.able(i, "codeActionProvider", "suggest changes") else { return }
+    let .Some(t) = (if fixer is .Some(f) { Option<u64>.Some(f) } else { a.able(i, "codeActionProvider", "suggest changes") }) else { return }
     a.end_work()
     a.ask_actions(i, t, false, move w, 0)
 }
@@ -54,6 +57,8 @@ pub fn App.ask_actions(mut a: App, i: u64, t: u64, all: bool, move w: Wanted, sa
     let id = a.request_actions(i, t, from, to, w.only, save_by > 0)
     let file = a.files[i].id
     a.begin(t, id, .Fix, file, save_by)
+    w.from = from
+    w.to = to
     a.want = .Some(move w)
 }
 
@@ -65,6 +70,47 @@ pub fn App.request_actions(mut a: App, i: u64, t: u64, from: u64, to: u64, only:
     for p in a.files[i].problems { if !before(p.range.end, range.start) && !before(range.end, p.range.start) && !p.raw.is_empty() { wrong.push(p.raw.clone()) } }
     let path = a.files[i].path.clone()
     a.talks[t].session.actions(path, range, wrong, only, auto)
+}
+
+/// Who suggests changes to file `i`: its server, or else extensions beside it.
+pub fn App.fixer(a: App, i: u64) -> Option<u64> {
+    if a.talk_of(i) is .Some(t) && a.talks[t].session.can.contains("codeActionProvider") { return .Some(t) }
+    a.fixer_beside(i)
+}
+
+pub fn App.fixer_beside(a: App, i: u64) -> Option<u64> {
+    if a.beside(i) is .Some(t) && a.talks[t].session.phase is .Ready && a.talks[t].session.offers_for(a.files[i].path, "codeActionProvider") { .Some(t) } else { .None }
+}
+
+/// An answer to that, or none when it was refused. After a file's own server, extensions beside it
+/// are asked about the same stretch, and what both said is offered together.
+pub fn App.take_actions(mut a: App, language: str, items: Vec<codered.lsp.Action>) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let all: Vec<codered.lsp.Action> = []
+    for x in items { let y = x.clone(); y.by = language.clone(); all.push(y) }
+    let held = std.mem.take(mut a.want)
+    let .Some(got) = move held else { return }
+    let w = move got
+    let .Some(work) = a.work.clone() else { return }
+    if std.mem.take(mut w.own) is .Some((first, before)) {
+        let both = before.clone()
+        for x in all { both.push(x.clone()) }
+        a.work = .Some(Work { id: work.id, language: first.clone(), job: work.job, file: work.file, versions: work.versions.clone(), save_by: work.save_by })
+        a.want = .Some(move w)
+        a.offer_actions(both)
+        return
+    }
+    if language != EXTENSIONS && a.index(work.file) is .Some(i) && a.fixer_beside(i) is .Some(t) {
+        // The text may have gone on since; then the stretch is no longer there.
+        let size = a.files[i].doc.buf.len()
+        let id = a.request_actions(i, t, std.num.min(w.from, size), std.num.min(w.to, size), w.only, work.save_by > 0)
+        a.work = .Some(Work { id, language: EXTENSIONS.clone(), job: work.job, file: work.file, versions: work.versions.clone(), save_by: work.save_by })
+        a.asked_at = a.now
+        w.own = .Some((language.clone(), move all))
+        a.want = .Some(move w)
+        return
+    }
+    a.want = .Some(move w)
+    a.offer_actions(all)
 }
 
 /// The answer to that: a list to choose from, or the only one done at once.
@@ -135,9 +181,10 @@ priv fn App.run_action(mut a: App, at: u64, save_by: u64) needs { std.sys.Fs, st
     let x = o.items[at].clone()
     if x.command.starts_with("codered.snippet") && a.run_snippet_action(x) { return }
     let t: Option<u64> = .None
-    for k in 0..a.talks.len() { if a.talks[k].language == o.language && a.talks[k].session.phase is .Ready { t = .Some(k) } }
+    let whose = if x.by.is_empty() { o.language.clone() } else { x.by.clone() }
+    for k in 0..a.talks.len() { if a.talks[k].language == whose && !a.talks[k].retire && a.talks[k].session.phase is .Ready { t = .Some(k) } }
     let .Some(k) = t else { a.say_error("The language server is gone, so nothing was changed."); return }
-    let work = Work { id: 0, language: o.language.clone(), job: .Fix, file: o.file, versions: o.versions.clone(), save_by }
+    let work = Work { id: 0, language: whose, job: .Fix, file: o.file, versions: o.versions.clone(), save_by }
     if !x.edits && a.talks[k].session.can.contains("codeActionResolve") && !x.raw.is_empty() {
         work.id = a.talks[k].session.resolve(x.raw)
         a.work = .Some(move work)
@@ -171,17 +218,27 @@ priv fn App.try_action(mut a: App, t: u64, x: codered.lsp.Action, move work: Wor
     }
     if x.command.is_empty() { return if x.edits { .None } else { .Some("The language server had nothing to change.") } }
     // Many are for the editor's extension to carry out, and mean nothing to the server.
-    if !a.talks[t].session.commands.contains(x.command) { return .Some("\"${x.title}\" needs an extension's own command, ${x.command}, which CodeRed doesn't have.") }
+    if a.talks[t].language != EXTENSIONS && !a.talks[t].session.commands.contains(x.command) { return .Some("\"${x.title}\" needs an extension's own command, ${x.command}, which CodeRed doesn't have.") }
     a.send_now()
     let id = a.talks[t].session.execute(x.command, x.arguments)
     a.begin(t, id, .Fix, file, save_by)
     .None
 }
 
+/// The text of each file as server `t` knows it.
+priv fn App.versions_told(a: App, t: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for f in a.files {
+        let told = if a.talks[t].language == EXTENSIONS && f.told_beside > 0 { f.told_beside } else { f.told }
+        out.push((f.id, if told > 0 || f.doc.dirty() { told } else { f.doc.version }))
+    }
+    out
+}
+
 /// Changes a server asks for by itself, mostly while it carries out a command. They have to fit the
 /// text it knows: what it was told, or what's on disk. It's told whether they went in.
 pub fn App.take_applied(mut a: App, t: u64, reply: str, files: Vec<(str, Vec<(codered.lsp.Range, str)>)>, whole: bool, deeds: Vec<codered.lsp.FileDeed> = []) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
-    let work = Work { id: 0, language: a.talks[t].language.clone(), job: .Fix, file: 0, versions: [(f.id, if f.told > 0 || f.doc.dirty() { f.told } else { f.doc.version }) for f in a.files] }
+    let work = Work { id: 0, language: a.talks[t].language.clone(), job: .Fix, file: 0, versions: a.versions_told(t) }
     let language = a.talks[t].language.clone()
     if !a.trusted() || !whole {
         a.say_error("The language server's changes weren't made. ${if !a.trusted() { "The folder isn't trusted." } else { ODD_EDIT }}")

@@ -61,7 +61,7 @@ const back = (r: any) => ({ start: { line: r.startLineNumber - 1, character: r.s
 const edit = (e: any) => ({ range: back(e.range), newText: e.text ?? '' });
 const md = (v: any): any => v === undefined || v === null ? undefined : typeof v === 'string' ? { kind: 'plaintext', value: v } : { kind: 'markdown', value: v.value };
 const place = (l: any) => ({ uri: URI.revive(l.uri).toString(), range: back(l.targetSelectionRange ?? l.range) });
-const command = (c: any) => c && { title: c.title ?? '', command: c.id, arguments: c.$ident ? [{ $ident: c.$ident }, ...(c.arguments ?? [])] : c.arguments ?? [] };
+const command = (c: any) => c && { title: c.title ?? '', command: c.id, arguments: c.arguments ?? [] };
 function workspaceEdit(w: any) {
 	const out: any[] = [];
 	for (const e of w.edits) {
@@ -414,7 +414,7 @@ async function answer(method: string, p: any, token: CancellationToken): Promise
 					return {
 						label: label.label, labelDetails: label.detail || label.description ? { detail: label.detail, description: label.description } : undefined, kind: KINDS[s.b] ?? 1, detail: s.c, documentation: md(s.d), sortText: s.e, filterText: s.f, preselect: s.g,
 						insertTextFormat: (s.i ?? 0) & 4 ? 2 : 1, textEdit: r.insert ? { newText: text, insert: back(r.insert), replace: back(r.replace) } : { newText: text, range: back(r) },
-						commitCharacters: s.k ? [...s.k] : undefined, additionalTextEdits: s.l?.map(edit), tags: s.m, command: s.o && { title: '', command: s.o, arguments: s.n ? [{ $ident: s.n }, ...(s.p ?? [])] : s.p ?? [] }, data: { h: g.h, id: s.x },
+						commitCharacters: s.k ? [...s.k] : undefined, additionalTextEdits: s.l?.map(edit), tags: s.m, command: s.o && { title: '', command: s.o, arguments: s.p ?? [] }, data: { h: g.h, id: s.x },
 					};
 				}))
 			};

@@ -72,6 +72,8 @@ test "a real extension finds problems and formats" {
     }
 }
 
+priv fn quick(title: str) -> codered.lsp.Action { codered.lsp.Action { title: title.clone(), kind: "quickfix", fixes: true, edits: true, files: [] } }
+
 test "beside a server, extensions add problems and format where they're named or it can't" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
         at_work { mut a, dir =>
@@ -99,8 +101,70 @@ test "beside a server, extensions add problems and format where they're named or
             a.settings = Settings.parse("{\"[python]\": {\"editor.defaultFormatter\": \"P.Tidy\"}}", "")
             a.settings.servers = [("python", ["py-server"])]
             assert a.formatter(0, what) == Option<u64>.Some(ext)
+            // Quick fixes: the server first, then extensions about the same place, and both in one list.
+            a.settings = Settings.parse("")
+            a.settings.servers = [("python", ["py-server"])]
+            a.talks[own].session.phase = .Ready
+            a.talks[ext].session.phase = .Ready
+            a.talks[own].session.can = ["codeActionProvider"]
+            a.talks[ext].session.offers = [(a.files[0].path.clone(), ["codeActionProvider"])]
+            a.want_actions(.QuickFix)
+            assert a.work is .Some(w) && w.language == "python"
+            a.take_actions("python", [quick("server's")])
+            assert a.work is .Some(w) && w.language == EXTENSIONS && a.picker is .None
+            a.take_actions(EXTENSIONS, [quick("extension's")])
+            assert a.picker is .Some(p) && [x.label.clone() for x in p.picks if x.choice is .Fix { .. }] == ["server's", "extension's"]
+            assert a.offered is .Some(o) && [x.by.clone() for x in o.items] == ["python", EXTENSIONS]
+            a.close_picker()
+            // Extensions that refuse don't take the server's away.
+            a.want_actions(.QuickFix)
+            a.take_actions("python", [quick("server's")])
+            a.take_actions(EXTENSIONS, [])
+            assert a.picker is .Some(p) && p.picks.len() == 2
+            a.close_picker()
+            // A server that can't is passed over.
+            a.talks[own].session.can = []
+            a.want_actions(.QuickFix)
+            assert a.work is .Some(w) && w.language == EXTENSIONS
+            a.take_actions(EXTENSIONS, [quick("only")])
+            assert a.picker is .Some(p) && p.picks[p.picks.len() - 1].label == "only"
+            a.close_picker()
             a.end_extensions()
             assert [p.message.clone() for p in a.files[0].problems] == ["again"] && a.files[0].told_beside == 0 && a.files[0].told > 0
+        }?
+    }
+}
+
+/// With `CODERED_TRY_ESLINT` naming a folder with ESLint in it and `CODERED_TRY_ESLINT_IN` one where
+/// its extension is the only one.
+test "ESLint's own quick fix, beside a server that offers none" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        let project = std.sys.Env.var("CODERED_TRY_ESLINT") ?? ""
+        let from = std.sys.Env.var("CODERED_TRY_ESLINT_IN") ?? ""
+        let bridge = bridge_folder("")
+        if project.is_empty() || from.is_empty() || bridge.is_empty() { return }
+        at_work { mut a, dir =>
+            a.user_home = clean(std.sys.Env.var("HOME") ?? "")
+            a.set_root(project)
+            a.settings.servers = [("javascript", ["cat"])]
+            a.use_extensions([a.bun(), "--no-install", "$bridge/bridge.js", "$bridge/extensionHostProcess.js", "$dir/exthost", from.clone()])
+            let file = "$project/fix.js"
+            assert (try write(file, "var a = 1;\nconsole.log(a);\n")).is_ok()
+            assert a.open(file)
+            let live: Vec<Live> = []
+            a.await_ext(mut live, { (a: App) -> bool => a.here() is .Some(i) && !a.files[i].problems.is_empty() })
+            let i = a.here() ?? 0
+            assert !a.files[i].problems.is_empty() && a.files[i].problems[0].beside
+            a.want_actions(.QuickFix)
+            a.await_ext(mut live, { (a: App) -> bool => a.picker is .Some(_) })
+            let at: u64 = 999
+            if a.picker is .Some(p) { for k in 0..p.picks.len() { if p.picks[k].label.starts_with("Fix this") && p.picks[k].choice is .Fix { at: n } { at = n } } }
+            assert at < 999
+            a.take_action(at)
+            a.await_ext(mut live, { (a: App) -> bool => a.here() is .Some(i) && a.files[i].doc.dirty() })
+            let _ = try std.sys.Fs.remove(file)
+            assert a.files[i].doc.buf.all().starts_with("let a = 1;") || a.files[i].doc.buf.all().starts_with("const a = 1;")
+            end_all(move live)
         }?
     }
 }
