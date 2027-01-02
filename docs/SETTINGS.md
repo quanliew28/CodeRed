@@ -10,17 +10,17 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 |---|---|---|---|---|
 | `breadcrumbs` | 33 | 1 | 0 | 0 |
 | `debug` | 33 | 2 | 0 | 0 |
-| `editor` | 233 | 16 | 7 | 40 |
+| `editor` | 234 | 15 | 7 | 40 |
 | `explorer` | 25 | 1 | 1 | 0 |
 | `files` | 26 | 3 | 0 | 0 |
 | `git` | 93 | 7 | 4 | 1 |
-| `problems` | 5 | 1 | 0 | 0 |
+| `problems` | 6 | 0 | 0 | 0 |
 | `scm` | 29 | 1 | 0 | 2 |
-| `search` | 31 | 0 | 1 | 3 |
+| `search` | 31 | 1 | 0 | 3 |
 | `window` | 18 | 6 | 5 | 4 |
 | `workbench` | 118 | 15 | 16 | 37 |
 | `zenMode` | 9 | 0 | 0 | 0 |
-| All | 653 | 53 | 34 | 87 |
+| All | 655 | 52 | 33 | 87 |
 
 ## Partly
 
@@ -36,10 +36,9 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.fontWeight` | normal | Only four weights (regular, medium, semibold and bold), so lighter ones are drawn regular, and one weight for every language. |
 | `editor.fullwidthCharacterWidth` | font | `font` still gives a full-width character two columns, and `twoCells` centres it as if its glyph were one em wide. |
 | `editor.guides.bracketPairs` | false | The five million past which there are no pair guides counts bytes, not upstream's UTF-16 units, so some long non-ASCII files go without. |
-| `editor.inlayHints.enabled` | on | A hint's menu opens the file a part names before looking for its declaration, type, implementations or references. |
 | `editor.letterSpacing` | 0 on macOS, else 0 | One value for every language. |
 | `editor.minimap.markSectionHeaderRegex` | see source | The expression is run by PCRE, which refuses a lookbehind of no fixed length. |
-| `editor.pasteAs.enabled` | true | Only text is read from the clipboard, so "Insert HTML" and pasting copied files or pictures as paths or links are not offered. |
+| `editor.pasteAs.enabled` | true | Only text and copied files are read from the clipboard: "Insert HTML" needs ui.desktop to read HTML, and copied pictures aren't offered. |
 | `editor.peekWidgetDefaultFocus` | tree | In a peek's code the keys that move, type, copy, undo and save work; suggestions, find and other editor commands don't. |
 | `editor.scrollOnMiddleClick` | false | The pointer keeps its shape: Blood's ui.PointerCursor has no all-scroll. |
 | `editor.selectionClipboard` | true | On Linux, as upstream, but what's selected is kept within CodeRed's window rather than in the system's primary selection. |
@@ -50,14 +49,14 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `files.candidateGuessEncodings` | [] | CodeRed guesses with its own detector, not upstream's jschardet, so the two can differ on short or unusual text. |
 | `files.simpleDialog.selectInitialPath` | auto | A screen reader turned on or off is noticed within a second or two on a Mac and Linux (not tried with a real one), and within 30 seconds on Windows. |
 | `git.blame.editorDecoration.enabled` | false | The hover has no avatar and no link to the commit on the web, which upstream's GitHub extension adds. |
-| `git.blame.editorDecoration.template` | see source | Dates are written as upstream writes them for the locales in app/src/locale_dates.blood; others, Arabic and Persian with their own digits among them, get year-month-day. |
-| `git.blame.statusBarItem.template` | ${authorName} (${authorDateAgo}) | Dates are written as upstream writes them for the locales in app/src/locale_dates.blood; others, Arabic and Persian with their own digits among them, get year-month-day. |
+| `git.blame.editorDecoration.template` | see source | Dates are written as upstream writes them for the locales in app/src/locale_dates.blood; others, Pashto, Dzongkha, Assamese and Central Kurdish among them, get year-month-day. |
+| `git.blame.statusBarItem.template` | ${authorName} (${authorDateAgo}) | Dates are written as upstream writes them for the locales in app/src/locale_dates.blood; others, Pashto, Dzongkha, Assamese and Central Kurdish among them, get year-month-day. |
 | `git.branchRandomName.dictionary` | ["adjectives", "animals"] | The word lists are CodeRed's own, and shorter. |
-| `git.branchRandomName.enable` | false | The word lists are CodeRed's own, and shorter; another name is a row of the list, not a button, and a made-up name isn't checked against branches there are. |
+| `git.branchRandomName.enable` | false | The word lists are CodeRed's own, and shorter. |
 | `git.detectWorktrees` | false | A worktree outside the window's folders is listed only if its folder is trusted. |
 | `git.openRepositoryInParentFolders` | prompt | A parent repository whose folder is not trusted is not offered; open and trust that folder instead. |
-| `problems.defaultViewMode` | tree | The table's light bulb goes to the problem before listing its fixes, where upstream lists them beside the bulb. |
-| `scm.repositories.selectionMode` | multiple | There is one message box and commit button, for the chosen repository; a line of another one switches to it. |
+| `scm.repositories.selectionMode` | multiple | The keyboard reaches another repository's message box only by way of one of its rows, and a merge's ready message is filled in there once it is chosen. |
+| `search.ripgrep.maxThreads` | 0 | How many files are read at once; the matching stays on one thread, and 0 means one, which is fastest here. |
 | `window.autoDetectColorScheme` | false | A change is noticed within a second or two on a Mac and Linux (by the system's settings file, not tried with a real change), and within 30 seconds on Windows. |
 | `window.autoDetectHighContrast` | true | A change is noticed within a second or two on a Mac and Linux but within 30 seconds on Windows, where light or dark goes by the apps' theme. |
 | `window.clickThroughInactive` | true | The click is told apart by coming within 100 ms of the window getting the keyboard; not tried on a real window. |
@@ -341,6 +340,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.hover.sticky` | true |
 | `editor.indentSize` | tabSize |
 | `editor.inertialScroll` | false |
+| `editor.inlayHints.enabled` | on |
 | `editor.inlayHints.fontFamily` | "" |
 | `editor.inlayHints.fontSize` | 0 |
 | `editor.inlayHints.maximumLength` | 43 |
@@ -653,6 +653,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 |---|---|
 | `problems.autoReveal` | true |
 | `problems.decorations.enabled` | true |
+| `problems.defaultViewMode` | tree |
 | `problems.showCurrentInStatus` | false |
 | `problems.sortOrder` | severity |
 | `problems.visibility` | true |
@@ -915,12 +916,6 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `git.confirmCommittedDelete` | true |
 | `git.terminalAuthentication` | true |
 | `git.useIntegratedAskPass` | true |
-
-### search
-
-| Setting | Default |
-|---|---|
-| `search.ripgrep.maxThreads` | 0 |
 
 ### window
 
