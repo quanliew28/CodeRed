@@ -1,0 +1,125 @@
+/// Where characters are across, when a font doesn't put them on the grid of columns: full-width
+/// characters as wide as their glyphs (`editor.fullwidthCharacterWidth` "font"), others the font
+/// draws wider or narrower than a column, and the ASCII of a font that isn't monospaced. The window
+/// measures what's been shown; the widths are kept by face and size, as the canvas keeps them, and
+/// handed to `core` as plain data. With nothing unlike the grid, nothing is looked up.
+namespace codered
+
+/// Units to a column, once anything isn't on the grid.
+const UNITS: u64 = 64
+
+/// What of one turn is asked of the window, at most.
+priv const ASKED: u64 = 600
+
+
+/// The face and size the text of editors is in.
+pub fn App.edit_type(a: App) -> Type { Type { face: a.code_face(), pt: a.settings.font_size } }
+
+/// Notes the characters of a line about to be drawn whose widths aren't known.
+pub fn App.want_widths(mut a: App, text: str) {
+    // Of a very long line, what's at its start: this is asked of every line in view at every frame.
+    let bytes = std.bytes.of_str(text)
+    let most = std.num.min(text.len(), 20_000)
+    let first: u64 = 0
+    while first < most && bytes[first] < 128 { first += 1 }
+    if first == most { return }
+    let ty = a.edit_type()
+    // The character before may join the first one that isn't ASCII.
+    let at: u64 = if first > 0 { first - 1 } else { 0 }
+    while at < most && a.unmeasured.len() < ASKED {
+        let next = std.text.next_grapheme(text, at)
+        if next > at + 1 && !a.canvas.knows_wide(ty, text[at..next]) {
+            let g = text[at..next].clone()
+            if !a.unmeasured.contains(g) {
+                // Wrapping by columns wants to know what a full-width character is in this font.
+                if std.text.grapheme_width(g) == 2 && !a.canvas.knows_wide(ty, "ｍ") && !a.unmeasured.contains("ｍ") { a.unmeasured.push("ｍ") }
+                a.unmeasured.push(g)
+            }
+        }
+        at = next
+    }
+}
+
+/// Takes what the window measured, in points.
+pub fn App.take_widths(mut a: App, all: Vec<str>, px: Vec<f32>) {
+    let ty = a.edit_type()
+    let unit = a.adv.unit
+    let changed = false
+    for i in 0..std.num.min(all.len(), px.len()) {
+        a.canvas.learn_wide(ty, all[i], px[i])
+        if a.add_width(all[i], px[i]) { changed = true }
+    }
+    if changed { a.adv_stamp += 1 }
+    if a.adv.unit != unit { a.forget_goals() }
+    a.stale = true
+}
+
+priv fn App.units_of(a: App, px: f32) -> u64 { std.f32.max((px + a.settings.glyphs.spacing) / std.f32.max(a.cell, 1.0) * UNITS.to_f32() + 0.5, 0.0).to_u64() }
+
+/// Whether the grapheme is unlike the grid, and is now kept.
+priv fn App.add_width(mut a: App, g: str, px: f32) -> bool {
+    if a.cell <= 0.0 || g.len() < 2 { return false }
+    let gw = std.text.grapheme_width(g)
+    // "twoCells" gives a full-width character its two columns, whatever it measures.
+    if gw == 2 && a.settings.glyphs.two_cells { return false }
+    let units = a.units_of(px)
+    // What it's taken for until measured: a full-width one for the typical one.
+    let assumed = if a.adv.unit == 1 { gw * UNITS } else if g == "ｍ" { a.adv.full } else { a.adv.wide(g) }
+    if units + 1 >= assumed && units <= assumed + 1 { return false }
+    if a.adv.unit == 1 { a.adv.unit = UNITS; a.adv.full = 2 * UNITS }
+    if g == "ｍ" { a.adv.full = units }
+    a.adv.other.insert(g.clone(), units)
+    true
+}
+
+/// Starts over, for another font or size: the ASCII of a font that isn't monospaced goes in at once.
+pub fn App.reset_widths(mut a: App) {
+    let unit = a.adv.unit
+    let had = unit != 1
+    a.adv = codered.core.Advances.grid()
+    a.unmeasured = []
+    let ty = a.edit_type()
+    if a.canvas.ascii_of(ty) is .Some(table) {
+        let (low, high) = (table[0], table[0])
+        for w in table { low = std.f32.min(low, w); high = std.f32.max(high, w) }
+        if high - low > 0.5 && a.cell > 0.0 {
+            a.adv.unit = UNITS
+            a.adv.full = 2 * UNITS
+            a.adv.ascii = [a.units_of(w) for w in table]
+        }
+    }
+    if had || a.adv.unit != 1 { a.adv_stamp += 1 }
+    if a.adv.unit != unit { a.forget_goals() }
+}
+
+priv fn App.forget_goals(mut a: App) { for i in 0..a.files.len() { a.files[i].doc.forget_goals() } }
+
+/// Counts in parts of a column from here on. True when it didn't before.
+pub fn App.finer_widths(mut a: App) -> bool {
+    if a.adv.unit != 1 { return false }
+    a.adv.unit = UNITS
+    a.adv.full = 2 * UNITS
+    a.adv_stamp += 1
+    a.forget_goals()
+    true
+}
+
+/// How far right of column 0 the byte `at` of `text` stands. `cell` is one column's width, and
+/// `unit` how many of the row's units make one.
+pub fn App.text_x(a: App, text: str, at: u64, tab: u64, cell: f32, unit: u64) -> f32 {
+    if unit == 1 { return codered.core.visual_len(text[..at], tab).to_f32() * cell }
+    a.adv.len(text[..at], tab).to_f32() * (cell / unit.to_f32())
+}
+
+/// How many of `unit` units the grapheme `g` takes.
+pub fn App.units_in(a: App, g: str, unit: u64) -> u64 {
+    // A control character has its column, whatever a font would say.
+    if g.len() == 1 && (g.byte(0) < 32 || g.byte(0) == 127) { return unit }
+    if unit == 1 { std.text.grapheme_width(g) } else { a.adv.wide(g) }
+}
+
+/// The width of one unit of the places `core` gives in group `g`.
+pub fn App.unit_w(a: App, g: u64) -> f32 { a.cell_w(g) / a.adv.unit.to_f32() }
+
+/// How wide one of the units its columns are in is.
+pub fn Strip.per(r: Strip) -> f32 { r.cell / r.unit.to_f32() }

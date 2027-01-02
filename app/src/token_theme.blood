@@ -10,7 +10,14 @@ pub const STRIKE: u8 = 8
 
 /// How text looks. `.None` leaves it to what's around.
 @derive(Copy, Eq)
-pub struct TokenLook { pub color: Option<ui.Color> = .None, pub style: Option<u8> = .None }
+pub struct TokenLook {
+    pub color: Option<ui.Color> = .None
+    pub style: Option<u8> = .None
+    /// `lineHeight`, in thousandths of a line.
+    pub lift: Option<u32> = .None
+    /// `fontSize`, in thousandths of the editor's.
+    pub size: Option<u32> = .None
+}
 
 /// One selector of a rule: `scope`, inside `parents`, the nearest first.
 pub struct TokenRule { pub scope: str, pub parents: Vec<str>, pub index: u64, pub look: TokenLook }
@@ -20,7 +27,13 @@ priv struct Branch { main: Ruling, others: Vec<Ruling> = [], kids: Map<str, u64>
 
 /// A stretch of a line as the theme paints it.
 @derive(Copy, Eq)
-pub struct Cloth { pub from: u64, pub to: u64, pub color: Option<ui.Color>, pub style: u8 }
+pub struct Cloth {
+    pub from: u64, pub to: u64, pub color: Option<ui.Color>, pub style: u8
+    /// How high it makes its line, in thousandths; 0 for as usual.
+    pub lift: u32 = 0
+    /// How large its letters are, in thousandths; 0 for as usual.
+    pub size: u32 = 0
+}
 
 /// A theme ready for asking.
 pub struct TokenTheme {
@@ -28,6 +41,10 @@ pub struct TokenTheme {
     /// What text has that no rule speaks of. No colour leaves it to what it had.
     pub plain: TokenLook = TokenLook {}
     pub empty: bool = true
+    /// Whether any rule has a `lineHeight`.
+    pub lifted: bool = false
+    /// Whether any rule has a `fontSize`.
+    pub sized: bool = false
 }
 
 // --- reading rules ----------------------------------------------------------------------------------------
@@ -50,11 +67,19 @@ pub fn add_rule(mut out: Vec<TokenRule>, selector: str, look: TokenLook) {
     out.push(TokenRule { scope, parents: move parents, index, look })
 }
 
-/// The `foreground` and `fontStyle` of a rule's settings.
+/// A multiple of the usual, such as `lineHeight`, in thousandths; what isn't one from 0.1 to 10 says nothing.
+priv fn multiple(v: std.json.Value) -> Option<u32> {
+    let .Some(x) = v.as_f64() else { return .None }
+    if x >= 0.1 && x <= 10.0 { .Some((x * 1000.0 + 0.5).to_u32()) } else { .None }
+}
+
+/// The `foreground`, `fontStyle`, `lineHeight` and `fontSize` of a rule's settings.
 pub fn token_style(style: std.json.Value) -> TokenLook {
     TokenLook {
         color: match style.get_view("foreground") { .Some(x) => hex_colour(x.as_str() ?? ""), .None => .None }
         style: match style.get_view("fontStyle") { .Some(x) => match x.as_str() { .Some(s) => .Some(style_of(s)), .None => .None }, .None => .None }
+        lift: match style.get_view("lineHeight") { .Some(x) => multiple(x.to_owned()), .None => .None }
+        size: match style.get_view("fontSize") { .Some(x) => multiple(x.to_owned()), .None => .None }
     }
 }
 
@@ -66,7 +91,7 @@ pub fn token_rules(v: std.json.Value, mut out: Vec<TokenRule>) {
         let .Some(rule) = v.at_view(i) else { continue }
         let .Some(style) = rule.get_view("settings") else { continue }
         let look = token_style(style.to_owned())
-        if look.color is .None && look.style is .None { continue }
+        if look.color is .None && look.style is .None && look.lift is .None && look.size is .None { continue }
         let .Some(scope) = rule.get_view("scope") else { continue }
         // A list keeps its commas; only a single string is split at them.
         if scope.is_array() {
@@ -97,6 +122,8 @@ priv fn Ruling.take(mut h: Ruling, depth: u64, look: TokenLook) {
     h.depth = std.num.max(h.depth, depth)
     if look.style is .Some(_) { h.look.style = look.style }
     if look.color is .Some(_) { h.look.color = look.color }
+    if look.lift is .Some(_) { h.look.lift = look.lift }
+    if look.size is .Some(_) { h.look.size = look.size }
 }
 
 priv fn Branch.child(mut all: Vec<Branch>, at: u64, part: str) -> u64 {
@@ -124,7 +151,7 @@ priv fn insert(mut all: Vec<Branch>, r: TokenRule) {
     }
     // A new one starts from what the name says by itself.
     let main = all[at].main.look
-    let look = TokenLook { color: match r.look.color { .Some(c) => .Some(c), .None => main.color }, style: match r.look.style { .Some(s) => .Some(s), .None => main.style } }
+    let look = TokenLook { color: match r.look.color { .Some(c) => .Some(c), .None => main.color }, style: match r.look.style { .Some(s) => .Some(s), .None => main.style }, lift: match r.look.lift { .Some(l) => .Some(l), .None => main.lift }, size: match r.look.size { .Some(l) => .Some(l), .None => main.size } }
     all[at].others.push(Ruling { depth, parents: r.parents.clone(), look })
 }
 
@@ -155,7 +182,9 @@ pub fn TokenTheme.new(rules: Vec<TokenRule>, plain: TokenLook) -> TokenTheme {
         sorted.sort_by({ (x: Ruling, y: Ruling) -> Ordering => particular(x, y) })
         all[n].sorted = move sorted
     }
-    TokenTheme { branches: move all, plain, empty: rules.is_empty() }
+    let lifted = rules.any({ (r: TokenRule) -> bool => r.look.lift is .Some(_) })
+    let sized = rules.any({ (r: TokenRule) -> bool => r.look.size is .Some(_) })
+    TokenTheme { branches: move all, plain, empty: rules.is_empty(), lifted, sized }
 }
 
 // --- asking -----------------------------------------------------------------------------------------------
@@ -208,6 +237,8 @@ pub fn TokenTheme.look(t: TokenTheme, scopes: Scopes, stack: u64, mut known: Vec
         let own = t.own(scopes, n)
         if own.color is .Some(_) { look.color = own.color }
         if own.style is .Some(_) { look.style = own.style }
+        if own.lift is .Some(_) { look.lift = own.lift }
+        if own.size is .Some(_) { look.size = own.size }
         known[n] = .Some(look)
     }
     look

@@ -1,0 +1,221 @@
+namespace codered
+
+/// A line of narrow, wide, joined and tabbed characters, the same for the same seed.
+priv fn wd_line(seed: u64) -> str {
+    let pieces = ["a", "b ", "word", "(.", " ", "\t", "é", "e\u{301}", "漢", "字字", "ａ", "😀", "—", "Ω"]
+    let out = ""
+    let x = (seed * 2_654_435_761 + 12_345) % 2_147_483_648
+    for _ in 0..(6 + x % 30) {
+        x = (x * 1_103_515_245 + 12_345) % 2_147_483_648
+        out.push(pieces[(x / 65_536) % pieces.len()])
+    }
+    out
+}
+
+/// As the window would measure them, in a code font with columns `a.cell` wide: none on the grid.
+priv fn App.wd_measure(mut a: App) {
+    let wanted = std.mem.take(mut a.unmeasured)
+    let px: Vec<f32> = []
+    for g in wanted { px.push(a.cell * match g { "漢" => 1.7, "字" => 1.7, "ｍ" => 1.7, "ａ" => 1.7, "😀" => 2.4, "é" => 1.1, "e\u{301}" => 1.0, "—" => 1.5, "Ω" => 0.8, _ => 1.0 }) }
+    a.take_widths(wanted, px)
+}
+
+priv fn wd_near(x: f32, y: f32) -> bool { std.f32.abs(x - y) < 0.05 }
+
+test "ascii and a font on the grid keep to columns, with nothing measured or looked up" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.txt", "plain ascii only\n")).is_ok()
+            assert a.open("$dir/a.txt")
+            a.paint()
+            assert a.unmeasured.is_empty() && a.adv.unit == 1 && a.unit_w(a.group) == a.cell_w(a.group)
+            assert (try write("$dir/b.txt", "漢é Ω\n")).is_ok()
+            assert a.open("$dir/b.txt")
+            a.paint()
+            assert a.unmeasured.contains("漢") && a.unmeasured.contains("é") && a.unmeasured.contains("Ω") && a.unmeasured.contains("ｍ")
+            // Each measuring as its columns say changes nothing.
+            let wanted = std.mem.take(mut a.unmeasured)
+            a.take_widths(wanted, [a.cell * std.text.grapheme_width(g).to_f32() for g in wanted])
+            a.paint()
+            assert a.adv.unit == 1 && a.unmeasured.is_empty()
+        }?
+    }
+}
+
+test "what is drawn, selected and clicked agrees over measured widths" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            let text = ""
+            for seed in 0..30u64 { text.push(wd_line(seed)); text.push("\n") }
+            assert (try write("$dir/a.txt", text)).is_ok()
+            assert a.open("$dir/a.txt")
+            a.paint()
+            a.wd_measure()
+            assert a.adv.unit == 64 && a.adv.full == 109
+            a.paint()
+            let .Some(i) = a.here() else { assert false; return }
+            let g = a.group
+            let f = a.frame().groups[g]
+            let .Some((_, k)) = a.lay(g) else { assert false; return }
+            let rows = a.groups[g].laid[k].rows
+            let lh = a.line_h()
+            let tab = a.files[i].doc.indent.size
+            let w = a.unit_w(g)
+            let past = 0u64
+            for line in 0..30u64 {
+                let from = a.files[i].doc.buf.line_start(line)
+                let end = a.files[i].doc.buf.line_end(line)
+                let at = from
+                while at <= end {
+                    let (row, col) = a.files[i].doc.place(rows, at)
+                    let x = f.text.x + col.to_f32() * w
+                    let y = f.text.y + a.row_y(g, row).to_f32() + lh / 2.0
+                    if y < f.text.y + f.text.h {
+                        // A click where a place is drawn, and a little to either side, goes to it.
+                        for off in [-w * 2.0, 0.0f32, w * 2.0] {
+                            let (r, c) = a.place_at(g, std.f32.max(x + off, f.text.x), y)
+                            let got = a.files[i].doc.at_place(rows, r, c)
+                            if got != at { assert "line $line byte ${at - from} off $off got ${got - from}" == "" }
+                        }
+                        // The selection from the start of the line ends there too.
+                        let lt = a.line_text(i, line)
+                        assert wd_near(a.text_x(lt, at - from, tab, a.cell_w(g), a.adv.unit), col.to_f32() * w)
+                        past += 1
+                    }
+                    if at == end { break }
+                    at = a.files[i].doc.next_pos(at)
+                }
+            }
+            assert past > 200
+            // Every character that isn't ASCII is drawn where its place is.
+            let drawn = 0u64
+            for line in 0..20u64 {
+                let from = a.files[i].doc.buf.line_start(line)
+                let lt = a.line_text(i, line)
+                let at: u64 = 0
+                while at < lt.len() {
+                    let next = std.text.next_grapheme(lt, at)
+                    if lt.byte(at) >= 128 {
+                        let (row, col) = a.files[i].doc.place(rows, from + at)
+                        let x = f.text.x + col.to_f32() * w
+                        let top = f.text.y + a.row_y(g, row).to_f32()
+                        let there = a.wd_texts().any({ (t: TextOp) -> bool => t.text == lt[at..next] && wd_near(t.x, x) && t.y >= top - 1.0 && t.y < top + lh })
+                        if !there { assert "line $line byte $at '${lt[at..next]}' not drawn at $x" == "" }
+                        drawn += 1
+                    }
+                    at = next
+                }
+            }
+            assert drawn > 30
+        }?
+    }
+}
+
+test "twoCells keeps a full-width character on two columns and centres its glyph" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.txt", "漢x\n")).is_ok()
+            assert a.open("$dir/a.txt")
+            a.settings.glyphs.two_cells = true
+            a.paint()
+            a.wd_measure()
+            a.paint()
+            assert a.adv.unit == 1
+            let f = a.frame().groups[a.group]
+            let cell = a.cell_w(a.group)
+            assert a.wd_texts().any({ (t: TextOp) -> bool => t.text == "漢" && wd_near(t.x, f.text.x + cell * 0.15) })
+            assert a.wd_texts().any({ (t: TextOp) -> bool => t.text == "x" && wd_near(t.x, f.text.x + cell * 2.0) })
+        }?
+    }
+}
+
+priv fn App.wd_texts(a: App) -> Vec<TextOp> {
+    let out: Vec<TextOp> = []
+    for l in a.canvas.layers { for t in l.texts { out.push(TextOp { text: t.text.clone(), x: t.x, y: t.y, ty: t.ty, color: t.color }) } }
+    out
+}
+
+test "a pinned line and what's being composed go by measured widths" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.txt", "漢x\n")).is_ok()
+            assert a.open("$dir/a.txt")
+            a.paint()
+            a.wd_measure()
+            a.preedit = "漢漢"
+            a.paint()
+            a.wd_measure()
+            a.paint()
+            let lh = a.line_h()
+            let wide = a.text_x(a.preedit, a.preedit.len(), 4, a.cell_w(a.group), a.adv.unit)
+            assert wd_near(wide, a.cell_w(a.group) * 109.0 * 2.0 / 64.0)
+        }?
+    }
+}
+
+/// Rows taken by the first line of `text`, once its characters are measured.
+priv fn App.wd_rows(mut a: App, json: str, dir: str, name: str, text: str) -> u64 needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let path = "$dir/$name"
+    assert (try write(path, text)).is_ok()
+    a.settings = Settings.parse(json)
+    // As the window does when the text's settings change.
+    a.canvas.forget_wide()
+    a.reset_widths()
+    assert a.open(path)
+    a.paint()
+    a.wd_measure()
+    a.paint()
+    let .Some(i) = a.here() else { return 0 }
+    let .Some((_, k)) = a.lay(a.group) else { return 0 }
+    let (row, _) = a.files[i].doc.place(a.groups[a.group].laid[k].rows, a.files[i].doc.buf.line_end(0))
+    row + 1
+}
+
+test "wrapping by columns counts characters and \"advanced\" goes by their widths" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            let dashes = "—".repeat(40)
+            let on = "\"editor.wordWrap\": \"wordWrapColumn\", \"editor.wordWrapColumn\": 20"
+            // Drawn a column and a half wide: by columns twenty to a row, by width thirteen.
+            assert a.wd_rows("{ $on }", dir, "a.txt", dashes) == 2
+            assert a.wd_rows("{ $on, \"editor.wrappingStrategy\": \"advanced\" }", dir, "b.txt", dashes) == 4
+            assert a.wd_rows("{ $on, \"editor.wrappingStrategy\": \"simple\" }", dir, "c.txt", dashes) == 2
+            assert a.wd_rows("{ $on, \"editor.wrappingStrategy\": 7 }", dir, "d.txt", dashes) == 2
+            // A full-width one is what the font's is, either way.
+            assert a.wd_rows("{ $on }", dir, "e.txt", "漢".repeat(22)) == 2
+            assert a.wd_rows("{ $on, \"editor.fullwidthCharacterWidth\": \"twoCells\" }", dir, "f.txt", "漢".repeat(22)) == 3
+        }?
+    }
+}
+
+test "up and down keep to a place across by widths, and first measuring loses none" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.txt", "abcdefgh\nabcdefgh\n漢漢漢漢\n")).is_ok()
+            assert a.open("$dir/a.txt")
+            a.paint()
+            let .Some(i) = a.here() else { return }
+            a.files[i].doc.set_cursor(5)
+            a.keys("down")
+            a.wd_measure()
+            a.paint()
+            assert a.adv.unit == 64
+            a.keys("down")
+            // Column five is nearest after three characters of 1.7 each.
+            assert a.files[i].doc.cursor().head == 18 + 9
+            a.keys("up")
+            assert a.files[i].doc.cursor().head == 9 + 5
+        }?
+    }
+}
+
+test "with a screen reader on, lines wrap by their widths, as upstream" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.look_watch.seen.reader = true
+            let on = "\"editor.wordWrap\": \"wordWrapColumn\", \"editor.wordWrapColumn\": 20"
+            // As \"advanced\", whatever is set.
+            assert a.wd_rows("{ $on, \"editor.wrappingStrategy\": \"simple\" }", dir, "a.txt", "—".repeat(40)) == 4
+        }?
+    }
+}

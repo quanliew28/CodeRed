@@ -1,0 +1,146 @@
+/// Lines that a token theme's `lineHeight` makes another height than the rest, and those its
+/// `fontSize` puts in other letters. A line is known once
+/// its colours have been worked out, which is when it has been shown.
+namespace codered
+
+/// Which lines, in order, and how high each is in thousandths of a line.
+@derive(std.Default)
+pub struct Lifts {
+    pub version: u64 = 0
+    pub lines: u64 = 0
+    /// The theme they were read from.
+    pub stamp: u64 = 0
+    pub of: Vec<(u64, u64)> = []
+    /// The parts of lines in letters of other sizes, by line and in order.
+    pub sizes: Vec<(u64, Vec<codered.core.Run>)> = []
+}
+
+/// Moves what's noted along with an edit. Anything it can't follow is forgotten.
+pub fn Lifts.follow(mut l: Lifts, d: codered.core.Doc, stamp: u64) {
+    if l.version == d.version && l.stamp == stamp { return }
+    let lines = d.buf.line_count()
+    if l.stamp != stamp || l.version + 1 != d.version { l.of = []; l.sizes = [] }
+    else if !l.of.is_empty() || !l.sizes.is_empty() {
+        let (first, last) = d.edited_lines()
+        // The first line after the edit, as it was numbered before.
+        let after = lines - last - 1
+        let was = if l.lines > after { l.lines - after } else { 0 }
+        let kept: Vec<(u64, u64)> = []
+        for (line, high) in l.of {
+            if line < first { kept.push((line, high)) }
+            else if line >= was { kept.push((last + 1 + (line - was), high)) }
+        }
+        l.of = move kept
+        let sized: Vec<(u64, Vec<codered.core.Run>)> = []
+        for (line, runs) in l.sizes {
+            if line < first { sized.push((line, runs.clone())) }
+            else if line >= was { sized.push((last + 1 + (line - was), runs.clone())) }
+        }
+        l.sizes = move sized
+    }
+    l.version = d.version
+    l.stamp = stamp
+    l.lines = lines
+}
+
+/// Notes how high a line is, or with none that it's like the rest. True when that's news.
+pub fn Lifts.set(mut l: Lifts, line: u64, high: Option<u64>) -> bool {
+    let lo: u64 = 0
+    let hi = l.of.len()
+    while lo < hi { let mid = (lo + hi) / 2; if l.of[mid].0 < line { lo = mid + 1 } else { hi = mid } }
+    let there = lo < l.of.len() && l.of[lo].0 == line
+    match high {
+        .Some(h) => {
+            if there { if l.of[lo].1 == h { return false }; l.of[lo] = (line, h) } else { let _ = try l.of.insert(lo, (line, h)) }
+            true
+        }
+        .None => {
+            if !there { return false }
+            let _ = l.of.remove(lo) ?? (0, 0)
+            true
+        }
+    }
+}
+
+/// As `set`, for the letters of other sizes on a line.
+priv fn Lifts.size(mut l: Lifts, line: u64, move runs: Vec<codered.core.Run>) -> bool {
+    let lo: u64 = 0
+    let hi = l.sizes.len()
+    while lo < hi { let mid = (lo + hi) / 2; if l.sizes[mid].0 < line { lo = mid + 1 } else { hi = mid } }
+    let there = lo < l.sizes.len() && l.sizes[lo].0 == line
+    if runs.is_empty() {
+        if !there { return false }
+        let _ = l.sizes.remove(lo) ?? (0, [])
+    } else if there {
+        if l.sizes[lo].1 == runs { return false }
+        l.sizes[lo] = (line, move runs)
+    } else { let _ = try l.sizes.insert(lo, (line, move runs)) }
+    true
+}
+
+/// Notes what the colours of the lines about to be drawn say of their heights. True when rows have
+/// to be laid out again.
+pub fn App.note_lifts(mut a: App, i: u64, texts: Vec<(u64, str)>, scoped: Vec<Vec<Scoped>>) -> bool {
+    let on = a.format_of(i).variable_lines && a.tokens.lifted
+    let sizing = a.fonts_vary(i) && a.tokens.sized
+    let held = a.files[i].lifts
+    if !on && !sizing && held.of.is_empty() && held.sizes.is_empty() { return false }
+    let lifts = std.mem.take(mut a.files[i].lifts)
+    lifts.follow(a.files[i].doc, a.dressed)
+    let news = false
+    for k in 0..std.num.min(texts.len(), scoped.len()) {
+        let high: u64 = 0
+        let runs: Vec<codered.core.Run> = []
+        if on || sizing {
+            for c in a.dress(i, scoped[k]) {
+                if on { high = std.num.max(high, c.lift.to_u64()) }
+                if sizing && c.size != 0 && c.size != 1000 { runs.push(codered.core.Run { from: c.from, to: c.to, scale: c.size.to_u64() }) }
+            }
+        }
+        if lifts.set(texts[k].0, if high == 0 || high == 1000 { Option<u64>.None } else { .Some(high) }) { news = true }
+        // Letters of other sizes don't keep to columns.
+        if !runs.is_empty() && a.finer_widths() { news = true }
+        if lifts.size(texts[k].0, move runs) { news = true }
+    }
+    if !on && !lifts.of.is_empty() { lifts.of = []; news = true }
+    if !sizing && !lifts.sizes.is_empty() { lifts.sizes = []; news = true }
+    a.files[i].lifts = move lifts
+    news
+}
+
+/// Whether a token theme's sizes count in file `i`: upstream's `effectiveAllowVariableFonts`.
+pub fn App.fonts_vary(a: App, i: u64) -> bool { let f = a.format_of(i); if a.reader_on() { f.variable_fonts_read } else { f.variable_fonts } }
+
+/// Whether its lines wrap by their widths: with a screen reader on, as upstream, they always do.
+pub fn App.wraps_by_width(a: App, i: u64) -> bool { a.reader_on() || a.format_of(i).advanced }
+
+/// The parts of file `i` in letters of other sizes, if they still fit its text.
+pub fn App.sized_of(a: App, i: u64) -> Vec<(u64, Vec<codered.core.Run>)> {
+    let l = a.files[i].lifts
+    if l.version != a.files[i].doc.version || !a.fonts_vary(i) { return [] }
+    l.sizes.clone()
+}
+
+/// How far right of column 0 the byte `at` of a row's line stands, in the file being painted.
+pub fn App.row_x(a: App, text: str, at: u64, tab: u64, r: Strip) -> f32 {
+    let runs = a.runs_of(r.line)
+    if runs.is_empty() || r.unit == 1 { return a.text_x(text, at, tab, r.cell, r.unit) }
+    a.adv.len_in(text[..at], tab, runs[..]).to_f32() * r.per()
+}
+
+/// The sizes of one line of the file being painted.
+pub fn App.runs_of(a: App, line: u64) -> Vec<codered.core.Run> {
+    let lo: u64 = 0
+    let hi = a.sized.len()
+    while lo < hi { let mid = (lo + hi) / 2; if a.sized[mid].0 < line { lo = mid + 1 } else { hi = mid } }
+    if lo < a.sized.len() && a.sized[lo].0 == line { a.sized[lo].1.clone() } else { [] }
+}
+
+/// The rows of file `i` that `lineHeight` makes another height.
+pub fn App.lift_heights(a: App, i: u64) -> Vec<codered.core.Tall> {
+    let l = a.files[i].lifts
+    // One not yet moved along with an edit would be on the wrong lines.
+    if l.of.is_empty() || l.version != a.files[i].doc.version || !a.format_of(i).variable_lines { return [] }
+    let lh = a.line_h()
+    [codered.core.Tall { line: x.0, gap: false, extra: (std.f32.floor(lh * x.1.to_f32() / 1000.0 + 0.5) - lh).to_f64() } for x in l.of]
+}
