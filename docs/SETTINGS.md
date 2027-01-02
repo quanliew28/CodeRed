@@ -10,7 +10,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 |---|---|---|---|---|
 | `breadcrumbs` | 33 | 1 | 0 | 0 |
 | `debug` | 33 | 2 | 0 | 0 |
-| `editor` | 235 | 14 | 7 | 40 |
+| `editor` | 235 | 18 | 3 | 40 |
 | `explorer` | 25 | 1 | 1 | 0 |
 | `files` | 26 | 3 | 0 | 0 |
 | `git` | 93 | 7 | 4 | 1 |
@@ -20,7 +20,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `window` | 18 | 6 | 5 | 4 |
 | `workbench` | 121 | 14 | 14 | 37 |
 | `zenMode` | 9 | 0 | 0 | 0 |
-| All | 659 | 50 | 31 | 87 |
+| All | 659 | 54 | 27 | 87 |
 
 ## Partly
 
@@ -30,11 +30,14 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `debug.allowBreakpointsEverywhere` | false | There are no debugger extensions to say which languages take breakpoints; a fixed list of programming languages does. |
 | `debug.autoExpandLazyVariables` | auto | A screen reader turned on or off is noticed within a second or two on a Mac and Linux (not tried with a real one), and within 30 seconds on Windows. |
 | `editor.accessibilityPageSize` | 500 | A page of more than 20,000 bytes is cut round the cursor. |
+| `editor.allowVariableFonts` | true | A token theme's `fontSize` is drawn but its `fontFamily` isn't; a line is sized once it has been shown, and pinned lines, peeks, difference views and notebook cells keep one size. |
+| `editor.allowVariableFontsInAccessibilityMode` | false | As `editor.allowVariableFonts`: `fontSize` only, on lines that have been shown, in editors of one file. |
+| `editor.allowVariableLineHeights` | true | A line takes its height once it has been shown; pinned lines, peeks and notebook cells keep the usual one. |
 | `editor.codeLens` | true | A lens can run the server's commands, CodeRed's own and going to places it names; not a command only the server's VS Code extension has. |
 | `editor.dropIntoEditor.enabled` | true | Only files dragged from the explorer can be dropped into text, not ones from other programs. |
 | `editor.fontLigatures` | EditorFontLigatures.OFF | Only macOS turns ligatures and other font features on or off, and one setting holds for every language. |
 | `editor.fontWeight` | normal | Only four weights (regular, medium, semibold and bold), so lighter ones are drawn regular, and one weight for every language. |
-| `editor.fullwidthCharacterWidth` | font | `font` still gives a full-width character two columns, and `twoCells` centres it as if its glyph were one em wide. |
+| `editor.fullwidthCharacterWidth` | font | The peek, the comparison of two texts, notebook cells and the editor of several changes still give a full-width character two columns. |
 | `editor.guides.bracketPairs` | false | The five million past which there are no pair guides counts bytes, not upstream's UTF-16 units, so some long non-ASCII files go without. |
 | `editor.minimap.markSectionHeaderRegex` | see source | The expression is run by PCRE, which refuses a lookbehind of no fixed length. |
 | `editor.pasteAs.enabled` | true | Only text and copied files are read from the clipboard: "Insert HTML" needs ui.desktop to read HTML, and copied pictures aren't offered. |
@@ -43,6 +46,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.selectionClipboard` | true | On Linux, as upstream, but what's selected is kept within CodeRed's window rather than in the system's primary selection. |
 | `editor.suggest.preview` | false | Inlay hints, colour squares and other decorations after the cursor are not shown on text a suggestion has taken down in a wrapped line. |
 | `editor.tabFocusMode` | false | The panel's tabs and its buttons are one stop, and buttons inside a view or the Chat view, other than its box, are not reached by Tab. |
+| `editor.wrappingStrategy` | simple | `advanced` counts a character by columns until it has been on screen and measured; notebook cells always wrap by columns. |
 | `explorer.compactFolders` | true | A screen reader turned on or off is noticed within a second or two on a Mac and Linux (not tried with a real one), and within 30 seconds on Windows. |
 | `files.autoGuessEncoding` | false | CodeRed guesses with its own detector, not upstream's jschardet, so the two can differ on short or unusual text. |
 | `files.candidateGuessEncodings` | [] | CodeRed guesses with its own detector, not upstream's jschardet, so the two can differ on short or unusual text. |
@@ -896,13 +900,9 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 
 | Setting | Default |
 |---|---|
-| `editor.allowVariableFonts` | true |
-| `editor.allowVariableFontsInAccessibilityMode` | false |
-| `editor.allowVariableLineHeights` | true |
 | `editor.copyWithSyntaxHighlighting` | true |
 | `editor.fontVariations` | EditorFontVariations.OFF |
 | `editor.wordSegmenterLocales` | defaults |
-| `editor.wrappingStrategy` | simple |
 
 ### explorer
 
