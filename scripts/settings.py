@@ -209,7 +209,7 @@ PARTLY = {
     'workbench.editor.historyBasedLanguageDetection': "The guesser, which weighs that history, is not upstream's model.",
     'workbench.editor.preferHistoryBasedLanguageDetection': "The guesser, which weighs that history, is not upstream's model.",
     'workbench.editorAssociations': "Only the text editor (`default`), the notebook editor, the Markdown preview and the picture preview can be named; upstream's Markdown Editor and its audio and video players are not there.",
-    'editor.pasteAs.enabled': 'Only text is read from the clipboard, so "Insert HTML" and pasting copied files or pictures as paths or links are not offered.',
+    'editor.pasteAs.enabled': "Only text and copied files are read from the clipboard: \"Insert HTML\" needs ui.desktop to read HTML, and copied pictures aren't offered.",
 }
 # Where CodeRed has nothing for the setting to act on: a name or a prefix ending in a dot, and why.
 NA = [
