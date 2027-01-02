@@ -179,6 +179,7 @@ PARTLY = {
     'workbench.tree.indent': 'the explorer only; its folder marks take the room they always did',
     'window.title': '`${folderLocation}` is empty: upstream fills it from a label that a remote or an extension provides',
     'debug.console.fontFamily': 'Rows with characters outside ASCII in a font of your own are wrapped by an estimate.',
+    'editor.pasteAs.enabled': 'Only text is read from the clipboard, so "Insert HTML" and pasting copied files or pictures as paths or links are not offered.',
     'editor.guides.bracketPairs': 'In files over 5 MB only pairs that open within 500 lines above the view are drawn.',
     'editor.inlayHints.enabled': "A hint's menu opens the file a part names before looking for its declaration, type, implementations or references.",
     'editor.suggest.preview': 'With the line wrapped and the cursor before its last row, only the first line of a suggestion is shown ahead, and text taken down is not wrapped again.',
