@@ -159,6 +159,7 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # Read, but not all of it does what upstream does.
 PARTLY = {
+    'workbench.productIconTheme': "Only CodeRed's icons with an upstream counterpart are replaced, where two of upstream's share one of ours only one is used, and woff2 fonts are not read.",
     'window.newWindowDimensions': 'Only the Mac tells where a window is, so elsewhere "inherit" and "offset" give the size alone, and "maximized" sizes the window to the free screen rather than maximizing it.',
     'window.clickThroughInactive': 'The click is told apart by coming within 100 ms of the window getting the keyboard; not tried on a real window.',
     'window.autoDetectColorScheme': "A change of the system's colours is noticed when the window gets the keyboard or within 30 seconds, not at once.",
@@ -172,7 +173,7 @@ PARTLY = {
     'editor.letterSpacing': 'One value for every language.',
     'editor.fullwidthCharacterWidth': '`font` still gives a full-width character two columns, and `twoCells` centres it as if its glyph were one em wide.',
     'editor.selectionClipboard': "On Linux, as upstream, but what's selected is kept within CodeRed's window rather than in the system's primary selection.",
-    'editor.scrollOnMiddleClick': "The pointer doesn't change shape to show the direction.",
+    'editor.scrollOnMiddleClick': "The pointer keeps its shape: Blood's ui.PointerCursor has no all-scroll.",
     'editor.tabFocusMode': 'Tab only goes to the side bar or the panel, not through every control.',
     'editor.accessibilityPageSize': 'A page of more than 20,000 bytes is cut round the cursor.',
     'breadcrumbs.showEditorType': 'The picker covers built-in editors only, and a comparison has no Set Default (Diff Only).',
@@ -200,7 +201,6 @@ PARTLY = {
     'problems.defaultViewMode': 'The table has no quick-fix light bulb, code links or column resizing, and does not interleave two servers problems for one file by place.',
     'workbench.list.horizontalScrolling': 'The list beside a peek, the breadcrumbs lists and the debug console do not scroll sideways.',
     'explorer.compactFolders': 'Rows stay merged when a screen reader is in use.',
-    'workbench.externalBrowser': "Outside macOS a browser that starts and then fails is not noticed, so the system's does not take over.",
     'workbench.startupEditor': '`readme` opens the file as text, not a preview; `terminal` opens in the panel, not in the editor area, and only in a trusted folder.',
     'workbench.secondarySideBar.defaultVisibility': 'The secondary side bar holds the Chat view only; while the setting is not set and no agent is configured it stays closed, and a new installation does not show it in an empty window.',
     'workbench.settings.openDefaultSettings': "The defaults and the user's file are two editor groups, not one split editor, and list only the settings CodeRed reads; defaults that differ between systems or are made by code are mostly left out.",
