@@ -39,7 +39,7 @@ One codebase, with VS Code's own default keys for each system.
 | | Now | Before 1.0 |
 |---|---|---|
 | **macOS** | Works on Apple silicon, with a native menu bar | Signed downloads, Intel Macs |
-| **Linux** | Builds, passes the same tests and draws correctly; nobody has worked in a real window yet | Tried on real desktops, packages |
+| **Linux** | `.deb`, `.rpm` and AppImage; passes the same tests, and CI types, saves and copies in a real window. Nobody has worked on a real desktop yet | Tried on real desktops |
 | **Windows** | Builds and passes the same tests in CI; nobody has worked in a real window yet | Tried on real desktops, packages |
 
 ## What works
@@ -62,7 +62,7 @@ One codebase, with VS Code's own default keys for each system.
 - Unsaved text and open tabs that come back at the next start, after a crash too
 - A menu bar: the system's on the Mac, in the window on Linux and Windows
 - Names for screen readers, on the Mac so far
-- More than a hundred of VS Code's settings, for all files, one folder or one language, among them auto save, clean-up on save and hidden files
+- More than four hundred of VS Code's settings, for all files, one folder or one language, among them auto save, clean-up on save and hidden files
 - **Import Settings and Shortcuts from VS Code** in the command palette, which also lists what CodeRed can't use yet
 
 CodeRed has no network code of its own, and the compiler would refuse any: the app's package doesn't have that permission. Git reaches a server only when you push, pull, fetch or sync.

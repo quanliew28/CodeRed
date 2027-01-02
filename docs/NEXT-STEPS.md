@@ -1,6 +1,6 @@
 # Next steps
 
-For 0.5, close the remaining settings gaps. Built-in languages (other than Blood, Kotlin and TOML, which have no upstream grammar) now use VS Code's TextMate grammars, with extension overrides and injections.
+For 0.5, 416 of 495 settings work fully (`python3 scripts/check-settings-05.py --list` has the rest, `docs/SETTINGS.md` what each lacks). About 20 wait for something Blood 0.0.30 doesn't offer, such as font variations or the shape of a pointer. Upstream's Modern UI look and Git sign-in wait for a decision. Built-in languages (other than Blood, Kotlin and TOML, which have no upstream grammar) now use VS Code's TextMate grammars, with extension overrides and injections.
 
 The agents panel has process-group cleanup, saved and resumable conversations, modes, config options and slash commands, file and selection attachments, selecting, copying and inserting code blocks, and screen reader descriptions, all tried only with fake agents. Next: run real ones, on all three systems.
 
@@ -20,7 +20,7 @@ Known problems:
 - Debugging supports several sessions at once and `compounds` from `launch.json`, tried with fake adapters; it requires a standard I/O adapter and shows the active session's call stack. Test live adapters on Linux and Windows.
 
 - Once, in a scripted run of the real window, nothing after the first save arrived. Six repeats of the same steps passed. The cause isn't known; if keys or saves ever go missing, start here.
-- The terminal starts afresh with CodeRed; shells don't come back after a restart. Splits follow the shell's folder only when it reports it with OSC 7, and the profile list has the system's built-in shells plus those in settings.
+- After a restart terminal tabs and what they showed come back, with new shells in them; what was running doesn't. Splits follow the shell's folder only when it reports it with OSC 7, and the profile list has the system's built-in shells plus those in settings.
 - Tasks: `${command:...}` and `command` inputs are refused, and so are task types that come from extensions. Test PowerShell and cmd quoting in real Windows shells.
 - Discarding many new files moves them to the Trash one at a time and holds up the window meanwhile.
 - A profile's folder can't be shared with the default one, as VS Code allows part by part.

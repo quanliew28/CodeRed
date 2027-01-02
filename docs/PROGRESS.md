@@ -1,6 +1,6 @@
 # Progress
 
-1 January 2027. Phase: 0.4.1 developer preview.
+2 January 2027. Phase: 0.4.1 developer preview.
 
 | Phase | State |
 |---|---|
@@ -17,6 +17,8 @@
 | 14 Terminal | Works with zsh and sh on the Mac and sh on Linux |
 | 15 Tasks | `tasks.json` and package.json scripts run in the terminal, and their problems are listed and marked |
 | 16 Debugging | Launch configurations, breakpoints, variables, evaluation and stepping work with Xcode's lldb-dap on macOS |
+
+416 of the 495 settings 0.5 is measured by work fully; 48 more don't apply. The suites have 1,153 tests. Linux has a `.deb`, an `.rpm` and an AppImage, the Mac a `.dmg`, and CI publishes them when the version changes. On Linux CI also works in a real window: it types, saves, copies, pastes, undoes and uses the command palette.
 
 In the packaged Mac app, F9 and F5 stopped a C program at line 2. The accessibility tree exposed the local variable and both source frames. Quitting while paused left neither the program nor the adapter running.
 
