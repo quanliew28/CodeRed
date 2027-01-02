@@ -191,7 +191,7 @@ PARTLY = {
     'git.blame.statusBarItem.template': 'Dates are written as upstream writes them for the locales in app/src/locale_dates.blood; others, Arabic and Persian with their own digits among them, get year-month-day.',
     'git.openRepositoryInParentFolders': 'A parent repository whose folder is not trusted is not offered; open and trust that folder instead.',
     'git.detectWorktrees': "A worktree outside the window's folders is listed only if its folder is trusted.",
-    'git.branchRandomName.enable': "The word lists are CodeRed's own, and shorter; another name is a row of the list, not a button, and a made-up name isn't checked against branches there are.",
+    'git.branchRandomName.enable': "The word lists are CodeRed's own, and shorter.",
     'git.branchRandomName.dictionary': "The word lists are CodeRed's own, and shorter.",
     'problems.defaultViewMode': "The table's light bulb goes to the problem before listing its fixes, where upstream lists them beside the bulb.",
     'explorer.compactFolders': 'A screen reader turned on or off is noticed within a second or two on a Mac and Linux (not tried with a real one), and within 30 seconds on Windows.',
