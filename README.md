@@ -10,6 +10,7 @@ A native, cross-platform code editor that works the way VS Code does, written in
 No Electron, no browser engine, no JavaScript. For macOS and Linux, with Windows on the way. The Mac program is 5.3 MB.
 
 [![Listed on blood.so](https://blood.so/badges/quanliew28--codered.svg)](https://blood.so/project/quanliew28--codered/?utm_source=github&utm_medium=badge)
+[![CodeRed on BloodBuilds](https://bloodbuilds.com/badge/codered.svg)](https://bloodbuilds.com/tools/codered?ref=badge)
 <a href="LICENSE"><img alt="License: MIT" src="assets/badges/license.svg"></a>
 <a href="docs/PROGRESS.md"><img alt="Status: developer preview" src="assets/badges/status.svg"></a>
 <br>
