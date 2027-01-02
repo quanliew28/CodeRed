@@ -31,7 +31,7 @@ const list = (v: any): any[] => Array.isArray(v) ? v : v ? [v] : [];
 const when = (t: any) => typeof t === 'string' && t ? ContextKeyExpr.deserialize(t) ?? ContextKeyExpr.false() : undefined;
 const holds = (e: ContextKeyExpression | undefined, more: Record<string, any> = {}) => !e || e.evaluate({ getValue: (k: string) => (k in more ? more[k] : facts.has(k) ? facts.get(k) : k.startsWith('config.') ? needs.setting(k.slice(7)) : undefined) as any });
 const letter = (id: string) => (getCodiconFontCharacters() as any)[id.replace(/~\w+$/, '')] as number | string | undefined;
-function codicon(id: string): number | undefined { let c: any = letter(id); for (let n = 0; typeof c === 'string' && n < 5; n++) { c = letter(c); } return typeof c === 'number' ? c : undefined; }
+export function codicon(id: string): number | undefined { let c: any = letter(id); for (let n = 0; typeof c === 'string' && n < 5; n++) { c = letter(c); } return typeof c === 'number' ? c : undefined; }
 
 /** Icons that extensions bring in fonts of their own (`contributes.icons`). */
 const own = new Map<string, { letter: number; font: string } | string>();
@@ -116,7 +116,19 @@ function greeting(view: string) {
 	}
 	return out.slice(0, 60);
 }
-const plainly = (t: string) => t.replace(/\$\([\w~-]+\)\s*/g, '').replace(/[*`]/g, '').trim();
+export const plainly = (t: string) => t.replace(/\$\([\w~-]+\)\s*/g, '').replace(/[*`]/g, '').trim();
+
+/** Splits status bar text into text spans and codicon glyphs, honoring escaped `\$(`. */
+export function statusParts(text: string): { text?: string; letter?: number }[] {
+	const out: { text?: string; letter?: number }[] = []; let buf = '';
+	const push = () => { if (buf) { out.push({ text: buf }); buf = ''; } };
+	for (let i = 0; i < text.length;) {
+		if (text.startsWith('\\$(', i)) { buf += '$('; i += 3; continue; }
+		if (text.startsWith('$(', i)) { const m = /^\$\(([\w-]+(?:~[\w-]+)?)\)/.exec(text.slice(i)); const c = m && codicon(m[1]); if (c) { push(); out.push({ letter: c }); i += m[0].length; continue; } }
+		buf += text[i++];
+	}
+	push(); return out;
+}
 
 /** When each command that says so is in the command palette; the others always are. */
 const inPalette = new Map<string, (ContextKeyExpression | undefined)[]>(); let toldCommands = '';

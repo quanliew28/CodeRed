@@ -20,8 +20,8 @@ import { CompletionItemKind } from '../editor/common/languages.js';
 import { parse as parseGlob } from '../base/common/glob.js';
 import { score } from '../editor/common/languageSelector.js';
 import { answered, askServes, readyAsks } from './asks.js';
-import { press, readViews, setFact, treeServes, watch } from './views.js';
-import { addColors, addType, decorate, dropType, forget, hoverAt, hovers, newIcons } from './decorations.js';
+import { plainly, press, readViews, setFact, statusParts, treeServes, watch } from './views.js';
+import { addColors, addType, color, decorate, dropType, forget, hoverAt, hovers, newIcons } from './decorations.js';
 
 const [hostFile, home, extensionsDir] = process.argv.slice(2);
 
@@ -230,7 +230,13 @@ const serves: Record<string, (...a: any[]) => any> = {
 	'MainThreadFileSystem.$delete': (u, o) => disk(() => fs.promises.rm(real(u), { recursive: !!o?.recursive })),
 	'MainThreadFileSystem.$rename': (u, to, o) => disk(async () => { if (!o?.overwrite && fs.existsSync(real(to))) { throw Object.assign(new Error('File exists'), { code: 'EEXIST' }); } await fs.promises.rename(real(u), real(to)); }),
 	'MainThreadFileSystem.$copy': (u, to, o) => disk(() => fs.promises.cp(real(u), real(to), { recursive: true, force: !!o?.overwrite, errorOnExist: !o?.overwrite })),
-	'MainThreadStatusBar.$setEntry': (id, _s, _e, name, text, tooltip, _h, cmd, _c, _b, left, priority) => note('codered/status', { id, name, text, tooltip: typeof tooltip === 'string' ? tooltip : tooltip?.value ?? '', command: cmd?.id ?? '', left: !!left, priority: priority ?? 0 }),
+	'MainThreadStatusBar.$setEntry': (id, _s, _e, name, text, tooltip, _h, cmd, c, b, left, priority, a11y) => note('codered/status', {
+		id, name: name ?? '', text: text ?? '', parts: statusParts(text ?? ''),
+		tooltip: plainly((typeof tooltip === 'string' ? tooltip : tooltip?.value ?? '').replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')).replace(/\s+/g, ' ').slice(0, 500),
+		command: cmd?.id ?? '', arguments: cmd?.arguments?.length ? cmd.arguments : undefined,
+		inkDark: color(c, 'dark'), inkLight: color(c, 'light'), bgDark: color(b, 'dark'), bgLight: color(b, 'light'),
+		left: !!left, priority: priority ?? 0, aria: a11y?.label ?? '',
+	}),
 	'MainThreadStatusBar.$disposeEntry': id => note('codered/status', { id, text: '' }),
 	'MainThreadOutputService.$register': (label, file) => { const id = `out${nextAsk++}`; note('codered/output', { id, label, file: URI.revive(file).fsPath }); return id; },
 	'MainThreadLanguageFeatures.$unregister': handle => { const i = offers.findIndex(o => o.handle === handle); if (i >= 0) { offers.splice(i, 1); stirred = Date.now(); offered(); } },
@@ -403,7 +409,7 @@ function noted(method: string, p: any) {
 	}
 	if (method === 'codered/watch') { watch(p.views); return; }
 	const failed = (e: any) => { log(String(e?.stack ?? e)); note('window/showMessage', { type: 1, message: e?.message ?? String(e) }); };
-	if (method === 'codered/do') { runCommand(p.command, []).catch(failed); return; }
+	if (method === 'codered/do') { runCommand(p.command, p.arguments ?? []).catch(failed); return; }
 	if (method === 'codered/answer') { answered(p).catch(failed); return; }
 	if (method === 'codered/press') { press(p).catch(failed); return; }
 	const k = p.textDocument && URI.parse(p.textDocument.uri).toString(); const d = k && open.get(k);

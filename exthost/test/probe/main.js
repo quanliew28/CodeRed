@@ -35,5 +35,7 @@ exports.activate = c => {
 	reg('probe.many', async () => said(await v.window.showQuickPick(['a', 'b', 'c'], { canPickMany: true })));
 	reg('probe.type', async () => said(await v.window.showInputBox({ prompt: 'A name', value: 'x', validateInput: t => t.length < 3 ? 'Too short' : undefined })));
 	reg('probe.own', () => { const q = v.window.createQuickPick(); q.items = [{ label: 'red' }]; q.onDidChangeValue(t => { q.items = [{ label: 'red' }, { label: 'typed ' + t, alwaysShow: true }]; }); q.onDidAccept(() => { said(q.selectedItems.map(i => i.label)); q.hide(); }); q.onDidHide(() => { said('hidden'); q.dispose(); }); q.show(); });
-	const s = v.window.createStatusBarItem(); s.text = '$(check) probe'; s.command = 'probe.ask'; s.show();
+	const s = v.window.createStatusBarItem(); s.text = '$(check) probe'; s.tooltip = 'Probe **status**'; s.command = 'probe.ask'; s.show();
+	const sr = v.window.createStatusBarItem(v.StatusBarAlignment.Right, 200); sr.text = 'warn'; sr.backgroundColor = new v.ThemeColor('statusBarItem.warningBackground'); sr.command = { title: 'Run', command: 'probe.given', arguments: [{ say: () => 'fromStatus' }] }; sr.show();
+	reg('probe.statusHide', () => sr.hide());
 };

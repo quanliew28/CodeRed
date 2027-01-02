@@ -1,0 +1,122 @@
+/// Extension status bar items: layout, priority ordering, colours, tooltips, clicking, and cleanup.
+namespace codered
+
+priv fn status_item(id: str, text: str, left: bool = true, priority: f64 = 0.0, command: str = "", arguments: str = "[]", tooltip: str = "") -> codered.lsp.ExtStatus {
+    codered.lsp.ExtStatus { id: id.clone(), name: id.clone(), text: text.clone(), tooltip: tooltip.clone(), command: command.clone(), arguments: arguments.clone(), left, priority }
+}
+
+priv fn text_x(a: App, words: str) -> f32 {
+    for l in a.canvas.layers { for t in l.texts { if t.text == words { return t.x } } }
+    -1.0
+}
+
+test "extension status bar items show left and right by priority, update and hide" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.home_set_up()
+            let _ = a.home_sent()
+            a.new_file()
+            // Left items: higher priority sits further left; equal priority keeps insertion order.
+            a.take_ext_status(status_item("l1", "L-low", true, 1.0))
+            a.take_ext_status(status_item("l2", "L-high", true, 10.0))
+            a.take_ext_status(status_item("l3", "L-also-low", true, 1.0))
+            // Right items: <= 100 sits right of Language; > 100 sits left of editor status items.
+            a.take_ext_status(status_item("r1", "R-zero", false, 0.0))
+            a.take_ext_status(status_item("r2", "R-high", false, 200.0))
+            a.take_ext_status(status_item("r3", "R-neg", false, -5.0))
+            a.paint()
+            assert a.canvas.words().contains("L-high") && a.canvas.words().contains("R-high")
+            assert text_x(a, "L-high") < text_x(a, "L-low") && text_x(a, "L-low") < text_x(a, "L-also-low")
+            assert text_x(a, "R-high") < text_x(a, "Ln 1, Col 1")
+            assert text_x(a, "Plain Text") < text_x(a, "R-zero") && text_x(a, "R-zero") < text_x(a, "R-neg")
+            // Update in place and dispose via empty text.
+            a.take_ext_status(status_item("l1", "L-updated", true, 1.0))
+            a.take_ext_status(status_item("r3", "", false, -5.0))
+            a.paint()
+            assert a.canvas.words().contains("L-updated") && !a.canvas.words().contains("L-low") && !a.canvas.words().contains("R-neg")
+            // Still visible on an empty tab / Welcome page.
+            a.run(.Welcome)
+            a.paint()
+            assert a.canvas.words().contains("L-high") && a.canvas.words().contains("R-high") && a.canvas.words().contains("R-zero")
+            assert text_x(a, "R-high") < text_x(a, "R-zero")
+        }?
+    }
+}
+
+test "extension status bar items run commands on click, show tooltips on hover, render icons and colours, and clear on stop" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.home_set_up()
+            let _ = a.home_sent()
+            a.homes.font = "/tmp/fonts"
+            a.shades = [Shade { name: "statusBarItem.warningBackground", rgb: 0xaa5500, solid: 1.0 }]
+            let item = codered.lsp.ExtStatus {
+                id: "s1",
+                name: "Probe",
+                text: "$(check) probe",
+                parts: [codered.lsp.StatusPart { letter: 60001 }, codered.lsp.StatusPart { text: " probe" }],
+                tooltip: "Click to run",
+                command: "probe.run",
+                arguments: "[42]",
+                ink_dark: "#112233ff",
+                bg_dark: "statusBarItem.warningBackground #ff0000ff",
+                left: true,
+                priority: 5.0,
+                aria: "Probe status"
+            }
+            a.take_ext_status(item)
+            a.paint()
+            let spot: Option<Spot> = .None
+            for s in a.canvas.spots { if s.act is .ExtStatus { .. } { spot = .Some(s) } }
+            let .Some(s) = spot else { assert false; return }
+            assert s.pointer is .Hand
+            // Codicon picture and custom background/foreground colours were emitted.
+            let has_pic = false
+            let has_bg = false
+            let has_fg = false
+            for l in a.canvas.layers {
+                for p in l.pictures { if p.letter == 60001 { has_pic = true } }
+                for r in l.rects { if r.fill == ui.Color.from_rgb(0xaa5500, 1.0) { has_bg = true } }
+                for t in l.texts { if t.text == " probe" && t.color == ui.Color.from_rgb(0x112233, 1.0) { has_fg = true } }
+            }
+            assert has_pic && has_bg && has_fg
+            // Screen reader name.
+            assert a.names().any({ (n: Named) -> bool => n.label == "Probe status" && n.kind is .Button })
+            // Hover tooltip.
+            a.canvas.mouse_x = s.at.x + s.at.w / 2.0
+            a.canvas.mouse_y = s.at.y + s.at.h / 2.0
+            a.item_hover_tick()
+            a.now += (a.settings.hover_wait + 10) * MS
+            a.item_hover_tick()
+            assert a.item_hover.up && a.item_hover.text == "Click to run"
+            // Click runs command with arguments.
+            a.press_act(s.act)
+            let sent = a.home_sent()
+            assert sent.contains("\"method\":\"codered/do\"") && sent.contains("\"command\":\"probe.run\"") && sent.contains("\"arguments\":[42]")
+            // Stopping extensions clears status bar items.
+            a.homes_gone()
+            assert a.ext_status.is_empty()
+            a.paint()
+            assert !a.canvas.words().contains(" probe")
+            // Wire format through Session.receive -> App.listen and Tab ring activation.
+            let msg = "{\"jsonrpc\":\"2.0\",\"method\":\"codered/status\",\"params\":{\"id\":\"w1\",\"name\":\"Wire\",\"text\":\"$(check) wired\",\"parts\":[{\"letter\":60002},{\"text\":\" wired\"}],\"tooltip\":\"Wired tip\",\"command\":\"wire.cmd\",\"arguments\":[\"x\"],\"left\":false,\"priority\":10}}"
+            if a.home_talk() is .Some(t) { a.talks[t].session.receive(std.bytes.of_str("Content-Length: ${msg.len()}\r\n\r\n$msg")) }
+            a.listen()
+            assert a.ext_status.len() == 1 && a.ext_status[0].id == "w1"
+            a.paint()
+            assert a.canvas.words().contains(" wired")
+            // Non-clickable item uses Arrow pointer and Note speech kind.
+            a.take_ext_status(status_item("plain", "PlainOnly", true, 0.0))
+            a.paint()
+            let plain_ptr: Option<Pointer> = .None
+            for sp in a.canvas.spots { if sp.act == (Act.ExtStatus { at: 1 }) { plain_ptr = .Some(sp.pointer) } }
+            assert plain_ptr is .Some(.Arrow)
+            assert a.names().any({ (n: Named) -> bool => n.label == "PlainOnly" && n.kind is .Note })
+            // Tab ring can reach and activate the clickable status item.
+            a.ring = .Some(.ExtStatus { at: 0 })
+            a.ring_part = .Status
+            assert a.ring_key("enter")
+            assert a.home_sent().contains("\"command\":\"wire.cmd\"")
+        }?
+    }
+}

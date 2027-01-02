@@ -9,6 +9,7 @@ import { URI } from '../base/common/uri.js';
 import { Color } from '../base/common/color.js';
 import { getColorRegistry } from '../platform/theme/common/colorRegistry.js';
 import '../editor/common/core/editorColorRegistry.js';
+import '../workbench/common/theme.js';
 
 type Kind = 'dark' | 'light';
 type Css = Record<string, any>;

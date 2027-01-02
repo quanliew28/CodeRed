@@ -1,0 +1,143 @@
+/// Status bar items extensions add (`codered/status`, sent by `exthost/src/bridge.ts`).
+/// Upstream's are extHostStatusBar.ts and mainThreadStatusBar.ts.
+namespace codered
+
+/// Maximum width of a single extension status bar item.
+priv const EXT_STATUS_MAX_W: f32 = 260.0
+
+/// Adds, updates or removes a status bar item. Empty `text` hides or removes it.
+pub fn App.take_ext_status(mut a: App, item: codered.lsp.ExtStatus) {
+    let owned = item.clone()
+    if owned.parts.is_empty() && !owned.text.is_empty() { owned.parts.push(codered.lsp.StatusPart { text: owned.text.clone() }) }
+    let empty = owned.text.is_empty() && owned.parts.is_empty()
+    let at: Option<u64> = .None
+    for k in 0..a.ext_status.len() { if a.ext_status[k].id == owned.id { at = .Some(k); break } }
+    if empty {
+        if at is .Some(k) { let _ = try a.ext_status.remove(k) }
+    } else if at is .Some(k) {
+        a.ext_status[k] = move owned
+    } else {
+        a.ext_status.push(move owned)
+    }
+    a.stale = true
+}
+
+/// Clears all extension status bar items when extensions stop or restart.
+pub fn App.ext_status_gone(mut a: App) {
+    if a.ext_status.is_empty() { return }
+    a.ext_status.clear()
+    a.stale = true
+}
+
+/// Runs the item's command in the extension host, with any arguments it carried.
+pub fn App.press_ext_status(mut a: App, at: u64) {
+    if at >= a.ext_status.len() { return }
+    let cmd = a.ext_status[at].command.clone()
+    let args = a.ext_status[at].arguments.clone()
+    if cmd.is_empty() { return }
+    if a.home_talk() is .Some(t) { a.talks[t].session.do_command(cmd, args) }
+}
+
+/// Hover tooltip for an extension status bar item, or "" when none was set.
+pub fn App.ext_status_tip(a: App, at: u64) -> str {
+    if at < a.ext_status.len() { a.ext_status[at].tooltip.clone() } else { "" }
+}
+
+/// Screen reader label and whether the item runs a command on press.
+pub fn App.ext_status_say(a: App, at: u64) -> (str, bool) {
+    if at >= a.ext_status.len() { return ("", false) }
+    let item = a.ext_status[at]
+    let clickable = !item.command.is_empty()
+    if !item.aria.is_empty() { return (item.aria.clone(), clickable) }
+    let plain = ""
+    for p in item.parts { if !p.text.is_empty() { plain.push(p.text) } }
+    let trimmed = plain.trim().clone()
+    (if trimmed.is_empty() { item.name.clone() } else { trimmed }, clickable)
+}
+
+priv fn App.ext_status_w(a: App, idx: u64, max_w: f32) -> f32 {
+    let item = a.ext_status[idx]
+    let cw: f32 = 0.0
+    for p in item.parts {
+        if p.letter > 0 { cw += 13.0 }
+        if !p.text.is_empty() { cw += a.canvas.width(p.text, T_SMALL) }
+    }
+    let cap = std.f32.min(EXT_STATUS_MAX_W, max_w)
+    std.f32.min(cw, std.f32.max(cap - 16.0, 0.0)) + 16.0
+}
+
+priv fn App.paint_ext_status_one(mut a: App, idx: u64, x: f32, y: f32, h: f32, max_w: f32, t: Theme) -> f32 {
+    if max_w < 24.0 { return 0.0 }
+    let item = a.ext_status[idx]
+    let w = a.ext_status_w(idx, max_w)
+    let r = rect(x, y, w, h)
+    let bg_s = if a.theme.dark { item.bg_dark } else { item.bg_light }
+    if !bg_s.is_empty() && a.worn_ink(bg_s) is .Some(c) { a.canvas.fill(r, c, a.row_radius()) }
+    let clickable = !item.command.is_empty()
+    let hot = a.canvas.spot(r, .ExtStatus { at: idx }, if clickable { .Hand } else { .Arrow })
+    if hot && clickable { a.canvas.fill(r, t.active, a.row_radius()) }
+    let ink_s = if a.theme.dark { item.ink_dark } else { item.ink_light }
+    let fg = (if ink_s.is_empty() { Option<ui.Color>.None } else { a.worn_ink(ink_s) }) ?? t.dim
+    let cx = x + 8.0
+    let end = x + w - 8.0
+    let tone = "${byte_of(fg.r)},${byte_of(fg.g)},${byte_of(fg.b)},${fg.a}"
+    let side: f32 = 12.0
+    for p in item.parts {
+        if cx >= end { break }
+        if p.letter > 0 {
+            if !a.homes.font.is_empty() {
+                let font = join(a.homes.font, "codicon.ttf")
+                let box = side * 1.25
+                a.canvas.picture(Art { key: "$font|${p.letter}|$side|$tone", file: font, root: a.homes.font.clone(), letter: p.letter.to_u32(), em: side, ink: .Some(fg), at: rect(cx + (side - box) / 2.0, y + (h - box) / 2.0, box, box) })
+            }
+            cx += 13.0
+        }
+        if !p.text.is_empty() && cx < end {
+            cx += a.canvas.label(rect(cx, y, end - cx + 0.5, h), p.text, T_SMALL, fg)
+        }
+    }
+    w
+}
+
+/// Paints left-aligned extension items in descending priority order (highest priority leftmost).
+pub fn App.paint_ext_status_left(mut a: App, at: ui.Rect, start: f32, right_edge: f32) -> f32 {
+    let left = start
+    let order: Vec<u64> = [k for k in 0..a.ext_status.len() if a.ext_status[k].left]
+    if order.is_empty() { return left }
+    order.sort_by({ (x: u64, y: u64) -> Ordering =>
+        let px = a.ext_status[x].priority
+        let py = a.ext_status[y].priority
+        if px > py { .Less } else if px < py { .Greater } else { x.cmp(y) }
+    })
+    let t = a.status_skin()
+    for idx in order {
+        let room = right_edge - left - 8.0
+        let w = a.paint_ext_status_one(idx, left, at.y + 1.0, at.h - 1.0, room, t)
+        if w <= 0.0 { break }
+        left += w + 2.0
+    }
+    left
+}
+
+/// Paints right-aligned extension items from right to left (higher priority ends up further left).
+/// With `all`, paints every right-aligned item; otherwise `high` selects priorities above 100
+/// (left of editor status items) or at/below 100 (between editor items and the bell).
+pub fn App.paint_ext_status_right(mut a: App, at: ui.Rect, start: f32, left_edge: f32, all: bool, high: bool) -> f32 {
+    let x = start
+    let order: Vec<u64> = [k for k in 0..a.ext_status.len() if !a.ext_status[k].left && (all || (if high { a.ext_status[k].priority > 100.0 } else { a.ext_status[k].priority <= 100.0 }))]
+    if order.is_empty() { return x }
+    order.sort_by({ (ax: u64, ay: u64) -> Ordering =>
+        let px = a.ext_status[ax].priority
+        let py = a.ext_status[ay].priority
+        if px < py { .Less } else if px > py { .Greater } else { ay.cmp(ax) }
+    })
+    let t = a.status_skin()
+    for idx in order {
+        let room = x - left_edge - 8.0
+        if room < 24.0 { break }
+        let w = a.ext_status_w(idx, room)
+        x -= w
+        let _ = a.paint_ext_status_one(idx, x, at.y + 1.0, at.h - 1.0, room, t)
+    }
+    x
+}
