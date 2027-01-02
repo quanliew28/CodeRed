@@ -180,9 +180,6 @@ PARTLY = {
     'breadcrumbs.showEditorType': 'The picker covers built-in editors only, and a comparison has no Set Default (Diff Only).',
     'workbench.tree.indent': 'the explorer only; its folder marks take the room they always did',
     'window.title': '`${folderLocation}` is empty: upstream fills it from a label that a remote or an extension provides',
-    'search.useIgnoreFilesInFindFiles': 'CodeRed has no extension host or `workspace.findFiles` API; the name is read and scoped and `App.find_files_heeds_ignores` mirrors the policy, but no API call uses it',
-    'workbench.editor.decorations.badges': 'Only Git status and problem marks decorate tabs; there are no extension decorations.',
-    'workbench.editor.decorations.colors': 'Only Git status and problem marks decorate tabs; there are no extension decorations.',
     'debug.console.fontFamily': 'Rows with characters outside ASCII in a font of your own are wrapped by an estimate.',
     'editor.rename.enablePreview': 'The Refactor Preview opens the file at a change instead of showing the difference, and has no folding or grouping of its list.',
     'editor.guides.bracketPairs': 'In files over 5 MB only pairs that open within 500 lines above the view are drawn.',
@@ -212,7 +209,6 @@ PARTLY = {
     'workbench.externalBrowser': "Outside macOS a browser that starts and then fails is not noticed, so the system's does not take over.",
     'workbench.startupEditor': '`readme` opens the file as text, not a preview; `terminal` opens in the panel, not in the editor area, and only in a trusted folder.',
     'workbench.secondarySideBar.defaultVisibility': 'The secondary side bar holds the Chat view only; while the setting is not set and no agent is configured it stays closed, and a new installation does not show it in an empty window.',
-    'workbench.commandPalette.showAskInChat': 'Offered whenever an agent is configured, not only with natural language search; what is half written in the Chat view is kept.',
     'workbench.settings.openDefaultSettings': "The defaults and the user's file are two editor groups, not one split editor, and list only the settings CodeRed reads; defaults that differ between systems or are made by code are mostly left out.",
     'workbench.settings.useSplitJSON': "The defaults and the user's file are two editor groups, not one split editor, and list only the settings CodeRed reads.",
     'workbench.settings.openDefaultKeybindings': "The default shortcuts file lists CodeRed's own commands and keys, without `when` conditions.",
@@ -226,7 +222,6 @@ PARTLY = {
     'workbench.editor.newTabButton': 'Its menu has the text file and Markdown entries; CodeRed has no chat editor or integrated browser.',
     'workbench.editor.dragToOpenWindow': 'A dragged out editor opens in a new window, not where it is dropped or in a window under the pointer.',
     'workbench.editor.newWindowDimensions': 'Maximized windows on macOS only, and a file with unsaved text can be moved into a new window but not copied.',
-    'workbench.editor.experimental.emptyEditorHintActions': 'The list has no New Chat Editor entry.',
     'workbench.editor.languageDetection': 'A hand-written guesser of sixteen languages stands in for the model upstream uses.',
     'workbench.editor.historyBasedLanguageDetection': "The guesser is not upstream's model, and history is one list for all folders.",
     'workbench.editor.preferHistoryBasedLanguageDetection': "The guesser is not upstream's model, and history is one list for all folders.",
@@ -252,6 +247,34 @@ NA = [
     ('window.titleBarStyle', 'the window has one style of title bar'),
     ('window.menuStyle', 'menus are the system\'s on a Mac and painted elsewhere'),
     ('window.dialogStyle', 'questions are always painted'),
+    # Agreed with the user on 2 January 2027: nothing for these to do without a browser, a service, AI or extension code.
+    ('workbench.browser.', 'there is no built-in browser'),
+    ('workbench.cloudChanges.', 'cloud changes need an online service'),
+    ('workbench.experimental.cloudChanges.', 'cloud changes need an online service'),
+    ('workbench.experimental.share.enabled', 'only extensions that run code use it'),
+    ('workbench.enableExperiments', 'VS Code\'s own online experiments'),
+    ('workbench.accounts.showAvatar', 'there are no online accounts'),
+    ('git.githubAuthentication', 'there are no online accounts'),
+    ('workbench.agentFirst.enabled', 'needs an AI service'),
+    ('workbench.commandPalette.experimental.', 'needs an AI service'),
+    ('workbench.editor.markdownDefaultEditorInAgentsWindow', 'needs an AI service'),
+    ('workbench.settings.enableNaturalLanguageSearch', 'needs an AI service'),
+    ('workbench.settings.showAISearchToggle', 'needs an AI service'),
+    ('search.searchView.keywordSuggestions', 'needs an AI service'),
+    ('search.searchView.semanticSearchBehavior', 'needs an AI service'),
+    ('editor.inlineCompletionsAccessibilityVerbose', 'no inline (AI) completions'),
+    ('editor.screenReaderAnnounceInlineSuggestion', 'no inline (AI) completions'),
+    ('scm.showInputActionButton', 'only extensions that run code use it'),
+    ('scm.structuralDiff.enabled', 'only extensions that run code use it'),
+    ('workbench.externalUriOpeners', 'only extensions that run code use it'),
+    ('workbench.remoteIndicator.showExtensionRecommendations', 'only extensions that run code use it'),
+    ('workbench.welcomePage.walkthroughs.openOnInstall', 'only extensions that run code use it'),
+    ('search.useIgnoreFilesInFindFiles', 'only extensions that run code use it'),
+    ('editor.suggest.showCustomcolors', 'only extensions that run code use it'),
+    ('editor.suggest.showIssues', 'only extensions that run code use it'),
+    ('editor.suggest.showUsers', 'only extensions that run code use it'),
+    ('workbench.view.showQuietly', 'only extensions that run code use it'),
+    ('workbench.panel.output', 'part of workbench.view.showQuietly'),
 ]
 # Defaults the source gives by name.
 NAMED = {
@@ -300,7 +323,8 @@ def main(root):
     missing = sorted(have - set(up))
     state = {}
     for n in names + missing:
-        state[n] = ('partly' if n in PARTLY else 'supported') if n in have else ('na' if why_not(n) else 'no')
+        # A name that's read but that nothing here can use doesn't apply either.
+        state[n] = 'na' if any(n == at for at, _ in NA) else ('partly' if n in PARTLY else 'supported') if n in have else ('na' if why_not(n) else 'no')
     spaces = sorted({n.split('.')[0] for n in state})
     out = ['# Settings', '',
         'VS Code\'s settings for what CodeRed has, beside what CodeRed reads. Made by `scripts/settings.py` from `microsoft/vscode` at `%s` and `app/src/settings.blood`; don\'t edit it by hand.' % COMMIT, '',

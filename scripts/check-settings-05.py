@@ -20,8 +20,10 @@ target = names(baseline.split("## Not yet\n", 1)[1])
 if len(target) != 543:
     sys.exit("Unexpected 0.5 baseline")
 supported = names(current.split("## Supported\n", 1)[1].split("## Not yet\n", 1)[0])
-remaining = target - supported
-print(f"{len(target & supported)}/543 supported, {len(remaining)} remaining")
+# Those agreed not to apply (browser, cloud, AI, extension code) aren't part of the goal.
+dropped = (target & names(current.split("## Doesn't apply\n", 1)[1].split("## Supported\n", 1)[0])) - supported
+remaining = target - supported - dropped
+print(f"{len(target & supported)}/{543 - len(dropped)} supported, {len(remaining)} remaining, {len(dropped)} don't apply")
 for area, count in sorted(Counter(k.split('.')[0] for k in remaining).items()):
     print(f"{area}: {count}")
 if "--list" in sys.argv:

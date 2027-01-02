@@ -10,17 +10,17 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 |---|---|---|---|---|
 | `breadcrumbs` | 33 | 1 | 0 | 0 |
 | `debug` | 31 | 4 | 0 | 0 |
-| `editor` | 228 | 17 | 16 | 35 |
+| `editor` | 228 | 17 | 11 | 40 |
 | `explorer` | 25 | 1 | 1 | 0 |
 | `files` | 25 | 4 | 0 | 0 |
-| `git` | 87 | 13 | 5 | 0 |
+| `git` | 87 | 13 | 4 | 1 |
 | `problems` | 5 | 1 | 0 | 0 |
-| `scm` | 25 | 5 | 2 | 0 |
-| `search` | 30 | 1 | 4 | 0 |
+| `scm` | 25 | 5 | 0 | 2 |
+| `search` | 30 | 0 | 2 | 3 |
 | `window` | 18 | 6 | 5 | 4 |
-| `workbench` | 108 | 23 | 55 | 0 |
+| `workbench` | 112 | 19 | 21 | 34 |
 | `zenMode` | 9 | 0 | 0 | 0 |
-| All | 624 | 76 | 88 | 39 |
+| All | 628 | 71 | 44 | 84 |
 
 ## Partly
 
@@ -72,20 +72,15 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `scm.graph.showOutgoingChanges` | true | Its row lists the changed files flat and opens one comparison at a time, not all of them together. |
 | `scm.repositories.explorer` | false | Lists branches, tags and the latest stash of the chosen repository; no worktrees or remote branches, and only checkout and pop act on them. |
 | `scm.repositories.selectionMode` | multiple | There is one message box and commit button, for the chosen repository; a line of another one switches to it. |
-| `search.useIgnoreFilesInFindFiles` | false | CodeRed has no extension host or `workspace.findFiles` API; the name is read and scoped and `App.find_files_heeds_ignores` mirrors the policy, but no API call uses it |
 | `window.autoDetectColorScheme` | false | A change of the system's colours is noticed when the window gets the keyboard or within 30 seconds, not at once. |
 | `window.autoDetectHighContrast` | true | A change is noticed when the window gets the keyboard or within 30 seconds; on Windows, light or dark goes by the apps' theme. |
 | `window.clickThroughInactive` | true | The click is told apart by coming within 100 ms of the window getting the keyboard; not tried on a real window. |
 | `window.newWindowDimensions` | default | Only the Mac tells where a window is, so elsewhere "inherit" and "offset" give the size alone, and "maximized" sizes the window to the free screen rather than maximizing it. |
 | `window.systemColorTheme` | default | What the system is set to is looked up when the window gets the keyboard or within 30 seconds of a change. |
 | `window.title` | by platform | `${folderLocation}` is empty: upstream fills it from a label that a remote or an extension provides |
-| `workbench.commandPalette.showAskInChat` | true | Offered whenever an agent is configured, not only with natural language search; what is half written in the Chat view is kept. |
 | `workbench.editor.autoLockGroups` | defaultAutoLockGroupConfiguration | Only the text editor (`default`) and the notebook editor exist to be listed. |
-| `workbench.editor.decorations.badges` | true | Only Git status and problem marks decorate tabs; there are no extension decorations. |
-| `workbench.editor.decorations.colors` | true | Only Git status and problem marks decorate tabs; there are no extension decorations. |
 | `workbench.editor.defaultBinaryEditor` | "" | Only `default` and `jupyter-notebook` can open a binary file without asking. |
 | `workbench.editor.dragToOpenWindow` | true | A dragged out editor opens in a new window, not where it is dropped or in a window under the pointer. |
-| `workbench.editor.experimental.emptyEditorHintActions` | true | The list has no New Chat Editor entry. |
 | `workbench.editor.historyBasedLanguageDetection` | true | The guesser is not upstream's model, and history is one list for all folders. |
 | `workbench.editor.languageDetection` | true | A hand-written guesser of sixteen languages stands in for the model upstream uses. |
 | `workbench.editor.mouseBackForwardToNavigate` | true | Mouse buttons 4 and 5 reach CodeRed on macOS only. |
@@ -123,6 +118,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.experimental.treeSitterTelemetry` | VS Code's own experiments |
 | `editor.experimentalGpuAcceleration` | the whole window is drawn by the GPU already |
 | `editor.experimentalWhitespaceRendering` | a browser matter |
+| `editor.inlineCompletionsAccessibilityVerbose` | no inline (AI) completions |
 | `editor.inlineSuggest.edits.allowCodeShifting` | no inline (AI) completions |
 | `editor.inlineSuggest.edits.longDistanceHintContextLineCount` | no inline (AI) completions |
 | `editor.inlineSuggest.edits.renderSideBySide` | no inline (AI) completions |
@@ -141,11 +137,55 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.inlineSuggest.triggerCommandOnProviderChange` | no inline (AI) completions |
 | `editor.minimalEdits.useDiffPackage` | VS Code's own choice of code |
 | `editor.renderRichScreenReaderContent` | a browser matter |
+| `editor.screenReaderAnnounceInlineSuggestion` | no inline (AI) completions |
+| `editor.suggest.showCustomcolors` | only extensions that run code use it |
+| `editor.suggest.showIssues` | only extensions that run code use it |
+| `editor.suggest.showUsers` | only extensions that run code use it |
 | `editor.textMateWebAssembly` | there is no browser or WebAssembly |
+| `git.githubAuthentication` | there are no online accounts |
+| `scm.showInputActionButton` | only extensions that run code use it |
+| `scm.structuralDiff.enabled` | only extensions that run code use it |
+| `search.searchView.keywordSuggestions` | needs an AI service |
+| `search.searchView.semanticSearchBehavior` | needs an AI service |
+| `search.useIgnoreFilesInFindFiles` | only extensions that run code use it |
 | `window.dialogStyle` | questions are always painted |
 | `window.menuStyle` | menus are the system's on a Mac and painted elsewhere |
 | `window.nativeTabs` | each window is a process of its own |
 | `window.titleBarStyle` | the window has one style of title bar |
+| `workbench.accounts.showAvatar` | there are no online accounts |
+| `workbench.agentFirst.enabled` | needs an AI service |
+| `workbench.browser.autoReloadOnFileChange` | there is no built-in browser |
+| `workbench.browser.colorScheme` | there is no built-in browser |
+| `workbench.browser.dataStorage` | there is no built-in browser |
+| `workbench.browser.dimOnOverlay` | there is no built-in browser |
+| `workbench.browser.enableChatTools` | there is no built-in browser |
+| `workbench.browser.enableRemoteProxy` | there is no built-in browser |
+| `workbench.browser.experimentalUserTools.enabled` | there is no built-in browser |
+| `workbench.browser.maxHistoryEntries` | there is no built-in browser |
+| `workbench.browser.newTabPlacement` | there is no built-in browser |
+| `workbench.browser.openLocalhostLinks` | there is no built-in browser |
+| `workbench.browser.pageZoom` | there is no built-in browser |
+| `workbench.browser.searchEngine` | there is no built-in browser |
+| `workbench.browser.sendElementsToChat.attachImages` | there is no built-in browser |
+| `workbench.browser.showInTitleBar` | there is no built-in browser |
+| `workbench.browser.userAgent` | there is no built-in browser |
+| `workbench.cloudChanges.autoResume` | cloud changes need an online service |
+| `workbench.cloudChanges.continueOn` | cloud changes need an online service |
+| `workbench.commandPalette.experimental.askChatLocation` | needs an AI service |
+| `workbench.commandPalette.experimental.enableNaturalLanguageSearch` | needs an AI service |
+| `workbench.commandPalette.experimental.suggestCommands` | needs an AI service |
+| `workbench.editor.markdownDefaultEditorInAgentsWindow` | needs an AI service |
+| `workbench.enableExperiments` | VS Code's own online experiments |
+| `workbench.experimental.cloudChanges.autoStore` | cloud changes need an online service |
+| `workbench.experimental.cloudChanges.partialMatches.enabled` | cloud changes need an online service |
+| `workbench.experimental.share.enabled` | only extensions that run code use it |
+| `workbench.externalUriOpeners` | only extensions that run code use it |
+| `workbench.panel.output` | part of workbench.view.showQuietly |
+| `workbench.remoteIndicator.showExtensionRecommendations` | only extensions that run code use it |
+| `workbench.settings.enableNaturalLanguageSearch` | needs an AI service |
+| `workbench.settings.showAISearchToggle` | needs an AI service |
+| `workbench.view.showQuietly` | only extensions that run code use it |
+| `workbench.welcomePage.walkthroughs.openOnInstall` | only extensions that run code use it |
 
 ## Supported
 
@@ -717,18 +757,22 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `workbench.colorTheme` | the dark theme |
 | `workbench.commandPalette.history` | 50 |
 | `workbench.commandPalette.preserveInput` | false |
+| `workbench.commandPalette.showAskInChat` | true |
 | `workbench.editor.alwaysShowEditorActions` | false |
 | `workbench.editor.autoExpandMinimizedGroups` | true |
 | `workbench.editor.centeredLayoutAutoResize` | true |
 | `workbench.editor.centeredLayoutFixedWidth` | false |
 | `workbench.editor.closeEmptyGroups` | true |
 | `workbench.editor.closeOnFileDelete` | false |
+| `workbench.editor.decorations.badges` | true |
+| `workbench.editor.decorations.colors` | true |
 | `workbench.editor.doubleClickTabToToggleEditorGroupSizes` | expand |
 | `workbench.editor.editorActionsLocation` | default |
 | `workbench.editor.empty.hint` | text |
 | `workbench.editor.enablePreview` | true |
 | `workbench.editor.enablePreviewFromCodeNavigation` | false |
 | `workbench.editor.enablePreviewFromQuickOpen` | false |
+| `workbench.editor.experimental.emptyEditorHintActions` | true |
 | `workbench.editor.focusRecentEditorAfterClose` | true |
 | `workbench.editor.hiddenEditorTypes` | [] |
 | `workbench.editor.highlightModifiedTabs` | false |
@@ -845,14 +889,9 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.copyWithSyntaxHighlighting` | true |
 | `editor.dropIntoEditor.showDropSelector` | afterDrop |
 | `editor.fontVariations` | EditorFontVariations.OFF |
-| `editor.inlineCompletionsAccessibilityVerbose` | false |
 | `editor.pasteAs.enabled` | true |
 | `editor.pasteAs.preferences` | [] |
 | `editor.pasteAs.showPasteSelector` | afterPaste |
-| `editor.screenReaderAnnounceInlineSuggestion` | true |
-| `editor.suggest.showCustomcolors` | true |
-| `editor.suggest.showIssues` | true |
-| `editor.suggest.showUsers` | true |
 | `editor.wordSegmenterLocales` | defaults |
 | `editor.wrappingStrategy` | simple |
 
@@ -868,16 +907,8 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 |---|---|
 | `git.addAICoAuthor` | off |
 | `git.confirmCommittedDelete` | true |
-| `git.githubAuthentication` | null |
 | `git.terminalAuthentication` | true |
 | `git.useIntegratedAskPass` | true |
-
-### scm
-
-| Setting | Default |
-|---|---|
-| `scm.showInputActionButton` | true |
-| `scm.structuralDiff.enabled` | false |
 
 ### search
 
@@ -885,8 +916,6 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 |---|---|
 | `search.experimental.closedNotebookRichContentResults` | false |
 | `search.ripgrep.maxThreads` | 0 |
-| `search.searchView.keywordSuggestions` | false |
-| `search.searchView.semanticSearchBehavior` | SemanticSearchBehavior.Manual |
 
 ### window
 
@@ -902,58 +931,24 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 
 | Setting | Default |
 |---|---|
-| `workbench.accounts.showAvatar` | true |
 | `workbench.activityBar.autoHide` | false |
-| `workbench.agentFirst.enabled` | false |
 | `workbench.appearanceCustomization.enabled` | false |
-| `workbench.browser.autoReloadOnFileChange` | true |
-| `workbench.browser.colorScheme` | system |
-| `workbench.browser.dataStorage` | default |
-| `workbench.browser.dimOnOverlay` | true |
-| `workbench.browser.enableChatTools` | true |
-| `workbench.browser.enableRemoteProxy` | product.quality !== 'stable' |
-| `workbench.browser.experimentalUserTools.enabled` | false |
-| `workbench.browser.maxHistoryEntries` | 200 |
-| `workbench.browser.newTabPlacement` | activeGroup |
-| `workbench.browser.openLocalhostLinks` | false |
-| `workbench.browser.pageZoom` | MATCH_WINDOW_ZOOM_LABEL |
-| `workbench.browser.searchEngine` | BrowserSearchEngineId.Bing |
-| `workbench.browser.sendElementsToChat.attachImages` | true |
-| `workbench.browser.showInTitleBar` | whenOpen |
-| `workbench.browser.userAgent` | getDefaultBrowserUserAgent() |
-| `workbench.cloudChanges.autoResume` | onReload |
-| `workbench.cloudChanges.continueOn` | prompt |
-| `workbench.commandPalette.experimental.askChatLocation` | chatView |
-| `workbench.commandPalette.experimental.enableNaturalLanguageSearch` | true |
-| `workbench.commandPalette.experimental.suggestCommands` | false |
 | `workbench.diffEditorAssociations` |  |
 | `workbench.editor.experimental.emptyEditorHintOpenInMarkdownEditor` | false |
-| `workbench.editor.markdownDefaultEditorInAgentsWindow` | auto |
 | `workbench.editor.openLinksInModalOnMiddleClick` | false |
 | `workbench.editor.tabActionReserveSpace` | true |
-| `workbench.enableExperiments` | true |
-| `workbench.experimental.cloudChanges.autoStore` | off |
-| `workbench.experimental.cloudChanges.partialMatches.enabled` | false |
 | `workbench.experimental.modernUI` | true |
 | `workbench.experimental.modernUIEditorTabStyle` | ModernUIEditorTabStyle.Connected |
 | `workbench.experimental.modernUIUppercaseViewHeaders` | false |
-| `workbench.experimental.share.enabled` | false |
-| `workbench.externalUriOpeners` |  |
 | `workbench.fontAliasing` | default |
 | `workbench.hover.reducedDelay` | 500 |
 | `workbench.modernUIFrostedGlass` | true |
 | `workbench.modernUIFrostedGlassOpacity` | see source |
-| `workbench.panel.output` |  |
 | `workbench.productIconTheme` | see source |
 | `workbench.reduceTransparency` | off |
-| `workbench.remoteIndicator.showExtensionRecommendations` | true |
 | `workbench.sash.autoHideGrippers` | true |
 | `workbench.sash.autoHideGrippersDelay` | 2000 |
-| `workbench.settings.enableNaturalLanguageSearch` | true |
-| `workbench.settings.showAISearchToggle` | true |
 | `workbench.sizeCustomizations` | {} |
 | `workbench.tree.autoCollapseCheckedFolders` | false |
-| `workbench.view.showQuietly` |  |
 | `workbench.welcomePage.experimentalOnboarding` | true |
 | `workbench.welcomePage.preferReducedMotion` | false |
-| `workbench.welcomePage.walkthroughs.openOnInstall` | true |
