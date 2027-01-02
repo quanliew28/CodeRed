@@ -1,7 +1,8 @@
 /* Finds, installs, updates and removes extensions from Open VSX. CodeRed has no way to the network
    itself, so it runs this with Bun when the person asks. Says what it did as lines of JSON.
 
-   market.js search TEXT | install DIR ID... | update DIR | remove DIR ID | list DIR | check DIR */
+   market.js search TEXT | install DIR ID... | update DIR | remove DIR ID | list DIR | check DIR |
+   featured CACHE | icons CACHE URL... | details CACHE ID */
 import * as fs from 'fs';
 import * as path from 'path';
 import { createHash } from 'crypto';
@@ -10,12 +11,13 @@ import { inflateRawSync } from 'zlib';
 const SITE = process.env.CODERED_MARKET ?? 'https://open-vsx.org'; const API = '1.152.0'; const MARK = '.codered-install.json';
 const MOST_BYTES = 400e6, MOST_UNPACKED = 1500e6, MOST_FILES = 60000;
 const say = (o: object) => console.log(JSON.stringify(o));
+const GONE = 'Open VSX has no such extension.';
 const ID = /^[a-z0-9][\w-]*\.[a-z0-9][\w.-]*$/i;
 
 async function get(url: string, most: number, wait: number): Promise<Buffer> {
 	if (new URL(url).origin !== new URL(SITE).origin) { throw new Error(`${url} isn't on ${SITE}.`); }
 	const r = await fetch(url, { headers: { 'User-Agent': 'extension-installer' }, signal: AbortSignal.timeout(wait) });
-	if (!r.ok) { throw new Error(r.status === 404 ? 'Open VSX has no such extension.' : `Open VSX answered ${r.status}.`); }
+	if (!r.ok) { throw new Error(r.status === 404 ? GONE : `Open VSX answered ${r.status}.`); }
 	const parts: Uint8Array[] = []; let n = 0; for await (const p of r.body as any) { n += p.length; if (n > most) { throw new Error('The download is too big.'); } parts.push(p); }
 	return Buffer.concat(parts);
 }
@@ -93,12 +95,64 @@ async function install(dir: string, id: string, done: Set<string>, why?: string)
 	for (const d of [...refs(info.dependencies), ...refs(info.bundledExtensions)]) { try { await install(dir, d, done, id); } catch (e: any) { say({ failed: d, for: id, why: e.message }); } }
 }
 
+/** What the Extensions view shows before anything is typed: well-known ones whose main work CodeRed can show. */
+const FEATURED = ['esbenp.prettier-vscode', 'dbaeumer.vscode-eslint', 'usernamehw.errorlens', 'charliermarsh.ruff', 'bradlc.vscode-tailwindcss', 'redhat.vscode-yaml', 'tamasfe.even-better-toml', 'DavidAnson.vscode-markdownlint', 'streetsidesoftware.code-spell-checker', 'PKief.material-icon-theme', 'enkia.tokyo-night'];
+const DAY = 86400e3, MOST_ICON = 1e6, MOST_KEPT = 600, MOST_README = 1e6;
+const found = (e: any) => ({ id: `${e.namespace}.${e.name}`, name: e.displayName ?? e.name, about: e.description ?? '', version: e.version, downloads: e.downloadCount ?? 0, verified: !!e.verified, icon: e.files?.icon ?? '' });
+const tooLong = (e: any) => e.name === 'TimeoutError' ? 'Open VSX took too long.' : e.message;
+async function each<T>(all: T[], most: number, f: (x: T) => Promise<void>) { const todo = [...all]; await Promise.all(Array.from({ length: most }, async () => { while (todo.length) { await f(todo.shift()!); } })); }
+/** Written beside and moved into place, so nobody reads half a file. */
+function put(file: string, data: string | Buffer) { fs.mkdirSync(path.dirname(file), { recursive: true }); const t = `${file}.${process.pid}`; fs.writeFileSync(t, data); fs.renameSync(t, file); }
+
+/** The featured ones, asked for once a day; an older answer does when Open VSX can't be reached. */
+async function featured(cache: string) {
+	const file = path.join(cache, 'featured.json'); let old: any; try { old = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { }
+	const same = old?.site === SITE && old.ids?.join() === FEATURED.join() && Array.isArray(old.found); const age = Date.now() - old?.at;
+	if (same && age >= 0 && age < DAY) { say({ found: old.found }); return; }
+	const got = new Map<string, object>(); let why = '';
+	await each(FEATURED, 6, async id => { try { const e = await json(`/api/${id.replace('.', '/')}`); if (!e.deprecated) { got.set(id, found(e)); } } catch (e: any) { if (e.message !== GONE) { why = tooLong(e); } } });
+	const all = FEATURED.flatMap(id => got.get(id) ?? []);
+	if (why && same && old.found.length >= all.length) { say({ found: old.found }); return; }
+	if (!all.length) { throw new Error(why || 'Open VSX has none of them.'); }
+	if (!why) { put(file, JSON.stringify({ site: SITE, at: Date.now(), ids: FEATURED, found: all })); } say({ found: all });
+}
+
+/** Keeps the newest files of a cache folder. */
+function trim(dir: string) { try { const all = fs.readdirSync(dir); if (all.length > MOST_KEPT) { const aged = all.map(n => ({ n, t: fs.statSync(path.join(dir, n)).mtimeMs })).sort((a, b) => a.t - b.t); for (const x of aged.slice(0, all.length - MOST_KEPT / 2)) { fs.rmSync(path.join(dir, x.n), { force: true }); } } } catch { } }
+const picture = (b: Buffer) => b.subarray(0, 4).toString('latin1') === '\x89PNG' || b.subarray(0, 3).toString('latin1') === '\xff\xd8\xff' || b.subarray(0, 4).toString('latin1') === 'GIF8' || (b.subarray(0, 4).toString('latin1') === 'RIFF' && b.subarray(8, 12).toString('latin1') === 'WEBP');
+/** Puts icons in the cache, named by their address. One that can't be had is left out. */
+async function icons(cache: string, urls: string[]) {
+	const dir = path.join(cache, 'icons'); const out: object[] = [];
+	await each(urls, 8, async url => { const file = path.join(dir, createHash('sha256').update(url).digest('hex')); try {
+		if (!fs.existsSync(file)) { const b = await get(url, MOST_ICON, 10000); if (!picture(b)) { return; } put(file, b); }
+		out.push({ url, file });
+	} catch { } });
+	say({ icons: out });
+	trim(dir);
+}
+
+/** What an extension's page shows, and its README as a file in the cache. */
+async function details(cache: string, id: string) {
+	if (!ID.test(id)) { throw new Error(`"${id}" isn't the name of an extension.`); }
+	const dot = id.indexOf('.'); const e = await json(`/api/${encodeURIComponent(id.slice(0, dot))}/${encodeURIComponent(id.slice(dot + 1))}`);
+	const url = e.files?.readme; let readme = '', why = '';
+	if (url) { try {
+		const dir = path.join(cache, 'readmes'), file = path.join(dir, `${createHash('sha256').update(url).digest('hex')}.md`);
+		if (!fs.existsSync(file)) { put(file, await get(url, MOST_README, 20000)); trim(dir); } readme = file;
+	} catch (x: any) { why = tooLong(x); } }
+	const text = (v: any) => typeof v === 'string' ? v : '';
+	say({ page: { ...found(e), rating: typeof e.averageRating === 'number' ? e.averageRating.toFixed(1) : '', reviews: e.reviewCount ?? 0, licence: text(e.license), updated: text(e.timestamp).slice(0, 10), kinds: (e.categories ?? []).join(', '), repository: text(e.repository).replace(/^git\+/, ''), homepage: text(e.homepage), issues: text(e.bugs), readme, unread: why } });
+}
+
 async function main([what, ...rest]: string[]) {
 	if (what === 'search') {
 		const r = await json(`/api/-/search?size=40&sortBy=relevance&query=${encodeURIComponent(rest.join(' '))}`);
-		say({ found: r.extensions.filter((e: any) => !e.deprecated).map((e: any) => ({ id: `${e.namespace}.${e.name}`, name: e.displayName ?? e.name, about: e.description ?? '', version: e.version, downloads: e.downloadCount ?? 0, verified: !!e.verified })) }); return;
+		say({ found: r.extensions.filter((e: any) => !e.deprecated).map(found) }); return;
 	}
 	const dir = rest[0]; if (!dir || !path.isAbsolute(dir)) { throw new Error('Which folder?'); }
+	if (what === 'featured') { await featured(dir); return; }
+	if (what === 'icons') { await icons(dir, rest.slice(1)); return; }
+	if (what === 'details') { await details(dir, rest[1] ?? ''); return; }
 	if (what === 'list') { say({ here: here(dir) }); return; }
 	if (what === 'check') {
 		// A few at a time; one that can't be asked about doesn't hide the others.

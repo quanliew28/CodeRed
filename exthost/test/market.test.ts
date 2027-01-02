@@ -16,8 +16,13 @@ const shop: Record<string, { version: string; file: Buffer; sum?: string; more?:
 	'p/out': { version: '1.0.0', file: zip([pkg('out'), ['extension/../../evil', 'x']]) }, 'p/link': { version: '1.0.0', file: zip([pkg('link'), ['extension/l', '/etc/passwd', 0o120777]]) },
 	'p/liar': { version: '1.0.0', file: zip([pkg('other')]) }, 'p/new': { version: '1.0.0', file: zip([pkg('new')]), more: { engines: { vscode: '^9.0.0' } } }, 'p/far': { version: '1.0.0', file: zip([pkg('far')]), more: { downloads: { 'plan9-mips': 'x' } } },
 };
+let asked = 0, down = false;
 const s = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch(r) {
-	const u = new URL(r.url).pathname; const m = /^\/(api|file|sum)\/(p\/\w+)$/.exec(u); const x = m && shop[m[2]]; if (!x) { return new Response('', { status: 404 }); }
+	const u = new URL(r.url).pathname; asked++;
+	if (u === '/icon/good') { return new Response(Buffer.from('\x89PNG and the rest', 'latin1')); } if (u === '/icon/page') { return new Response('<html>'); }
+	if (u === '/readme') { return new Response('# Hello'); }
+	if (down) { return new Response('', { status: 503 }); } if (/^\/api\/(esbenp|usernamehw)\//.test(u)) { const [, , namespace, name] = u.split('/'); return Response.json({ namespace, name, displayName: name.toUpperCase(), version: '1.0.0', averageRating: 4.833, license: 'MIT', timestamp: '2026-10-22T07:13:31Z', repository: 'git+https://x/y.git', files: { icon: `${s.url.origin}/icon/good`, readme: `${s.url.origin}/readme` } }); }
+	const m = /^\/(api|file|sum)\/(p\/\w+)$/.exec(u); const x = m && shop[m[2]]; if (!x) { return new Response('', { status: 404 }); }
 	if (m![1] === 'file') { return new Response(x.file); } if (m![1] === 'sum') { return new Response(x.sum ?? createHash('sha256').update(x.file).digest('hex')); }
 	return Response.json({ version: x.version, files: { download: `${s.url.origin}/file/${m![2]}`, sha256: `${s.url.origin}/sum/${m![2]}` }, ...x.more });
 } });
@@ -32,4 +37,14 @@ shop['p/good'] = { ...shop['p/good'], version: '1.1.0' }; r = await run('check',
 shop['p/good'] = { ...shop['p/good'], version: '1.1.0', file: zip([pkg('good', '1.1.0')]) }; r = await run('update', dir); check('updates only what is old', r.said.some(x => x.did === 'updated' && x.was === '1.0.0') && r.said.some(x => x.did === 'kept') && !fs.existsSync(path.join(dir, 'p.good/bin')), r);
 fs.mkdirSync(path.join(dir, 'mine')); fs.writeFileSync(path.join(dir, 'mine/package.json'), JSON.stringify({ publisher: 'p', name: 'sum', version: '0.1.0' })); r = await run('remove', dir, 'p.sum'); check('leaves alone what was put in by hand', r.code === 1 && fs.existsSync(path.join(dir, 'mine/package.json')), r);
 r = await run('remove', dir, 'p.good'); check('removes', r.code === 0 && !fs.existsSync(path.join(dir, 'p.good')), r);
+const cache = path.join(home, 'cache'), kept = path.join(cache, 'featured.json');
+down = true; r = await run('featured', cache); check('says why when nothing featured can be had', r.code === 1 && r.said[0].why.includes('503') && !fs.existsSync(kept), r); down = false;
+r = await run('featured', cache); check('lists the featured ones in order, with icons', r.code === 0 && r.said[0].found.map((f: any) => f.id).join() === 'esbenp.prettier-vscode,usernamehw.errorlens' && r.said[0].found[0].icon.endsWith('/icon/good'), r);
+const every = JSON.parse(await Bun.file(script).text().then(t => '[' + /const FEATURED = \[(.*)\]/.exec(t)![1].replace(/'/g, '"') + ']'));
+fs.writeFileSync(kept, JSON.stringify({ site: s.url.origin, at: Date.now(), ids: every, found: [{ id: 'a.b' }] })); asked = 0; r = await run('featured', cache); check('asks once a day', asked === 0 && r.said[0].found[0].id === 'a.b', r);
+fs.writeFileSync(kept, JSON.stringify({ site: s.url.origin, at: 0, ids: every, found: [{ id: 'a.b' }] })); down = true; r = await run('featured', cache); check('an old list does when the shop is down', r.code === 0 && asked > 0 && r.said[0].found[0].id === 'a.b', r); down = false;
+const pic = `${s.url.origin}/icon/good`; r = await run('icons', cache, pic, `${s.url.origin}/icon/page`, `${s.url.origin}/icon/none`, 'https://example.com/x.png'); check('keeps only real pictures from the shop', r.code === 0 && r.said[0].icons.length === 1 && r.said[0].icons[0].url === pic && fs.existsSync(r.said[0].icons[0].file) && fs.readdirSync(path.join(cache, 'icons')).length === 1, r);
+asked = 0; r = await run('icons', cache, pic); check('fetches an icon once', asked === 0 && r.said[0].icons.length === 1, r);
+r = await run('details', cache, 'usernamehw.errorlens'); const pg = r.said[0].page; check('tells of one, with its README', r.code === 0 && pg.rating === '4.8' && pg.licence === 'MIT' && pg.updated === '2026-10-22' && pg.repository === 'https://x/y.git' && fs.readFileSync(pg.readme, 'utf8') === '# Hello', r);
+r = await run('details', cache, '../x'); check('tells of nothing with a bad name', r.code === 1 && r.said[0].why.includes("isn't the name"), r);
 s.stop(true); fs.rmSync(home, { recursive: true, force: true }); console.log(bad ? `${bad} failed` : 'all passed'); process.exit(bad ? 1 : 0);
