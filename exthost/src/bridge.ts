@@ -1,49 +1,401 @@
-import * as net from 'net'; import * as fs from 'fs'; import * as path from 'path'; import { spawn } from 'child_process';
+/* Runs VS Code's extension host and speaks the language server protocol to CodeRed over standard
+   input and output. What has no place in that protocol goes as `codered/...` messages.
+
+   bridge.js HOST HOME EXTENSIONS_DIR */
+import * as net from 'net';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+import { spawn, ChildProcess } from 'child_process';
 import { PersistentProtocol } from '../base/parts/ipc/common/ipc.net.js';
 import { NodeSocket } from '../base/parts/ipc/node/ipc.net.js';
+import { VSBuffer } from '../base/common/buffer.js';
 import { RPCProtocol } from '../workbench/services/extensions/common/rpcProtocol.js';
 import { MainContext, ExtHostContext } from '../workbench/api/common/extHost.protocol.js';
 import { MessageType, createMessageOfType, isMessageOfType } from '../workbench/services/extensions/common/extensionHostProtocol.js';
 import { ExtensionIdentifier } from '../platform/extensions/common/extensions.js';
 import { URI } from '../base/common/uri.js';
-import { CancellationToken } from '../base/common/cancellation.js';
-const [host, ws, home, ...dirs] = process.argv.slice(2); const t0 = performance.now(); const T = () => Math.round(performance.now() - t0) + 'ms';
-const exts = dirs.map(d => { const p = JSON.parse(fs.readFileSync(path.join(d, 'package.json'), 'utf8')); const id = new ExtensionIdentifier(p.publisher + '.' + p.name);
-  return { ...p, id: id.value, identifier: id, isBuiltin: false, isUserBuiltin: false, isUnderDevelopment: false, extensionLocation: URI.file(d), targetPlatform: 'undefined', preRelease: false }; });
-const ev: any = {}; for (const e of exts) ev[e.id.toLowerCase()] = [...(e.activationEvents ?? []), ...(e.contributes?.commands ?? []).map((c: any) => 'onCommand:' + c.command)];
-const empty = () => ({ contents: {}, keys: [], overrides: [] });
-const conf: any = { defaults: { contents: { editor: { tabSize: 4 } }, keys: ['editor.tabSize'], overrides: [] }, policy: empty(), application: empty(), userLocal: empty(), userRemote: empty(), workspace: empty(), folders: [], configurationScopes: [] };
-for (const e of exts) for (const c of [e.contributes?.configuration ?? []].flat()) for (const [k, v] of Object.entries<any>(c.properties ?? {})) { let o = conf.defaults.contents; const ks = k.split('.'); ks.slice(0, -1).forEach(s => o = o[s] ??= {}); o[ks.at(-1)!] = v.default; conf.defaults.keys.push(k); }
-const sock = path.join(home, 'h.sock'); const counts: Record<string, number> = {}; const formatters: any[] = [];
-const server = net.createServer(s => {
-  const p = new PersistentProtocol({ socket: new NodeSocket(s, 'codered') });
-  const sub = p.onMessage(m => {
-    if (isMessageOfType(m, MessageType.Ready)) { console.log('ready', T()); p.send((createMessageOfType(MessageType.Ready).constructor as any).fromString(JSON.stringify({
-      version: '1.152.0', quality: 'stable', parentPid: 0, environment: { isExtensionDevelopmentDebug: false, appName: 'CodeRed', appHost: 'desktop', appRoot: URI.file(home), appLanguage: 'en', isExtensionTelemetryLoggingOnly: false, appUriScheme: 'codered', globalStorageHome: URI.file(home + '/g'), workspaceStorageHome: URI.file(home + '/w') },
-      workspace: { id: 'w1', name: 'ws' }, extensions: { versionId: 1, allExtensions: exts, activationEvents: ev, myExtensions: exts.map(e => e.identifier) },
-      telemetryInfo: { sessionId: '', machineId: '', sqmId: '', devDeviceId: '', firstSessionDate: '' }, logLevel: 3, loggers: [], logsLocation: URI.file(home + '/logs'), autoStart: false, remote: { isRemote: false, authority: undefined, connectionData: null }, consoleForward: { includeStack: false, logNative: false }, uiKind: 1 }))); }
-    else if (isMessageOfType(m, MessageType.Initialized)) { sub.dispose(); run(p).catch(e => { console.log('FAILED', e); process.exit(1); }); }
-  });
+import { CancellationToken, CancellationTokenSource } from '../base/common/cancellation.js';
+import { CompletionItemKind } from '../editor/common/languages.js';
+import { score } from '../editor/common/languageSelector.js';
+
+const [hostFile, home, extensionsDir] = process.argv.slice(2);
+
+// --- to and from CodeRed
+
+let nextAsk = 1;
+const asked = new Map<number, (v: any) => void>();
+const running = new Map<any, CancellationTokenSource>();
+function tell(m: object) { const t = JSON.stringify({ jsonrpc: '2.0', ...m }); process.stdout.write(`Content-Length: ${Buffer.byteLength(t)}\r\n\r\n${t}`); }
+const note = (method: string, params: object) => tell({ method, params });
+const ask = (method: string, params: object) => new Promise<any>(done => { const id = nextAsk++; asked.set(id, done); tell({ id, method, params }); });
+const log = (text: string) => note('window/logMessage', { type: 3, message: text });
+
+let held = Buffer.alloc(0);
+process.stdin.on('data', (b: Buffer) => {
+	held = Buffer.concat([held, b]);
+	for (; ;) {
+		const end = held.indexOf('\r\n\r\n'); if (end < 0) { return; }
+		const n = Number(/content-length: *(\d+)/i.exec(held.subarray(0, end).toString())?.[1]); if (held.length < end + 4 + n) { return; }
+		const m = JSON.parse(held.subarray(end + 4, end + 4 + n).toString()); held = held.subarray(end + 4 + n);
+		hear(m);
+	}
 });
-async function run(p: any) {
-  console.log('initialized', T()); const rpc = new RPCProtocol(p);
-  for (const [name, id] of Object.entries<any>(MainContext)) rpc.set(id, new Proxy({}, { get: (_t, m: string) => typeof m !== 'string' || m === 'then' ? undefined : (...a: any[]) => {
-    const k = name + '.' + m; counts[k] = (counts[k] ?? 0) + 1;
-    if (/showMessage/.test(k)) console.log('  message:', a[1]); if (/onExtensionActivationError|onUnexpectedError/.test(k)) console.log('  ERROR', JSON.stringify(a).slice(0, 400));
-    if (/registerDocumentFormattingSupport/.test(k)) formatters.push(a); if (/onDidActivateExtension$/.test(k)) console.log('  activated', a[0].value, T());
-    if (/getInitialState/.test(k)) return { isFocused: true, isActive: true }; if (/LanguageModelTools.\$getTools/.test(k)) return []; if (/initializeExtensionStorage/.test(k)) return undefined; if (/tryOpenDocument/.test(k)) return a[0]; } }) as any);
-  const x = (n: string): any => rpc.getProxy((ExtHostContext as any)[n]); const uri = URI.file(path.join(ws, 'a.js'));
-  x('ExtHostConfiguration').$initializeConfiguration(conf);
-  x('ExtHostWorkspace').$initializeWorkspace({ id: 'w1', name: 'ws', folders: [{ uri: URI.file(ws), name: 'ws', index: 0 }] }, 'editor', true);
-  await x('ExtHostExtensionService').$startExtensionHost({ versionId: 1, toRemove: [], toAdd: [], addActivationEvents: {}, myToRemove: [], myToAdd: [] }); console.log('started', T());
-  x('ExtHostDocumentsAndEditors').$acceptDocumentsAndEditorsDelta({ addedDocuments: [{ uri, versionId: 1, lines: fs.readFileSync(uri.fsPath, 'utf8').split('\n'), EOL: '\n', languageId: 'javascript', isDirty: false, encoding: 'utf8' }] });
-  await x('ExtHostExtensionService').$activateByEvent('onLanguage:javascript', 0); await x('ExtHostExtensionService').$activateByEvent('onStartupFinished', 0);
-  if (exts.some(e => e.name === 'hello')) console.log('command answered:', await x('ExtHostCommands').$executeContributedCommand('hello.say', 'CodeRed'));
-  for (let i = 0; i < 50 && !formatters.length; i++) await new Promise(r => setTimeout(r, 100));
-  for (const f of formatters.slice(0, 1)) { const s = performance.now(); console.log('format via', f[2].value, JSON.stringify(await x('ExtHostLanguageFeatures').$provideDocumentFormattingEdits(f[0], uri, { tabSize: 2, insertSpaces: true }, CancellationToken.None)), Math.round(performance.now() - s) + 'ms'); }
-  console.log('host asked for:', Object.entries(counts).map(([k, n]) => k.replace('MainThread', '') + '×' + n).join(' ')); 
-  const rss = Bun.spawnSync(['/bin/ps', '-o', 'rss=', '-p', String(child.pid)]).stdout.toString().trim(); console.log('host memory', Math.round(+rss / 1024) + ' MB'); p.send(createMessageOfType(MessageType.Terminate)); setTimeout(() => process.exit(0), 500);
+process.stdin.on('end', () => leave());
+
+async function hear(m: any) {
+	if (m.method === undefined) { asked.get(m.id)?.(m.result); asked.delete(m.id); return; }
+	if (m.id === undefined) { try { noted(m.method, m.params); } catch (e) { log(String(e)); } return; }
+	const source = new CancellationTokenSource(); running.set(m.id, source);
+	try { tell({ id: m.id, result: await answer(m.method, m.params, source.token) ?? null }); }
+	catch (e: any) { tell({ id: m.id, error: { code: source.token.isCancellationRequested ? -32800 : -32603, message: String(e?.message ?? e) } }); }
+	running.delete(m.id);
 }
-declare const Bun: any; let child: any;
-server.listen(sock, () => { child = spawn(process.execPath, ['--no-install', host], { env: { PATH: process.env.PATH, HOME: home, VSCODE_EXTHOST_IPC_HOOK: sock, VSCODE_HANDLES_UNCAUGHT_ERRORS: 'true' }, stdio: ['ignore', 'inherit', 'inherit'] }); child.on('exit', (c: any) => console.log('host exit', c)); });
-setTimeout(() => { console.log('TIMEOUT', JSON.stringify(counts)); child?.kill(); process.exit(2); }, 25000);
+
+// --- shapes: theirs count from one, the protocol from zero
+
+const pos = (p: any) => ({ lineNumber: p.line + 1, column: p.character + 1 });
+const range = (r: any) => ({ startLineNumber: r.start.line + 1, startColumn: r.start.character + 1, endLineNumber: r.end.line + 1, endColumn: r.end.character + 1 });
+const back = (r: any) => ({ start: { line: r.startLineNumber - 1, character: r.startColumn - 1 }, end: { line: r.endLineNumber - 1, character: r.endColumn - 1 } });
+const edit = (e: any) => ({ range: back(e.range), newText: e.text ?? '' });
+const md = (v: any): any => v === undefined || v === null ? undefined : typeof v === 'string' ? { kind: 'plaintext', value: v } : { kind: 'markdown', value: v.value };
+const place = (l: any) => ({ uri: URI.revive(l.uri).toString(), range: back(l.targetSelectionRange ?? l.range) });
+const command = (c: any) => c && { title: c.title ?? '', command: c.id, arguments: c.$ident ? [{ $ident: c.$ident }, ...(c.arguments ?? [])] : c.arguments ?? [] };
+function workspaceEdit(w: any) {
+	const out: any[] = [];
+	for (const e of w.edits) {
+		if (e.cellEdit) { throw new Error('Notebook changes from extensions are not supported yet.'); }
+		if (!('textEdit' in e)) {
+			const o = { overwrite: e.options?.overwrite, ignoreIfExists: e.options?.ignoreIfExists, ignoreIfNotExists: e.options?.ignoreIfNotExists, recursive: e.options?.recursive };
+			const [was, to] = [e.oldResource && URI.revive(e.oldResource).toString(), e.newResource && URI.revive(e.newResource).toString()];
+			out.push(was && to ? { kind: 'rename', oldUri: was, newUri: to, options: o } : to ? { kind: 'create', uri: to, options: o } : { kind: 'delete', uri: was, options: o }); continue;
+		}
+		const uri = URI.revive(e.resource).toString(); const last = out.at(-1);
+		if (last?.textDocument?.uri === uri) { last.edits.push(edit(e.textEdit)); } else { out.push({ textDocument: { uri, version: e.versionId ?? null }, edits: [edit(e.textEdit)] }); }
+	}
+	return { documentChanges: out };
+}
+
+// --- what extensions have offered
+
+interface Offer { kind: string; handle: number; selector: any[]; more: any[] }
+const offers: Offer[] = [];
+interface Open { uri: URI; lang: string; version: number; lines: string[]; eol: string; dirty: boolean }
+const open = new Map<string, Open>();
+const fitting = (kind: string, d: Open) => offers.filter(o => o.kind === kind)
+	.map(o => ({ o, s: score(o.selector as any, d.uri, d.lang, true, undefined, undefined) })).filter(x => x.s > 0).sort((a, b) => b.s - a.s).map(x => x.o);
+
+const WHAT: Record<string, string> = {
+	$registerDocumentFormattingSupport: 'format', $registerRangeFormattingSupport: 'formatRange', $registerHoverProvider: 'hover', $registerCompletionsProvider: 'completion',
+	$registerCodeActionSupport: 'actions', $registerDefinitionSupport: 'definition', $registerDeclarationSupport: 'declaration', $registerImplementationSupport: 'implementation',
+	$registerTypeDefinitionSupport: 'typeDefinition', $registerReferenceSupport: 'references', $registerRenameSupport: 'rename',
+};
+const GIVES: Record<string, string> = {
+	format: 'documentFormattingProvider', formatRange: 'documentRangeFormattingProvider', hover: 'hoverProvider', completion: 'completionProvider', actions: 'codeActionProvider', definition: 'definitionProvider',
+	declaration: 'declarationProvider', implementation: 'implementationProvider', typeDefinition: 'typeDefinitionProvider', references: 'referencesProvider', rename: 'renameProvider',
+};
+let telling = false;
+/** Says what each open file can be asked for now. */
+function offered() {
+	if (telling) { return; }
+	telling = true;
+	setTimeout(() => {
+		telling = false;
+		for (const d of open.values()) {
+			const can = Object.keys(GIVES).filter(k => fitting(k, d).length || (k === 'formatRange' && false)).map(k => GIVES[k]);
+			const letters = [...new Set(fitting('completion', d).flatMap(o => o.more[0] ?? []))];
+			note('codered/offers', { uri: d.uri.toString(), can, letters });
+		}
+	}, 20);
+}
+
+// --- the extension host's questions
+
+const wrongs = new Map<string, Map<string, any[]>>();
+function showWrongs(keys: Iterable<string>) {
+	for (const k of keys) {
+		const all: any[] = []; for (const by of wrongs.values()) { all.push(...(by.get(k) ?? [])); }
+		note('textDocument/publishDiagnostics', { uri: k, diagnostics: all.map(m => ({ range: back(m), message: m.message, severity: ({ 8: 1, 4: 2, 2: 3, 1: 4 } as any)[m.severity] ?? 1, source: m.source, code: typeof m.code === 'object' ? m.code?.value : m.code, tags: m.tags })) });
+	}
+}
+const kept = (shared: boolean, id: string) => path.join(home, 'state', `${shared ? 'global' : folderKey}-${id.replace(/[^\w.-]/g, '_')}.json`);
+const readText = async (f: string) => { try { return await fs.promises.readFile(f, 'utf8'); } catch { return undefined; } };
+async function writeText(f: string, t: string) { await fs.promises.mkdir(path.dirname(f), { recursive: true }); const next = `${f}.${process.pid}.new`; await fs.promises.writeFile(next, t, { mode: 0o600 }); await fs.promises.rename(next, f); }
+const real = (u: any) => { const v = URI.revive(u); if (v.scheme !== 'file') { throw new Error(`CodeRed can't read ${v.scheme}: files yet.`); } return v.fsPath; };
+const kindOf = (s: fs.Stats | fs.Dirent) => s.isDirectory() ? 2 : s.isSymbolicLink() ? 64 : 1;
+const fsError = (e: any) => { const x: any = new Error(e.message); x.name = ({ ENOENT: 'EntryNotFound (FileSystemError)', EEXIST: 'EntryExists (FileSystemError)', EACCES: 'NoPermissions (FileSystemError)', EISDIR: 'EntryIsADirectory (FileSystemError)', ENOTDIR: 'EntryNotADirectory (FileSystemError)' } as any)[e.code] ?? e.name; return x; };
+const disk = async <T>(f: () => Promise<T>) => { try { return await f(); } catch (e) { throw fsError(e); } };
+
+const serves: Record<string, (...a: any[]) => any> = {
+	'MainThreadWindow.$getInitialState': () => ({ isFocused: true, isActive: true }),
+	'MainThreadWindow.$openUri': (_u, text) => ask('window/showDocument', { uri: text ?? URI.revive(_u).toString(), external: true }).then(r => !!r?.success),
+	'MainThreadWindow.$asExternalUri': u => u,
+	'MainThreadLanguageModelTools.$getTools': () => [],
+	'MainThreadLanguages.$getLanguages': () => [...languages],
+	'MainThreadCommands.$registerCommand': id => { commands.add(id); note('codered/command', { id, there: true }); },
+	'MainThreadCommands.$unregisterCommand': id => { commands.delete(id); note('codered/command', { id, there: false }); },
+	'MainThreadCommands.$getCommands': () => [...commands],
+	'MainThreadCommands.$executeCommand': (id, args) => {
+		if (commands.has(id)) { return host('ExtHostCommands').$executeContributedCommand(id, ...(args?.value ?? args ?? [])); }
+		if (id === 'setContext') { return undefined; }
+		return ask('codered/run', { id, arguments: args?.value ?? args ?? [] }).then(r => { if (r === null || r === undefined) { throw new Error(`command '${id}' not found`); } return undefined; });
+	},
+	'MainThreadMessageService.$showMessage': async (severity, message, _o, choices) => {
+		const type = severity === 3 ? 1 : severity === 2 ? 2 : 3;
+		if (!choices?.length) { note('window/showMessage', { type, message }); return undefined; }
+		const r = await ask('window/showMessageRequest', { type, message, actions: choices.map((c: any) => ({ title: c.title })) });
+		return choices.find((c: any) => c.title === r?.title)?.handle;
+	},
+	'MainThreadDiagnostics.$changeMany': (owner, entries) => {
+		const by = wrongs.get(owner) ?? new Map(); wrongs.set(owner, by); const keys = new Set<string>();
+		for (const [u, list] of entries) { const k = URI.revive(u).toString(); keys.add(k); if (list?.length) { by.set(k, list); } else { by.delete(k); } }
+		showWrongs(keys);
+	},
+	'MainThreadDiagnostics.$clear': owner => { const k = [...(wrongs.get(owner)?.keys() ?? [])]; wrongs.delete(owner); showWrongs(k); },
+	'MainThreadDocuments.$tryOpenDocument': async u => {
+		const uri = URI.revive(u); const k = uri.toString();
+		if (!open.has(k)) { const text = await disk(() => fs.promises.readFile(real(uri), 'utf8')); addDoc(uri, languageOf(uri.fsPath), 1, text, false); }
+		return uri;
+	},
+	'MainThreadDocuments.$trySaveDocument': u => ask('codered/save', { uri: URI.revive(u).toString() }).then(r => !!r),
+	'MainThreadBulkEdits.$tryApplyWorkspaceEdit': dto => ask('workspace/applyEdit', { edit: workspaceEdit(dto.value ?? dto) }).then(r => !!r?.applied),
+	'MainThreadStorage.$initializeExtensionStorage': (shared, id) => readText(kept(shared, id)),
+	'MainThreadStorage.$setValue': (shared, id, v) => writeText(kept(shared, id), JSON.stringify(v)),
+	// Kept for this run only: nothing secret is written to disk in the clear.
+	'MainThreadSecretState.$getPassword': (id, k) => secrets.get(id + '\0' + k),
+	'MainThreadSecretState.$setPassword': (id, k, v) => { secrets.set(id + '\0' + k, v); },
+	'MainThreadSecretState.$deletePassword': (id, k) => { secrets.delete(id + '\0' + k); },
+	'MainThreadSecretState.$getKeys': id => [...secrets.keys()].filter(k => k.startsWith(id + '\0')).map(k => k.slice(id.length + 1)),
+	'MainThreadFileSystem.$stat': u => disk(async () => { const s = await fs.promises.stat(real(u)); return { type: kindOf(s), ctime: s.ctimeMs, mtime: s.mtimeMs, size: s.size }; }),
+	'MainThreadFileSystem.$readdir': u => disk(async () => (await fs.promises.readdir(real(u), { withFileTypes: true })).map(e => [e.name, kindOf(e)])),
+	'MainThreadFileSystem.$readFile': u => disk(async () => VSBuffer.wrap(await fs.promises.readFile(real(u)))),
+	'MainThreadFileSystem.$writeFile': (u, b) => disk(() => fs.promises.writeFile(real(u), b.buffer)),
+	'MainThreadFileSystem.$mkdir': u => disk(async () => { await fs.promises.mkdir(real(u), { recursive: true }); }),
+	'MainThreadFileSystem.$delete': (u, o) => disk(() => fs.promises.rm(real(u), { recursive: !!o?.recursive })),
+	'MainThreadFileSystem.$rename': (u, to, o) => disk(async () => { if (!o?.overwrite && fs.existsSync(real(to))) { throw Object.assign(new Error('File exists'), { code: 'EEXIST' }); } await fs.promises.rename(real(u), real(to)); }),
+	'MainThreadFileSystem.$copy': (u, to, o) => disk(() => fs.promises.cp(real(u), real(to), { recursive: true, force: !!o?.overwrite, errorOnExist: !o?.overwrite })),
+	'MainThreadStatusBar.$setEntry': (id, _s, _e, name, text, tooltip, _h, cmd, _c, _b, left, priority) => note('codered/status', { id, name, text, tooltip: typeof tooltip === 'string' ? tooltip : tooltip?.value ?? '', command: cmd?.id ?? '', left: !!left, priority: priority ?? 0 }),
+	'MainThreadStatusBar.$disposeEntry': id => note('codered/status', { id, text: '' }),
+	'MainThreadOutputService.$register': (label, file) => { const id = `out${nextAsk++}`; note('codered/output', { id, label, file: URI.revive(file).fsPath }); return id; },
+	'MainThreadLanguageFeatures.$unregister': handle => { const i = offers.findIndex(o => o.handle === handle); if (i >= 0) { offers.splice(i, 1); offered(); } },
+	'MainThreadExtensionService.$onExtensionActivationError': (id, e) => { log(`${id.value} couldn't start: ${e?.stack ?? e?.message}`); note('window/showMessage', { type: 1, message: `The extension ${id.value} couldn't start. ${e?.message ?? ''}` }); },
+	'MainThreadExtensionService.$onDidActivateExtension': id => log(`${id.value} started.`),
+	'MainThreadErrors.$onUnexpectedError': e => log(`An extension failed: ${e?.stack ?? e?.message ?? e}`),
+	'MainThreadConsole.$logExtensionHostMessage': m => log((m.arguments && (() => { try { return JSON.parse(m.arguments).join(' '); } catch { return m.arguments; } })()) || ''),
+};
+const unknown = new Set<string>();
+const commands = new Set<string>(); const secrets = new Map<string, string>(); const languages = new Set<string>(['plaintext']); const endings = new Map<string, string>();
+const languageOf = (f: string) => endings.get(path.basename(f).toLowerCase()) ?? endings.get(path.extname(f).toLowerCase()) ?? 'plaintext';
+
+// --- starting
+
+let rpc: RPCProtocol | undefined; let child: ChildProcess | undefined; let wire: PersistentProtocol | undefined; let folderKey = 'none'; let trusted = false;
+const host = (n: string): any => rpc!.getProxy((ExtHostContext as any)[n]);
+
+function readExtensions() {
+	const out: any[] = []; let names: string[] = [];
+	try { names = fs.readdirSync(extensionsDir).sort(); } catch { }
+	for (const n of names) {
+		const dir = path.join(extensionsDir, n);
+		try {
+			const p = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8')); if (!p.publisher || !p.name) { continue; }
+			for (const l of p.contributes?.languages ?? []) { languages.add(l.id); for (const e of [...(l.extensions ?? []), ...(l.filenames ?? [])]) { endings.set(e.toLowerCase(), l.id); } }
+			const limited = p.capabilities?.untrustedWorkspaces?.supported;
+			if (!trusted && limited !== true && limited !== 'limited') { continue; }
+			const id = new ExtensionIdentifier(`${p.publisher}.${p.name}`);
+			out.push({ ...p, id: id.value, identifier: id, isBuiltin: false, isUserBuiltin: false, isUnderDevelopment: false, extensionLocation: URI.file(dir), targetPlatform: 'undefined', preRelease: false, enabledApiProposals: [] });
+		} catch (e) { log(`${n}: ${e}`); }
+	}
+	return out;
+}
+
+function activation(p: any) {
+	const c = p.contributes ?? {}; const list = (v: any) => Array.isArray(v) ? v : v ? [v] : [];
+	return [...new Set([...(p.activationEvents ?? []), ...list(c.commands).map((x: any) => `onCommand:${x.command}`), ...list(c.languages).filter((x: any) => x.configuration).map((x: any) => `onLanguage:${x.id}`)])];
+}
+
+const model = (): any => ({ contents: {}, keys: [], overrides: [] });
+function put(m: any, key: string, value: any) { let o = m.contents; const ks = key.split('.'); for (const k of ks.slice(0, -1)) { if (typeof o[k] !== 'object' || o[k] === null) { o[k] = {}; } o = o[k]; } o[ks.at(-1)!] = value; if (!m.keys.includes(key)) { m.keys.push(key); } }
+function settings(all: any[], given: any) {
+	const defaults = model();
+	for (const p of all) {
+		for (const c of [p.contributes?.configuration ?? []].flat()) { for (const [k, v] of Object.entries<any>(c.properties ?? {})) { put(defaults, k, v.default ?? ({ string: '', boolean: false, number: 0, integer: 0, array: [], object: {} } as any)[[v.type].flat()[0]] ?? null); } }
+	}
+	const layer = (from: any) => {
+		const m = model();
+		for (const [k, v] of Object.entries<any>(from ?? {})) {
+			if (!k.startsWith('[')) { put(m, k, v); continue; }
+			const o = model(); for (const [x, y] of Object.entries(v ?? {})) { put(o, x, y); }
+			m.overrides.push({ identifiers: [...k.matchAll(/\[([^\]]+)\]/g)].map(x => x[1]), contents: o.contents, keys: o.keys });
+		}
+		return m;
+	};
+	for (const [k, v] of Object.entries(given?.defaults ?? {})) { put(defaults, k, v); }
+	return { defaults, policy: model(), application: model(), userLocal: layer(given?.user), userRemote: model(), workspace: layer(given?.workspace), folders: [], configurationScopes: [] };
+}
+
+let extensions: any[] = [];
+async function start(params: any) {
+	const given = params.initializationOptions ?? {}; trusted = given.trusted === true;
+	const folders = (params.workspaceFolders ?? []).map((f: any, index: number) => ({ uri: URI.parse(f.uri), name: f.name, index }));
+	folderKey = folders.length ? Buffer.from(folders[0].uri.toString()).toString('base64url').slice(-60) : 'none';
+	extensions = readExtensions();
+	await fs.promises.mkdir(home, { recursive: true });
+	const events: any = {}; for (const e of extensions) { events[ExtensionIdentifier.toKey(e.identifier)] = activation(e); }
+	// A socket of our own in a folder only this person can enter.
+	const room = fs.mkdtempSync(path.join(os.tmpdir(), 'codered-')); const sock = process.platform === 'win32' ? `\\\\.\\pipe\\codered-${process.pid}-${Math.random().toString(36).slice(2)}` : path.join(room, 's');
+	const at = (n: string) => URI.file(path.join(home, n));
+	await new Promise<void>((done, failed) => {
+		const late = setTimeout(() => failed(new Error('The extension host did not start in time.')), 20000);
+		const server = net.createServer(s => {
+			server.close(); fs.rmSync(room, { recursive: true, force: true });
+			wire = new PersistentProtocol({ socket: new NodeSocket(s, 'codered') });
+			const sub = wire.onMessage(m => {
+				if (isMessageOfType(m, MessageType.Ready)) {
+					wire!.send(VSBuffer.fromString(JSON.stringify({
+						version: given.version ?? '1.152.0', quality: 'stable', parentPid: process.pid,
+						environment: { isExtensionDevelopmentDebug: false, appName: 'CodeRed', appHost: 'desktop', appRoot: at('root'), appLanguage: 'en', isExtensionTelemetryLoggingOnly: false, appUriScheme: 'codered', globalStorageHome: at('globalStorage'), workspaceStorageHome: at('workspaceStorage') },
+						workspace: folders.length ? { id: folderKey, name: folders[0].name } : undefined,
+						extensions: { versionId: 1, allExtensions: extensions, activationEvents: events, myExtensions: extensions.map(e => e.identifier) },
+						telemetryInfo: { sessionId: '', machineId: '', sqmId: '', devDeviceId: '', firstSessionDate: '' }, logLevel: 3, loggers: [], logsLocation: at('logs'), autoStart: false,
+						remote: { isRemote: false, authority: undefined, connectionData: null }, consoleForward: { includeStack: false, logNative: false }, uiKind: 1,
+					})));
+				} else if (isMessageOfType(m, MessageType.Initialized)) { sub.dispose(); clearTimeout(late); done(); }
+			});
+		});
+		server.listen(sock, () => {
+			child = spawn(process.execPath, ['--no-install', hostFile], { env: { ...process.env, VSCODE_EXTHOST_IPC_HOOK: sock, VSCODE_HANDLES_UNCAUGHT_ERRORS: 'true' }, stdio: ['ignore', 'pipe', 'pipe'] });
+			for (const o of [child.stdout!, child.stderr!]) { o.on('data', b => process.stderr.write(b)); }
+			child.on('exit', code => { clearTimeout(late); failed(new Error(`The extension host stopped (${code}).`)); process.stderr.write(`The extension host stopped (${code}).\n`); setTimeout(() => process.exit(code ?? 1), 100); });
+		});
+	});
+	rpc = new RPCProtocol(wire!);
+	for (const [name, id] of Object.entries<any>(MainContext)) {
+		rpc.set(id, new Proxy({}, {
+			get: (_t, m: any) => typeof m !== 'string' || m === 'then' ? undefined : (...a: any[]) => {
+				const k = `${name}.${m}`; if (serves[k]) { return serves[k](...a); }
+				if (name === 'MainThreadLanguageFeatures' && WHAT[m]) { offers.push({ kind: WHAT[m], handle: a[0], selector: a[1], more: a.slice(2) }); offered(); return undefined; }
+				if (!unknown.has(k)) { unknown.add(k); note('codered/missing', { what: k }); }
+				return undefined;
+			}
+		}) as any);
+	}
+	host('ExtHostConfiguration').$initializeConfiguration(settings(extensions, given.settings));
+	host('ExtHostWorkspace').$initializeWorkspace(folders.length ? { id: folderKey, name: folders[0].name, folders } : null, 'editor', trusted);
+	await host('ExtHostExtensionService').$startExtensionHost({ versionId: 1, toRemove: [], toAdd: [], addActivationEvents: {}, myToRemove: [], myToAdd: [] });
+}
+
+const wake = (event: string) => host('ExtHostExtensionService').$activateByEvent(event, 0).catch((e: any) => log(String(e)));
+function addDoc(uri: URI, lang: string, version: number, text: string, dirty: boolean) {
+	const eol = text.includes('\r\n') ? '\r\n' : '\n'; const d = { uri, lang, version, lines: text.split(/\r\n|\n|\r/), eol, dirty }; open.set(uri.toString(), d);
+	host('ExtHostDocumentsAndEditors').$acceptDocumentsAndEditorsDelta({ addedDocuments: [{ uri, versionId: version, lines: d.lines, EOL: eol, languageId: lang, isDirty: dirty, encoding: 'utf8' }] });
+	return d;
+}
+
+function noted(method: string, p: any) {
+	if (method === 'exit') { leave(); return; }
+	if (method === '$/cancelRequest') { running.get(p.id)?.cancel(); return; }
+	if (!rpc) { return; }
+	if (method === 'initialized') {
+		const tops = new Set<string>(extensions.flatMap(activation)); for (const e of ['*', 'onStartupFinished']) { if (tops.has(e)) { wake(e); } }
+		for (const e of tops) { if (e.startsWith('workspaceContains:')) { contains(e); } } return;
+	}
+	const k = p.textDocument && URI.parse(p.textDocument.uri).toString(); const d = k && open.get(k);
+	if (method === 'textDocument/didOpen') {
+		const t = p.textDocument; if (d) { host('ExtHostDocumentsAndEditors').$acceptDocumentsAndEditorsDelta({ removedDocuments: [d.uri] }); }
+		addDoc(URI.parse(t.uri), t.languageId, t.version, t.text, false); wake(`onLanguage:${t.languageId}`); wake('onLanguage'); offered();
+	} else if (method === 'textDocument/didChange' && d) {
+		const was = d.lines; const text = p.contentChanges.at(-1).text as string; const now = text.split(/\r\n|\n|\r/);
+		let a = 0; while (a < was.length && a < now.length && was[a] === now[a]) { a++; }
+		let b = 0; while (b < was.length - a && b < now.length - a && was[was.length - 1 - b] === now[now.length - 1 - b]) { b++; }
+		d.version = p.textDocument.version; d.lines = now; d.dirty = true;
+		const changes: any[] = [];
+		if (a < was.length || a < now.length) {
+			// Whole lines, from the end of the one before where there is one.
+			const from = a > 0 ? { line: a - 1, ch: was[a - 1].length } : { line: 0, ch: 0 }; const last = was.length - b - 1;
+			const to = last >= a ? { line: last, ch: was[last].length } : from; const mid = now.slice(a, now.length - b);
+			let put = (a > 0 && mid.length ? d.eol : '') + mid.join(d.eol); if (a === 0 && last < a && mid.length) { put += d.eol; }
+			let end = to; if (a === 0 && !mid.length && last >= a && last + 1 < was.length) { end = { line: last + 1, ch: 0 }; }
+			const off = (x: any) => was.slice(0, x.line).reduce((n, l) => n + l.length + d.eol.length, 0) + x.ch;
+			changes.push({ range: { startLineNumber: from.line + 1, startColumn: from.ch + 1, endLineNumber: end.line + 1, endColumn: end.ch + 1 }, rangeOffset: off(from), rangeLength: off(end) - off(from), text: put });
+		}
+		host('ExtHostDocuments').$acceptModelChanged(d.uri, { changes, eol: d.eol, versionId: d.version, isUndoing: false, isRedoing: false, isFlush: false, isEolChange: false }, true);
+	} else if (method === 'textDocument/didSave' && d) { d.dirty = false; host('ExtHostDocuments').$acceptModelSaved(d.uri); }
+	else if (method === 'textDocument/didClose' && d) { open.delete(k); host('ExtHostDocumentsAndEditors').$acceptDocumentsAndEditorsDelta({ removedDocuments: [d.uri] }); }
+}
+async function contains(event: string) {
+	const glob = event.slice('workspaceContains:'.length); if (/[*?{[]/.test(glob)) { wake(event); return; }
+	if (fs.existsSync(path.join(process.cwd(), glob))) { wake(event); }
+}
+
+// Answers are given back by these, since what CodeRed holds on to has to be plain data.
+const list = async (kind: string, d: Open, f: (h: number) => Promise<any>) => (await Promise.all(fitting(kind, d).map(o => f(o.handle).then(v => ({ v, h: o.handle })).catch(e => { log(String(e)); return undefined; })))).filter(x => x?.v) as { v: any; h: number }[];
+
+async function answer(method: string, p: any, token: CancellationToken): Promise<any> {
+	if (method === 'initialize') { await start(p); return { capabilities: { positionEncoding: 'utf-16', textDocumentSync: { openClose: true, change: 1, save: true }, completionProvider: { resolveProvider: true }, codeActionProvider: { resolveProvider: true }, hoverProvider: true, documentFormattingProvider: true, documentRangeFormattingProvider: true, definitionProvider: true, declarationProvider: true, implementationProvider: true, typeDefinitionProvider: true, referencesProvider: true, renameProvider: true }, serverInfo: { name: 'extensions' } }; }
+	if (method === 'shutdown') { return null; }
+	const F = host('ExtHostLanguageFeatures');
+	if (method === 'workspace/executeCommand') { await wake(`onCommand:${p.command}`); if (!commands.has(p.command)) { return serves['MainThreadCommands.$executeCommand'](p.command, p.arguments); } await host('ExtHostCommands').$executeContributedCommand(p.command, ...(p.arguments ?? [])); return null; }
+	if (method === 'completionItem/resolve') {
+		const r = p.data?.id && await F.$resolveCompletionItem(p.data.h, p.data.id, token); if (!r) { return p; }
+		return { ...p, detail: r.c ?? p.detail, documentation: md(r.d) ?? p.documentation, additionalTextEdits: r.l?.map(edit) ?? p.additionalTextEdits };
+	}
+	if (method === 'codeAction/resolve') { const r = p.data?.id && await F.$resolveCodeAction(p.data.h, p.data.id, token); return r ? { ...p, edit: r.edit ? workspaceEdit(r.edit) : p.edit, command: r.command ? command(r.command) : p.command } : p; }
+	const d = open.get(URI.parse(p.textDocument?.uri ?? 'file:///').toString()); if (!d) { return null; }
+	const at = p.position && pos(p.position); const o = p.options && { tabSize: p.options.tabSize, insertSpaces: p.options.insertSpaces };
+	switch (method) {
+		case 'textDocument/formatting': {
+			// As upstream: the one chosen in settings, or else the best fit.
+			const f = fitting('format', d); const r = f.length ? undefined : fitting('formatRange', d)[0];
+			const whole = { startLineNumber: 1, startColumn: 1, endLineNumber: d.lines.length, endColumn: d.lines.at(-1)!.length + 1 };
+			const e = f.length ? await F.$provideDocumentFormattingEdits((f.find(x => x.more[0]?.value === p.by) ?? f[0]).handle, d.uri, o, token) : r && await F.$provideDocumentRangeFormattingEdits(r.handle, d.uri, whole, o, token);
+			return e?.map(edit) ?? null;
+		}
+		case 'textDocument/rangeFormatting': { const f = fitting('formatRange', d)[0]; return f && (await F.$provideDocumentRangeFormattingEdits(f.handle, d.uri, range(p.range), o, token))?.map(edit); }
+		case 'textDocument/hover': {
+			const got = await list('hover', d, h => F.$provideHover(h, d.uri, at, undefined, token)); for (const g of got) { F.$releaseHover(g.h, g.v.id); }
+			const text = got.flatMap(g => g.v.contents.map((c: any) => c.value)).filter((t: string) => t?.trim()); return text.length ? { contents: { kind: 'markdown', value: text.join('\n\n---\n\n') }, range: got[0].v.range && back(got[0].v.range) } : null;
+		}
+		case 'textDocument/completion': {
+			const context = { triggerKind: (p.context?.triggerKind ?? 1) - 1, triggerCharacter: p.context?.triggerCharacter };
+			const from = context.triggerKind === 1 ? fitting('completion', d).filter(x => x.more[0]?.includes(context.triggerCharacter)).map(x => x.handle) : undefined;
+			const got = await list('completion', d, h => from && !from.includes(h) ? Promise.resolve(undefined) : F.$provideCompletionItems(h, d.uri, at, context, token));
+			return {
+				isIncomplete: got.some(g => g.v.c), items: got.flatMap(g => g.v.b.map((s: any) => {
+					const label = typeof s.a === 'string' ? { label: s.a } : s.a; const r = s.j ?? g.v.a; const text = s.h ?? label.label;
+					return {
+						label: label.label, labelDetails: label.detail || label.description ? { detail: label.detail, description: label.description } : undefined, kind: KINDS[s.b] ?? 1, detail: s.c, documentation: md(s.d), sortText: s.e, filterText: s.f, preselect: s.g,
+						insertTextFormat: (s.i ?? 0) & 4 ? 2 : 1, textEdit: r.insert ? { newText: text, insert: back(r.insert), replace: back(r.replace) } : { newText: text, range: back(r) },
+						commitCharacters: s.k ? [...s.k] : undefined, additionalTextEdits: s.l?.map(edit), tags: s.m, command: s.o && { title: '', command: s.o, arguments: s.n ? [{ $ident: s.n }, ...(s.p ?? [])] : s.p ?? [] }, data: { h: g.h, id: s.x },
+					};
+				}))
+			};
+		}
+		case 'textDocument/codeAction': {
+			const got = await list('actions', d, h => F.$provideCodeActions(h, d.uri, range(p.range), { trigger: p.context?.triggerKind === 2 ? 2 : 1, only: p.context?.only?.[0] }, token));
+			return got.flatMap(g => g.v.actions.filter((x: any) => !x.disabled).map((x: any) => ({ title: x.title, kind: x.kind, isPreferred: x.isPreferred, edit: x.edit && workspaceEdit(x.edit), command: command(x.command), data: { h: g.h, id: x.cacheId } })));
+		}
+		case 'textDocument/definition': case 'textDocument/declaration': case 'textDocument/implementation': case 'textDocument/typeDefinition': {
+			const k = method.slice(13); const call = '$provide' + k[0].toUpperCase() + k.slice(1); return (await list(k, d, h => F[call](h, d.uri, at, token))).flatMap(g => g.v.map(place));
+		}
+		case 'textDocument/references': return (await list('references', d, h => F.$provideReferences(h, d.uri, at, { includeDeclaration: !!p.context?.includeDeclaration }, token))).flatMap(g => g.v.map(place));
+		case 'textDocument/rename': {
+			const f = fitting('rename', d)[0]; if (!f) { return null; }
+			const r = await F.$provideRenameEdits(f.handle, d.uri, at, p.newName, token); if (r?.rejectReason) { throw new Error(r.rejectReason); } return r && workspaceEdit(r);
+		}
+	}
+	throw new Error(`Extensions can't be asked for ${method} yet.`);
+}
+const K = CompletionItemKind as any;
+const KINDS: Record<number, number> = {}; ['Text', 'Method', 'Function', 'Constructor', 'Field', 'Variable', 'Class', 'Interface', 'Module', 'Property', 'Unit', 'Value', 'Enum', 'Keyword', 'Snippet', 'Color', 'File', 'Reference', 'Folder', 'EnumMember', 'Constant', 'Struct', 'Event', 'Operator', 'TypeParameter'].forEach((n, i) => { KINDS[K[n]] = i + 1; });
+
+let leaving = false;
+/** Lets extensions finish, for up to five seconds as upstream does. */
+function leave() {
+	if (leaving) { return; }
+	leaving = true;
+	try { wire?.send(createMessageOfType(MessageType.Terminate)); } catch { }
+	if (!child || child.exitCode !== null) { process.exit(0); }
+	child.removeAllListeners('exit'); child.on('exit', () => process.exit(0)); setTimeout(() => { child?.kill('SIGKILL'); process.exit(0); }, 5000);
+}
+for (const s of ['SIGTERM', 'SIGINT', 'SIGHUP'] as const) { process.on(s, leave); }

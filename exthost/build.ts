@@ -1,4 +1,7 @@
-import { readFileSync } from 'fs';
+import { readFileSync, statSync } from 'fs'; import { join, resolve } from 'path';
+// bun exthost/build.ts TREE OUT : TREE is VS Code's source with ours in src/vs/codered and its packages installed.
+// esbuild, as upstream: Bun's own bundler lets a namespace hide the class of the same name it uses.
+const [tree, out] = process.argv.slice(2).map(p => resolve(p)); const esbuild = (await import(Bun.resolveSync('esbuild', tree))).default;
 // What the host needs that Bun lacks, changed while bundling so upstream's files stay as they are.
 const patches: [RegExp, (s: string) => string][] = [
   [/base\/node\/nodeCompileCache\.ts$/, () => `export function markNodeCompileCacheReady() {}\nexport function enableNodeCompileCache() {}\n`],
@@ -27,7 +30,11 @@ const patches: [RegExp, (s: string) => string][] = [
      ; } });\n` + s.slice(j + 'this._store.add(toDisposable(() => hooks.deregister()));'.length);
   }],
 ];
-const r = await Bun.build({ entrypoints: ['src-tree/src/vs/workbench/api/node/extensionHostProcess.ts','src-tree/src/vs/codered/bridge.ts'], outdir: 'out2', naming: '[name].js', target: 'bun', format: 'esm',
-  external: ['@vscode/windows-ca-certs','@vscode/macos-ca-certs','@vscode/spdlog','@vscode/native-watchdog','@vscode/windows-process-tree','kerberos','@vscode/ripgrep-universal','electron'],
-  plugins: [{ name: 'patch', setup(b) { for (const [f, g] of patches) b.onLoad({ filter: f }, x => ({ loader: 'ts', contents: g(readFileSync(x.path, 'utf8')) })); } }] });
-for (const l of r.logs) console.log(String(l).slice(0, 300)); for (const o of r.outputs) console.log(o.path.split('/').pop(), (o.size/1e6).toFixed(1)+' MB');
+const names = { extensionHostProcess: join(tree, 'src/vs/workbench/api/node/extensionHostProcess.ts'), bridge: join(tree, 'src/vs/codered/bridge.ts') };
+const used = new Set<RegExp>();
+const r = await esbuild.build({ entryPoints: names, outdir: out, bundle: true, platform: 'node', format: 'esm', target: 'esnext', legalComments: 'external', logLevel: 'warning', tsconfigRaw: { compilerOptions: { experimentalDecorators: true, useDefineForClassFields: false } },
+  banner: { js: "import { createRequire as __codered_require } from 'node:module'; const require = __codered_require(import.meta.url);" },
+  external: ['@vscode/windows-ca-certs', '@vscode/macos-ca-certs', '@vscode/spdlog', '@vscode/native-watchdog', '@vscode/windows-process-tree', 'kerberos', '@vscode/ripgrep-universal', 'electron', 'vscode'],
+  plugins: [{ name: 'patch', setup(b: any) { for (const [f, g] of patches) { b.onLoad({ filter: f }, (x: any) => { used.add(f); return { loader: 'ts', contents: g(readFileSync(x.path, 'utf8')) }; }); } } }] });
+if (r.errors.length || used.size !== patches.length) { throw new Error(`Only ${used.size} of ${patches.length} patches were used.`); }
+for (const n of Object.keys(names)) { console.log(n, (statSync(join(out, n + '.js')).size / 1e6).toFixed(1) + ' MB'); }
