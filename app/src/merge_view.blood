@@ -1,0 +1,104 @@
+/// What the merge editor shows over its sides: the stretches that changed, and the views scrolling
+/// together (upstream's `inputCodeEditorView` decorations and `scrollSynchronizer.ts`).
+namespace codered
+
+/// Where line `x` of one text is in another, given where each changed stretch is in both.
+pub fn merge_line_in(x: f64, from: Vec<(u64, u64)>, to: Vec<(u64, u64)>) -> f64 {
+    let (end_from, end_to) = (0.0f64, 0.0f64)
+    for k in 0..std.num.min(from.len(), to.len()) {
+        let (a, b) = (from[k].0.to_f64(), from[k].1.to_f64())
+        let (c, d) = (to[k].0.to_f64(), to[k].1.to_f64())
+        if x < a { return end_to + std.f64.min(x - end_from, c - end_to) }
+        if x < b { return c + std.f64.min(x - a, d - c) }
+        end_from = b
+        end_to = d
+    }
+    end_to + x - end_from
+}
+
+priv fn lines_of(text: str) -> u64 {
+    let n: u64 = 0
+    for b in std.bytes.of_str(text) { if b == '\n' { n += 1 } }
+    if !text.is_empty() && !text.ends_with("\n") { n += 1 }
+    n
+}
+
+/// The files the merge editor has open, each with where the changed stretches are in it.
+priv fn App.merge_spans(a: App) -> Vec<(u64, Vec<(u64, u64)>)> {
+    let m = a.merge.ranges.clone()
+    let out: Vec<(u64, Vec<(u64, u64)>)> = []
+    out.push((a.merge.incoming, [(r.incoming_at, r.incoming_at + lines_of(r.incoming)) for r in m]))
+    out.push((a.merge.current, [(r.current_at, r.current_at + lines_of(r.current)) for r in m]))
+    if a.merge.base != 0 { out.push((a.merge.base, [(r.from, r.to) for r in m])) }
+    if a.index(a.merge.result) is .Some(i) && a.merge.got_base is .Some(base) {
+        let now = a.files[i].doc.buf.all().replace("\r", "")
+        out.push((a.merge.result, places_in(base, now, a.merge.ranges)))
+    }
+    out
+}
+
+/// The group whose editor in front shows `file`.
+priv fn App.merge_front(a: App, file: u64) -> Option<u64> {
+    for g in 0..a.groups.len() { if !a.groups[g].tabs.is_empty() && a.groups[g].tabs[a.groups[g].at].file == file { return .Some(g) } }
+    .None
+}
+
+/// When one of the views has been scrolled, the others go where it is.
+pub fn App.merge_scroll(mut a: App) {
+    if a.merge.result == 0 || a.merge.incoming == 0 || a.files.all({ (f: File) -> bool => !f.view.starts_with("merge ") }) { return }
+    let now: Vec<(u64, u64, f64)> = []
+    for file in [a.merge.incoming, a.merge.current, a.merge.base, a.merge.result] {
+        if file == 0 { continue }
+        if a.merge_front(file) is .Some(g) { now.push((file, g, a.groups[g].tabs[a.groups[g].at].top)) }
+    }
+    let source: Option<u64> = .None
+    for n in 0..now.len() {
+        let (file, top) = (now[n].0, now[n].2)
+        for (seen, was) in a.merge.tops { if seen == file && std.f64.abs(was - top) > 0.5 && source is .None { source = .Some(n) } }
+    }
+    if source is .Some(s) {
+        let spans = a.merge_spans()
+        let lh = a.line_h().to_f64()
+        let (file, top) = (now[s].0, now[s].2)
+        let mine: Vec<(u64, u64)> = []
+        for (f, all) in spans { if f == file { mine = all.clone() } }
+        for n in 0..now.len() {
+            if n == s { continue }
+            let (other, g) = (now[n].0, now[n].1)
+            for (f, theirs) in spans {
+                if f != other { continue }
+                let to = std.f64.max(merge_line_in(top / lh, mine, theirs) * lh, 0.0)
+                let at = a.groups[g].at
+                a.groups[g].tabs[at].top = to
+                now[n] = (other, g, to)
+                a.stale = true
+            }
+        }
+    }
+    let seen = [(f, top) for (f, _, top) in now]
+    a.merge.tops = move seen
+}
+
+/// The changed stretches, tinted: a conflict still to be settled stands out.
+pub fn App.paint_merge_ranges(mut a: App) {
+    let spans = a.merge_spans()
+    let open: Vec<bool> = a.merge_open()
+    let t = a.theme
+    let lh = a.line_h()
+    for (file, places) in spans {
+        let .Some(g) = a.merge_front(file) else { continue }
+        let f = a.frame().groups[g]
+        let past = a.past_rows(g)
+        for k in 0..places.len() {
+            let r = a.merge.ranges[k].clone()
+            // A side that left a stretch alone has nothing to show there.
+            if (file == a.merge.incoming && r.incoming == r.base) || (file == a.merge.current && r.current == r.base) { continue }
+            let top = f.text.y + (places[k].0.to_f64() * lh.to_f64() - past).to_f32()
+            let bottom = f.text.y + (places[k].1.to_f64() * lh.to_f64() - past).to_f32()
+            let (y, end) = (std.f32.max(top, f.text.y), std.f32.min(bottom, f.text.y + f.text.h))
+            if end <= y { continue }
+            let tint = if k < open.len() && open[k] { t.warn.with_alpha(0.18) } else { t.accent.with_alpha(0.12) }
+            a.canvas.fill(rect(f.text.x, y, f.text.w, end - y), tint)
+        }
+    }
+}

@@ -9,18 +9,18 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | Namespace | Supported | Partly | Not yet | Doesn't apply |
 |---|---|---|---|---|
 | `breadcrumbs` | 33 | 1 | 0 | 0 |
-| `debug` | 32 | 3 | 0 | 0 |
+| `debug` | 33 | 2 | 0 | 0 |
 | `editor` | 232 | 17 | 7 | 40 |
 | `explorer` | 25 | 1 | 1 | 0 |
 | `files` | 26 | 3 | 0 | 0 |
-| `git` | 90 | 10 | 4 | 1 |
+| `git` | 93 | 7 | 4 | 1 |
 | `problems` | 5 | 1 | 0 | 0 |
-| `scm` | 28 | 2 | 0 | 2 |
-| `search` | 30 | 0 | 2 | 3 |
+| `scm` | 29 | 1 | 0 | 2 |
+| `search` | 31 | 0 | 1 | 3 |
 | `window` | 18 | 6 | 5 | 4 |
 | `workbench` | 113 | 20 | 16 | 37 |
 | `zenMode` | 9 | 0 | 0 | 0 |
-| All | 641 | 64 | 35 | 87 |
+| All | 647 | 59 | 34 | 87 |
 
 ## Partly
 
@@ -29,7 +29,6 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `breadcrumbs.showEditorType` | true | The picker covers built-in editors only, and a comparison has no Set Default (Diff Only). |
 | `debug.allowBreakpointsEverywhere` | false | There are no debugger extensions to say which languages take breakpoints; a fixed list of programming languages does. |
 | `debug.autoExpandLazyVariables` | auto | A screen reader turned on or off is noticed within a second or two on a Mac and Linux (not tried with a real one), and within 30 seconds on Windows. |
-| `debug.console.fontFamily` | default | Rows with characters outside ASCII in a font of your own are wrapped by an estimate. |
 | `editor.accessibilityPageSize` | 500 | A page of more than 20,000 bytes is cut round the cursor. |
 | `editor.codeLens` | true | A lens takes a whole line of its own; only server commands and showing references can be run from one. |
 | `editor.codeLensFontSize` | 0 | The row stays a line high, so large letters overlap the text. |
@@ -52,17 +51,13 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `files.candidateGuessEncodings` | [] | CodeRed guesses with its own detector, not upstream's jschardet, so the two can differ on short or unusual text. |
 | `files.simpleDialog.selectInitialPath` | auto | A screen reader turned on or off is noticed within a second or two on a Mac and Linux (not tried with a real one), and within 30 seconds on Windows. |
 | `git.blame.editorDecoration.enabled` | false | The hover has no avatar and no link to the commit on the web, which upstream's GitHub extension adds. |
-| `git.blame.editorDecoration.template` | see source | Dates are written as the system's locale does for about a dozen languages, and year-month-day for others. |
-| `git.blame.statusBarItem.template` | ${authorName} (${authorDateAgo}) | Dates are written as the system's locale does for about a dozen languages, and year-month-day for others. |
+| `git.blame.editorDecoration.template` | see source | Dates are written as upstream writes them for the locales in app/src/locale_dates.blood; others, Arabic and Persian with their own digits among them, get year-month-day. |
+| `git.blame.statusBarItem.template` | ${authorName} (${authorDateAgo}) | Dates are written as upstream writes them for the locales in app/src/locale_dates.blood; others, Arabic and Persian with their own digits among them, get year-month-day. |
 | `git.branchRandomName.dictionary` | ["adjectives", "animals"] | The word lists are CodeRed's own, and shorter. |
-| `git.branchRandomName.enable` | false | The word lists are CodeRed's own, and shorter; a new name is asked for with a row of the list. |
+| `git.branchRandomName.enable` | false | The word lists are CodeRed's own, and shorter; another name is a row of the list, not a button, and a made-up name isn't checked against branches there are. |
 | `git.detectWorktrees` | false | A worktree outside the window's folders is listed only if its folder is trusted. |
-| `git.mergeEditor` | false | Only conflicts have checkboxes (no Show Non-Conflicting Changes), the sides are not highlighted or scrolled together, and a file with unsaved changes is not reset to the base. |
 | `git.openRepositoryInParentFolders` | prompt | A parent repository whose folder is not trusted is not offered; open and trust that folder instead. |
-| `git.useEditorAsCommitInput` | true | Git fills the editor and CodeRed commits the file once it is closed, so a pre-commit hook runs then and prepare-commit-msg runs twice. |
-| `git.worktreeSymlinkFolders` | [] | On Windows a symbolic link is made, not a junction, so it needs the right to make one. |
-| `problems.defaultViewMode` | tree | The table has no quick-fix light bulb, code links or column resizing, and does not interleave two servers problems for one file by place. |
-| `scm.repositories.explorer` | false | Which groups and folders under a repository are open is not remembered between runs. |
+| `problems.defaultViewMode` | tree | The table's light bulb goes to the problem before listing its fixes, where upstream lists them beside the bulb. |
 | `scm.repositories.selectionMode` | multiple | There is one message box and commit button, for the chosen repository; a line of another one switches to it. |
 | `window.autoDetectColorScheme` | false | A change is noticed within a second or two on a Mac and Linux (by the system's settings file, not tried with a real change), and within 30 seconds on Windows. |
 | `window.autoDetectHighContrast` | true | A change is noticed within a second or two on a Mac and Linux but within 30 seconds on Windows, where light or dark goes by the apps' theme. |
@@ -74,12 +69,12 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `workbench.editor.autoLockGroups` | defaultAutoLockGroupConfiguration | Only the text editor (`default`) and the notebook editor exist to be listed. |
 | `workbench.editor.defaultBinaryEditor` | "" | Only `default` and `jupyter-notebook` can open a binary file without asking. |
 | `workbench.editor.dragToOpenWindow` | true | A dragged out editor opens in a new window, not where it is dropped or in a window under the pointer. |
-| `workbench.editor.historyBasedLanguageDetection` | true | The guesser is not upstream's model, and history is one list for all folders. |
+| `workbench.editor.historyBasedLanguageDetection` | true | The guesser, which weighs that history, is not upstream's model. |
 | `workbench.editor.languageDetection` | true | A hand-written guesser of sixteen languages stands in for the model upstream uses. |
 | `workbench.editor.mouseBackForwardToNavigate` | true | Mouse buttons 4 and 5 reach CodeRed on macOS only. |
 | `workbench.editor.newTabButton` | false | Its menu has the text file and Markdown entries; CodeRed has no chat editor or integrated browser. |
 | `workbench.editor.newWindowDimensions` | default | Maximized windows on macOS only, and a file with unsaved text can be moved into a new window but not copied. |
-| `workbench.editor.preferHistoryBasedLanguageDetection` | false | The guesser is not upstream's model, and history is one list for all folders. |
+| `workbench.editor.preferHistoryBasedLanguageDetection` | false | The guesser, which weighs that history, is not upstream's model. |
 | `workbench.editorAssociations` |  | Only the text editor (`default`) and the notebook editor can be named. |
 | `workbench.list.horizontalScrolling` | false | The list beside a peek, the breadcrumbs lists and the debug console do not scroll sideways. |
 | `workbench.productIconTheme` | see source | Only CodeRed's icons with an upstream counterpart are replaced, where two of upstream's share one of ours only one is used, and woff2 fonts are not read. |
@@ -234,6 +229,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `debug.console.closeOnEnd` | false |
 | `debug.console.collapseIdenticalLines` | true |
 | `debug.console.filters` | {} |
+| `debug.console.fontFamily` | default |
 | `debug.console.fontSize` | isMacintosh ? 12: 14 |
 | `debug.console.historySuggestions` | true |
 | `debug.console.lineHeight` | 0 |
@@ -614,6 +610,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `git.inputValidation` | false |
 | `git.inputValidationLength` | 72 |
 | `git.inputValidationSubjectLength` | 50 |
+| `git.mergeEditor` | false |
 | `git.openAfterClone` | prompt |
 | `git.openDiffOnClick` | true |
 | `git.optimisticUpdate` | true |
@@ -648,10 +645,12 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `git.timeline.showUncommitted` | false |
 | `git.untrackedChanges` | mixed |
 | `git.useCommitInputAsStashMessage` | false |
+| `git.useEditorAsCommitInput` | true |
 | `git.useForcePushIfIncludes` | true |
 | `git.useForcePushWithLease` | true |
 | `git.verboseCommit` | false |
 | `git.worktreeIncludeFiles` | [] |
+| `git.worktreeSymlinkFolders` | [] |
 
 ### problems
 
@@ -690,6 +689,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `scm.inputMaxLineCount` | 10 |
 | `scm.inputMinLineCount` | 1 |
 | `scm.providerCountBadge` | hidden |
+| `scm.repositories.explorer` | false |
 | `scm.repositories.sortOrder` | discovery time |
 | `scm.repositories.visible` | 10 |
 | `scm.showActionButton` | true |
@@ -706,6 +706,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `search.decorations.colors` | true |
 | `search.defaultViewMode` | ViewMode.List |
 | `search.exclude` | an object |
+| `search.experimental.closedNotebookRichContentResults` | false |
 | `search.followSymlinks` | true |
 | `search.globalFindClipboard` | false |
 | `search.maxResults` | DEFAULT_MAX_SEARCH_RESULTS |
@@ -919,7 +920,6 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 
 | Setting | Default |
 |---|---|
-| `search.experimental.closedNotebookRichContentResults` | false |
 | `search.ripgrep.maxThreads` | 0 |
 
 ### window

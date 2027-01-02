@@ -5,6 +5,9 @@ namespace codered
 
 pub const TABLE_HEAD: f32 = 24.0
 
+/// What was asked about the problem of one row, and whether anything can be done about it.
+pub struct TableFix { pub path: str = "", pub range: codered.lsp.Range = codered.lsp.Range { start: codered.lsp.Pos { line: 0, ch: 0 }, end: codered.lsp.Pos { line: 0, ch: 0 } }, pub version: u64 = 0, pub id: u64 = 0, pub language: str = "", pub found: bool = false }
+
 pub fn App.problems_as_table(a: App) -> bool { a.dock.chosen_table ?? a.settings.problem_table }
 
 pub fn App.view_problems(mut a: App, table: bool) {
@@ -17,15 +20,20 @@ pub fn App.view_problems(mut a: App, table: bool) {
 }
 
 /// The file and problem of each row: all errors, then all warnings, then the rest, each by file and
-/// place.
+/// place, whichever server found it.
 pub fn App.table_rows(a: App) -> Vec<(u64, u64)> {
-    let out: Vec<(u64, u64)> = []
-    for rank in 0..4 {
-        for k in 0..a.troubles.len() {
-            for j in 0..a.troubles[k].items.len() { if severity_rank(a.troubles[k].items[j].severity) == rank && (a.list_sifts(.Dock) is .None || a.fits(a.troubles[k].items[j].message)) { out.push((k, j)) } }
+    let keys: Vec<(u64, u64, u64, u64, u64, u64)> = []
+    for k in 0..a.troubles.len() {
+        // A file that two servers speak of is one file.
+        let file = k
+        for n in 0..k { if a.troubles[n].path == a.troubles[k].path { file = n; break } }
+        for j in 0..a.troubles[k].items.len() {
+            let p = a.troubles[k].items[j].clone()
+            if a.list_sifts(.Dock) is .None || a.fits(p.message) { keys.push((severity_rank(p.severity), file, p.range.start.line, p.range.start.ch, k, j)) }
         }
     }
-    out
+    keys.sort_by({ (x: (u64, u64, u64, u64, u64, u64), y: (u64, u64, u64, u64, u64, u64)) -> Ordering => match x.0.cmp(y.0) { .Equal => match x.1.cmp(y.1) { .Equal => match x.2.cmp(y.2) { .Equal => match x.3.cmp(y.3) { .Equal => match x.4.cmp(y.4) { .Equal => x.5.cmp(y.5), o => o }, o => o }, o => o }, o => o }, o => o } })
+    [(x.4, x.5) for x in keys]
 }
 
 priv fn severity_rank(s: codered.lsp.Severity) -> u64 { match s { .Error => 0, .Warning => 1, .Info => 2, .Hint => 3 } }
@@ -40,23 +48,66 @@ pub fn problem_code(p: codered.lsp.Problem) -> str {
     ""
 }
 
+/// The narrowest and widest each column after the severity's may be, and its share, as upstream's
+/// markersTable.ts has them: Code, Message, File and Source.
+priv const COLUMN_LEAST: [f32; 4] = [100.0, 40.0, 40.0, 100.0]
+priv const COLUMN_MOST: [f32; 4] = [300.0, 100000.0, 100000.0, 300.0]
+
 /// How wide the severity, Code, Message, File and Source columns are in `w`.
-priv fn columns(w: f32) -> [f32; 5] {
+priv fn columns(w: f32, set: Vec<f32>) -> [f32; 5] {
     let rest = std.f32.max(w - 36.0, 0.0)
-    let code = std.f32.min(std.f32.max(rest / 8.0, 100.0), rest / 4.0)
+    if set.len() == 4 {
+        // What was dragged, with the message taking up a change of the window's width.
+        let message = std.f32.max(rest - set[0] - set[2] - set[3], COLUMN_LEAST[1])
+        return [36.0, set[0], message, set[2], set[3]]
+    }
+    let code = std.f32.clamp(rest / 8.0, 100.0, 300.0)
     let source = code
     let left = std.f32.max(rest - code - source, 0.0)
     [36.0, code, left * 2.0 / 3.0, left / 3.0, source]
 }
 
+/// Drags the line between column `at` and the next, to `x` from the table's left: what one gains
+/// the other gives.
+pub fn App.size_problem_column(mut a: App, at: u64, x: f32) {
+    if at < 1 || at > 3 { return }
+    let wide = columns(a.dock.table_w, a.dock.widths)
+    let left = at - 1
+    let start: f32 = 0.0
+    for i in 0..at { start += wide[i] }
+    let both = wide[at] + wide[at + 1]
+    let low = std.f32.max(COLUMN_LEAST[left], both - COLUMN_MOST[left + 1])
+    let high = std.f32.min(COLUMN_MOST[left], both - COLUMN_LEAST[left + 1])
+    if high < low { return }
+    let first = std.f32.clamp(x - start, low, high)
+    let set: Vec<f32> = [wide[1], wide[2], wide[3], wide[4]]
+    set[left] = first
+    set[left + 1] = both - first
+    a.dock.widths = move set
+    a.stale = true
+}
+
+/// The server's page about a problem's code, when it gave one.
+pub fn problem_code_link(p: codered.lsp.Problem) -> str {
+    if p.raw.is_empty() { return "" }
+    let .Ok(v) = try std.json.decode<std.json.Value>(p.raw) else { return "" }
+    let .Some(d) = v.get_view("codeDescription") else { return "" }
+    let .Some(h) = d.get_view("href") else { return "" }
+    h.as_str() ?? ""
+}
+
 pub fn App.paint_problem_table(mut a: App, list: ui.Rect) {
     let t = a.skin(.Panel)
-    let wide = columns(list.w)
+    a.dock.table_w = list.w
+    a.dock.table_x = list.x
+    a.dock.hot_row = .None
+    let wide = columns(list.w, a.dock.widths)
     let head = rect(list.x, list.y, list.w, std.f32.min(TABLE_HEAD, list.h))
     let x = head.x + wide[0]
     for (i, name) in [(1u64, "Code"), (2, "Message"), (3, "File"), (4, "Source")] {
         let _ = a.canvas.label(rect(x + 4.0, head.y, std.f32.max(wide[i] - 8.0, 0.0), head.h), name, T_HEAD, t.dim)
         x += wide[i]
+        if i < 4 { let _ = a.canvas.spot(rect(x - 3.0, head.y, 6.0, head.h), .ProblemCol { at: i }, .Across) }
     }
     a.canvas.fill(rect(head.x, head.y + head.h - 1.0, head.w, 1.0), t.line)
     let body = rect(list.x, list.y + head.h, list.w, std.f32.max(list.h - head.h, 0.0))
@@ -71,13 +122,82 @@ pub fn App.paint_problem_table(mut a: App, list: ui.Rect) {
         let hot = a.canvas.spot(r, .DockLine { at: i }, .Hand)
         if a.dock.at == Option<u64>.Some(i) { a.canvas.fill(r, if a.focus is .Dock { t.select } else { t.active }) } else if hot { a.canvas.fill(r, t.hover) }
         let p = a.troubles[k].items[j].clone()
-        a.canvas.icon(rect(r.x + 9.0, r.y, 18.0, ROW_H), match p.severity { .Error => "xmark.circle", .Warning => "exclamationmark.triangle", _ => "info.circle" }, 10.0, a.problem_ink(p.severity))
+        // Where a fix is known, the row pointed at or chosen offers it in the icon's place.
+        let chosen = a.dock.at == Option<u64>.Some(i)
+        if hot { a.dock.hot_row = .Some(i) }
+        if (hot || chosen) && a.table_fixable(k, j) {
+            let at = rect(r.x + 9.0, r.y, 18.0, ROW_H)
+            let _ = a.canvas.spot(at, .ProblemFix { at: i }, .Hand)
+            a.canvas.icon(at, "lightbulb", 11.0, t.warn)
+        } else {
+            a.canvas.icon(rect(r.x + 9.0, r.y, 18.0, ROW_H), match p.severity { .Error => "xmark.circle", .Warning => "exclamationmark.triangle", _ => "info.circle" }, 10.0, a.problem_ink(p.severity))
+        }
+        let link = problem_code_link(p)
         let place = "${a.inside(a.troubles[k].path)} [Ln ${p.range.start.line + 1}, Col ${p.range.start.ch + 1}]"
         let x = r.x + wide[0]
         for (c, said) in [(1u64, problem_code(p)), (2, p.message.replace("\n", " ")), (3, place), (4, p.source.clone())] {
-            if !said.is_empty() { let _ = a.canvas.label(rect(x + 4.0, r.y, std.f32.max(wide[c] - 8.0, 0.0), ROW_H), said, T_UI, if c == 2 { t.text } else { t.dim }) }
+            let cell = rect(x + 4.0, r.y, std.f32.max(wide[c] - 8.0, 0.0), ROW_H)
+            let linked = c == 1 && !link.is_empty() && !said.is_empty()
+            if !said.is_empty() { let _ = a.canvas.label(cell, said, T_UI, if linked { t.accent } else if c == 2 { t.text } else { t.dim }) }
+            if linked { let w = std.f32.min(a.canvas.width(said, T_UI), cell.w); a.canvas.fill(rect(cell.x, r.y + ROW_H - 4.0, w, 1.0), t.accent); let _ = a.canvas.spot(rect(cell.x, r.y, w, ROW_H), .ProblemLink { at: i }, .Hand) }
             x += wide[c]
         }
     }
     a.list_bar(.Dock, body, n.to_f32() * ROW_H)
+}
+
+/// Whether the server has said it can put row `(k, j)` right.
+priv fn App.table_fixable(a: App, k: u64, j: u64) -> bool {
+    a.dock.fix.found && a.dock.fix.path == a.troubles[k].path && a.dock.fix.range == a.troubles[k].items[j].range
+}
+
+/// Asks about the row pointed at, or else the chosen one. Like upstream, only of a file that is
+/// open: there's nothing to ask about one that isn't.
+pub fn App.table_fix_tick(mut a: App) {
+    if !a.dock.open || !(a.dock.tab is .Problems) || !a.problems_as_table() { return }
+    let row = match a.dock.hot_row { .Some(n) => Option<u64>.Some(n), .None => a.dock.at }
+    let .Some(n) = row else { return }
+    let rows = a.table_rows()
+    if n >= rows.len() { return }
+    let (k, j) = rows[n]
+    let path = a.troubles[k].path.clone()
+    let range = a.troubles[k].items[j].range
+    let open: Option<u64> = .None
+    for i in 0..a.files.len() { if a.files[i].path == path { open = .Some(i) } }
+    let .Some(i) = open else { return }
+    let version = a.files[i].doc.version
+    if a.dock.fix.path == path && a.dock.fix.range == range && a.dock.fix.version == version { return }
+    let .Some(t) = a.talk_of(i) else { return }
+    if !(a.talks[t].session.phase is .Ready) || !a.talks[t].session.can.contains("codeActionProvider") { return }
+    a.send_now()
+    let from = a.files[i].offset(range.start)
+    let to = a.files[i].offset(range.end)
+    let language = a.talks[t].language.clone()
+    let id = a.request_actions(i, t, from, to, "quickfix", true)
+    a.dock.fix = TableFix { path, range, version, id, language }
+    a.asked_at = a.now
+}
+
+/// The answer, if it's to that question.
+pub fn App.take_table_fix(mut a: App, language: str, id: u64, items: Vec<codered.lsp.Action>) -> bool {
+    if a.dock.fix.id == 0 || a.dock.fix.id != id || a.dock.fix.language != language { return false }
+    a.dock.fix.id = 0
+    a.dock.fix.found = items.any({ (x: codered.lsp.Action) -> bool => x.off.is_empty() && is_kind(x.kind, "quickfix") })
+    a.stale = true
+    true
+}
+
+/// The bulb of a row: its place is shown, and the fixes for it offered there.
+pub fn App.take_problem_fix(mut a: App, n: u64) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    a.take_dock(n, false)
+    a.run(.QuickFix)
+}
+
+/// The code of a row, which leads to the server's page about it.
+pub fn App.take_problem_link(mut a: App, n: u64) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let rows = a.table_rows()
+    if n >= rows.len() { return }
+    let link = problem_code_link(a.troubles[rows[n].0].items[rows[n].1])
+    // What a server sends is asked about like a link in the folder's own text.
+    if !link.is_empty() { a.follow_url(link, true) }
 }

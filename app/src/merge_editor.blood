@@ -24,6 +24,8 @@ pub struct MergeEdit {
     pub got_base: Option<str> = .None
     /// The stretches of the base that either side changed.
     pub ranges: Vec<MergeRange> = []
+    /// Where each view was last scrolled to, for keeping them together.
+    pub tops: Vec<(u64, f64)> = []
 }
 
 /// A stretch of the base that a side changed: lines `from..to` of it, and what stands there in
@@ -33,7 +35,9 @@ pub struct MergeRange { pub from: u64, pub to: u64, pub clash: bool, pub base: s
 /// How the merge editor is laid out: the result under the sides or between them, and where the
 /// base is, if it's shown (0 not, 1 between the sides, 2 over them).
 @derive(Copy, Eq)
-pub struct MergeLayout { pub columns: bool = false, pub base: u8 = 0 }
+pub struct MergeLayout { pub columns: bool = false, pub base: u8 = 0,
+    /// "Show Non-Conflicting Changes".
+    pub others: bool = false }
 
 /// What a range of the result holds.
 @derive(Copy, Eq)
@@ -150,6 +154,12 @@ priv fn App.merge_state(a: App) -> Vec<(MergeHolds, u64, u64)> {
     out
 }
 
+/// For each range, whether it's a conflict still as the base has it.
+pub fn App.merge_open(a: App) -> Vec<bool> {
+    let all = a.merge_state()
+    [k < all.len() && a.merge.ranges[k].clash && all[k].0 is .Nothing for k in 0..a.merge.ranges.len()]
+}
+
 /// Conflicts not dealt with: ranges still as the base has them, and any marks of Git's left.
 pub fn App.merge_left(a: App) -> u64 {
     let n = a.merge_conflicts().len()
@@ -184,7 +194,7 @@ pub fn App.close_merge_anyway(mut a: App, id: u64, unasked: bool) needs { std.sy
 priv fn App.recall_merge_layout(mut a: App) needs { std.sys.Fs } {
     let .Ok(d) = try std.sys.Fs.read("${a.shared()}/merge-layout") else { return }
     let s = std.text.from_utf8_lossy(d)
-    a.merge_layout = MergeLayout { columns: s.starts_with("columns"), base: if s.ends_with(" 1") { 1 } else if s.ends_with(" 2") { 2 } else { 0 } }
+    a.merge_layout = MergeLayout { columns: s.starts_with("columns"), others: s.contains(" all "), base: if s.ends_with(" 1") { 1 } else if s.ends_with(" 2") { 2 } else { 0 } }
 }
 
 /// Puts `text` where range `k` stands in the result.
@@ -210,6 +220,12 @@ pub fn App.merge_check(mut a: App, k: u64, current: bool) {
     if k >= all.len() { return }
     let r = a.merge.ranges[k].clone()
     let now = all[k].0
+    if !r.clash {
+        let side = if current { r.current.clone() } else { r.incoming.clone() }
+        let on = if current { now is .Current } else { now is .Incoming }
+        a.merge_put(k, if on { r.base.clone() } else { side })
+        return
+    }
     let had_current = now is .Current | .Both
     let had_incoming = now is .Incoming | .Both
     let want_current = if current { !had_current } else { had_current }
@@ -269,9 +285,12 @@ pub fn App.take_merge_side(mut a: App, id: u64, ok: bool, text: Vec<u8>) needs {
     let base = a.merge.got_base ?? ""
     a.merge.ranges = merge_ranges(base, theirs, ours)
     // As upstream: a file that still has Git's marks begins again from the base, with the changes
-    // that don't conflict applied. It's an edit like any other, and isn't saved. A file with work
-    // that isn't saved is left as it is.
-    if !conflicts_in(a.files[at].doc.buf.all()).is_empty() && !a.files[at].doc.dirty() && !a.files[at].doc.read_only {
+    // that don't conflict applied. It's an edit like any other, and isn't saved. Unsaved work is
+    // saved first, so that the file on disk keeps it.
+    let marked = !conflicts_in(a.files[at].doc.buf.all()).is_empty() && !a.files[at].doc.read_only
+    if marked && a.files[at].doc.dirty() { let _ = a.save(at, false) }
+    let .Some(at) = a.index(a.merge.result) else { a.merge = MergeEdit {}; return }
+    if marked && !a.files[at].doc.dirty() {
         let merged = auto_merged(base, a.merge.ranges)
         let put = if a.files[at].doc.eol is .CrLf { merged.replace("\n", "\r\n") } else { merged }
         let len = a.files[at].doc.buf.len()
@@ -314,10 +333,12 @@ pub fn App.merge_arrange(mut a: App) {
 
 /// "Column Layout", "Mixed Layout" and "Show Base", as upstream's title menu has them.
 pub fn App.merge_layout_do(mut a: App, what: u64) needs { std.sys.Fs } {
-    if what == 0 { a.merge_layout.columns = !a.merge_layout.columns } else { a.merge_layout.base = if a.merge_layout.base == 0 { 1 } else if a.merge_layout.base == 1 && !a.merge_layout.columns { 2 } else { 0 } }
+    if what == 2 { a.merge_layout.others = !a.merge_layout.others } else if what == 0 { a.merge_layout.columns = !a.merge_layout.columns } else { a.merge_layout.base = if a.merge_layout.base == 0 { 1 } else if a.merge_layout.base == 1 && !a.merge_layout.columns { 2 } else { 0 } }
     let dir = a.shared()
     let _ = try std.sys.Fs.make_dir_all(dir)
-    let _ = try std.sys.Fs.write("$dir/merge-layout", std.bytes.of_str("${if a.merge_layout.columns { "columns" } else { "mixed" }} ${a.merge_layout.base}"))
+    let _ = try std.sys.Fs.write("$dir/merge-layout", std.bytes.of_str("${if a.merge_layout.columns { "columns" } else { "mixed" }} ${if a.merge_layout.others { "all " } else { "" }}${a.merge_layout.base}"))
+    // Only the boxes change, so nothing moves.
+    if what == 2 { a.stale = true; return }
     a.merge_arrange()
 }
 
@@ -384,7 +405,9 @@ priv fn App.paint_merge_boxes(mut a: App) {
         let lh = a.line_h()
         for k in 0..all.len() {
             let r = a.merge.ranges[k].clone()
-            if !r.clash { continue }
+            let mine = if current { r.current != r.base } else { r.incoming != r.base }
+            // A change that doesn't conflict is applied already, and its box hidden until asked for.
+            if !r.clash && (!mine || !(a.merge_layout.others || all[k].0 is .Nothing)) { continue }
             let line = if current { r.current_at } else { r.incoming_at }
             let y = f.text.y + (line.to_f64() * lh.to_f64() - past).to_f32()
             if y < f.text.y || y + lh > f.text.y + f.text.h { continue }
@@ -471,6 +494,7 @@ pub fn App.merge_tick(mut a: App) needs { std.sys.Fs } {
 pub fn App.paint_merge_bar(mut a: App) {
     a.paint_merge_offer()
     if a.merge.result == 0 || a.merge.incoming == 0 { return }
+    a.paint_merge_ranges()
     a.paint_merge_boxes()
     let .Some(g) = a.merge_place(a.merge.result) else { return }
     if a.groups[g].tabs.is_empty() || a.groups[g].tabs[a.groups[g].at].file != a.merge.result { return }
@@ -482,7 +506,7 @@ pub fn App.paint_merge_bar(mut a: App) {
     a.merge.counted = .Some((version, left))
     let words = conflicts_left(left)
     let all = [("Accept Incoming", Cmd.MergeIncoming), ("Accept Current", Cmd.MergeCurrent), ("Accept Both", Cmd.MergeBoth), ("Complete Merge", Cmd.MergeComplete)]
-    let shape = [(if a.merge_layout.columns { "Mixed Layout" } else { "Column Layout" }, 0u64), ("Show Base", 1)]
+    let shape = [(if a.merge_layout.columns { "Mixed Layout" } else { "Column Layout" }, 0u64), ("Show Base", 1), (if a.merge_layout.others { "Hide Non-Conflicting Changes" } else { "Show Non-Conflicting Changes" }, 2)]
     let w = a.canvas.width(words, T_SMALL) + 24.0
     for (label, _) in all { w += a.canvas.width(label, T_SMALL) + 22.0 }
     for (label, _) in shape { w += a.canvas.width(label, T_SMALL) + 22.0 }
