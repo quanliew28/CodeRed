@@ -189,7 +189,6 @@ PARTLY = {
     'git.blame.editorDecoration.enabled': "The hover has no avatar and no link to the commit on the web, which upstream's GitHub extension adds.",
     'git.blame.editorDecoration.template': 'Dates are written as upstream writes them for the locales in app/src/locale_dates.blood; others, Arabic and Persian with their own digits among them, get year-month-day.',
     'git.blame.statusBarItem.template': 'Dates are written as upstream writes them for the locales in app/src/locale_dates.blood; others, Arabic and Persian with their own digits among them, get year-month-day.',
-    'scm.repositories.selectionMode': 'There is one message box and commit button, for the chosen repository; a line of another one switches to it.',
     'git.openRepositoryInParentFolders': 'A parent repository whose folder is not trusted is not offered; open and trust that folder instead.',
     'git.detectWorktrees': "A worktree outside the window's folders is listed only if its folder is trusted.",
     'git.branchRandomName.enable': "The word lists are CodeRed's own, and shorter; another name is a row of the list, not a button, and a made-up name isn't checked against branches there are.",

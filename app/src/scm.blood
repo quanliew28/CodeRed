@@ -15,27 +15,30 @@ pub struct Base { pub key: str = "", pub known: bool = false, pub text: Vec<u8> 
 /// A line in the list of changes: the head of a part, or one of its files.
 /// With several repositories listed, each has a line of its own, `head`, and those the panel isn't
 /// about say which they are.
-pub struct ScmRow { pub part: Part, pub change: Option<u64> = .None, pub repo: Option<u64> = .None, pub head: bool = false, pub dir: str = "", pub label: str = "", pub depth: u64 = 0 }
+pub struct ScmRow { pub part: Part, pub change: Option<u64> = .None, pub repo: Option<u64> = .None, pub head: bool = false, pub dir: str = "", pub label: str = "", pub depth: u64 = 0,
+    /// Part of a repository's message box (1) or button (2), and which line of it.
+    pub boxed: u8 = 0, pub line: u64 = 0 }
 
 pub fn App.git_rows(a: App) -> Vec<ScmRow> {
     let out: Vec<ScmRow> = []
     let shown = [r.clone() for r in a.repos if r.shown || r.root == a.git.root]
-    if shown.len() < 2 || a.git.root.is_empty() { a.part_rows(a.git.now, .None, mut out); return a.sifted_git(move out) }
+    if shown.len() < 2 || a.git.root.is_empty() { a.part_rows(a.git.now, a.git.shut, a.git.shut_dirs, .None, mut out); return a.sifted_git(move out) }
     for r in shown {
         let own = r.root == a.git.root
         out.push(ScmRow { part: .Changes, repo: .Some(r.id), head: true })
-        if own { a.part_rows(a.git.now, .None, mut out) } else { a.part_rows(a.repo_now(r.root), .Some(r.id), mut out) }
+        a.box_rows(r.id, r.root, mut out)
+        if own { a.part_rows(a.git.now, a.git.shut, a.git.shut_dirs, .None, mut out) } else { let s = a.state_for(r.root); a.part_rows(s.now, s.shut, s.shut_dirs, .Some(r.id), mut out) }
     }
     a.sifted_git(move out)
 }
 
-priv fn App.part_rows(a: App, now: Status, repo: Option<u64>, mut out: Vec<ScmRow>) {
+priv fn App.part_rows(a: App, now: Status, shut: Vec<Part>, shut_dirs: Vec<str>, repo: Option<u64>, mut out: Vec<ScmRow>) {
     for part in [Part.Merge, .Staged, .Changes, .Untracked] {
         // `git.alwaysShowStagedChangesResourceGroup` keeps the stage in view.
         if now.count(part) == 0 && !(part is .Staged && a.settings.git_opts.always_staged && !now.changes.is_empty()) { continue }
         out.push(ScmRow { part, repo })
-        if repo is .None && a.git.shut.contains(part) { continue }
-        if a.as_tree() { a.tree_rows(now, part, repo, mut out); continue }
+        if shut.contains(part) { continue }
+        if a.as_tree() { a.tree_rows(now, shut_dirs, part, repo, mut out); continue }
         for k in 0..now.changes.len() { if now.changes[k].part == part { out.push(ScmRow { part, change: .Some(k), repo }) } }
     }
 }
@@ -52,7 +55,7 @@ fn part_title(p: Part) -> str { match p { .Merge => "Merge Changes", .Staged => 
 
 pub fn App.say_scm(a: App, at: u64) -> str {
     let rows = a.git_rows()
-    if at >= rows.len() { return "" }
+    if at >= rows.len() || rows[at].boxed != 0 { return "" }
     if rows[at].head && rows[at].repo is .Some(id) { return "Repository ${base_name(a.repo_root(id))}" }
     match rows[at].change {
         .Some(k) => { let c = a.row_status(rows[at]).changes[k]; "${c.path}, ${match c.letter { "M" => "modified", "A" => "added", "D" => "deleted", "R" => "renamed", "C" => "copied", "U" => "untracked", "T" => "type changed", _ => "conflict" }}" }
@@ -66,6 +69,7 @@ pub fn App.open_scm(mut a: App) {
     a.side_open = true
     a.panel = .Scm
     a.focus = if a.git.root.is_empty() || !a.settings.git_commit_input { .Scm } else { .In { field: .Message } }
+    a.show_message_box()
     a.git_soon()
     a.stale = true
 }
@@ -110,6 +114,8 @@ pub fn App.scm_do(mut a: App, cmd: Cmd) needs { std.sys.Fs, std.sys.Process } {
 pub fn App.take_scm(mut a: App, at: u64) needs { std.sys.Fs, std.sys.Process } {
     let rows = a.git_rows()
     if at >= rows.len() { return }
+    // A box or a button answers for itself.
+    if rows[at].boxed != 0 { return }
     a.git.at = .Some(at)
     a.focus = .Scm
     a.stale = true
@@ -168,10 +174,10 @@ pub fn App.scm_key(mut a: App, c: str) -> bool needs { std.sys.Fs, std.os.Libc, 
         }
     }
     if c == "escape" { a.focus = .Editor; return true }
-    if c == "shift+tab" { if a.settings.git_commit_input { a.focus = .In { field: .Message } }; return true }
+    if c == "shift+tab" { if a.settings.git_commit_input { a.focus = .In { field: .Message }; a.show_message_box() }; return true }
     if n == 0 { return false }
     let at = a.git.at ?? 0
-    let to = match c {
+    let to: u64 = match c {
         "down" => if a.git.at is .None { 0 } else { std.num.min(at + 1, n - 1) }
         "up" => if at > 0 { at - 1 } else { 0 }
         "home" => 0
@@ -180,6 +186,11 @@ pub fn App.scm_key(mut a: App, c: str) -> bool needs { std.sys.Fs, std.os.Libc, 
         "space" => { a.take_scm(at); return true }
         _ => return false
     }
+    let rows = a.git_rows()
+    let back = c == "up" || c == "end"
+    while rows[to].boxed != 0 && (if back { to > 0 } else { to + 1 < n }) { to = if back { to - 1 } else { to + 1 } }
+    // Nothing but a box beyond.
+    if rows[to].boxed != 0 { return true }
     a.git.at = .Some(to)
     a.scroll_change(to)
     true
@@ -317,6 +328,8 @@ pub fn App.go_change(mut a: App, back: bool) {
 
 /// `scm.inputMinLineCount` and `inputMaxLineCount`; the greater bound wins over the lesser, as upstream's clamp.
 priv fn App.message_rows(a: App) -> u64 { std.num.min(std.num.max(a.git.message.buf.line_count(), a.settings.git_opts.input_min), a.settings.git_opts.input_max) }
+/// The height of a box with this many lines typed in it.
+fn App.box_h_for(a: App, lines: u64) -> f32 { std.num.min(std.num.max(lines, a.settings.git_opts.input_min), a.settings.git_opts.input_max).to_f32() * a.message_line() + 10.0 }
 /// The sizes the window measures, as `Canvas.width` only guesses at others: those of every part, the
 /// commit message's and the debug console's.
 pub fn App.types_used(a: App) -> Vec<Type> {
@@ -335,16 +348,16 @@ fn App.message_type(a: App) -> Type {
     Type { face: if font == "default" { 0u8 } else if font == "editor" { a.code_face() } else { FACE_SCM }, pt: a.settings.git_opts.input_size }
 }
 pub const FACE_SCM: u8 = 21u8
-priv fn App.message_line(a: App) -> f32 { std.f32.round(a.settings.git_opts.input_size * 1.35) }
+fn App.message_line(a: App) -> f32 { std.f32.round(a.settings.git_opts.input_size * 1.35) }
 /// The commit message box's height, or none when `git.showCommitInput` is off.
 priv fn App.message_box_h(a: App) -> f32 { if a.settings.git_commit_input { a.message_rows().to_f32() * a.message_line() + 10.0 } else { 0.0 } }
 priv fn App.warning_h(a: App) -> f32 { if a.message_warning().is_empty() { 0.0 } else { 18.0 } }
 /// Everything above the list: the box, the Commit button and their gaps.
-fn App.scm_head(a: App) -> f32 { TABS_H + a.repos_h() + a.message_box_h() + a.warning_h() + a.button_h() + if a.git_can_cancel() { 24.0 } else { 0.0 } + 14.0 }
+fn App.scm_head(a: App) -> f32 { if a.many_repos() { return TABS_H + a.repos_h() + if a.git_can_cancel() { 24.0 } else { 0.0 } + 4.0 }; TABS_H + a.repos_h() + a.message_box_h() + a.warning_h() + a.button_h() + if a.git_can_cancel() { 24.0 } else { 0.0 } + 14.0 }
 priv fn App.button_h(a: App) -> f32 { if a.action_button() is .Some(_) { 32.0 } else { 0.0 } }
 
 /// The action button, and beside Commit a menu of what may follow.
-priv fn App.paint_action(mut a: App, at: ui.Rect) {
+fn App.paint_action(mut a: App, at: ui.Rect) {
     let .Some(b) = a.action_button() else { return }
     let busy = a.git.busy.clone()
     let words = if busy.is_empty() || !a.settings.git_opts.more.progress { b.label.clone() } else { "${std.text.ascii_upper_str(busy[..1].clone())}${busy[1..]}..." }
@@ -375,34 +388,15 @@ pub fn App.paint_scm(mut a: App, at: ui.Rect) {
     }
     let repos_h = a.paint_repos(rect(at.x, at.y + TABS_H, at.w - 1.0, at.h - TABS_H))
     let box = rect(at.x + 12.0, at.y + TABS_H + repos_h, at.w - 24.0, a.message_box_h())
-    if a.settings.git_commit_input { a.paint_message(box) }
+    let many = a.many_repos()
+    if !many && a.settings.git_commit_input { a.paint_message(box, at) }
     a.canvas.sheet(at, .None)
-    let warning = a.message_warning()
-    if !warning.is_empty() {
-        // The quick fixes, at the end of the line.
-        let fixes: Vec<(str, bool)> = []
-        if a.settings.git_opts.validate && !a.git.now.cut {
-            if a.git.message.buf.all().trim().is_empty() { fixes.push(("Clear", true)) } else {
-                let long = a.long_lines()
-                if long.contains(a.git.message.buf.line_of(a.git.message.cursor().head)) { fixes.push(("Wrap", false)) }
-                if long.len() > 1 { fixes.push(("Wrap All", true)) }
-            }
-        }
-        let right = box.x + box.w
-        for (label, all) in fixes {
-            let w = a.canvas.width(label, T_SMALL) + 8.0
-            right -= w
-            let r = rect(right, box.y + box.h + 2.0, w, 16.0)
-            if a.canvas.spot(r, .MessageFix { all }, .Hand) { a.canvas.fill(r, t.hover, 3.0) }
-            let _ = a.canvas.label(rect(r.x + 4.0, r.y, w, r.h), label, T_SMALL, t.accent)
-        }
-        let _ = a.canvas.label(rect(box.x, box.y + box.h + 2.0, std.f32.max(right - box.x - 4.0, 0.0), 16.0), warning, T_SMALL, a.theme.warn)
-    }
-    a.paint_action(rect(box.x, box.y + box.h + a.warning_h() + 6.0, box.w, 26.0))
+    if !many { a.paint_warning(box) }
+    if !many { a.paint_action(rect(box.x, box.y + box.h + a.warning_h() + 6.0, box.w, 26.0)) }
     // `git.showProgress`.
     if a.git_shows_progress() { a.canvas.fill(rect(at.x, at.y + TABS_H - 2.0, at.w * 0.4, 2.0), t.accent) }
     if a.git_can_cancel() {
-        let y = box.y + box.h + a.warning_h() + a.button_h()
+        let y = if many { box.y } else { box.y + box.h + a.warning_h() + a.button_h() }
         let _ = a.canvas.label(rect(box.x, y, box.w - 60.0, 22.0), "Syncing. Cancelling may cause serious damages to the repository", T_SMALL, a.theme.warn)
         a.button(rect(box.x + box.w - 56.0, y, 56.0, 20.0), "Cancel", .Run { cmd: .GitCancel }, false)
     }
@@ -418,6 +412,11 @@ pub fn App.paint_scm(mut a: App, at: ui.Rect) {
     for p in a.placed_rows(lines, rows.len(), a.git.top, list) {
         let i = p.at
         let r = rect(list.x, p.y, list.w, ROW_H)
+        if rows[i].boxed != 0 {
+            // Painted once, by its first line or the first of it that's in view.
+            if rows[i].line == 0 || p.y <= list.y { a.paint_repo_box(rows[i], p.y - rows[i].line.to_f32() * ROW_H, list); a.canvas.sheet(list, .None) }
+            continue
+        }
         if p.kept { a.under_kept(list, r, t) }
         let hot = a.canvas.spot(r, .Scm { at: i }, .Hand)
         let chosen = a.git.at == Option<u64>.Some(i) || a.scm_picked(rows[i])
@@ -465,8 +464,39 @@ pub fn App.paint_scm(mut a: App, at: ui.Rect) {
     a.side_edge(at)
 }
 
+/// What's wrong with the message, under its box, with what can be done about it.
+fn App.paint_warning(mut a: App, box: ui.Rect) {
+    let t = a.skin(.Side)
+    let warning = a.message_warning()
+    if warning.is_empty() { return }
+    // The quick fixes, at the end of the line.
+    let fixes: Vec<(str, bool)> = []
+    if a.settings.git_opts.validate && !a.git.now.cut {
+        if a.git.message.buf.all().trim().is_empty() { fixes.push(("Clear", true)) } else {
+            let long = a.long_lines()
+            if long.contains(a.git.message.buf.line_of(a.git.message.cursor().head)) { fixes.push(("Wrap", false)) }
+            if long.len() > 1 { fixes.push(("Wrap All", true)) }
+        }
+    }
+    let right = box.x + box.w
+    for (label, all) in fixes {
+        let w = a.canvas.width(label, T_SMALL) + 8.0
+        right -= w
+        let r = rect(right, box.y + box.h + 2.0, w, 16.0)
+        if a.canvas.spot(r, .MessageFix { all }, .Hand) { a.canvas.fill(r, t.hover, 3.0) }
+        let _ = a.canvas.label(rect(r.x + 4.0, r.y, w, r.h), label, T_SMALL, t.accent)
+    }
+    let _ = a.canvas.label(rect(box.x, box.y + box.h + 2.0, std.f32.max(right - box.x - 4.0, 0.0), 16.0), warning, T_SMALL, a.theme.warn)
+}
+
+/// What an empty box says.
+fn App.message_hint(a: App, branch: str) -> str {
+    let key = if std.os.target() is .MacOs { "⌘Enter" } else { "Ctrl+Enter" }
+    if branch.is_empty() { "Message ($key to commit)" } else { "Message ($key to commit on \"$branch\")" }
+}
+
 /// The box for the message. It grows with the lines typed, up to a few.
-priv fn App.paint_message(mut a: App, at: ui.Rect) {
+fn App.paint_message(mut a: App, at: ui.Rect, within: ui.Rect) {
     let t = a.skin(.Input)
     let on = a.focus == (Focus.In { field: .Message })
     a.canvas.outline(at, t.bg, if on { t.accent } else { t.line }, 4.0)
@@ -477,11 +507,10 @@ priv fn App.paint_message(mut a: App, at: ui.Rect) {
     let ty = a.message_type()
     let lh = a.message_line()
     let first = if line >= n { line + 1 - n } else { 0 }
-    a.canvas.sheet(rect(at.x + 1.0, at.y + 1.0, at.w - 2.0, at.h - 2.0), .None)
+    let top = std.f32.max(at.y + 1.0, within.y)
+    a.canvas.sheet(rect(at.x + 1.0, top, at.w - 2.0, std.f32.max(std.f32.min(at.y + at.h - 1.0, within.y + within.h) - top, 0.0)), .None)
     if a.git.message.buf.len() == 0 && a.preedit.is_empty() {
-        let key = if std.os.target() is .MacOs { "⌘Enter" } else { "Ctrl+Enter" }
-        let branch = a.git.now.branch.clone()
-        let _ = a.canvas.label(rect(at.x + 8.0, at.y, at.w - 16.0, at.h), if branch.is_empty() { "Message ($key to commit)" } else { "Message ($key to commit on \"$branch\")" }, T_UI, t.faint)
+        let _ = a.canvas.label(rect(at.x + 8.0, at.y, at.w - 16.0, at.h), a.message_hint(a.git.now.branch), T_UI, t.faint)
     }
     for k in first..std.num.min(first + n, a.git.message.buf.line_count()) {
         let text = a.git.message.buf.line(k)
