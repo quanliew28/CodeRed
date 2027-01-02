@@ -178,7 +178,6 @@ PARTLY = {
     'editor.wrappingStrategy': '`advanced` counts a character by columns until it has been on screen and measured; notebook cells always wrap by columns.',
     'editor.selectionClipboard': "On Linux, as upstream, but what's selected is kept within CodeRed's window rather than in the system's primary selection.",
     'editor.scrollOnMiddleClick': "The pointer keeps its shape: Blood's ui.PointerCursor has no all-scroll.",
-    'editor.tabFocusMode': 'The panel\'s tabs and its buttons are one stop, and buttons inside a view or the Chat view, other than its box, are not reached by Tab.',
     'editor.accessibilityPageSize': 'A page of more than 20,000 bytes is cut round the cursor.',
     'breadcrumbs.showEditorType': 'The picker covers built-in editors only.',
     'workbench.tree.indent': 'the explorer only; its folder marks take the room they always did',
