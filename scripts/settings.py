@@ -159,8 +159,6 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # Read, but not all of it does what upstream does.
 PARTLY = {
-    'scm.graph.showIncomingChanges': 'Its row lists the changed files flat and opens one comparison at a time, not all of them together.',
-    'scm.graph.showOutgoingChanges': 'Its row lists the changed files flat and opens one comparison at a time, not all of them together.',
     'window.newWindowDimensions': 'Only the Mac tells where a window is, so elsewhere "inherit" and "offset" give the size alone, and "maximized" sizes the window to the free screen rather than maximizing it.',
     'window.clickThroughInactive': 'The click is told apart by coming within 100 ms of the window getting the keyboard; not tried on a real window.',
     'window.autoDetectColorScheme': "A change of the system's colours is noticed when the window gets the keyboard or within 30 seconds, not at once.",
@@ -188,21 +186,17 @@ PARTLY = {
     'editor.codeLens': 'A lens takes a whole line of its own; only server commands and showing references can be run from one.',
     'editor.codeLensFontSize': 'The row stays a line high, so large letters overlap the text.',
     'editor.peekWidgetDefaultFocus': 'The code in a peek has no cursor of its own: with "editor" the arrows scroll it.',
-    'scm.graph.badges': 'The graph has no picker of refs and no base branch, so "filter" shows the checked out branch and the one it follows.',
-    'git.blame.editorDecoration.enabled': "Only the focused editor's working file; staged and compared texts have no blame, and the hover has no avatar, statistics actions or links.",
-    'git.blame.editorDecoration.template': 'Emoji shortcodes in a subject are left as written, and dates are written year-month-day rather than by locale.',
-    'git.blame.statusBarItem.enabled': "Clicking the item doesn't open the commit.",
-    'git.blame.statusBarItem.template': 'Emoji shortcodes in a subject are left as written, and dates are written year-month-day rather than by locale.',
+    'git.blame.editorDecoration.enabled': "The hover has no avatar and no link to the commit on the web, which upstream's GitHub extension adds.",
+    'git.blame.editorDecoration.template': "Dates are written as the system's locale does for about a dozen languages, and year-month-day for others.",
+    'git.blame.statusBarItem.template': "Dates are written as the system's locale does for about a dozen languages, and year-month-day for others.",
     'scm.repositories.selectionMode': 'There is one message box and commit button, for the chosen repository; a line of another one switches to it.',
-    'scm.repositories.explorer': 'Lists branches, tags and the latest stash of the chosen repository; no worktrees or remote branches, and only checkout and pop act on them.',
+    'scm.repositories.explorer': 'Which groups and folders under a repository are open is not remembered between runs.',
     'git.openRepositoryInParentFolders': 'A parent repository whose folder is not trusted is not offered; open and trust that folder instead.',
     'git.detectWorktrees': "A worktree outside the window's folders is listed only if its folder is trusted.",
     'git.branchRandomName.enable': "The word lists are CodeRed's own, and shorter; a new name is asked for with a row of the list.",
     'git.branchRandomName.dictionary': "The word lists are CodeRed's own, and shorter.",
-    'git.defaultCloneDirectory': 'Fills in the folder typed in a box; there is no folder dialog.',
     'git.worktreeSymlinkFolders': 'On Windows a symbolic link is made, not a junction, so it needs the right to make one.',
     'git.useEditorAsCommitInput': 'Git fills the editor and CodeRed commits the file once it is closed, so a pre-commit hook runs then and prepare-commit-msg runs twice.',
-    'git.supportCancellation': 'Cancel is in the Source Control view and the command palette, not in a notification.',
     'problems.defaultViewMode': 'The table has no quick-fix light bulb, code links or column resizing, and does not interleave two servers problems for one file by place.',
     'workbench.list.horizontalScrolling': 'The list beside a peek, the breadcrumbs lists and the debug console do not scroll sideways.',
     'explorer.compactFolders': 'Rows stay merged when a screen reader is in use.',
@@ -227,9 +221,7 @@ PARTLY = {
     'workbench.editor.preferHistoryBasedLanguageDetection': "The guesser is not upstream's model, and history is one list for all folders.",
     'workbench.editorAssociations': 'Only the text editor (`default`) and the notebook editor can be named.',
     'workbench.editor.defaultBinaryEditor': 'Only `default` and `jupyter-notebook` can open a binary file without asking.',
-    'git.mergeEditor': "The result is the file with Git's conflict marks, not the base with the other changes applied; there is no base view, layout choice, per-side checkbox or Resolve in Merge Editor button.",
-    'debug.disassemblyView.showSourceCode': 'Source lines come only from files on disk, not from sources only the adapter has.',
-    'files.participants.timeout': "Servers are asked first about what the explorer does, not about files made by saving an untitled one or by a server's own edit; no progress notification cancels the wait.",
+    'git.mergeEditor': "Only conflicts have checkboxes (no Show Non-Conflicting Changes), the sides are not highlighted or scrolled together, and a file with unsaved changes is not reset to the base.",
 }
 # Where CodeRed has nothing for the setting to act on: a name or a prefix ending in a dot, and why.
 NA = [

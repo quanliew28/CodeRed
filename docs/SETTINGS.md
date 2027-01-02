@@ -9,18 +9,18 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | Namespace | Supported | Partly | Not yet | Doesn't apply |
 |---|---|---|---|---|
 | `breadcrumbs` | 33 | 1 | 0 | 0 |
-| `debug` | 31 | 4 | 0 | 0 |
+| `debug` | 32 | 3 | 0 | 0 |
 | `editor` | 228 | 17 | 11 | 40 |
 | `explorer` | 25 | 1 | 1 | 0 |
-| `files` | 25 | 4 | 0 | 0 |
-| `git` | 87 | 13 | 4 | 1 |
+| `files` | 26 | 3 | 0 | 0 |
+| `git` | 90 | 10 | 4 | 1 |
 | `problems` | 5 | 1 | 0 | 0 |
-| `scm` | 25 | 5 | 0 | 2 |
+| `scm` | 28 | 2 | 0 | 2 |
 | `search` | 30 | 0 | 2 | 3 |
 | `window` | 18 | 6 | 5 | 4 |
 | `workbench` | 112 | 19 | 21 | 34 |
 | `zenMode` | 9 | 0 | 0 | 0 |
-| All | 628 | 71 | 44 | 84 |
+| All | 636 | 63 | 44 | 84 |
 
 ## Partly
 
@@ -30,7 +30,6 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `debug.allowBreakpointsEverywhere` | false | There are no debugger extensions to say which languages take breakpoints; a fixed list of programming languages does. |
 | `debug.autoExpandLazyVariables` | auto | `auto` never expands: CodeRed is not told whether a screen reader is on. |
 | `debug.console.fontFamily` | default | Rows with characters outside ASCII in a font of your own are wrapped by an estimate. |
-| `debug.disassemblyView.showSourceCode` | true | Source lines come only from files on disk, not from sources only the adapter has. |
 | `editor.accessibilityPageSize` | 500 | A page of more than 20,000 bytes is cut round the cursor. |
 | `editor.codeLens` | true | A lens takes a whole line of its own; only server commands and showing references can be run from one. |
 | `editor.codeLensFontSize` | 0 | The row stays a line high, so large letters overlap the text. |
@@ -51,26 +50,19 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `explorer.compactFolders` | true | Rows stay merged when a screen reader is in use. |
 | `files.autoGuessEncoding` | false | CodeRed guesses with its own detector, not upstream's jschardet, so the two can differ on short or unusual text. |
 | `files.candidateGuessEncodings` | [] | CodeRed guesses with its own detector, not upstream's jschardet, so the two can differ on short or unusual text. |
-| `files.participants.timeout` | 60000 | Servers are asked first about what the explorer does, not about files made by saving an untitled one or by a server's own edit; no progress notification cancels the wait. |
 | `files.simpleDialog.selectInitialPath` | auto | `auto` never selects: CodeRed is not told whether a screen reader is on. |
-| `git.blame.editorDecoration.enabled` | false | Only the focused editor's working file; staged and compared texts have no blame, and the hover has no avatar, statistics actions or links. |
-| `git.blame.editorDecoration.template` | see source | Emoji shortcodes in a subject are left as written, and dates are written year-month-day rather than by locale. |
-| `git.blame.statusBarItem.enabled` | true | Clicking the item doesn't open the commit. |
-| `git.blame.statusBarItem.template` | ${authorName} (${authorDateAgo}) | Emoji shortcodes in a subject are left as written, and dates are written year-month-day rather than by locale. |
+| `git.blame.editorDecoration.enabled` | false | The hover has no avatar and no link to the commit on the web, which upstream's GitHub extension adds. |
+| `git.blame.editorDecoration.template` | see source | Dates are written as the system's locale does for about a dozen languages, and year-month-day for others. |
+| `git.blame.statusBarItem.template` | ${authorName} (${authorDateAgo}) | Dates are written as the system's locale does for about a dozen languages, and year-month-day for others. |
 | `git.branchRandomName.dictionary` | ["adjectives", "animals"] | The word lists are CodeRed's own, and shorter. |
 | `git.branchRandomName.enable` | false | The word lists are CodeRed's own, and shorter; a new name is asked for with a row of the list. |
-| `git.defaultCloneDirectory` | null | Fills in the folder typed in a box; there is no folder dialog. |
 | `git.detectWorktrees` | false | A worktree outside the window's folders is listed only if its folder is trusted. |
-| `git.mergeEditor` | false | The result is the file with Git's conflict marks, not the base with the other changes applied; there is no base view, layout choice, per-side checkbox or Resolve in Merge Editor button. |
+| `git.mergeEditor` | false | Only conflicts have checkboxes (no Show Non-Conflicting Changes), the sides are not highlighted or scrolled together, and a file with unsaved changes is not reset to the base. |
 | `git.openRepositoryInParentFolders` | prompt | A parent repository whose folder is not trusted is not offered; open and trust that folder instead. |
-| `git.supportCancellation` | false | Cancel is in the Source Control view and the command palette, not in a notification. |
 | `git.useEditorAsCommitInput` | true | Git fills the editor and CodeRed commits the file once it is closed, so a pre-commit hook runs then and prepare-commit-msg runs twice. |
 | `git.worktreeSymlinkFolders` | [] | On Windows a symbolic link is made, not a junction, so it needs the right to make one. |
 | `problems.defaultViewMode` | tree | The table has no quick-fix light bulb, code links or column resizing, and does not interleave two servers problems for one file by place. |
-| `scm.graph.badges` | filter | The graph has no picker of refs and no base branch, so "filter" shows the checked out branch and the one it follows. |
-| `scm.graph.showIncomingChanges` | true | Its row lists the changed files flat and opens one comparison at a time, not all of them together. |
-| `scm.graph.showOutgoingChanges` | true | Its row lists the changed files flat and opens one comparison at a time, not all of them together. |
-| `scm.repositories.explorer` | false | Lists branches, tags and the latest stash of the chosen repository; no worktrees or remote branches, and only checkout and pop act on them. |
+| `scm.repositories.explorer` | false | Which groups and folders under a repository are open is not remembered between runs. |
 | `scm.repositories.selectionMode` | multiple | There is one message box and commit button, for the chosen repository; a line of another one switches to it. |
 | `window.autoDetectColorScheme` | false | A change of the system's colours is noticed when the window gets the keyboard or within 30 seconds, not at once. |
 | `window.autoDetectHighContrast` | true | A change is noticed when the window gets the keyboard or within 30 seconds; on Windows, light or dark goes by the apps' theme. |
@@ -244,6 +236,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `debug.console.maximumLines` | 10000 |
 | `debug.console.wordWrap` | true |
 | `debug.disassemblyView.closeOnEnd` | true |
+| `debug.disassemblyView.showSourceCode` | true |
 | `debug.enableStatusBarColor` | true |
 | `debug.focusEditorOnBreak` | true |
 | `debug.focusWindowOnBreak` | true |
@@ -543,6 +536,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `files.exclude` | an object |
 | `files.hotExit` | onExit |
 | `files.insertFinalNewline` | false |
+| `files.participants.timeout` | 60000 |
 | `files.readonlyExclude` | {} |
 | `files.readonlyFromPermissions` | false |
 | `files.readonlyInclude` | {} |
@@ -571,6 +565,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `git.autorefresh` | true |
 | `git.blame.editorDecoration.disableHover` | false |
 | `git.blame.ignoreWhitespace` | false |
+| `git.blame.statusBarItem.enabled` | true |
 | `git.branchPrefix` | "" |
 | `git.branchProtection` | [] |
 | `git.branchProtectionPrompt` | alwaysPrompt |
@@ -588,6 +583,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `git.countBadge` | all |
 | `git.decorations.enabled` | true |
 | `git.defaultBranchName` | main |
+| `git.defaultCloneDirectory` | null |
 | `git.detectSubmodules` | true |
 | `git.detectSubmodulesLimit` | 10 |
 | `git.detectWorktreesLimit` | 50 |
@@ -637,6 +633,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `git.smartCommitChanges` | all |
 | `git.statusLimit` | 10000 |
 | `git.suggestSmartCommit` | true |
+| `git.supportCancellation` | false |
 | `git.terminalGitEditor` | false |
 | `git.timeline.date` | committed |
 | `git.timeline.showAuthor` | true |
@@ -675,8 +672,11 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `scm.diffDecorationsGutterVisibility` | always |
 | `scm.diffDecorationsGutterWidth` | 3 |
 | `scm.diffDecorationsIgnoreTrimWhitespace` | false |
+| `scm.graph.badges` | filter |
 | `scm.graph.pageOnScroll` | true |
 | `scm.graph.pageSize` | 50 |
+| `scm.graph.showIncomingChanges` | true |
+| `scm.graph.showOutgoingChanges` | true |
 | `scm.inputFontFamily` | default |
 | `scm.inputFontSize` | 13 |
 | `scm.inputMaxLineCount` | 10 |

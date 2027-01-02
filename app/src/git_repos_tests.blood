@@ -306,3 +306,111 @@ test "a folder Git names otherwise than it was opened keeps the name it was open
         }?
     }
 }
+
+priv fn App.gx_find(a: App, group: str, name: str) -> Artifact {
+    for x in a.git.artifacts { if x.group == group && x.name.contains(name) { return x.clone() } }
+    assert name.is_empty()
+    Artifact { group: "", name: "", full: "" }
+}
+
+test "scm.repositories.explorer: stashes and worktrees too, upstream's actions, and deleting asks first" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.gt_repo(dir)
+            let tree = "${parent_of(dir)}/gx-tree"
+            let _ = sh(dir, ["worktree", "add", "-q", "-b", "gx-side", tree.clone()])
+            let _ = sh(dir, ["tag", "gx-v1"])
+            // A branch with a commit that no other has.
+            let _ = sh(dir, ["checkout", "-q", "-b", "gx-own"])
+            let _ = sh(dir, ["commit", "-q", "--allow-empty", "-m", "own"])
+            let _ = sh(dir, ["checkout", "-q", "main"])
+            assert (try write("$dir/a.txt", "changed\n")).is_ok()
+            let _ = sh(dir, ["stash"])
+            a.gm_scan("{ \"scm.alwaysShowRepositories\": true, \"scm.repositories.explorer\": true, \"scm.repositories.selectionMode\": \"single\" }")
+            let main: u64 = 0
+            for i in 0..a.repos.len() { if a.repos[i].root == dir { main = i } }
+            a.take_repo(a.repos[main].id)
+            a.gt_calm()
+            let groups = std.text.join([x.group.clone() for x in a.git.artifacts], " ")
+            assert groups.starts_with("Branches") && groups.ends_with("Stashes Tags Worktrees Worktrees")
+            assert a.gx_find("Worktrees", "gx-tree").branch == "gx-side"
+            assert artifact_actions(a.gx_find("Worktrees", "gx-tree")).any({ (p: (str, str)) -> bool => p.0 == "Delete Worktree" })
+
+            // Cancel keeps it.
+            a.artifact_do("delete", a.gx_find("Worktrees", "gx-tree"))
+            assert a.gt_asked().contains("delete the worktree")
+            a.answer(1)
+            a.gt_calm()
+            assert (try std.sys.Fs.stat(tree)).is_ok()
+            // One with work in it is asked about again.
+            assert (try write("$tree/new.txt", "work\n")).is_ok()
+            a.artifact_do("delete", a.gx_find("Worktrees", "gx-tree"))
+            a.answer(0)
+            a.gt_calm()
+            assert a.gt_asked().contains("Force delete?") && (try std.sys.Fs.stat(tree)).is_ok()
+            a.answer(0)
+            a.gt_calm()
+            assert (try std.sys.Fs.stat(tree)) is .Err(_)
+            // The repository's own isn't deleted at all.
+            a.artifact_do("delete", a.gx_find("Worktrees", base_name(dir)))
+            assert a.question is .None
+
+            a.artifact_do("delete", a.gx_find("Branches", "gx-own"))
+            assert a.gt_asked().contains("delete branch \"gx-own\"")
+            a.answer(0)
+            a.gt_calm()
+            assert a.gt_asked().contains("not fully merged") && sh(dir, ["branch", "--list", "gx-own"]).contains("gx-own")
+            a.answer(0)
+            a.gt_calm()
+            assert !sh(dir, ["branch", "--list", "gx-own"]).contains("gx-own")
+
+            a.artifact_do("delete", a.gx_find("Tags", "gx-v1"))
+            a.answer(0)
+            a.gt_calm()
+            assert sh(dir, ["tag"]) == ""
+
+            let stash = a.gx_find("Stashes", "WIP")
+            assert stash.branch == "main" && stash.full == "stash@{0}"
+            a.artifact_do("name", stash.clone())
+            assert a.wants.any({ (w: Want) -> bool => w is .ClipSet { text } && text == "stash@{0}" })
+            a.artifact_do("view", stash.clone())
+            a.gt_calm()
+            assert a.multi_here() is .Some(k) && a.multis[k].parts.len() == 1
+            a.artifact_do("apply", stash.clone())
+            a.gt_calm()
+            assert a.gx_read("$dir/a.txt") == "changed\n"
+            // The menu has its actions.
+            a.artifact_menu(0)
+            assert a.picker is .Some(p) && p.picks.any({ (x: Pick) -> bool => x.label == "Merge" })
+        }?
+    }
+}
+
+priv fn App.gx_read(a: App, path: str) -> str needs { std.sys.Fs } {
+    match try std.sys.Fs.read(path) { .Ok(d) => std.text.from_utf8_lossy(d).replace("\r", ""), .Err(_) => "" }
+}
+
+test "scm.repositories.explorer folds its groups, makes folders of names with a slash, and says what each is" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.gt_repo(dir)
+            for b in ["feature/one", "feature/two", "lone/branch", "deep/er/x", "deep/er/y"] { let _ = sh(dir, ["branch", b.clone()]) }
+            a.gm_scan("{ \"scm.alwaysShowRepositories\": true, \"scm.repositories.explorer\": true, \"scm.repositories.selectionMode\": \"single\" }")
+            a.take_repo(a.repos[0].id)
+            a.gt_calm()
+            let shown: fn(App) -> str = { (a: App) -> str => std.text.join([l.label.clone() for l in a.artifact_lines()], " ") }
+            assert shown(a).starts_with("Branches") && !shown(a).contains("main")
+            a.fold_artifacts(0)
+            assert shown(a).starts_with("Branches deep/er feature lone/branch main")
+            a.fold_artifacts(1)
+            assert shown(a).starts_with("Branches deep/er x y feature") || shown(a).starts_with("Branches deep/er y x feature")
+            let lines = a.artifact_lines()
+            assert lines[2].depth == 2 && lines[2].note.contains(" \u{2022} ") && lines[2].note.ends_with("first")
+            a.run(.Scm)
+            a.paint()
+            assert a.canvas.spots.any({ (s: Spot) -> bool => s.act is .ArtifactFold { .. } && s.at.h > 0.0 })
+            a.fold_artifacts(0)
+            assert !shown(a).contains("main")
+        }?
+    }
+}

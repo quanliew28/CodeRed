@@ -26,14 +26,14 @@ pub enum WorktreeList { Ignored, Dirs, Included, Linked }
 
 /// What a list of branches is for.
 @derive(Copy, Eq)
-pub enum ListFor { Checkout, From, Detach, Worktree }
+pub enum ListFor { Checkout, From, Detach, Worktree, Compare, Graph }
 
 /// A `Try` may fail without a word. A `Pull` may fail over tags that would be overwritten.
 @derive(Copy, Eq)
-pub enum GitJob { Root, Status, Remotes, Branches { what: ListFor }, Command, Push, Commit, Pull { rebase: bool, sync: bool }, Try, Resume, AutoFetch, Original { file: u64 }, Was, Now, Other { at: u64 }, Artifacts, Blame { file: u64 }, BlameHead { file: u64 }, BlameBody { file: u64 }, GraphLog { skip: u64 }, GraphBase, GraphFiles, HunkEntry, HunkBlob, HunkStore, Timeline, Clone, WorktreeAdd, WorktreeFiles { list: WorktreeList }, Template, Version, Rebased { rebase: bool, sync: bool }, MergeSide }
+pub enum GitJob { Root, Status, Remotes, Branches { what: ListFor }, Command, Push, Commit, Pull { rebase: bool, sync: bool }, Try, Resume, AutoFetch, Original { file: u64 }, Was, Now, Other { at: u64 }, Artifacts, Blame { file: u64 }, BlameHead { file: u64 }, BlameBody { file: u64 }, GraphLog { skip: u64 }, GraphBase, GraphBaseRef { step: BaseStep }, GraphFiles, HunkEntry, HunkBlob, HunkStore, Timeline, Clone, WorktreeAdd, ArtifactStashes, ArtifactTrees, Delete, WorktreeFiles { list: WorktreeList }, MultiCommit { file: u64 }, MultiRange { file: u64 }, MultiText { file: u64 }, Template, Version, Rebased { rebase: bool, sync: bool }, MergeSide }
 
 /// Whether it changes the repository, so that others wait for it.
-fn GitJob.changes(j: GitJob) -> bool { j is .Command | .Push | .Commit | .HunkEntry | .HunkBlob | .HunkStore | .Pull { .. } | .Try | .Resume | .Template | .Rebased { .. } | .Clone | .WorktreeAdd }
+fn GitJob.changes(j: GitJob) -> bool { j is .Command | .Push | .Commit | .HunkEntry | .HunkBlob | .HunkStore | .Pull { .. } | .Try | .Resume | .Template | .Rebased { .. } | .Clone | .WorktreeAdd | .Delete }
 
 /// What's been said about the commit that's being asked about.
 @derive(std.Default)
@@ -56,7 +56,7 @@ pub struct CommitAsk {
 
 /// The answers to Git's own questions.
 @derive(Copy, Eq)
-pub enum GitPick { SaveAll, CommitUnsaved, SmartYes, SmartAlways, SmartNever, CreateEmpty, EmptyYes, EmptyAlways, NoVerify, NoVerifyAlways, NewBranch, CommitAnyway, ForcePush, ForceAlways, ReplaceTags, ReplaceAlways, DiagAnyway, DiagView, SaveStash, UnsavedStash, LimitIgnore, LimitAdd, MissingIgnore, MissingGet, LegacyIgnore, Win27Ignore, PullAnyway, PullAlways, ParentYes, ParentAlways, ParentNever, CloneOpen, CloneWindow, CloneAdd }
+pub enum GitPick { SaveAll, CommitUnsaved, SmartYes, SmartAlways, SmartNever, CreateEmpty, EmptyYes, EmptyAlways, NoVerify, NoVerifyAlways, NewBranch, CommitAnyway, ForcePush, ForceAlways, ReplaceTags, ReplaceAlways, DiagAnyway, DiagView, SaveStash, UnsavedStash, LimitIgnore, LimitAdd, MissingIgnore, MissingGet, LegacyIgnore, Win27Ignore, PullAnyway, PullAlways, ParentYes, ParentAlways, ParentNever, CloneOpen, CloneWindow, CloneAdd, Doom }
 
 pub struct Git {
     /// The one change being added to what's staged.
@@ -106,6 +106,14 @@ pub struct Git {
     pub revealed: u64 = 0
     pub parent: str = ""
     pub artifacts: Vec<Artifact> = []
+    /// The groups and folders among them that are unfolded.
+    pub art_open: Vec<str> = []
+    /// The one whose list of actions is open, the one a deletion is being asked about, and the
+    /// ref that "Compare with..." compares.
+    pub artifact_chosen: Option<Artifact> = .None
+    pub doomed: Option<Artifact> = .None
+    pub doom_force: bool = false
+    pub compare_to: str = ""
     pub repo_top: f32 = 0.0
     /// The height the list of repositories was dragged to, 0 for all of it, and where it starts.
     pub repos_tall: f32 = 0.0
@@ -263,6 +271,7 @@ pub fn App.git_tick(mut a: App) needs { std.sys.Fs, std.sys.Process } {
     a.reveal_change()
     a.blame_tick()
     a.graph_tick()
+    a.multi_tick()
     a.timeline_tick()
     a.working_sets_tick()
     // Files opened since may be in repositories of their own.
@@ -321,7 +330,7 @@ fn complaint(err: str) -> str {
 pub fn App.errand_done(mut a: App, d: Done) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
     if a.sync_has_errand(d.id) { a.sync_errand_done(d); return }
     if a.take_find_board(d) { return }
-    if a.take_system_look(d) { return }
+    if a.take_system_look(d) || a.take_locale(d) { return }
     if a.git.logged.contains(d.id) {
         a.git.logged = [x for x in a.git.logged if x != d.id]
         if !d.out.is_empty() { a.log("Git", "${std.text.from_utf8_lossy(d.out).trim()}\n") }
@@ -366,8 +375,12 @@ pub fn App.errand_done(mut a: App, d: Done) needs { std.sys.Fs, std.os.Libc, std
                 if a.git.has_remotes != any { a.git.has_remotes = any; a.stale = true }
             }
         }
-        .Branches { what } => if d.code == 0 { a.pick_branch(std.text.from_utf8_lossy(d.out), what) } else { a.say_error(complaint(d.err)) }
+        .GraphBaseRef { step } => a.take_graph_base_ref(step, d.code == 0, std.text.from_utf8_lossy(d.out))
+        .Branches { what } => if d.code == 0 && what is .Graph { a.list_graph_refs(std.text.from_utf8_lossy(d.out)) } else if d.code == 0 { a.pick_branch(std.text.from_utf8_lossy(d.out), what) } else { a.say_error(complaint(d.err)) }
         .Other { at } => a.take_other(at, d.code == 0, d.out)
+        .MultiCommit { file } => a.take_multi_commit(file, d.code == 0, std.text.from_utf8_lossy(d.out))
+        .MultiRange { file } => a.take_multi_range(file, d.code == 0, std.text.from_utf8_lossy(d.out))
+        .MultiText { file } => a.take_multi_text(file, d.id, d.code == 0, d.out)
         .Blame { file } => a.take_blame(file, d.code == 0, std.text.from_utf8_lossy(d.out))
         .BlameHead { file } => a.take_blame_head(file, d.code == 0, d.out)
         .BlameBody { file } => a.take_blame_body(file, d.code == 0, std.text.from_utf8_lossy(d.out))
@@ -379,6 +392,9 @@ pub fn App.errand_done(mut a: App, d: Done) needs { std.sys.Fs, std.os.Libc, std
         .GraphFiles => a.take_graph_files(d.id, d.code == 0, std.text.from_utf8_lossy(d.out))
         .Timeline => a.take_timeline(d.code == 0, std.text.from_utf8_lossy(d.out))
         .Artifacts => if d.code == 0 { a.take_artifacts(std.text.from_utf8_lossy(d.out)) }
+        .ArtifactStashes => if d.code == 0 { a.take_artifact_stashes(std.text.from_utf8_lossy(d.out)) }
+        .ArtifactTrees => if d.code == 0 { a.take_artifact_trees(std.text.from_utf8_lossy(d.out)) }
+        .Delete => a.deleted(d.code == 0, d.err)
         .Clone => { a.stale = true; if d.code == 0 { a.after_clone() } else { a.say_error("Git: ${complaint(d.err)}") } }
         .WorktreeAdd => { a.git.busy = ""; if !a.git.root.is_empty() { a.git.due = a.now }; if d.code == 0 { a.worktree_made() } else { a.say_error("Git: ${complaint(d.err)}") } }
         .WorktreeFiles { list } => a.take_worktree_list(list, d.out)
@@ -775,6 +791,7 @@ pub fn App.git_answer(mut a: App, pick: GitPick) needs { std.sys.Fs, std.os.Libc
         .DiagView => a.open_dock(.Problems)
         .SaveStash => a.save_and_stash()
         .UnsavedStash => { let kind = a.git.stash_kind.clone(); a.git_stash(kind, true) }
+        .Doom => a.delete_artifact()
         .CloneOpen => a.open_folder(a.git.cloned.clone())
         .CloneWindow => a.wants.push(.Window { path: a.git.cloned.clone() })
         .CloneAdd => a.add_folders([a.git.cloned.clone()])
@@ -944,8 +961,8 @@ pub fn App.git_typed(mut a: App, what: str, text: str) needs { std.sys.Fs, std.o
     }
     match what {
         "git:clone" => { a.ask_clone_into(text); return }
-        "git:clone-into" => { a.clone_into(text); return }
         "git:worktree" => { a.add_worktree(text); return }
+        "git:tag" => { let name = branch_name(text, a.settings.git_opts.whitespace); if !name.is_empty() { a.git_do("creating a tag", ["tag", "--", name]) }; return }
         _ => ()
     }
     if what.starts_with("git:stash:") { a.stash_now(what[10..].clone(), text.trim().clone()); return }

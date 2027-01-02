@@ -26,6 +26,10 @@ pub struct Blame {
     pub pointed: Option<(u64, f32, f32)> = .None
     pub bodies: Vec<(str, str)> = []
     pub asked_body: str = ""
+    /// Where the box about a commit was painted, so that the pointer may go into it.
+    pub box_at: Option<ui.Rect> = .None
+    /// The links painted in it.
+    pub links: Vec<str> = []
 }
 
 /// A line's answer: a commit, or not committed yet, staged or not.
@@ -39,16 +43,35 @@ pub fn App.wants_blame(a: App) -> bool { a.settings.git_opts.more.blame_line || 
 priv fn App.blame_file(a: App) -> Option<u64> {
     if !a.wants_blame() || a.git.root.is_empty() || a.git.now.commit.is_empty() { return .None }
     let .Some(i) = a.here() else { return .None }
-    if !a.files[i].view.is_empty() || !within(a.files[i].path, a.git.root) || a.files[i].doc.buf.len() > BLAME_MAX { return .None }
+    if a.files[i].doc.buf.len() > BLAME_MAX || a.blame_of(i) is .None { return .None }
     .Some(i)
+}
+
+/// The commit a file is blamed from and its path there: the file itself and what's staged of it
+/// from the commit checked out, and a commit's text from that commit.
+priv fn App.blame_of(a: App, i: u64) -> Option<(str, str)> {
+    let view = a.files[i].view.clone()
+    if view.starts_with("index ") { return .Some((a.git.now.commit.clone(), view[6..].clone())) }
+    if view.starts_with("at ") {
+        let rest = view[3..].clone()
+        let .Ok(k) = try rest.find(" ") else { return .None }
+        // A side named by a branch rather than a hash isn't pinned to a text.
+        if rest[..k].starts_with("refs/") { return .None }
+        let pinned = rest[..k].clone()
+        let path = rest[k + 1..].clone()
+        return .Some((pinned, path))
+    }
+    if !view.is_empty() || !within(a.files[i].path, a.git.root) { return .None }
+    .Some((a.git.now.commit.clone(), a.files[i].path[join(a.git.root, "").len()..].clone()))
 }
 
 /// Asks about the file in front when there's something new to ask, and compares it with the commit.
 pub fn App.blame_tick(mut a: App) {
     let .Some(i) = a.blame_file() else { if a.blame.file != 0 { a.blame = Blame {}; a.stale = true }; return }
-    let below = a.files[i].path[join(a.git.root, "").len()..].clone()
+    let .Some(of) = a.blame_of(i) else { return }
+    let (rev, below) = (of.0.clone(), of.1.clone())
     let w = a.settings.git_opts.more.blame_spaces
-    let key = "${a.git.now.commit} $w $below"
+    let key = "$rev $w $below"
     let id = a.files[i].id
     if a.blame.file != id || a.blame.key != key {
         let same = a.blame.file == id
@@ -58,9 +81,9 @@ pub fn App.blame_tick(mut a: App) {
         let args: Vec<str> = ["--literal-pathspecs", "-c", "i18n.logOutputEncoding=UTF-8", "blame", "--root", "--incremental"]
         // `git.blame.ignoreWhitespace`.
         if w { args.push("-w") }
-        for x in [a.git.now.commit.clone(), "--", below.clone()] { args.push(x.clone()) }
+        for x in [rev.clone(), "--", below.clone()] { args.push(x.clone()) }
         let _ = a.git(.Blame { file: id }, args, [], "blame")
-        let _ = a.git(.BlameHead { file: id }, ["cat-file", "blob", "${a.git.now.commit}:$below"], [], "blame")
+        let _ = a.git(.BlameHead { file: id }, ["cat-file", "blob", "$rev:$below"], [], "blame")
         return
     }
     let head = a.files[i].doc.cursor().head
@@ -136,7 +159,8 @@ pub fn App.take_blame_body(mut a: App, file: u64, ok: bool, text: str) {
 pub fn App.blamed(a: App, i: u64, line: u64) -> Option<Blamed> {
     if a.blame.file != a.files[i].id || !a.blame.got_notes || a.blame.seen == 0 || a.blame.notes.is_empty() { return .None }
     // Against the index first: what isn't staged.
-    for m in a.files[i].base.marks { if line >= m.from && line < m.to { return .Some(.Fresh) } }
+    // A comparison's marks are against its other side, which says nothing of what isn't committed.
+    if a.files[i].view.is_empty() { for m in a.files[i].base.marks { if line >= m.from && line < m.to { return .Some(.Fresh) } } }
     let original = line
     for m in a.blame.changes {
         if line >= m.from && line < m.to { return .Some(.Staged) }
@@ -148,7 +172,7 @@ pub fn App.blamed(a: App, i: u64, line: u64) -> Option<Blamed> {
 
 /// `${name}` in a blame template; what isn't known stays as it is.
 priv fn App.blame_text(a: App, template: str, n: BlameNote) -> str {
-    let subject = if n.subject.len() <= 50 { n.subject.clone() } else { "${cut_at(n.subject, 50)}\u{2026}" }
+    let subject = emojify(if n.subject.len() <= 50 { n.subject.clone() } else { "${cut_at(n.subject, 50)}\u{2026}" })
     let words = [("hash", n.hash.clone()), ("hashShort", a.short_hash(n.hash)), ("subject", subject), ("authorName", n.author.clone()), ("authorEmail", n.email.clone()),
         ("authorDate", a.moment(n.authored)), ("authorDateAgo", a.ago(n.authored)), ("committerDate", a.moment(n.committed)), ("committerDateAgo", a.ago(n.committed))]
     // One pass, so that what a commit says is never taken for a name.
@@ -172,13 +196,62 @@ priv fn cut_at(s: str, n: u64) -> str {
     s[..end].clone()
 }
 
-/// Date and time in the local zone.
+/// `:name:` written as its emoji, as upstream's `emojify` does; other names stay.
+pub fn emojify(text: str) -> str {
+    let out = ""
+    let rest = text.clone()
+    while (try rest.find(":")) is .Ok(k) {
+        let after = rest[k + 1..].clone()
+        let .Ok(e) = try after.find(":") else { break }
+        let name = after[..e].clone()
+        let found: Option<str> = if name.is_empty() || !std.bytes.of_str(name).all({ (b: u8) -> bool => (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '+' || b == '_' }) { .None } else { emoji_named(name) }
+        match found {
+            .Some(emoji) => { out = "$out${rest[..k]}$emoji"; rest = after[e + 1..].clone() }
+            .None => { out = "$out${rest[..k]}:"; rest = after }
+        }
+    }
+    "$out$rest"
+}
+priv fn emoji_named(name: str) -> Option<str> {
+    let group = emoji_group(name.byte(0))
+    let want = "\n$name\t"
+    let .Ok(k) = try group.find(want) else { return .None }
+    let from = group[k + want.len()..].clone()
+    let .Ok(e) = try from.find("\n") else { return .None }
+    .Some(from[..e].clone())
+}
+
+/// Date and time in the local zone, written as the system's locale does (`Date.toLocaleString`) for
+/// the languages listed; year-month-day for others and when the system says nothing.
 pub fn App.moment(a: App, when: i64) -> str {
     let local = std.num.clamp(when + a.zone, 0i64, 9_000_000_000i64)
     let day = local - local / 86_400 * 86_400
-    "${a.date_of(when)} ${two(day / 3_600)}:${two(day / 60 - day / 3_600 * 60)}:${two(day - day / 60 * 60)}"
+    let (h, m, s) = (day / 3_600, day / 60 - day / 3_600 * 60, day - day / 60 * 60)
+    let iso = a.date_of(when)
+    let clock = "${two(h)}:${two(m)}:${two(s)}"
+    let parts = [p.clone() for p in iso.split("-")]
+    if parts.len() != 3 { return "$iso $clock" }
+    let year = parts[0].clone()
+    let (month2, date2) = (parts[1].clone(), parts[2].clone())
+    let (month, date) = (bare(month2), bare(date2))
+    let lang = a.locale.replace("-", "_")
+    let two_letters = if lang.len() >= 2 { lang[..2].clone() } else { "" }
+    if lang.starts_with("en_GB") || lang.starts_with("en_IE") || lang.starts_with("pt_BR") { return "$date2/$month2/$year, $clock" }
+    if lang.starts_with("en_US") || lang == "en" {
+        let twelve = if h % 12 == 0 { 12 } else { h % 12 }
+        return "$month/$date/$year, $twelve:${two(m)}:${two(s)} ${if h < 12 { "AM" } else { "PM" }}"
+    }
+    match two_letters {
+        "de" => "$date.$month.$year, $clock"
+        "ru" => "$date2.$month2.$year, $clock"
+        "fr" => "$date2/$month2/$year $clock"
+        "es" | "it" => "$date/$month/$year, $clock"
+        "ja" | "zh" => "$year/$month/$date $clock"
+        _ => "$iso $clock"
+    }
 }
 priv fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+priv fn bare(s: str) -> str { if s.len() == 2 && s.starts_with("0") { s[1..].clone() } else { s.clone() } }
 
 /// What's said of a line. `navigated` is needed for "Not Committed Yet".
 priv fn App.blame_say(a: App, i: u64, line: u64, template: str) -> Option<str> {
@@ -215,7 +288,51 @@ pub fn App.point_blame(mut a: App, i: u64, line: u64, x: f32, y: f32) {
     if a.blamed(i, line) is .Some(.Commit { note }) { a.blame.pointed = .Some((note, x, y)) }
 }
 
-/// The box about the commit pointed at.
+/// Before painting: the commit pointed at is forgotten unless the pointer has gone into its box.
+pub fn App.keep_blame_box(mut a: App) {
+    let (x, y) = (a.canvas.mouse_x, a.canvas.mouse_y)
+    let inside_box = match a.blame.box_at { .Some(r) => x >= r.x - 6.0 && x <= r.x + r.w + 6.0 && y >= r.y - 6.0 && y <= r.y + r.h + 6.0, .None => false }
+    if !inside_box { a.blame.pointed = .None; a.blame.box_at = .None }
+}
+
+/// The links of a line of a message.
+priv fn web_link_in(line: str) -> Option<str> {
+    for w in line.split(" ") {
+        let word = w.trim().clone()
+        while word.starts_with("(") || word.starts_with("<") { word = word[1..].clone() }
+        while word.ends_with(")") || word.ends_with(">") || word.ends_with(",") || word.ends_with(".") { word = word[..word.len() - 1].clone() }
+        if word.starts_with("https://") || word.starts_with("http://") { return .Some(word) }
+    }
+    .None
+}
+
+/// The commit pointed at, opened with all its changes (`git.viewCommit`).
+pub fn App.open_blamed(mut a: App) needs { std.sys.Fs, std.sys.Process } {
+    let .Some(p) = a.blame.pointed else { return }
+    if p.0 >= a.blame.notes.len() { return }
+    let hash = a.blame.notes[p.0].hash.clone()
+    a.blame.pointed = .None
+    a.blame.box_at = .None
+    a.open_commit(hash)
+}
+
+pub fn App.copy_blamed(mut a: App) {
+    let .Some(p) = a.blame.pointed else { return }
+    if p.0 >= a.blame.notes.len() { return }
+    a.wants.push(.ClipSet { text: a.blame.notes[p.0].hash.clone() })
+}
+
+/// The status bar's item clicked: the commit of the cursor's line.
+pub fn App.open_blame_status(mut a: App) needs { std.sys.Fs, std.sys.Process } {
+    let .Some(i) = a.here() else { return }
+    let line = a.files[i].doc.buf.line_of(a.files[i].doc.cursor().head)
+    if a.blamed(i, line) is .Some(.Commit { note }) {
+        let hash = a.blame.notes[note].hash.clone()
+        a.open_commit(hash)
+    }
+}
+
+/// The box about the commit pointed at: who, when and what, with upstream's actions under it.
 pub fn App.paint_blame_box(mut a: App) {
     let .Some(p) = a.blame.pointed else { return }
     if p.0 >= a.blame.notes.len() { return }
@@ -224,13 +341,37 @@ pub fn App.paint_blame_box(mut a: App) {
     let body = n.subject.clone()
     for b in a.blame.bodies { if b.0 == n.hash { body = b.1.clone() } }
     let lines: Vec<str> = ["${n.author}${if n.email.is_empty() { "" } else { " <${n.email}>" }}", "${a.ago(n.authored)} (${a.moment(n.authored)})", ""]
-    for l in body.lines() { if lines.len() < 20 { lines.push(l.clone()) } }
-    lines.push(a.short_hash(n.hash))
+    for l in body.lines() { if lines.len() < 20 { lines.push(emojify(l)) } }
     let w: f32 = 420.0
-    let h = lines.len().to_f32() * 18.0 + 12.0
+    let h = (lines.len() + 1).to_f32() * 18.0 + 16.0
     let x = std.f32.max(std.f32.min(p.1, a.w - w - 8.0), 4.0)
     let y = if p.2 > h + 8.0 { p.2 - h - 4.0 } else { p.2 + 22.0 }
+    let at = rect(x, y, w, h)
+    a.blame.box_at = .Some(at)
     a.canvas.sheet(rect(0.0, 0.0, a.w, a.h), .None)
-    a.canvas.outline(rect(x, y, w, h), t.panel, t.line, 5.0)
-    for k in 0..lines.len() { let _ = a.canvas.label(rect(x + 10.0, y + 6.0 + k.to_f32() * 18.0, w - 20.0, 18.0), lines[k], if k == 0 { T_BOLD } else { T_UI }, if k == 1 { t.dim } else { t.text }) }
+    a.canvas.outline(at, t.panel, t.line, 5.0)
+    let _ = a.canvas.spot(at, .CutValue, .Arrow)
+    a.blame.links = []
+    for k in 0..lines.len() {
+        let r = rect(x + 10.0, y + 6.0 + k.to_f32() * 18.0, w - 20.0, 18.0)
+        let link = if k < 3 { Option<str>.None } else { web_link_in(lines[k]) }
+        let ink = if link is .Some(_) { t.accent } else if k == 1 { t.dim } else { t.text }
+        if link is .Some(url) {
+            let n = a.blame.links.len()
+            a.blame.links.push(url.clone())
+            if a.canvas.spot(r, .BlameLink { at: n }, .Hand) { a.canvas.fill(r, t.hover) }
+        }
+        let _ = a.canvas.label(r, lines[k], if k == 0 { T_BOLD } else { T_UI }, ink)
+    }
+    let foot = y + 10.0 + lines.len().to_f32() * 18.0
+    a.canvas.fill(rect(x, foot - 3.0, w, 1.0), t.line)
+    let short = a.short_hash(n.hash)
+    let left = x + 8.0
+    for (label, act) in [(short, Act.BlameCommit), ("Copy Commit Hash", Act.BlameCopy), ("Open Settings", Act.BlameSettings)] {
+        let lw = a.canvas.width(label, T_UI) + 14.0
+        let r = rect(left, foot, lw, 19.0)
+        if a.canvas.spot(r, act, .Hand) { a.canvas.fill(r, t.active, 3.0) }
+        let _ = a.canvas.label(rect(r.x + 7.0, r.y, lw - 8.0, r.h), label, T_UI, t.accent)
+        left += lw + 8.0
+    }
 }

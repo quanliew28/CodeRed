@@ -35,7 +35,7 @@ PY
 |---|---|---|---|
 | core | 61 | 58 | 95% |
 | ui | 27 | 23 | 85% |
-| workbench | 112 | 103 | 91% |
+| workbench | 113 | 103 | 91% |
 | extensions | 6 | 0 | 0% |
 | platform | 12 | 3 | 25% |
 | performance | 11 | 11 | 100% |
@@ -218,12 +218,12 @@ PY
 | `testing.explorer` | P1 | PARTIAL | Testing view: Test Explorer tree and list modes, filtering (@failed, @executed, @doc, !exclude), sorting, counts, gutter marks, inline failure messages, Test Results panel | Built-in runners only (Python unittest/pytest, Rust cargo test, Go go test, Vitest, Jest, Blood); extension test controllers aren't supported; Debugging tests from the Testing view isn't wired (app/src/debug.blood launches only explicit launch.json configurations); No code coverage view, continuous test run, test profiles picker, or multi-run history switcher; Seen in headless screenshots on macOS only; not yet exercised in a live window on macOS, Linux or Windows |
 | `testing.execution` | P1 | PARTIAL | Discovering and running tests in trusted folders: run all, file, cursor, failed, last, cancel, testing.saveBeforeTest, testing.automaticallyOpenResults | Verified with real tools on macOS for Python unittest, Blood (`blood test`), and Rust (`cargo test`); pytest, Go (`go test -json`), Vitest and Jest are verified only by parser/scanner unit tests with recorded outputs; One test job runs at a time (serial queue); workspace discovery is bounded to 4,000 folders and 2,000 test files; Rust doctests aren't run |
 | `workbench.userDataSync` | P2 | TESTED | Settings Sync: configure, turn on/off, sync now and show synced data; settings, keybindings and snippets merge through a local folder, optionally a Git repository there | Syncs to a local folder (iCloud Drive, Dropbox, Syncthing or similar) or a Git repository there through the git program; no VS Code sync service or account; Syncs settings.json, keybindings.json and snippets/; merged files are rewritten as sorted pretty JSON, so comments and original ordering aren't kept; Git pull, commit and push run only after Settings Sync is turned on and the window is trusted; pull uses --ff-only and Git failures are reported rather than retried; Show Synced Data is a text report; there is no dedicated Settings Sync editor |
-| `workbench.scm.repositories` | P1 | TESTED | Several repositories in a window: folders, submodules and worktrees found, listed and chosen | One message box and commit button, for the chosen repository |
+| `workbench.scm.repositories` | P1 | TESTED | Several repositories in a window: folders, submodules and worktrees found, listed and chosen; branches, stashes, tags and worktrees under a repository with upstream's actions | One message box and commit button, for the chosen repository; Which groups and folders are open is not remembered between runs |
 | `workbench.scm.tree` | P1 | TESTED | Changes as a tree or a list, compact folders, and revealing the file being edited |  |
-| `workbench.scm.blame` | P1 | TESTED | Blame after the line and in the status bar, with templates | Working files only; the hover has no avatar, statistics actions or links |
-| `workbench.scm.graph` | P1 | TESTED | The graph of commits with incoming and outgoing changes, badges and paging | No ref picker or base branch; commits don't open to their files |
+| `workbench.scm.blame` | P1 | TESTED | Blame after the line and in the status bar, with templates, staged and compared texts, and a hover with its actions; the status item opens the commit | The hover has no avatar and no link to the commit on the web; Dates follow the locale for about a dozen languages |
+| `workbench.scm.graph` | P1 | TESTED | The graph of commits with incoming and outgoing changes, badges, paging, a picker of refs, the base branch, and all of a row's changes in one editor | The picker chooses one ref at a time and the choice is not kept |
 | `workbench.explorer.timeline` | P1 | TESTED | Timeline of the file's commits, staged and uncommitted changes | No local history; the newest 200 commits |
-| `workbench.scm.commit-clone-worktree` | P1 | TESTED | Commit editor, action button, stash, diagnostics hook, checkout lists, clone, worktrees and working sets | No merge editor or askpass; A working set is the open files, not the arrangement of editor groups |
+| `workbench.scm.commit-clone-worktree` | P1 | TESTED | Commit editor, action button, stash, diagnostics hook, checkout lists, clone, worktrees and working sets | No askpass; A working set is the open files, not the arrangement of editor groups; With git.useEditorAsCommitInput a pre-commit hook runs after the editor closes and prepare-commit-msg runs twice |
 | `workbench.localHistory` | P1 | TESTED | Local history: copies on save in the settings folder, compare, restore after asking, workbench.localHistory.* |  |
 | `workbench.quickOpen.memory` | P1 | TESTED | Command palette history, preserveInput and closeOnFocusLost |  |
 | `explorer.compactFolders` | P1 | TESTED | Compact folder rows, single-folder workspace unfolding and single-click editor focus | Folders sharing a row cannot be chosen one by one. |
@@ -258,6 +258,7 @@ PY
 | `workbench.pageTabs` | P2 | TESTED | Settings (with useModal off), Welcome and the binary or very large file placeholder as editor tabs that split, close and come back without asking to save | Only Settings can lie over the window as a modal editor |
 | `workbench.settings.toc` | P2 | TESTED | The settings editor table of contents, nested as upstream |  |
 | `workbench.activityBar.row` | P2 | TESTED | workbench.activityBar.location top and bottom | activityBar.autoHide does not apply: the five views cannot be hidden |
+| `workbench.scm.merge-editor` | P1 | PARTIAL | git.mergeEditor: both sides, a result begun from the base, a base view, checkboxes, layouts and the question before closing with conflicts | Only conflicts have checkboxes; The sides are not highlighted or scrolled together; A file with unsaved changes is not reset to the base |
 
 ## extensions
 
