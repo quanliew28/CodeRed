@@ -211,7 +211,7 @@ PARTLY = {
     'workbench.editor.mouseBackForwardToNavigate': 'Mouse buttons 4 and 5 reach CodeRed on macOS only.',
     'workbench.editor.newTabButton': 'Its menu has the text file and Markdown entries; CodeRed has no chat editor or integrated browser.',
     'workbench.editor.dragToOpenWindow': 'A dragged out editor opens in a new window, not where it is dropped or in a window under the pointer.',
-    'workbench.editor.newWindowDimensions': 'Maximized windows on macOS only, and a file with unsaved text can be moved into a new window but not copied.',
+    'workbench.editor.newWindowDimensions': 'Maximized windows on macOS only, and a file with unsaved text copied into a new window is a second copy there, not one text shared with this window.',
     'workbench.editor.languageDetection': 'A hand-written guesser of sixteen languages stands in for the model upstream uses.',
     'workbench.editor.historyBasedLanguageDetection': "The guesser is not upstream's model, and history is one list for all folders.",
     'workbench.editor.preferHistoryBasedLanguageDetection': "The guesser is not upstream's model, and history is one list for all folders.",
