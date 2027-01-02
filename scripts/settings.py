@@ -171,7 +171,6 @@ PARTLY = {
     'editor.minimap.markSectionHeaderRegex': 'The expression is run by PCRE, which refuses a lookbehind of no fixed length.',
     'editor.fontWeight': 'Only four weights (regular, medium, semibold and bold), so lighter ones are drawn regular, and one weight for every language.',
     'editor.fontLigatures': 'Only macOS turns ligatures and other font features on or off, and one setting holds for every language.',
-    'editor.fullwidthCharacterWidth': 'The peek, the comparison of two texts, notebook cells and the editor of several changes still give a full-width character two columns.',
     'editor.allowVariableLineHeights': 'A line takes its height once it has been shown; pinned lines, peeks and notebook cells keep the usual one.',
     'editor.allowVariableFonts': "A token theme's `fontSize` is drawn but its `fontFamily` isn't; a line is sized once it has been shown, and pinned lines, peeks, difference views and notebook cells keep one size.",
     'editor.allowVariableFontsInAccessibilityMode': 'As `editor.allowVariableFonts`: `fontSize` only, on lines that have been shown, in editors of one file.',
