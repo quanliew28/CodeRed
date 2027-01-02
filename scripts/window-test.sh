@@ -7,16 +7,33 @@ program=$1; work=$(mktemp -d); export DISPLAY=:97 CODERED_HOME="$work/home" XDG_
 unset WAYLAND_DISPLAY; mkdir -p "$CODERED_HOME" "$XDG_RUNTIME_DIR"; chmod 700 "$XDG_RUNTIME_DIR"
 echo '{ "workbench.startupEditor": "none" }' > "$CODERED_HOME/settings.json"
 Xvfb :97 -screen 0 1000x700x24 >/dev/null 2>&1 & x=$!
-sleep 1; openbox >/dev/null 2>&1 & o=$!
+for _ in $(seq 100); do xdotool getdisplaygeometry >/dev/null 2>&1 && break; sleep 0.1; done
+openbox >/dev/null 2>&1 & o=$!
+sleep 0.5
 file="$work/a.txt"; printf 'one\n' > "$file"
-"$program" "$file" > "$work/out" 2>&1 & p=$!
-done_with() { kill $p $o $x 2>/dev/null; wait 2>/dev/null; rm -rf "$work"; exit "$1"; }
+p=
+done_with() { pkill -x codered; kill $p $o $x 2>/dev/null; wait 2>/dev/null; rm -rf "$work"; exit "$1"; }
 fail() { echo "FAILED: $1"; echo "the file has:"; cat "$file"; cat "$work/out"; command -v import >/dev/null && import -window root window.png; done_with 1; }
 # Waits until the file reads as it should, for ten seconds.
 reads() { for _ in $(seq 50); do [ "$(cat "$file")" = "$1" ] && { echo "ok: $2"; return; }; sleep 0.2; done; fail "$2"; }
 key() { xdotool key --delay 60 "$@"; sleep 0.4; }
-for _ in $(seq 60); do xdotool search --onlyvisible --name CodeRed >/dev/null 2>&1 && break; sleep 0.5; done
-xdotool search --onlyvisible --name CodeRed >/dev/null 2>&1 || fail "a window opens"
+# Where the program is, for when no window comes.
+stuck() {
+    command -v gdb >/dev/null || { [ -n "${CI:-}" ] && sudo apt-get install -yqq gdb >/dev/null 2>&1; }
+    for q in $(pgrep -x codered); do echo "process $q:"; grep -E 'State|Threads' "/proc/$q/status"; sudo -n gdb -p "$q" -batch -ex 'thread apply all bt 25' 2>/dev/null | grep -E '^#|^Thread'; done
+}
+open() {
+    "$program" "$file" > "$work/out" 2>&1 & p=$!
+    for _ in $(seq 150); do xdotool search --onlyvisible --name CodeRed >/dev/null 2>&1 && return; sleep 0.2; done
+    stuck; fail "a window opens, time $1"
+}
+# More than once, since one start in several is easily missed.
+for n in 1 2 3 4; do
+    # An AppImage's launcher can go and leave the program.
+    open $n; pkill -x codered; wait $p 2>/dev/null
+    for _ in $(seq 50); do xdotool search --onlyvisible --name CodeRed >/dev/null 2>&1 || break; sleep 0.1; done
+done
+open 5
 echo "ok: a window opens"; sleep 2
 xdotool type --delay 40 'two '; key ctrl+s; reads 'two one' "typing and Ctrl+S"
 key ctrl+a; key ctrl+c; key ctrl+End; key ctrl+v; key ctrl+s
