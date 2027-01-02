@@ -186,7 +186,7 @@ PARTLY = {
     'editor.inlayHints.enabled': "A hint's menu opens the file a part names before looking for its declaration, type, implementations or references.",
     'editor.suggest.preview': 'With the line wrapped and the cursor before its last row, only the first line of a suggestion is shown ahead, and text taken down is not wrapped again.',
     'editor.codeLens': 'Only server commands and showing references can be run from a lens.',
-    'editor.peekWidgetDefaultFocus': 'The code in a peek has no cursor of its own: with "editor" the arrows scroll it.',
+    'editor.peekWidgetDefaultFocus': 'In a peek\'s code the keys that move, type, copy, undo and save work; dragging, suggestions, find and other editor commands don\'t.',
     'git.blame.editorDecoration.enabled': "The hover has no avatar and no link to the commit on the web, which upstream's GitHub extension adds.",
     'git.blame.editorDecoration.template': "Dates are written as the system's locale does for about a dozen languages, and year-month-day for others.",
     'git.blame.statusBarItem.template': "Dates are written as the system's locale does for about a dozen languages, and year-month-day for others.",

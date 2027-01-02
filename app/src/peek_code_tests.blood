@@ -1,0 +1,123 @@
+/// A cursor and editing in the code of a peek: `editor.peekWidgetDefaultFocus`.
+namespace codered
+
+priv fn peek_code_write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.write_atomic(path, std.bytes.of_str(text))? }
+priv fn peek_code_read(path: str) -> str needs { std.sys.Fs } {
+    let got: Option<str> = try std.sys.Fs.read_text(path)
+    got ?? ""
+}
+priv fn peeked_spot(path: str, l: u64, from: u64, to: u64) -> str { "{\"uri\":\"${codered.lsp.to_uri(path)}\",\"range\":{\"start\":{\"line\":$l,\"character\":$from},\"end\":{\"line\":$l,\"character\":$to}}}" }
+
+/// Two files, `a.c` open and the places of `one` peeked from it: the chosen one is in `a.c`.
+priv fn peeked_in(focus: str, f: (mut App, str) -> ()) needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Process } fails { std.sys.IoError } {
+    let td = std.r#test.TempDir.with_prefix("codered-peek-code")?
+    defer std.r#test.TempDir.close_quiet(move td)
+    let root = clean(std.sys.Fs.resolve(std.r#test.TempDir.path(td))?)
+    std.sys.Fs.make_dir_all("$root/work")?
+    std.sys.Fs.make_dir_all("$root/home")?
+    peek_code_write("$root/home/settings.json", "{\"editor.peekWidgetDefaultFocus\":\"$focus\"}")?
+    peek_code_write("$root/work/a.c", "int one;\nint two;\nint use(void) { return one; }\n")?
+    peek_code_write("$root/work/b.c", "int far = one;\nint last;\n")?
+    let a = App.new("$root/home")
+    a.trust.all = true
+    a.now = 1000 * MS
+    a.load_config()
+    a.settings.base.bulb = "off"
+    a.set_root("$root/work")
+    a.pretend("c", ["referencesProvider"])
+    let dir = real_path("$root/work")
+    assert a.open("$dir/a.c")
+    a.pin()
+    a.tick(a.now + 1000 * MS)
+    a.files[0].doc.set_cursor(5)
+    a.run(.PeekReferences)
+    a.answers("[${peeked_spot("$dir/a.c", 0, 4, 7)},${peeked_spot("$dir/b.c", 0, 10, 13)}]")
+    a.paint()
+    f(mut a, dir)
+}
+
+priv fn App.peeked_text(a: App) -> str { match a.peek_file() { .Some(i) => a.files[i].doc.buf.all(), .None => "" } }
+priv fn App.peek_named(a: App, name: str) -> Option<u64> { for i in 0..a.files.len() { if a.files[i].name == name { return .Some(i) } }; .None }
+priv fn App.peek_tabbed(a: App, i: u64) -> bool { for g in a.groups { for t in g.tabs { if t.file == a.files[i].id { return true } } }; false }
+
+test "a change made in a peek at a file nobody had open is kept, listed and asked about" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        peeked_in("editor") { mut a, dir =>
+            // Down the list into b.c: the keys are the code's, so the list is chosen from by pressing.
+            a.focus = .Peek
+            a.press_peek(3, 1)
+            assert a.peek_named("b.c") is .Some(_) && !a.peek_tabbed(a.peek_named("b.c") ?? 0)
+            a.paint()
+            a.peek_code_focus()
+            assert a.in_peek_code() && a.peeked_text() == "int far = one;\nint last;\n"
+            // The place is selected, and typing takes its stead.
+            a.keys("=two")
+            assert a.peeked_text() == "int far = two;\nint last;\n"
+            let i = a.peek_named("b.c") ?? 0
+            assert a.files[i].doc.dirty() && a.peek_tabbed(i)
+            // The editor behind it has its own cursor still, and a.c is as it was.
+            assert a.peek_front() == "a.c" && a.files[0].doc.cursor().head == 5 && !a.files[0].doc.dirty()
+            a.keys("escape")
+            assert a.peeked is .None && a.focus is .Editor
+            let i = a.peek_named("b.c") ?? 0
+            assert a.files[i].doc.dirty() && a.peek_tabbed(i) && a.files[i].doc.asides.is_empty()
+            assert peek_code_read("$dir/b.c") == "int far = one;\nint last;\n"
+            // Leaving asks before the change is lost.
+            a.settings.hot_exit = false
+            a.quit_now()
+            assert !a.quitting && a.question is .Some(q) && q.title.contains("b.c")
+        }?
+    }
+}
+
+test "the editor's keys work in a peek's code, and save there saves its file" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        peeked_in("editor") { mut a, dir =>
+            // The reference in the file itself: `one` on the first line is selected.
+            assert a.in_peek_code()
+            a.keys("right =x")
+            assert a.peeked_text().starts_with("int onex;\n")
+            a.keys("backspace enter =y")
+            assert a.peeked_text().starts_with("int one\ny;\n")
+            a.keys("up cmd+left shift+right shift+right shift+right")
+            a.run(.Copy)
+            assert a.wants.any({ (w: Want) -> bool => w is .ClipSet { text } && text == "int" })
+            a.keys("delete")
+            assert a.peeked_text().starts_with(" one\ny;\n")
+            a.pasted("long")
+            assert a.peeked_text().starts_with("long one\ny;\n")
+            a.run(.Undo)
+            assert a.peeked_text().starts_with(" one\ny;\n")
+            a.paint()
+            // The code is drawn in the peek, with its cursor where the keys left it.
+            assert a.canvas.words().contains("y;") && a.canvas.caret.y > a.row_y(0, 1).to_f32() && a.canvas.caret.w == 1.0
+            // The peek stayed under its own line, which is the first.
+            assert a.peeked is .Some(_) && a.peek_gap(0)[0].0 >= 1
+            a.keys("cmd+s")
+            let i = a.peek_named("a.c") ?? 0
+            assert !a.files[i].doc.dirty()
+            assert peek_code_read("$dir/a.c") == a.files[i].doc.buf.all()
+        }?
+    }
+}
+
+test "a file read for a look alone goes with the peek, and with the list's focus nothing is typed" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        peeked_in("tree") { mut a, dir =>
+            assert !a.in_peek_code() && a.files.len() == 1
+            a.keys("down down")
+            assert a.files.len() == 2 && a.peek_named("b.c") is .Some(_)
+            a.keys("=zzz")
+            assert a.peeked_text() == "int far = one;\nint last;\n"
+            // Only looking and copying in the code leaves the file as read.
+            a.peek_code_focus()
+            a.keys("right shift+left")
+            a.run(.Copy)
+            assert !a.peek_tabbed(a.peek_named("b.c") ?? 0)
+            a.keys("escape")
+            assert a.peeked is .None && a.files.len() == 1
+        }?
+    }
+}
+
+priv fn App.peek_front(a: App) -> str { match a.here() { .Some(i) => a.files[i].name.clone(), .None => "" } }
