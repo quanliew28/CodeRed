@@ -178,11 +178,13 @@ test "merge editor: column layout and the base view keep the result, and Resolve
         }?
         at_work { mut a, dir =>
             a.me_conflict(dir, false)
-            // Work that isn't saved is never replaced.
-            a.with_doc { mut d => { let _ = d.insert("mine") } }
+            // As upstream, unsaved work is saved first, so the disk keeps it when the result begins again.
+            a.with_doc { mut d => { d.set_cursor(d.buf.len()); let _ = d.insert("mine") } }
             let typed = a.files[a.here() ?? 0].doc.buf.all()
             a.merge_resolve()
             a.gt_calm()
+            assert me_read("$dir/a.txt") == typed && a.me_result() == "one\ntwo\nthree\n"
+            a.run(.Undo)
             assert a.me_result() == typed.replace("\r", "")
         }?
     }
@@ -220,4 +222,58 @@ test "git.mergeEditor asks before a result with conflicts left is closed, and ke
 }
 priv fn App.me_close(mut a: App, id: u64) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
     for g in 0..a.groups.len() { for t in 0..a.groups[g].tabs.len() { if a.groups[g].tabs[t].file == id { a.close_tab(g, t); return } } }
+}
+
+test "git.mergeEditor: non-conflicting changes have boxes only when asked for, the changes are tinted, and the sides scroll together" {
+    assert merge_line_in(0.0, [(2u64, 3u64)], [(2u64, 5u64)]) == 0.0 && merge_line_in(2.0, [(2u64, 3u64)], [(2u64, 5u64)]) == 2.0 && merge_line_in(10.0, [(2u64, 3u64)], [(2u64, 5u64)]) == 12.0
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.w = 1600.0
+            a.h = 700.0
+            a.gt_repo(dir)
+            let lines: fn(str, str) -> str = { (first: str, last: str) -> str => {
+                let out = "$first\n"
+                for n in 0..200 { out = "${out}line $n\n" }
+                "$out$last\n"
+            } }
+            assert (try write("$dir/a.txt", lines("one", "end"))).is_ok()
+            let _ = me_git(dir, ["commit", "-qam", "long"])
+            let _ = me_git(dir, ["checkout", "-q", "-b", "other"])
+            assert (try write("$dir/a.txt", lines("theirs", "changed at the end"))).is_ok()
+            let _ = me_git(dir, ["commit", "-qam", "theirs"])
+            let _ = me_git(dir, ["checkout", "-q", "main"])
+            assert (try write("$dir/a.txt", lines("ours", "end"))).is_ok()
+            let _ = me_git(dir, ["commit", "-qam", "ours"])
+            let _ = me_git(dir, ["merge", "other"])
+            a.gt_with("{ \"git.mergeEditor\": true }")
+            a.gt_refresh()
+            a.open_merge("a.txt")
+            a.gt_calm()
+            a.merge_scroll()
+            let side: u64 = 0
+            let result: u64 = 0
+            for g in 0..a.groups.len() {
+                if a.groups[g].tabs[a.groups[g].at].file == a.merge.incoming { side = g }
+                if a.groups[g].tabs[a.groups[g].at].file == a.merge.result { result = g }
+            }
+            // The change at the end doesn't conflict: no box until asked for, once it's in view.
+            let lh = a.line_h().to_f64()
+            let at = a.groups[side].at
+            a.groups[side].tabs[at].top = 195.0 * lh
+            a.merge_scroll()
+            let there = a.groups[result].tabs[a.groups[result].at].top
+            assert std.f64.abs(there - 195.0 * lh) < 0.5
+            a.paint()
+            let boxes: fn(App) -> u64 = { (a: App) -> u64 => [1u64 for s in a.canvas.spots if s.act is .MergeBox { at, .. } && at == 1].len() }
+            assert boxes(a) == 0
+            assert a.canvas.words().contains("Show Non-Conflicting Changes")
+            a.merge_layout_do(2)
+            a.paint()
+            assert boxes(a) == 1 && a.me_result().ends_with("changed at the end\n")
+            a.do_act(.MergeBox { at: 1, current: false }, 1)
+            assert a.me_result().ends_with("\nend\n")
+            a.do_act(.MergeBox { at: 1, current: false }, 1)
+            assert a.me_result().ends_with("changed at the end\n")
+        }?
+    }
 }

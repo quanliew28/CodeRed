@@ -217,7 +217,6 @@ PARTLY = {
     'workbench.editor.preferHistoryBasedLanguageDetection': "The guesser, which weighs that history, is not upstream's model.",
     'workbench.editorAssociations': 'Only the text editor (`default`) and the notebook editor can be named.',
     'workbench.editor.defaultBinaryEditor': 'Only `default` and `jupyter-notebook` can open a binary file without asking.',
-    'git.mergeEditor': "Only conflicts have checkboxes (no Show Non-Conflicting Changes), the sides are not highlighted or scrolled together, and a file with unsaved changes is not reset to the base.",
 }
 # Where CodeRed has nothing for the setting to act on: a name or a prefix ending in a dot, and why.
 NA = [
