@@ -35,6 +35,7 @@ pub fn App.input(mut a: App, move e: ui.InputEvent) needs { std.sys.Fs, std.os.L
 /// Text from the keyboard or an input method.
 pub fn App.put(mut a: App, text: str) {
     if a.question is .Some(_) || text.is_empty() || a.crumbing is .Some(_) { return }
+    a.follow_term_page()
     if a.grab is .Lifted { .. } { a.grab = .None }
     a.hush_tip()
     if a.focus is .Term { a.stop_quick(); a.term_type(text); return }
@@ -148,6 +149,7 @@ priv fn App.key_in(mut a: App, key: ui.KeyIn, m: ui.Mods) needs { std.sys.Fs, st
     }
     let c = chord(key, m)
     if a.colorbox is .Some(_) { a.close_color(); if c == "escape" { return } }
+    a.follow_term_page()
     if c == "escape" { a.suggest_closed = .None }
     // A key lets dragged text go where it was.
     if a.grab is .Lifted { .. } { a.grab = .None; if c == "escape" { return } }
@@ -155,7 +157,7 @@ priv fn App.key_in(mut a: App, key: ui.KeyIn, m: ui.Mods) needs { std.sys.Fs, st
     if a.tab_drag is .Some(t) && t.on { if c == "escape" { a.tab_drag = .None }; return }
     if a.menu is .Some(_) { a.menu_key(c); return }
     if a.picker is .None && !a.waiting() && a.prefs_key(c) { return }
-    if a.picker is .None && !a.waiting() && a.page_key(c) { return }
+    if a.picker is .None && !a.waiting() && (a.page_key(c) || a.viewer_key(c)) { return }
     // The breadcrumbs keep the keyboard: other keys are commands or nothing.
     if a.crumbing is .Some(_) { if !a.waiting() && ((a.typing_list() == Option<ListId>.Some(.Crumbs) && a.list_find_key(.Crumbs, c)) || a.crumb_key(c)) { return }; let _ = a.bound(c); return }
     // Messages go away with Escape, which still does what else it does.
@@ -410,7 +412,7 @@ priv fn App.press(mut a: App, x: f32, y: f32, m: ui.Mods, clicks: u64, button: u
     }
     if a.menu is .Some(_) && !(s.act is .Item { .. } | .BarName { .. } | .CompactMenu) { a.menu = .None; return }
     // A press elsewhere shuts the breadcrumbs' list, and does what else it does.
-    if a.crumbing is .Some(_) && !(s.act is .Crumb { .. } | .CrumbRow { .. } | .CrumbSpace | .ListTrack { which: .Crumbs } | .ListThumb { which: .Crumbs }) { a.leave_crumbs(true) }
+    if a.crumbing is .Some(_) && !(s.act is .Crumb { .. } | .CrumbRow { .. } | .CrumbSpace | .ListTrack { which: .Crumbs } | .ListThumb { which: .Crumbs } | .ListAcross { which: .Crumbs }) { a.leave_crumbs(true) }
     if a.naming is .Some(_) && !(s.act is .Field { field } && field is .Name) { a.stop_naming() }
     if a.symbol is .Some(_) && !(s.act is .Field { field } && field is .Symbol) { a.stop_symbol() }
     if button is .Right || (button is .Left && m.ctrl && std.os.target() is .MacOs) { a.open_menu(x, y, s.act); return }
@@ -426,6 +428,9 @@ priv fn App.press(mut a: App, x: f32, y: f32, m: ui.Mods, clicks: u64, button: u
         .ColorPart { part } => if part > 0 { a.press_color(part, x, y) }
         .ColorForm => a.cycle_color()
         .PageButton { file, limit } => a.page_button(file, limit)
+        .ViewLink { file, at } => a.take_view_link(file, at)
+        .ViewZoom { file } => { let room = a.frame().groups[a.group].all; a.zoom_picture(file, if std.os.target() is .MacOs { m.opt } else { m.ctrl || m.cmd }, room) }
+        .ViewText { .. } => a.reopen_view(a.group, .Text)
         .ChatTitle => ()
         .ListSticky { which, at } => a.click_kept(which, at, x - s.at.x, clicks)
         .ListTrack { which } => a.press_bar(which, s.at, y, false)
@@ -442,7 +447,8 @@ priv fn App.press(mut a: App, x: f32, y: f32, m: ui.Mods, clicks: u64, button: u
         .ProblemFix { at } => a.take_problem_fix(at)
         .ProblemLink { at } => a.take_problem_link(at)
         .GroupEdge { row, part, down } => if clicks > 1 { a.run(.EvenGroups) } else { a.grab = .Edge { row, part, down } }
-        .TermText => a.press_term(x, y, m, clicks)
+        .TermText => { if a.panel_term() is .Some(k) { a.term_at = a.terms[k].id; a.press_term(x, y, m, clicks) } }
+        .TermIn { id } => { for g in 0..a.groups.len() { if a.term_in_front(g) is .Some(k) && a.terms[k].id == id { a.to_group(g); a.term_at = id; a.press_term(x, y, m, clicks); break } } }
         .TermEdge { part } => a.grab = .TermEdge { part, by: x - (s.at.x + s.at.w / 2.0) }
         .Chat { act: .Talk } => a.press_chat_talk(x, y, m, clicks)
         .Dots { group } => {
@@ -484,16 +490,16 @@ pub fn App.do_act(mut a: App, act: Act, clicks: u64) needs { std.sys.Fs, std.os.
     match act {
         .Pref { .. } => ()
         .Modal { what } => if what == 1 { a.modal_to_editors() } else if what == 2 { a.close_modal() }
-        .PageButton { .. } => ()
+        .PageButton { .. } | .ViewLink { .. } | .ViewZoom { .. } | .ViewText { .. } => ()
         .ChatTitle => ()
         .TermPick { at } => { a.term_at = a.terms[at].id; a.focus = .Term }
-        .TermEnd { at } => { let id = a.terms[at].id; a.drop_term(id) }
+        .TermEnd { at } => { let id = a.terms[at].id; a.kill_term(id) }
         .PeekLine { at } => a.press_peek(at, clicks)
         .PeekTitle => a.leave_peek_for()
         .PeekCode => { a.focus = .Peek; a.peek_code_focus(); if clicks > 1 && !a.peek_options().stable_peek { a.leave_peek_for() } }
         .PeekList => a.focus = .Peek
         .PeekClose => a.close_peek(true)
-        .None | .PeekBody | .GroupEdge { .. } | .SideEdge | .DockEdge | .ReposEdge | .OpenEdge | .TermText | .TermEdge { .. } | .Text { .. } | .Gutter { .. } | .ProblemCol { .. } | .ProblemFix { .. } | .ProblemLink { .. } | .Thumb { .. } | .Map { .. } | .Across { .. } | .TabScroll { .. } | .CrumbThumb { .. } | .CentreEdge { .. } | .Track { .. } | .ListAcross { .. } => ()
+        .None | .PeekBody | .GroupEdge { .. } | .SideEdge | .DockEdge | .ReposEdge | .OpenEdge | .TermText | .TermIn { .. } | .TermEdge { .. } | .Text { .. } | .Gutter { .. } | .ProblemCol { .. } | .ProblemFix { .. } | .ProblemLink { .. } | .Thumb { .. } | .Map { .. } | .Across { .. } | .TabScroll { .. } | .CrumbThumb { .. } | .CentreEdge { .. } | .Track { .. } | .ListAcross { .. } => ()
         .UnpinTab { group, at } => a.unpin_tab(group, at)
         .EmptyGroup { group } => { a.to_group(group); a.focus = .Editor }
         .GroupDo { group, cmd } => { a.to_group(group); a.focus = .Editor; a.run(cmd) }
@@ -768,6 +774,7 @@ priv fn App.wheel(mut a: App, x: f32, y: f32, dx: f32, dy: f32, m: ui.Mods) need
         let n = a.groups[g].at
         let was = a.groups[g].tabs[n]
         if a.multi_of(was.file) is .Some(k) { a.multi_scroll(k, dy); return }
+        if a.viewer_wheel(was.file, dx, dy) || a.wheel_term_page(was.file, x, y, dy) { return }
         let fmt = match a.index(was.file) { .Some(i) => a.format_of(i), .None => a.settings.base.clone() }
         if fmt.wheel_zoom && dy != 0.0 && (if std.os.target() is .MacOs { m.cmd } else { m.ctrl }) { a.wheel_zoom(dy); return }
         let by = fmt.wheel * if m.opt { fmt.fast_wheel } else { 1.0 }
@@ -789,7 +796,7 @@ priv fn App.wheel(mut a: App, x: f32, y: f32, dx: f32, dy: f32, m: ui.Mods) need
 pub fn App.pointer(a: App) -> Pointer {
     match a.grab {
         .Side => .Across, .CentreEdge { .. } => .Across, .Chat => .Across, .TermEdge { .. } => .Across, .Edge { down, .. } => if down { .Down } else { .Across }, .Dock => if a.dock_at() is .Left | .Right { .Across } else { .Down }, .Text { .. } | .Box { .. } | .Term { .. } | .Cell | .ChatText { .. } => .Beam, .Thumb { .. } | .Map { .. } | .Across { .. } | .ListAcross { .. } | .TermMouse | .Lifted { .. } | .TabScroll { .. } | .CrumbScroll { .. } | .List { .. } => .Arrow, .OpenEdge => .Down, .Repos => .Down, .ProblemCol { .. } => .Across
-        .None => match a.canvas.hit(a.canvas.mouse_x, a.canvas.mouse_y) { .Some(s) => if s.act is .TermText && a.term_link is .Some(_) { .Hand } else { s.pointer }, .None => .Arrow }
+        .None => match a.canvas.hit(a.canvas.mouse_x, a.canvas.mouse_y) { .Some(s) => if (s.act is .TermText | .TermIn { .. }) && a.term_link is .Some(_) { .Hand } else { s.pointer }, .None => .Arrow }
     }
 }
 

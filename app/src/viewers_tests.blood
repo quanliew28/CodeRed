@@ -1,0 +1,161 @@
+namespace codered
+
+const VWR_PNG: str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+
+priv fn vwr_write(path: str, text: str) needs { std.sys.Fs } { assert (try write(path, text)).is_ok() }
+priv fn vwr_png(path: str) needs { std.sys.Fs } {
+    let .Some(raw) = from_base64(VWR_PNG) else { assert false; return }
+    assert (try std.sys.Fs.write_atomic(path, raw.view_of())).is_ok()
+}
+priv fn App.vwr_set(mut a: App, body: str) { a.settings = Settings.parse("{ $body }") }
+priv fn App.vwr_page(a: App) -> str { match a.here() { .Some(i) => a.files[i].page.clone(), .None => "" } }
+priv fn App.vwr_close(mut a: App) needs { std.sys.Fs, std.os.Libc, std.sys.Process } { a.run(.CloseThis) }
+priv fn App.vwr_paint(mut a: App) { a.w = 1000.0; a.h = 700.0; a.paint() }
+priv fn App.vwr_words(a: App) -> str {
+    let .Some(k) = a.viewer_here() else { return "" }
+    std.text.join([match p { .Words { all, .. } => prose_words(all), .Picture { said, path, .. } => "<${if path.is_empty() { said } else { "picture" }}>" } for p in a.viewers[k].pieces], "\n")
+}
+
+test "workbench.editorAssociations opens Markdown in its preview" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            vwr_write("$dir/a.md", "# Title\n\nSome *words*.\n")
+            assert a.open("$dir/a.md") && a.vwr_page().is_empty()
+            a.vwr_close()
+            a.vwr_set("\"workbench.editorAssociations\": { \"*.md\": \"vscode.markdown.preview.editor\" }")
+            assert a.open("$dir/a.md") && a.vwr_page().starts_with("mdpreview:")
+            assert a.files.len() == 1 && a.vwr_words() == "Title\nSome words."
+            a.vwr_close()
+            assert a.files.is_empty()
+            a.vwr_set("\"workbench.editorAssociations\": { \"*.md\": \"nonsense\" }")
+            assert a.open("$dir/a.md") && a.vwr_page().is_empty()
+        }?
+    }
+}
+
+test "the Markdown preview follows what is typed, fetches nothing and keeps pictures to the folder" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            vwr_png("$dir/in.png")
+            vwr_png("$dir/../out.png")
+            vwr_write("$dir/a.md", "![in](in.png)\n![out](../out.png)\n![far](https://example.com/x.png)\n```\n![code](in.png)\n```\n")
+            assert a.open("$dir/a.md")
+            a.run(.MarkdownPreview { side: true })
+            assert a.groups.len() == 2 && a.vwr_page().starts_with("mdpreview:")
+            let seen = a.vwr_words()
+            assert seen.starts_with("<picture>\n<[out: picture outside the open folders, not shown]>\n<[far: remote picture, not fetched]>")
+            assert seen.contains("![code](in.png)")
+            a.vwr_paint()
+            a.to_group(0)
+            a.focus = .Editor
+            a.keys("=typed")
+            a.follow_viewers()
+            a.to_group(1)
+            assert a.vwr_words().contains("typed")
+        }?
+    }
+}
+
+test "a link in the preview opens a file, goes to a heading or asks before the web" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            vwr_write("$dir/b.txt", "b\n")
+            vwr_write("$dir/a.md", "[b](b.txt) [web](https://example.com/p) [down](#far-away) [no](command:x)\n\n${"line\n\n".repeat(80)}## Far away\n\n${"more\n\n".repeat(80)}")
+            a.vwr_set("\"workbench.editorAssociations\": { \"*.md\": \"vscode.markdown.preview.editor\" }, \"workbench.trustedDomains.promptInTrustedWorkspace\": true")
+            assert a.open("$dir/a.md")
+            a.vwr_paint()
+            let .Some(k) = a.viewer_here() else { assert false; return }
+            let file = a.viewers[k].file
+            assert a.viewers[k].links.len() == 3
+            a.take_view_link(file, 2)
+            assert a.viewers[k].top > 100.0
+            a.take_view_link(file, 1)
+            assert a.question is .Some(_) && a.link == "https://example.com/p"
+            a.question = .None
+            a.take_view_link(file, 0)
+            assert a.here() is .Some(i) && a.files[i].name == "b.txt"
+        }?
+    }
+}
+
+test "the picture preview says its zoom, dimensions and size as upstream does" {
+    assert picture_said(0.0, 10, 20, 5) == "Whole Image   10x20   5B"
+    assert picture_said(1.5, 1, 1, 1536) == "150%   1x1   1.50KB"
+    assert picture_said(0.4, 1, 1, 3 * 1024 * 1024 + 52429) == "40%   1x1   3.05MB"
+}
+
+test "a picture opens in the picture preview unless the settings name the text editor" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            vwr_png("$dir/a.png")
+            assert a.open("$dir/a.png") && a.vwr_page().starts_with("imgpreview:")
+            let .Some(k) = a.viewer_here() else { assert false; return }
+            assert a.viewers[k].w == 1 && a.viewers[k].h == 1
+            a.vwr_paint()
+            let file = a.viewers[k].file
+            a.zoom_picture(file, false, rect(0.0, 0.0, 500.0, 500.0))
+            assert a.viewers[k].zoom == 1.5
+            a.zoom_picture(file, true, rect(0.0, 0.0, 500.0, 500.0))
+            assert a.viewers[k].zoom == 1.0
+            let art = Art { key: a.viewers[k].key.clone(), file: "", root: "", letter: 0, em: 0.0, ink: .None, at: rect(0.0, 0.0, 1.0, 1.0) }
+            assert a.viewer_picture(art) is .Some((1, 1, _))
+            a.vwr_close()
+            a.vwr_set("\"workbench.editorAssociations\": { \"*.png\": \"default\" }")
+            assert a.open("$dir/a.png") && !a.vwr_page().starts_with("imgpreview:")
+            a.vwr_close()
+            a.vwr_set("\"workbench.editor.defaultBinaryEditor\": \"default\"")
+            assert a.open("$dir/a.png") && a.vwr_page().is_empty()
+            a.vwr_close()
+            a.vwr_set("\"workbench.editor.defaultBinaryEditor\": \"imagePreview.previewEditor\"")
+            vwr_write("$dir/broken.png", "no picture\u{0}")
+            assert a.open("$dir/broken.png")
+            let .Some(b) = a.viewer_here() else { assert false; return }
+            assert a.viewers[b].w == 0
+        }?
+    }
+}
+
+test "Reopen Editor With offers the previews and keeps unsaved text" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            vwr_write("$dir/a.md", "x\n")
+            assert a.open("$dir/a.md")
+            assert std.text.join([k.label() for k in a.editor_kinds(a.group)], ",") == "Text Editor,Markdown Preview"
+            a.set_editor_kind(a.group, .Preview)
+            assert a.groups[0].tabs.len() == 1 && a.vwr_page().starts_with("mdpreview:")
+            assert a.current_editor_kind(a.group).label() == "Markdown Preview"
+            a.set_editor_kind(a.group, .Text)
+            assert a.groups[0].tabs.len() == 1 && a.vwr_page().is_empty() && a.files.len() == 1
+            a.keys("=y")
+            a.set_editor_kind(a.group, .Preview)
+            assert a.groups[0].tabs.len() == 2 && a.vwr_words() == "yx"
+        }?
+    }
+}
+
+test "startupEditor readme shows the preview" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            vwr_write("$dir/README.md", "# Hello\n")
+            a.vwr_set("\"workbench.startupEditor\": \"readme\"")
+            a.open_startup()
+            assert a.vwr_page().starts_with("mdpreview:") && a.files[0].name == "Preview README.md"
+        }?
+    }
+}
+
+test "autoLockGroups locks a group opened with a preview" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            vwr_write("$dir/a.txt", "a\n")
+            vwr_write("$dir/a.md", "a\n")
+            a.vwr_set("\"workbench.editor.autoLockGroups\": { \"vscode.markdown.preview.editor\": true }")
+            assert a.open("$dir/a.txt")
+            a.run(.Split)
+            a.run(.CloseThis)
+            assert a.open("$dir/a.md")
+            a.run(.MarkdownPreview { side: true })
+            assert a.groups[a.group].locked
+        }?
+    }
+}

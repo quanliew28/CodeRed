@@ -1,0 +1,539 @@
+/// The two editors that only show a file: the Markdown preview (`vscode.markdown.preview.editor`,
+/// from upstream's markdown-language-features) and the picture preview (`imagePreview.previewEditor`).
+/// Each is a page (see pages.blood), so it splits, moves, closes and comes back like any other tab.
+/// Nothing is fetched: a picture is shown only when it's a file, and one a Markdown file names only
+/// when it's inside an open folder.
+namespace codered
+
+pub const PREVIEW_ID: str = "vscode.markdown.preview.editor"
+pub const PICTURE_ID: str = "imagePreview.previewEditor"
+
+const PAGE_MD: str = "mdpreview:"
+const PAGE_PIC: str = "imgpreview:"
+/// What begins the key of a picture the window holds for a preview.
+priv const VIEW_KEY: str = "view:"
+
+/// No more of a Markdown file than this is shown, nor more pictures of it.
+priv const MD_MOST: u64 = 400_000
+priv const MD_PICTURES: u64 = 64
+/// A picture file larger than this, or with more pixels or a longer side, isn't decoded.
+priv const PIC_BYTES: u64 = 30_000_000
+priv const PIC_PIXELS: u64 = 40_000_000
+priv const PIC_SIDE: u64 = 8192
+priv const ZOOMS: [f32; 18] = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.5, 2.0, 3.0, 5.0, 7.0, 10.0, 15.0, 20.0]
+
+/// A piece of a Markdown file: words, or a picture that stands on a line of its own.
+pub enum MdPiece {
+    Words { all: Vec<Para>, slug: str }
+    /// `path` is empty when the picture isn't shown; `said` is then what stands for it.
+    Picture { path: str, key: str, w: f32, h: f32, said: str }
+}
+
+/// A piece with its place from the top of the text.
+pub struct MdLaid { pub top: f32, pub high: f32, pub page: Page = Page {}, pub piece: u64 }
+
+pub struct Viewer {
+    pub file: u64
+    /// The file shown.
+    pub source: str
+    pub picture: bool
+    pub pieces: Vec<MdPiece> = []
+    pub laid: Vec<MdLaid> = []
+    pub high: f32 = 0.0
+    pub top: f32 = 0.0
+    pub left: f32 = 0.0
+    /// A picture's scale; 0 fits it in.
+    pub zoom: f32 = 0.0
+    /// The picture: its size, and its key. A size of nothing means it can't be shown.
+    pub w: u64 = 0
+    pub h: u64 = 0
+    pub bytes: u64 = 0
+    pub key: str = ""
+    /// What was read: the file on disk, or the version of the open document.
+    pub read: u64 = 0
+    pub stamp: str = ""
+    pub wide: f32 = 0.0
+    /// Where the links painted lead.
+    pub links: Vec<str> = []
+}
+
+pub fn is_markdown(name: str) -> bool { ["md", "mkd", "mkdn", "mdwn", "mdown", "markdown", "markdn", "mdtxt", "mdtext", "litcoffee", "ron", "ronn", "workbook"].any({ (x: str) -> bool => x == extension(name) }) }
+
+/// The pictures that can be decoded.
+pub fn is_picture(name: str) -> bool { ["jpg", "jpe", "jpeg", "png", "bmp", "gif", "webp"].any({ (x: str) -> bool => x == extension(name) }) }
+
+/// The file a preview page shows, or "".
+pub fn viewed_path(page: str) -> str {
+    if page.starts_with(PAGE_MD) { page[PAGE_MD.len()..].clone() } else if page.starts_with(PAGE_PIC) { page[PAGE_PIC.len()..].clone() } else { "" }
+}
+
+pub fn App.viewer_of(a: App, file: u64) -> Option<u64> {
+    for k in 0..a.viewers.len() { if a.viewers[k].file == file { return .Some(k) } }
+    .None
+}
+
+/// The preview in front of the group with the keyboard.
+pub fn App.viewer_here(a: App) -> Option<u64> { match a.here() { .Some(i) => a.viewer_of(a.files[i].id), .None => .None } }
+
+/// The file of one of these pages: made if there is none, and left to the caller to show.
+priv fn App.viewer_file(mut a: App, path: str, picture: bool, title: str) -> u64 needs { std.sys.Fs } {
+    let page = "${if picture { PAGE_PIC } else { PAGE_MD }}$path"
+    for f in a.files { if f.page == page { return f.id } }
+    let doc = codered.core.Doc.from_str("")
+    doc.read_only = true
+    let i = a.add("", title, doc)
+    a.files[i].page = page
+    let id = a.files[i].id
+    // Those whose page has gone are dropped.
+    let old = std.mem.take(mut a.viewers)
+    for v in move old { if a.index(v.file) is .Some(_) { a.viewers.push(move v) } }
+    a.viewers.push(Viewer { file: id, source: path.clone(), picture })
+    a.read_viewer(a.viewers.len() - 1)
+    id
+}
+
+/// Shows `path` in a preview. `title` names the tab; without one it has the file's own name.
+pub fn App.open_viewer(mut a: App, path: str, picture: bool, peek: bool = false, title: str = "") needs { std.sys.Fs } {
+    let id = a.viewer_file(path, picture, if title.is_empty() { base_name(path) } else { title.clone() })
+    if peek && a.settings.preview { a.peek_at(id) } else { a.show(id) }
+}
+
+/// The editor a file opens in by the settings or by its kind, when it is one of these; true when
+/// it was shown so. A setting that names the text editor keeps the text editor.
+pub fn App.open_in_viewer(mut a: App, path: str, peek: bool) -> bool needs { std.sys.Fs } {
+    let name = base_name(path)
+    let named = a.associated_editor(path, name)
+    let picture = (named == PICTURE_ID && is_picture(name)) || (named.is_empty() && is_picture(name) && a.settings.parts.binary_editor != "default")
+    if !picture && !(named == PREVIEW_ID && is_markdown(name)) { return false }
+    let .Ok(s) = try std.sys.Fs.stat(path) else { return false }
+    if !(s.kind is .File) { return false }
+    a.open_viewer(path, picture, peek)
+    true
+}
+
+/// `markdown.showPreview` and `markdown.showPreviewToSide`.
+pub fn App.show_preview(mut a: App, side: bool) needs { std.sys.Fs, std.sys.Process } {
+    let .Some(i) = a.here() else { return }
+    let path = a.files[i].path.clone()
+    if path.is_empty() || !is_markdown(a.files[i].name) { return }
+    let name = a.files[i].name.clone()
+    if side {
+        let had = a.groups.len()
+        a.split_to(a.side_way())
+        if a.groups.len() > had { let here = a.groups[a.group].at; let front = a.groups[a.group].tabs[here].file; a.open_viewer(path, false, false, "Preview $name"); a.drop_other_tab(front); a.auto_lock(a.group) } else { a.open_viewer(path, false, false, "Preview $name") }
+    } else {
+        a.open_viewer(path, false, false, "Preview $name")
+    }
+}
+
+/// Takes the tab of `file` out of the group with the keyboard, which another tab is in front of.
+priv fn App.drop_other_tab(mut a: App, file: u64) {
+    let g = a.group
+    for k in 0..a.groups[g].tabs.len() { if a.groups[g].tabs[k].file == file && k != a.groups[g].at { a.drop_tab(g, k); return } }
+}
+
+/// Puts the tab of `path` shown one way in place of the one in front of group `g`. Text that isn't
+/// saved keeps its tab.
+pub fn App.reopen_view(mut a: App, g: u64, kind: EditorKind) needs { std.sys.Fs, std.sys.Process } {
+    let .Some(i) = a.front_file(g) else { return }
+    let was = a.files[i].id
+    let path = if a.viewer_of(was) is .Some(k) { a.viewers[k].source.clone() } else { a.files[i].path.clone() }
+    if path.is_empty() { return }
+    let dirty = a.files[i].doc.dirty()
+    a.to_group(g)
+    match kind {
+        .Preview | .Picture => a.open_viewer(path, kind is .Picture)
+        _ => {
+            let was_ungated = a.ungated
+            a.ungated = true
+            let open: Vec<u64> = [f.id for f in a.files if f.path == path]
+            if open.is_empty() {
+                let .Some(k) = a.load_file(path) else { a.ungated = was_ungated; return }
+                let id = a.files[k].id
+                a.show(id)
+            } else { a.show(open[0]) }
+            a.ungated = was_ungated
+        }
+    }
+    let front = a.groups[a.group].at
+    if a.groups[a.group].tabs[front].file != was && !dirty { a.drop_other_tab(was) }
+    a.focus = .Editor
+    a.menu = .None
+    a.stale = true
+}
+
+// --- reading -------------------------------------------------------------------------------------
+
+/// A path with its "." and ".." taken out.
+priv fn folded_path(p: str) -> str {
+    let out: Vec<str> = []
+    for part in p.split("/") {
+        if part == ".." { if !out.is_empty() { out.truncate(out.len() - 1) } } else if part != "." && !(part.is_empty() && !out.is_empty()) { out.push(part.clone()) }
+    }
+    std.text.join(out, "/")
+}
+
+priv fn plain_target(url: str) -> str {
+    let u = url.split("#")[0].split("?")[0].replace("%20", " ").replace("\\", "/")
+    if u.starts_with("file://") { codered.lsp.from_uri(u) ?? "" } else { u }
+}
+
+priv fn absolute(p: str) -> bool { p.starts_with("/") || (p.len() > 2 && p.byte(1) == ':') }
+
+priv fn App.beside_source(a: App, source: str, target: str) -> str {
+    // A leading "/" is the open folder's top, as upstream's preview reads it.
+    if target.starts_with("/") {
+        let root = a.root_of(source)
+        if !root.is_empty() { return folded_path(join(root, target[1..].clone())) }
+    }
+    folded_path(if absolute(target) { target.clone() } else { join(parent_of(source), target) })
+}
+
+/// Whether `path`, with links followed, is inside one of the open folders.
+priv fn App.inside_folders(a: App, path: str) -> bool needs { std.sys.Fs } {
+    let real = real_path(path)
+    for root in a.roots() {
+        if root.is_empty() { continue }
+        let top = real_path(root)
+        if real.starts_with(if top.ends_with("/") { top } else { "$top/" }) { return true }
+    }
+    false
+}
+
+/// The size of the picture in a file, its length, and what names this version of it.
+priv fn picture_of(path: str) -> Option<(u64, u64, u64, str)> needs { std.sys.Fs } {
+    let .Ok(s) = try std.sys.Fs.stat(path) else { return .None }
+    if !(s.kind is .File) || s.len > PIC_BYTES { return .None }
+    let got = try std.sys.Fs.read(path)
+    let .Ok(raw) = move got else { return .None }
+    let .Some(head) = image.probe(raw.view_of(), image.Caps { max_pixels: PIC_PIXELS }) else { return .None }
+    let (w, h) = (head.w.to_u64(), head.h.to_u64())
+    if w == 0 || h == 0 || w > PIC_SIDE || h > PIC_SIDE || w * h > PIC_PIXELS { return .None }
+    .Some((w, h, s.len, "$VIEW_KEY$path|${disk_mark(path)}"))
+}
+
+/// When and how long the file is now.
+priv fn disk_mark(path: str) -> str needs { std.sys.Fs } {
+    match try stamp_of(path) { .Ok(s) => "${s.modified}/${s.len}", .Err(_) => "gone" }
+}
+
+/// A line that is nothing but pictures, each maybe inside a link: what each is called and where
+/// it is.
+priv fn lone_pictures(line: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let rest = line.trim()
+    while !rest.is_empty() {
+        let linked = rest.starts_with("[![")
+        if !linked && !rest.starts_with("![") { return [] }
+        let from = if linked { 1 } else { 0 }
+        let .Some(shut) = until(rest, from + 2, "](") else { return [] }
+        let .Some(end) = until(rest, shut + 2, ")") else { return [] }
+        out.push((rest[from + 2..shut].clone(), rest[shut + 2..end].trim().split(" ")[0].replace("<", "").replace(">", "")))
+        let next = end + 1
+        if linked {
+            if !rest[next..].starts_with("](") { return [] }
+            let .Some(z) = until(rest, next + 2, ")") else { return [] }
+            next = z + 1
+        }
+        rest = rest[next..].trim()
+    }
+    out
+}
+
+/// A heading's anchor, as upstream's slugifier.ts makes it.
+pub fn heading_slug(text: str) -> str {
+    let out = ""
+    for ch in std.text.ascii_lower_str(text.trim()).chars() {
+        let c: u32 = ch
+        if c == 32 { out.push("-") } else if c == 45 || c == 95 || c >= 128 || (c >= 48 && c <= 57) || (c >= 97 && c <= 122) { out.push(std.text.from_scalar(c)) }
+    }
+    out
+}
+
+/// Takes a Markdown file apart: runs of words, split at headings, and the pictures between them.
+priv fn App.md_pieces(a: App, source: str, text: str) -> Vec<MdPiece> needs { std.sys.Fs } {
+    let out: Vec<MdPiece> = []
+    let held: Vec<str> = []
+    let slug = ""
+    let fence = ""
+    let pictures: u64 = 0
+    let most = if text.len() > MD_MOST { let n = MD_MOST; while n > 0 && !text.is_char_boundary(n) { n -= 1 }; text[..n].clone() } else { text.clone() }
+    for line in most.replace("\r\n", "\n").split("\n") {
+        let body = line.trim()
+        if !fence.is_empty() {
+            held.push(line.clone())
+            if body.starts_with(fence) { fence = "" }
+            continue
+        }
+        if body.starts_with("```") || body.starts_with("~~~") { fence = body[..3].clone(); held.push(line.clone()); continue }
+        let lone = lone_pictures(body)
+        let head = body.starts_with("#")
+        if (head || !lone.is_empty()) && !held.is_empty() {
+            out.push(.Words { all: prose_of(std.text.join(held, "\n"), MD_MOST, true), slug: std.mem.take(mut slug) })
+            held.clear()
+        }
+        if head { slug = heading_slug(body.replace("#", " ").trim()) }
+        if lone.is_empty() { held.push(line.clone()); continue }
+        for (alt, url) in lone {
+            let far = leads(url) && !std.text.ascii_lower_str(url).starts_with("file://")
+            let path = if far { "" } else { a.beside_source(source, plain_target(url)) }
+            let why = if far { "remote picture, not fetched" } else if !a.inside_folders(path) { "picture outside the open folders, not shown" } else { "" }
+            let found: Option<(u64, u64, u64, str)> = if why.is_empty() && pictures < MD_PICTURES { picture_of(path) } else { .None }
+            match found {
+                .Some((w, h, _, key)) => { pictures += 1; out.push(.Picture { path, key, w: w.to_f32(), h: h.to_f32(), said: alt.clone() }) }
+                .None => out.push(.Picture { path: "", key: "", w: 0.0, h: 0.0, said: "[${if alt.is_empty() { "picture" } else { alt.clone() }}: ${if why.is_empty() { "picture that can't be shown" } else { why }}]" })
+            }
+        }
+    }
+    if !held.is_empty() { out.push(.Words { all: prose_of(std.text.join(held, "\n"), MD_MOST, true), slug: move slug }) }
+    out
+}
+
+/// The open document of a file, as an index.
+priv fn App.open_text(a: App, path: str) -> Option<u64> {
+    for i in 0..a.files.len() { if a.files[i].path == path { return .Some(i) } }
+    .None
+}
+
+/// Reads what viewer `k` shows again.
+priv fn App.read_viewer(mut a: App, k: u64) needs { std.sys.Fs } {
+    let source = a.viewers[k].source.clone()
+    a.stale = true
+    if a.viewers[k].picture {
+        a.viewers[k].stamp = disk_mark(source)
+        match picture_of(source) {
+            .Some((w, h, bytes, key)) => { a.viewers[k].w = w; a.viewers[k].h = h; a.viewers[k].bytes = bytes; a.viewers[k].key = key }
+            .None => { a.viewers[k].w = 0; a.viewers[k].h = 0; a.viewers[k].key = "" }
+        }
+        return
+    }
+    let text = match a.open_text(source) {
+        .Some(i) => { a.viewers[k].read = a.files[i].doc.version; a.viewers[k].stamp = "open"; a.files[i].doc.buf.all() }
+        .None => { a.viewers[k].read = 0; a.viewers[k].stamp = disk_mark(source); (try std.sys.Fs.read_text(source)).ok() ?? "" }
+    }
+    a.viewers[k].pieces = a.md_pieces(source, text)
+    // For a screen reader.
+    if a.index(a.viewers[k].file) is .Some(i) { a.files[i].doc = codered.core.Doc.from_str(text); a.files[i].doc.read_only = true }
+    a.viewers[k].wide = 0.0
+}
+
+/// Reads again what has changed since it was read, for the previews that are in front.
+pub fn App.follow_viewers(mut a: App) needs { std.sys.Fs } {
+    for g in 0..a.groups.len() {
+        if a.groups[g].tabs.is_empty() { continue }
+        let .Some(k) = a.viewer_of(a.groups[g].tabs[a.groups[g].at].file) else { continue }
+        let source = a.viewers[k].source.clone()
+        let changed = match a.open_text(source) {
+            .Some(i) => !a.viewers[k].picture && (a.viewers[k].stamp != "open" || a.viewers[k].read != a.files[i].doc.version)
+            .None => a.viewers[k].stamp != disk_mark(source)
+        }
+        if changed { a.read_viewer(k) }
+    }
+}
+
+// --- painting ------------------------------------------------------------------------------------
+
+priv fn App.lay_viewer(mut a: App, k: u64, wide: f32) {
+    if a.viewers[k].wide == wide { return }
+    let laid: Vec<MdLaid> = []
+    let y: f32 = 0.0
+    for n in 0..a.viewers[k].pieces.len() {
+        let one: MdLaid = match a.viewers[k].pieces[n] {
+            .Words { all, .. } => { let page = Page {}; a.flow_all(mut page, all, wide, wide); MdLaid { top: y, high: page.h, page: move page, piece: n } }
+            .Picture { path, w, h, .. } => {
+                let high = if path.is_empty() { PROSE_LINE } else { h * std.f32.min(1.0, wide / std.f32.max(w, 1.0)) }
+                MdLaid { top: y, high, piece: n }
+            }
+        }
+        y += one.high + 10.0
+        laid.push(move one)
+    }
+    a.viewers[k].laid = move laid
+    a.viewers[k].high = y
+    a.viewers[k].wide = wide
+}
+
+/// Paints a preview page over `at`. False when the page isn't one.
+pub fn App.paint_viewer(mut a: App, i: u64, at: ui.Rect) -> bool {
+    let .Some(k) = a.viewer_of(a.files[i].id) else { return false }
+    a.canvas.sheet(at, .Some(a.theme.bg))
+    if a.viewers[k].picture { a.paint_picture(k, at) } else { a.paint_markdown(k, at) }
+    true
+}
+
+priv fn App.paint_markdown(mut a: App, k: u64, at: ui.Rect) {
+    let t = a.theme
+    let file = a.viewers[k].file
+    let wide = std.f32.max(std.f32.min(at.w - 52.0, 900.0), 40.0)
+    a.lay_viewer(k, wide)
+    let top = std.f32.clamp(a.viewers[k].top, 0.0, std.f32.max(a.viewers[k].high - at.h + 40.0, 0.0))
+    a.viewers[k].top = top
+    let left = at.x + 26.0
+    let first = at.y + 16.0 - top
+    let bottom = at.y + at.h
+    let links: Vec<str> = []
+    let laid = std.mem.take(mut a.viewers[k].laid)
+    for one in laid {
+        let y = first + one.top
+        if y + one.high < at.y || y > bottom { continue }
+        match a.viewers[k].pieces[one.piece] {
+            .Picture { path, key, w, h, said } => {
+                if path.is_empty() { a.canvas.text(left, y + 2.0, said, T_SMALL, t.dim) } else {
+                    let scale = std.f32.min(1.0, wide / std.f32.max(w, 1.0))
+                    a.canvas.picture(Art { key: key.clone(), file: "", root: "", letter: 0, em: 0.0, ink: .None, at: rect(left, y, w * scale, h * scale) })
+                }
+            }
+            .Words { .. } => for ri in 0..one.page.rows.len() {
+                let (down, tall, row) = one.page.rows[ri]
+                let z = y + down
+                if z + tall < at.y || z > bottom { continue }
+                match row {
+                    .Rule => a.canvas.fill(rect(left, z, wide, 1.0), t.line)
+                    .Acts => ()
+                    .Code { text, spans, looks, part } => {
+                        let ty = Type { face: a.code_face(), pt: a.settings.font_size }
+                        a.canvas.fill(rect(left - 6.0, z, wide + 12.0, tall), t.hover)
+                        a.paint_line(text, spans, [], part, left, z + (tall - line_box(ty)) / 2.0, 0, 10_000, 4, ty, [], looks)
+                    }
+                    .Inks { all } => for s in all {
+                        if s.said.code { a.canvas.fill(rect(left + s.x - 1.0, z + 1.0, s.w + 2.0, tall - 2.0), t.hover, 3.0) }
+                        let linked = !s.said.link.is_empty()
+                        if linked {
+                            let _ = a.canvas.spot(rect(left + s.x, z, s.w, tall), .ViewLink { file, at: links.len() }, .Hand)
+                            links.push(s.said.link.clone())
+                        }
+                        a.canvas.text(left + s.x, z + (tall - line_box(s.ty)) / 2.0, s.said.text, s.ty, if linked { t.accent } else { t.text })
+                    }
+                }
+            }
+        }
+    }
+    a.viewers[k].laid = move laid
+    a.viewers[k].links = move links
+}
+
+/// The scale a picture is drawn at.
+pub fn App.picture_scale(a: App, k: u64, at: ui.Rect) -> f32 {
+    let v = a.viewers[k]
+    if v.zoom > 0.0 { return v.zoom }
+    std.f32.min(1.0, std.f32.min((at.w - 20.0) / v.w.to_f32(), (at.h - 40.0) / v.h.to_f32()))
+}
+
+priv fn App.paint_picture(mut a: App, k: u64, at: ui.Rect) {
+    let t = a.theme
+    let file = a.viewers[k].file
+    if a.viewers[k].w == 0 {
+        let _ = a.canvas.label(rect(at.x + 20.0, at.y + 20.0, at.w - 40.0, 22.0), "An error occurred while loading the image.", T_UI, t.text)
+        a.button(rect(at.x + 20.0, at.y + 52.0, 160.0, 28.0), "Open in Text Editor", .ViewText { file }, false)
+        return
+    }
+    let room = rect(at.x, at.y, at.w, std.f32.max(at.h - 22.0, 1.0))
+    let scale = std.f32.max(a.picture_scale(k, at), 0.01)
+    let (w, h) = (a.viewers[k].w.to_f32() * scale, a.viewers[k].h.to_f32() * scale)
+    let left = std.f32.clamp(a.viewers[k].left, 0.0, std.f32.max(w - room.w, 0.0))
+    let top = std.f32.clamp(a.viewers[k].top, 0.0, std.f32.max(h - room.h, 0.0))
+    a.viewers[k].left = left
+    a.viewers[k].top = top
+    let x = if w < room.w { room.x + (room.w - w) / 2.0 } else { room.x - left }
+    let y = if h < room.h { room.y + (room.h - h) / 2.0 } else { room.y - top }
+    let key = a.viewers[k].key.clone()
+    let _ = a.canvas.spot(room, .ViewZoom { file }, .Arrow)
+    a.canvas.picture(Art { key, file: "", root: "", letter: 0, em: 0.0, ink: .None, at: rect(x, y, w, h) })
+    // Upstream says these in the status bar.
+    let v = a.viewers[k]
+    let said = picture_said(v.zoom, v.w, v.h, v.bytes)
+    let _ = a.canvas.label(rect(at.x + 10.0, at.y + at.h - 20.0, at.w - 20.0, 18.0), said, T_SMALL, t.dim)
+}
+
+/// The zoom, dimensions and size, in upstream's words.
+pub fn picture_said(zoom: f32, w: u64, h: u64, bytes: u64) -> str {
+    let zoomed = if zoom > 0.0 { "${(zoom * 100.0 + 0.5).to_u64()}%" } else { "Whole Image" }
+    "$zoomed   ${w}x$h   ${byte_size(bytes)}"
+}
+
+/// Upstream's `ByteSize.formatSize`: two places above bytes.
+priv fn byte_size(n: u64) -> str {
+    if n < 1024 { return "${n}B" }
+    let (one, unit): (u64, str) = if n < 1024 * 1024 { (1024, "KB") } else if n < 1024 * 1024 * 1024 { (1024 * 1024, "MB") } else { (1024 * 1024 * 1024, "GB") }
+    let hundredths = (n % one * 100 + one / 2) / one
+    let whole = n / one + hundredths / 100
+    let part = hundredths % 100
+    "$whole.${part / 10}${part % 10}$unit"
+}
+
+/// A press on a picture: one step closer, or with Alt one step away.
+pub fn App.zoom_picture(mut a: App, file: u64, out: bool, at: ui.Rect) {
+    let .Some(k) = a.viewer_of(file) else { return }
+    if a.viewers[k].w == 0 { return }
+    let now = a.picture_scale(k, at)
+    let next = now
+    if out { for z in ZOOMS { if z < now - 0.001 { next = z } } } else { for z in ZOOMS { if z > now + 0.001 { next = z; break } } }
+    a.viewers[k].zoom = next
+    a.stale = true
+}
+
+pub fn App.viewer_wheel(mut a: App, file: u64, dx: f32, dy: f32) -> bool {
+    let .Some(k) = a.viewer_of(file) else { return false }
+    a.viewers[k].top = std.f32.max(a.viewers[k].top + dy, 0.0)
+    a.viewers[k].left = std.f32.max(a.viewers[k].left + dx, 0.0)
+    a.stale = true
+    true
+}
+
+/// True when the key scrolled the preview in front.
+pub fn App.viewer_key(mut a: App, c: str) -> bool {
+    if !(a.focus is .Editor) { return false }
+    let .Some(k) = a.viewer_here() else { return false }
+    let by: f32 = match c { "up" => -40.0, "down" => 40.0, "pageup" => -400.0, "pagedown" => 400.0, "home" => -1_000_000.0, "end" => 1_000_000.0, _ => return false }
+    let file = a.viewers[k].file
+    a.viewer_wheel(file, 0.0, by)
+}
+
+/// A link of a preview was pressed.
+pub fn App.take_view_link(mut a: App, file: u64, at: u64) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let .Some(k) = a.viewer_of(file) else { return }
+    if at >= a.viewers[k].links.len() { return }
+    let url = a.viewers[k].links[at].clone()
+    let source = a.viewers[k].source.clone()
+    if url.starts_with("#") {
+        let want = heading_slug(url[1..])
+        for one in a.viewers[k].laid {
+            if a.viewers[k].pieces[one.piece] is .Words { slug, .. } && slug == want { a.viewers[k].top = one.top; a.stale = true; return }
+        }
+        return
+    }
+    if leads(url) { a.follow_url(url, !a.root_of(source).is_empty()); return }
+    let path = a.beside_source(source, plain_target(url))
+    let .Ok(s) = try std.sys.Fs.stat(path) else { a.say("${base_name(path)} isn't there."); return }
+    if s.kind is .File { let _ = a.open(path) }
+}
+
+// --- for the window ------------------------------------------------------------------------------
+
+/// The pixels of a preview's picture for the window to keep: width, height and RGBA.
+pub fn App.viewer_picture(a: App, art: Art) -> Option<(u64, u64, Vec<u8>)> needs { std.sys.Fs } {
+    if !art.key.starts_with(VIEW_KEY) { return .None }
+    let rest = art.key[VIEW_KEY.len()..].clone()
+    let cut = rest.len()
+    while cut > 0 && rest.byte(cut - 1) != '|' { cut -= 1 }
+    if cut == 0 { return .None }
+    let got = try std.sys.Fs.read(rest[..cut - 1])
+    let .Ok(raw) = move got else { return .None }
+    if raw.len() > PIC_BYTES { return .None }
+    let .Ok(img) = try image.decode(raw.view_of(), image.Caps { max_pixels: PIC_PIXELS }) else { return .None }
+    let (w, h) = (img.w.to_u64(), img.h.to_u64())
+    if w > PIC_SIDE || h > PIC_SIDE || img.pixels.len() != w * h * 4 { return .None }
+    .Some((w, h, img.pixels.clone()))
+}
+
+/// Pictures the window holds that no preview has any more.
+pub fn App.old_view_pictures(a: App) -> Vec<str> {
+    if a.drawn.len() < 8 { return [] }
+    let held: Set<str> = Set.new()
+    for v in a.viewers {
+        if a.index(v.file) is .None { continue }
+        let _ = held.insert(v.key.clone())
+        for p in v.pieces { if p is .Picture { key, .. } { let _ = held.insert(key.clone()) } }
+    }
+    [key.clone() for key in a.drawn.keys() if key.starts_with(VIEW_KEY) && !held.contains(key)]
+}

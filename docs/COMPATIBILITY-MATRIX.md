@@ -35,7 +35,7 @@ PY
 |---|---|---|---|
 | core | 61 | 58 | 95% |
 | ui | 27 | 23 | 85% |
-| workbench | 114 | 105 | 92% |
+| workbench | 116 | 107 | 92% |
 | extensions | 6 | 0 | 0% |
 | platform | 12 | 3 | 25% |
 | performance | 11 | 11 | 100% |
@@ -261,6 +261,8 @@ PY
 | `workbench.activityBar.row` | P2 | TESTED | workbench.activityBar.location top and bottom | activityBar.autoHide does not apply: the five views cannot be hidden |
 | `workbench.scm.merge-editor` | P1 | TESTED | git.mergeEditor: both sides, a result begun from the base, a base view, checkboxes, layouts and the question before closing with conflicts |  |
 | `workbench.product-icon-theme` | P2 | TESTED | Product icon themes from extensions (workbench.productIconTheme) | Only icons with an upstream counterpart are replaced; woff2 fonts are not read; No picker command |
+| `workbench.editors.viewers` | P1 | TESTED | Markdown preview and picture preview as editors, with showPreview, editor associations and Reopen Editor With | Nothing is fetched; pictures a Markdown file names are shown only inside the open folders; No HTML, headings are not larger, SVG pictures are not drawn; A picture is not zoomed by the wheel, has no context menu or toolbar, and says its zoom, dimensions and size under the picture rather than in the status bar |
+| `workbench.editors.terminal` | P1 | TESTED | Terminals in the editor area: create, move to and from the panel, split, confirmOnKill | Terminal tabs don't come back when the window opens again; No dirty mark on a tab with a running program; On Windows a running shell is taken to have child processes |
 
 ## extensions
 

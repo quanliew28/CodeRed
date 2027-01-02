@@ -18,9 +18,9 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `scm` | 29 | 1 | 0 | 2 |
 | `search` | 31 | 0 | 1 | 3 |
 | `window` | 18 | 6 | 5 | 4 |
-| `workbench` | 113 | 20 | 16 | 37 |
+| `workbench` | 118 | 15 | 16 | 37 |
 | `zenMode` | 9 | 0 | 0 | 0 |
-| All | 647 | 59 | 34 | 87 |
+| All | 652 | 54 | 34 | 87 |
 
 ## Partly
 
@@ -66,24 +66,19 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `window.systemColorTheme` | default | What the system is set to is looked up within a second or two of a change on a Mac and Linux, and within 30 seconds on Windows. |
 | `window.title` | by platform | `${folderLocation}` is empty: upstream fills it from a label that a remote or an extension provides |
 | `workbench.activityBar.autoHide` | false | The primary side bar's views can't be unpinned, so only the secondary side bar, which holds Chat alone, ever has just one. |
-| `workbench.editor.autoLockGroups` | defaultAutoLockGroupConfiguration | Only the text editor (`default`) and the notebook editor exist to be listed. |
-| `workbench.editor.defaultBinaryEditor` | "" | Only `default` and `jupyter-notebook` can open a binary file without asking. |
 | `workbench.editor.dragToOpenWindow` | true | A dragged out editor opens in a new window, not where it is dropped or in a window under the pointer. |
 | `workbench.editor.historyBasedLanguageDetection` | true | The guesser, which weighs that history, is not upstream's model. |
 | `workbench.editor.languageDetection` | true | A hand-written guesser of sixteen languages stands in for the model upstream uses. |
 | `workbench.editor.mouseBackForwardToNavigate` | true | Mouse buttons 4 and 5 reach CodeRed on macOS only. |
 | `workbench.editor.newTabButton` | false | Its menu has the text file and Markdown entries; CodeRed has no chat editor or integrated browser. |
-| `workbench.editor.newWindowDimensions` | default | Maximized windows on macOS only, and a file with unsaved text can be moved into a new window but not copied. |
+| `workbench.editor.newWindowDimensions` | default | Maximized windows on macOS only, and a file with unsaved text copied into a new window is a second copy there, not one text shared with this window. |
 | `workbench.editor.preferHistoryBasedLanguageDetection` | false | The guesser, which weighs that history, is not upstream's model. |
-| `workbench.editorAssociations` |  | Only the text editor (`default`) and the notebook editor can be named. |
-| `workbench.list.horizontalScrolling` | false | The list beside a peek, the breadcrumbs lists and the debug console do not scroll sideways. |
+| `workbench.editorAssociations` |  | Only the text editor (`default`), the notebook editor, the Markdown preview and the picture preview can be named; upstream's Markdown Editor and its audio and video players are not there. |
 | `workbench.productIconTheme` | see source | Only CodeRed's icons with an upstream counterpart are replaced, where two of upstream's share one of ours only one is used, and woff2 fonts are not read. |
 | `workbench.reduceMotion` | auto | On Windows the system's choice is not read; elsewhere a change is noticed within a second or two. |
 | `workbench.secondarySideBar.defaultVisibility` | visibleInWorkspace | The secondary side bar holds the Chat view only; while the setting is not set and no agent is configured it stays closed, and a new installation does not show it in an empty window. |
-| `workbench.settings.openDefaultKeybindings` | false | The default shortcuts file lists CodeRed's own commands and keys, without `when` conditions. |
-| `workbench.settings.openDefaultSettings` | false | The defaults and the user's file are two editor groups, not one split editor, and list only the settings CodeRed reads; defaults that differ between systems or are made by code are mostly left out. |
+| `workbench.settings.openDefaultSettings` | false | The defaults and the user's file are two editor groups, not one split editor, and list only the settings CodeRed reads; some defaults that are made by code are left out. |
 | `workbench.settings.useSplitJSON` | false | The defaults and the user's file are two editor groups, not one split editor, and list only the settings CodeRed reads. |
-| `workbench.startupEditor` | welcomePage | `readme` opens the file as text, not a preview; `terminal` opens in the panel, not in the editor area, and only in a trusted folder. |
 | `workbench.tree.indent` | 8 | the explorer only; its folder marks take the room they always did |
 
 ## Doesn't apply
@@ -769,12 +764,14 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `workbench.commandPalette.showAskInChat` | true |
 | `workbench.editor.alwaysShowEditorActions` | false |
 | `workbench.editor.autoExpandMinimizedGroups` | true |
+| `workbench.editor.autoLockGroups` | defaultAutoLockGroupConfiguration |
 | `workbench.editor.centeredLayoutAutoResize` | true |
 | `workbench.editor.centeredLayoutFixedWidth` | false |
 | `workbench.editor.closeEmptyGroups` | true |
 | `workbench.editor.closeOnFileDelete` | false |
 | `workbench.editor.decorations.badges` | true |
 | `workbench.editor.decorations.colors` | true |
+| `workbench.editor.defaultBinaryEditor` | "" |
 | `workbench.editor.doubleClickTabToToggleEditorGroupSizes` | expand |
 | `workbench.editor.editorActionsLocation` | default |
 | `workbench.editor.empty.hint` | text |
@@ -829,6 +826,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `workbench.list.defaultFindMatchType` | fuzzy |
 | `workbench.list.defaultFindMode` | highlight |
 | `workbench.list.fastScrollSensitivity` | 5 |
+| `workbench.list.horizontalScrolling` | false |
 | `workbench.list.keyboardNavigation` | highlight |
 | `workbench.list.mouseWheelScrollSensitivity` | 1 |
 | `workbench.list.multiSelectModifier` | ctrlCmd |
@@ -860,9 +858,11 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `workbench.settings.alwaysShowAdvancedSettings` | product.quality !== 'stable' |
 | `workbench.settings.applyToAllProfiles` | [] |
 | `workbench.settings.editor` | ui |
+| `workbench.settings.openDefaultKeybindings` | false |
 | `workbench.settings.settingsSearchTocBehavior` | filter |
 | `workbench.shadows` | true |
 | `workbench.sideBar.location` | left |
+| `workbench.startupEditor` | welcomePage |
 | `workbench.statusBar.visible` | true |
 | `workbench.tips.enabled` | true |
 | `workbench.tree.collapseRecursive` | false |
