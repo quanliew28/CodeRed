@@ -19,6 +19,7 @@ import { CancellationToken, CancellationTokenSource } from '../base/common/cance
 import { CompletionItemKind } from '../editor/common/languages.js';
 import { parse as parseGlob } from '../base/common/glob.js';
 import { score } from '../editor/common/languageSelector.js';
+import { press, readViews, setFact, treeServes, watch } from './views.js';
 import { addColors, addType, decorate, dropType, forget, hoverAt, hovers, newIcons } from './decorations.js';
 
 const [hostFile, home, extensionsDir] = process.argv.slice(2);
@@ -151,9 +152,25 @@ async function findFiles(tops: string[], wanted: any[], unwanted: any[], most: n
 let tops: string[] = [];
 const patterns = (p: any): any[] => !p ? [] : Array.isArray(p) ? p.flatMap(patterns) : typeof p === 'string' || p.pattern && (p.base || p.baseUri) ? [p] : p.pattern ? patterns(p.pattern) : Object.entries(p).filter(([, v]) => v === true).map(([k]) => k);
 
+/** Opens a file, or a page in the browser, for an extension. */
+function openFor(u: any, options?: any) {
+	const uri = typeof u === 'string' ? URI.parse(u) : URI.revive(u);
+	if (!['file', 'http', 'https', 'mailto'].includes(uri.scheme)) { throw new Error(`CodeRed can't open ${uri.scheme}: addresses yet.`); }
+	const s = options?.selection; note('codered/open', { uri: uri.toString(), at: s ? { line: s.startLineNumber - 1, character: s.startColumn - 1 } : undefined, peek: options?.preview !== false && options?.pinned !== true }); return undefined;
+}
+/** Runs a command, whether an extension's or one of ours. */
+async function runCommand(id: string, args: any[]) {
+	await wake(`onCommand:${id}`); return commands.has(id) ? host('ExtHostCommands').$executeContributedCommand(id, ...args) : serves['MainThreadCommands.$executeCommand'](id, args);
+}
+
 const serves: Record<string, (...a: any[]) => any> = {
+	...treeServes,
+	'MainThreadTextEditors.$tryShowTextDocument': async (u, o) => {
+		openFor(u, o); const k = URI.revive(u).toString();
+		for (let n = 0; n < 100 && !shown.includes(k); n++) { await new Promise(y => setTimeout(y, 30)); } return shown.includes(k) ? editorId(k) : undefined;
+	},
 	'MainThreadWindow.$getInitialState': () => ({ isFocused: true, isActive: true }),
-	'MainThreadWindow.$openUri': (_u, text) => ask('window/showDocument', { uri: text ?? URI.revive(_u).toString(), external: true }).then(r => !!r?.success),
+	'MainThreadWindow.$openUri': (_u, text) => { openFor(text ?? _u); return true; },
 	'MainThreadWorkspace.$startFileSearch': async (folder, o, token) => {
 		const from = folder ? [URI.revive(folder).fsPath] : tops; const no = [...patterns(o?.excludePattern), ...(o?.disregardExcludeSettings ? [] : ['**/node_modules'])];
 		return (await findFiles(from, [...patterns(o?.includePattern), ...patterns(o?.filePattern)], no, o?.maxResults ?? 20000, token)).map(f => URI.file(f));
@@ -168,7 +185,9 @@ const serves: Record<string, (...a: any[]) => any> = {
 	'MainThreadCommands.$getCommands': () => [...commands],
 	'MainThreadCommands.$executeCommand': (id, args) => {
 		if (commands.has(id)) { return host('ExtHostCommands').$executeContributedCommand(id, ...(args?.value ?? args ?? [])); }
-		if (id === 'setContext' || id === '_setContext') { return undefined; }
+		const given = args?.value ?? args ?? [];
+		if (id === 'setContext' || id === '_setContext') { setFact(given[0], given[1]); return undefined; }
+		if (id === '_workbench.open' || id === 'vscode.open') { return openFor(given[0], Array.isArray(given[1]) ? given[1][1] : given[1]); }
 		return ask('codered/run', { id, arguments: args?.value ?? args ?? [] }).then(r => { if (r === null || r === undefined) { throw new Error(`command '${id}' not found`); } return undefined; });
 	},
 	'MainThreadMessageService.$showMessage': async (severity, message, _o, choices) => {
@@ -233,6 +252,13 @@ const languageOf = (f: string) => endings.get(path.basename(f).toLowerCase()) ??
 let rpc: RPCProtocol | undefined; let child: ChildProcess | undefined; let wire: PersistentProtocol | undefined; let folderKey = 'none'; let trusted = false;
 const host = (n: string): any => rpc!.getProxy((ExtHostContext as any)[n]);
 
+/** Puts the words of package.nls.json where a manifest has `%name%`, as upstream does for every string in it. */
+function translate(p: any, dir: string) {
+	let words: any; try { words = JSON.parse(fs.readFileSync(path.join(dir, 'package.nls.json'), 'utf8').replace(/^\ufeff/, '')); } catch { return; }
+	const walk = (o: any) => { for (const k of Object.keys(o)) { const v = o[k]; if (typeof v === 'string') { if (v.length > 2 && v.startsWith('%') && v.endsWith('%')) { const w = words[v.slice(1, -1)]; const t = typeof w === 'string' ? w : w?.message; if (typeof t === 'string') { o[k] = t; } } } else if (v && typeof v === 'object') { walk(v); } } };
+	walk(p);
+}
+
 function readExtensions() {
 	const out: any[] = []; let names: string[] = [];
 	try { names = fs.readdirSync(extensionsDir).sort(); } catch { }
@@ -242,7 +268,7 @@ function readExtensions() {
 		const dir = path.join(extensionsDir, n);
 		try {
 			const p = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8')); if (!p.publisher || !p.name || off.includes(`${p.publisher}.${p.name}`.toLowerCase())) { continue; }
-			addColors(p.contributes?.colors);
+			translate(p, dir); addColors(p.contributes?.colors);
 			for (const l of p.contributes?.languages ?? []) { languages.add(l.id); for (const e of [...(l.extensions ?? []), ...(l.filenames ?? [])]) { endings.set(e.toLowerCase(), l.id); } }
 			const limited = p.capabilities?.untrustedWorkspaces?.supported;
 			if (!trusted && limited !== true && limited !== 'limited') { continue; }
@@ -255,7 +281,7 @@ function readExtensions() {
 
 function activation(p: any) {
 	const c = p.contributes ?? {}; const list = (v: any) => Array.isArray(v) ? v : v ? [v] : [];
-	return [...new Set([...(p.activationEvents ?? []), ...list(c.commands).map((x: any) => `onCommand:${x.command}`), ...list(c.languages).filter((x: any) => x.configuration).map((x: any) => `onLanguage:${x.id}`)])];
+	return [...new Set([...(p.activationEvents ?? []), ...Object.values<any>(c.views ?? {}).flat().filter((x: any) => x?.id).map((x: any) => `onView:${x.id}`), ...list(c.commands).map((x: any) => `onCommand:${x.command}`), ...list(c.languages).filter((x: any) => x.configuration).map((x: any) => `onLanguage:${x.id}`)])];
 }
 
 const model = (): any => ({ contents: {}, keys: [], overrides: [] });
@@ -324,7 +350,9 @@ async function start(params: any) {
 			}
 		}) as any);
 	}
-	host('ExtHostConfiguration').$initializeConfiguration(settings(extensions, given.settings));
+	const all = settings(extensions, given.settings); const inside = (o: any, key: string) => key.split('.').reduce((x, k) => x?.[k], o);
+	readViews(extensions, { fonts: path.join(home, 'fonts'), note, host, wake, log, run: runCommand, setting: k => inside(all.workspace.contents, k) ?? inside(all.userLocal.contents, k) ?? inside(all.defaults.contents, k) }, folders.length, trusted);
+	host('ExtHostConfiguration').$initializeConfiguration(all);
 	host('ExtHostWorkspace').$initializeWorkspace(folders.length ? { id: folderKey, name: folders[0].name, folders } : null, 'editor', trusted);
 	await host('ExtHostExtensionService').$startExtensionHost({ versionId: 1, toRemove: [], toAdd: [], addActivationEvents: {}, myToRemove: [], myToAdd: [] });
 }
@@ -366,6 +394,8 @@ function noted(method: string, p: any) {
 		const tops = new Set<string>(extensions.flatMap(activation)); for (const e of ['*', 'onStartupFinished']) { if (tops.has(e)) { wake(e); } }
 		for (const e of tops) { if (e.startsWith('workspaceContains:')) { contains(e); } } return;
 	}
+	if (method === 'codered/watch') { watch(p.views); return; }
+	if (method === 'codered/press') { press(p).catch(e => { log(String(e?.stack ?? e)); note('window/showMessage', { type: 1, message: e?.message ?? String(e) }); }); return; }
 	const k = p.textDocument && URI.parse(p.textDocument.uri).toString(); const d = k && open.get(k);
 	if (method === 'textDocument/didOpen') {
 		const t = p.textDocument; if (d) { show(k, false); forget(k); host('ExtHostDocumentsAndEditors').$acceptDocumentsAndEditorsDelta({ removedDocuments: [d.uri] }); }

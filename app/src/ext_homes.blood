@@ -1,0 +1,466 @@
+/// The side panels extensions add: views with trees. The bridge keeps the trees (`exthost/src/views.ts`)
+/// and sends rows; here they're painted, and what's pressed goes back. All views of a panel are one
+/// list, each under a line that shuts it. Upstream's are viewsExtensionPoint.ts and treeView.ts.
+namespace codered
+
+@derive(Copy, Eq)
+pub enum HomeAct { Line { at: u64 }, Twist { at: u64 }, Check { at: u64 }, Deed { at: u64, n: u64 }, Space }
+
+/// A line of the list: a view's own, a row of its tree, or something it says.
+pub enum HomeLine {
+    Head { view: u64 }
+    Row { view: u64, row: u64 }
+    Say { view: u64, text: str, to: str, main: bool }
+}
+
+priv fn no_line() -> (str, str) { ("", "") }
+
+pub struct Homes {
+    pub all: Vec<codered.lsp.Home> = [],
+    pub trees: Map<str, codered.lsp.Twigs> = Map.new(),
+    /// The panel that shows, by its name; the view and row that are chosen ("" for the view's own line).
+    pub at: str = "",
+    pub on: (str, str) = no_line(),
+    pub top: f32 = 0.0,
+    pub high: f32 = 0.0,
+    /// Views that are shut.
+    pub shut: Vec<str> = [],
+    /// Which views the bridge was last told can be seen.
+    pub told: Vec<str> = [],
+    /// What the open menu does: a view, a row or "", and a command.
+    pub menu: Vec<(str, str, str)> = [],
+    /// The lines as they were last painted, by which clicks go.
+    pub lines: Vec<HomeLine> = [],
+    /// Whether something that's installed adds panels, and the folder with VS Code's icon font.
+    pub wanted: bool = false,
+    pub font: str = ""
+}
+
+/// Whether an installed extension adds a view, so that its code is started with the folder.
+fn any_views(home: str) -> bool needs { std.sys.Fs } {
+    let dir = join(home, "extensions")
+    let off = exts_off(home)
+    for e in (try std.sys.Fs.list(dir)).ok() ?? Vec.new<std.sys.DirEntry>() {
+        if !(e.kind is .Dir) || e.name.starts_with(".") { continue }
+        if read(small_text(join(join(dir, e.name), "package.json"))) is .Some(v) && !json_s(v, "main").is_empty() && !ext_is_off(off, v) && v.get_view("contributes") is .Some(c) && c.get_view("views") is .Some(w) && w.is_object() { return true }
+    }
+    false
+}
+
+fn App.home_talk(a: App) -> Option<u64> {
+    for t in 0..a.talks.len() { if a.talks[t].language == EXTENSIONS && !a.talks[t].retire { return .Some(t) } }
+    .None
+}
+
+/// The panel that shows, when it's an extension's.
+pub fn App.home_here(a: App) -> Option<u64> {
+    for k in 0..a.homes.all.len() { if a.homes.all[k].id == a.homes.at { return .Some(k) } }
+    .None
+}
+
+pub fn App.show_home(mut a: App, k: u64) {
+    if k >= a.homes.all.len() { return }
+    let id = a.homes.all[k].id.clone()
+    if a.homes.at != id { a.homes.at = id; a.homes.top = 0.0; a.homes.on = ("", "") }
+    a.side_open = true
+    a.panel = .Homes
+    a.focus = .Homes
+    a.stale = true
+}
+
+/// Once each turn: starts extensions that have panels, and says which views can be seen.
+pub fn App.mind_homes(mut a: App) {
+    if a.homes.wanted && !a.ext_command.is_empty() && !a.root.is_empty() && a.trusted() && a.home_talk() is .None { let _ = a.extension_talk(a.root.clone()) }
+    let .Some(t) = a.home_talk() else { return }
+    let now: Vec<str> = []
+    if a.side_open && a.panel is .Homes && a.home_here() is .Some(k) { now = [v.id.clone() for v in a.homes.all[k].views if v.tree && !a.homes.shut.contains(v.id)] }
+    if now == a.homes.told { return }
+    a.homes.told = now.clone()
+    a.talks[t].session.watch(now)
+}
+
+pub fn App.take_homes(mut a: App, all: Vec<codered.lsp.Home>) {
+    a.homes.all = all.clone()
+    a.home_commands()
+    if a.panel is .Homes && a.home_here() is .None { a.leave_homes() }
+    a.stale = true
+}
+
+pub fn App.take_twigs(mut a: App, view: str, tree: codered.lsp.Twigs) {
+    a.homes.trees.insert(view.clone(), tree.clone())
+    a.stale = true
+    if tree.pick.is_empty() { return }
+    a.homes.on = (view.clone(), tree.pick.clone())
+    a.homes.lines = a.home_lines()
+    a.home_in_view()
+}
+
+/// Each panel has a line in the command palette, by upstream's name for it.
+priv fn App.home_commands(mut a: App) {
+    a.commands.retain({ (c: Command) -> bool => !(c.cmd is .Home { .. }) })
+    for k in 0..a.homes.all.len() { a.commands.push(Command { cmd: .Home { n: k }, id: "workbench.view.extension.${a.homes.all[k].id}", title: "View: Show ${a.homes.all[k].title}", key: "" }) }
+}
+
+/// The extensions have stopped: their panels go.
+pub fn App.homes_gone(mut a: App) {
+    if a.panel is .Homes { a.leave_homes() }
+    a.homes.all.clear()
+    a.home_commands()
+    a.homes.trees = Map.new()
+    a.homes.told.clear()
+    a.homes.lines.clear()
+    a.stale = true
+}
+
+priv fn App.leave_homes(mut a: App) {
+    a.panel = .Files
+    if a.focus is .Homes { a.focus = .Editor }
+}
+
+/// One of our own commands, asked for by an extension by upstream's name.
+pub fn App.run_for_extension(mut a: App, t: u64, reply: str, command: str) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let found: Option<Cmd> = .None
+    // Upstream has one box for both on a Mac.
+    let command = if command == "workbench.action.files.openFileFolder" { "workbench.action.files.openFile" } else { command.clone() }
+    if a.talks[t].language == EXTENSIONS && !a.talks[t].retire { for c in a.commands { if c.id == command && found is .None { found = .Some(c.cmd) } } }
+    a.talks[t].session.ran(reply, found is .Some(_))
+    if found is .Some(c) { a.run(c) }
+}
+
+/// Opens a file or an address for an extension.
+pub fn App.open_for_extension(mut a: App, path: str, url: str, at: Option<codered.lsp.Pos>, peek: bool) needs { std.sys.Fs, std.sys.Process } {
+    if path.is_empty() { a.open_address(url, false); return }
+    if !(if peek { a.peek(path) } else { a.open(path) }) { return }
+    if at is .Some(p) { a.go_to(p.line, p.ch + 1) }
+    a.focus = .Editor
+}
+
+// --- the lines -------------------------------------------------------------------------------------
+
+/// `text` in pieces that fit `wide`.
+priv fn App.home_wrap(a: App, text: str, wide: f32) -> Vec<str> {
+    let out: Vec<str> = []
+    let line = ""
+    for word in text.split(" ") {
+        let more = if line.is_empty() { word.clone() } else { "$line $word" }
+        if !line.is_empty() && a.canvas.width(more, T_UI) > wide { out.push(line); line = word.clone() } else { line = more }
+    }
+    if !line.is_empty() { out.push(line) }
+    out
+}
+
+/// Text of view `v`, in as many lines as it takes, and what has somewhere to go on a line of its own.
+priv fn App.home_say(a: App, mut out: Vec<HomeLine>, v: u64, text: str, wide: f32) { for l in a.home_wrap(text, wide) { out.push(.Say { view: v, text: l.clone(), to: "", main: false }) } }
+priv fn App.home_greet(a: App, mut out: Vec<HomeLine>, v: u64, all: Vec<codered.lsp.Greeting>, wide: f32) {
+    for g in all { if g.to.is_empty() { a.home_say(mut out, v, g.text, wide) } else { out.push(.Say { view: v, text: g.text.clone(), to: g.to.clone(), main: g.main }) } }
+}
+
+/// Whether the views have lines of their own: as upstream, a panel with one view does without.
+priv fn App.home_parted(a: App, k: u64) -> bool { a.homes.all[k].views.len() > 1 }
+
+pub fn App.home_lines(a: App) -> Vec<HomeLine> {
+    let out: Vec<HomeLine> = []
+    let .Some(k) = a.home_here() else { return out }
+    let wide = std.f32.max(a.frame().side.w - 34.0, 60.0)
+    for v in 0..a.homes.all[k].views.len() {
+        let view = a.homes.all[k].views[v]
+        if a.home_parted(k) { out.push(.Head { view: v }); if a.homes.shut.contains(view.id) { continue } }
+        if !view.tree { a.home_say(mut out, v, "This view is a web page, which CodeRed can't show yet.", wide); continue }
+        let .Some(tree) = a.homes.trees.lookup(view.id) else { if view.welcome.is_empty() { a.home_say(mut out, v, "Loading...", wide) }; a.home_greet(mut out, v, view.welcome, wide); continue }
+        if !tree.message.is_empty() { a.home_say(mut out, v, tree.message, wide) }
+        for r in 0..tree.rows.len() { out.push(.Row { view: v, row: r }) }
+        if tree.rows.is_empty() && tree.message.is_empty() { a.home_greet(mut out, v, view.welcome, wide) }
+    }
+    out
+}
+
+/// What a line is about: its view and row.
+priv fn App.home_key(a: App, l: HomeLine) -> (str, str) {
+    let .Some(k) = a.home_here() else { return ("", "") }
+    let views = a.homes.all[k].views
+    match l {
+        .Head { view } => (if view < views.len() { views[view].id.clone() } else { "" }, "")
+        .Row { view, row } => {
+            if view >= views.len() { return ("", "") }
+            match a.homes.trees.lookup(views[view].id) { .Some(t) => if row < t.rows.len() { (views[view].id.clone(), t.rows[row].key.clone()) } else { ("", "") }, .None => ("", "") }
+        }
+        .Say { view, to, .. } => (if view < views.len() { views[view].id.clone() } else { "" }, if to.is_empty() { "\0" } else { "\0$to" })
+    }
+}
+
+priv fn App.home_twig(a: App, l: HomeLine) -> Option<codered.lsp.Twig> {
+    let (view, key) = a.home_key(l)
+    if !(l is .Row { .. }) { return .None }
+    if a.homes.trees.lookup(view) is .Some(t) { for r in t.rows { if r.key == key { return .Some(r.clone()) } } }
+    .None
+}
+
+pub fn App.home_at(a: App) -> Option<u64> {
+    if a.homes.on.0.is_empty() { return .None }
+    for i in 0..a.homes.lines.len() { if a.home_key(a.homes.lines[i]) == a.homes.on { return .Some(i) } }
+    .None
+}
+
+/// What can be done to a line: beside it, and in its menu.
+fn App.home_deeds(a: App, l: HomeLine) -> (Vec<codered.lsp.HomeDeed>, Vec<codered.lsp.HomeDeed>) {
+    let none: (Vec<codered.lsp.HomeDeed>, Vec<codered.lsp.HomeDeed>) = ([], [])
+    let .Some(k) = a.home_here() else { return none }
+    match l {
+        .Head { view } => if view < a.homes.all[k].views.len() { let v = a.homes.all[k].views[view]; (v.acts.clone(), v.more.clone()) } else { none }
+        .Row { view, .. } => {
+            let .Some(twig) = a.home_twig(l) else { return none }
+            match a.homes.trees.lookup(a.homes.all[k].views[view].id) { .Some(t) => if twig.kind < t.kinds.len() { (t.kinds[twig.kind].acts.clone(), t.kinds[twig.kind].more.clone()) } else { none }, .None => none }
+        }
+        .Say { .. } => none
+    }
+}
+
+// --- pressing ----------------------------------------------------------------------------------------
+
+priv fn App.home_press(mut a: App, view: str, row: str, what: str, command: str) {
+    if a.home_talk() is .Some(t) { a.talks[t].session.press_view(view, row, what, command) }
+}
+
+priv fn App.toggle_home_view(mut a: App, id: str) {
+    if a.homes.shut.contains(id) { a.homes.shut.retain({ (x: str) -> bool => x != id }) } else { a.homes.shut.push(id.clone()) }
+}
+
+pub fn App.home_act(mut a: App, act: HomeAct, clicks: u64) needs { std.sys.Fs } {
+    a.stale = true
+    a.focus = .Homes
+    let at = match act { .Line { at } | .Twist { at } | .Check { at } | .Deed { at, .. } => at, .Space => return }
+    if at == HOME_TOP { if act is .Deed { n, .. } && a.home_here() is .Some(k) && !a.homes.all[k].views.is_empty() { a.home_deed(.Head { view: 0 }, n) }; return }
+    if at >= a.homes.lines.len() { return }
+    let line = a.homes.lines[at].clone()
+    let (view, row) = a.home_key(line)
+    a.homes.on = (view.clone(), row.clone())
+    match act {
+        .Deed { n, .. } => a.home_deed(line, n)
+        .Check { .. } => a.home_press(view, row, "check", "")
+        .Twist { .. } => a.home_press(view, row, "turn", "")
+        _ => match line {
+            .Head { .. } => a.toggle_home_view(view)
+            .Say { to, .. } => if to.starts_with("command:") { if a.home_talk() is .Some(t) { a.talks[t].session.press_view(view, "", "", "", to) } } else if !to.is_empty() { a.open_address(to, false) }
+            .Row { .. } => if a.home_twig(line) is .Some(twig) {
+                // As upstream, a click also opens what's shut. What to do with the row itself is the extension's.
+                if twig.open > 0 && a.click_folds(clicks, false) { a.home_press(view, row, "turn", "") }
+                if a.click_opens(clicks) { a.home_press(view, row, "pick", "") }
+            }
+        }
+    }
+}
+
+/// Where a panel with one view has that view's actions: in the title.
+pub const HOME_TOP: u64 = 1_000_000_000
+
+/// Does the action `n` of those beside a line.
+priv fn App.home_deed(mut a: App, l: HomeLine, n: u64) {
+    let (acts, _) = a.home_deeds(l)
+    let (view, row) = a.home_key(l)
+    if n < acts.len() { a.home_press(view, row, "", acts[n].command) }
+}
+
+/// The menu of a line: what's beside it is there too, as it can't be reached by key otherwise.
+pub fn App.home_menu_items(mut a: App, act: HomeAct) -> Vec<(str, Cmd)> {
+    let at = match act { .Line { at } | .Twist { at } | .Check { at } | .Deed { at, .. } => at, .Space => HOME_TOP }
+    if at != HOME_TOP && at >= a.homes.lines.len() { return [] }
+    let line = if at == HOME_TOP { HomeLine.Head { view: 0 } } else { a.homes.lines[at].clone() }
+    let (view, row) = a.home_key(line)
+    if at != HOME_TOP { a.homes.on = (view.clone(), row.clone()) }
+    a.focus = .Homes
+    a.homes.menu.clear()
+    let out: Vec<(str, Cmd)> = []
+    let (acts, more) = a.home_deeds(line)
+    for d in acts { out.push((d.title.clone(), .HomeDeed { n: a.homes.menu.len() })); a.homes.menu.push((view.clone(), row.clone(), d.command.clone())) }
+    for d in more { out.push((d.title.clone(), .HomeDeed { n: a.homes.menu.len() })); a.homes.menu.push((view.clone(), row.clone(), d.command.clone())) }
+    out
+}
+
+pub fn App.home_menu_do(mut a: App, n: u64) {
+    if n >= a.homes.menu.len() { return }
+    let (view, row, command) = a.homes.menu[n].clone()
+    a.home_press(view, row, "", command)
+}
+
+pub fn App.home_key_press(mut a: App, c: str) -> bool needs { std.sys.Fs } {
+    if c == "escape" { a.focus = .Editor; a.stale = true; return true }
+    a.homes.lines = a.home_lines()
+    let n = a.homes.lines.len()
+    if n == 0 { return false }
+    // Text that's only said is passed over.
+    let stops = [i for i in 0..n if !(a.homes.lines[i] is .Say { to, .. } && to.is_empty())]
+    if stops.is_empty() { return false }
+    let here = a.home_at()
+    let k: u64 = 0
+    for i in 0..stops.len() { if here == Option<u64>.Some(stops[i]) { k = i } }
+    let at = stops[k]
+    let twig = a.home_twig(a.homes.lines[at])
+    let to = match c {
+        "down" => if here is .None { 0 } else { std.num.min(k + 1, stops.len() - 1) }
+        "up" => if k > 0 { k - 1 } else { 0 }
+        "home" => 0
+        "end" => stops.len() - 1
+        "enter" => { a.home_act(.Line { at }, 2); return true }
+        "space" => { a.home_act(if twig is .Some(x) && x.check > 0 { .Check { at } } else { .Line { at } }, 2); return true }
+        "right" => {
+            if twig is .Some(x) && x.open == 1 { a.home_act(.Twist { at }, 1); return true }
+            if a.homes.lines[at] is .Head { .. } && a.homes.shut.contains(a.homes.on.0) { a.home_act(.Line { at }, 1); return true }
+            std.num.min(k + 1, stops.len() - 1)
+        }
+        "left" => {
+            if twig is .Some(x) && x.open == 2 { a.home_act(.Twist { at }, 1); return true }
+            if a.homes.lines[at] is .Head { .. } { if !a.homes.shut.contains(a.homes.on.0) { a.home_act(.Line { at }, 1) }; return true }
+            // To the row this one is under, or else its view.
+            let depth = match twig { .Some(x) => x.depth, .None => 0 }
+            let up = k
+            while up > 0 { up -= 1; if a.homes.lines[stops[up]] is .Head { .. } || a.home_twig(a.homes.lines[stops[up]]) is .Some(x) && x.depth < depth { break } }
+            up
+        }
+        _ => return false
+    }
+    a.homes.on = a.home_key(a.homes.lines[stops[to]])
+    a.home_in_view()
+    a.stale = true
+    true
+}
+
+/// Scrolls to the chosen line.
+priv fn App.home_in_view(mut a: App) {
+    let .Some(at) = a.home_at() else { return }
+    let y = at.to_f32() * ROW_H
+    let h = std.f32.max(a.homes.high, ROW_H)
+    if y < a.homes.top { a.homes.top = y } else if y + ROW_H > a.homes.top + h { a.homes.top = y + ROW_H - h }
+}
+
+/// What a line or button is called, for screen readers and the box under the pointer.
+pub fn App.home_name(a: App, act: HomeAct) -> str {
+    let at = match act { .Line { at } | .Twist { at } | .Check { at } | .Deed { at, .. } => at, .Space => return "" }
+    if at != HOME_TOP && at >= a.homes.lines.len() { return "" }
+    let line = if at == HOME_TOP { HomeLine.Head { view: 0 } } else { a.homes.lines[at].clone() }
+    if act is .Deed { n, .. } { let (acts, _) = a.home_deeds(line); return if n < acts.len() { acts[n].title.clone() } else { "" } }
+    match line {
+        .Head { view } => match a.home_here() { .Some(k) => if view < a.homes.all[k].views.len() { let v = a.homes.all[k].views[view]; "${v.name}, ${if a.homes.shut.contains(v.id) { "closed" } else { "open" }}" } else { "" }, .None => "" }
+        .Say { text, .. } => text.clone()
+        .Row { .. } => match a.home_twig(line) { .Some(x) => "${x.name}${if x.note.is_empty() { "" } else { ", ${x.note}" }}${if x.open == 1 { ", closed" } else if x.open == 2 { ", open" } else { "" }}${if x.check == 1 { ", not ticked" } else if x.check == 2 { ", ticked" } else { "" }}", .None => "" }
+    }
+}
+
+/// What the box under the pointer says of a line.
+pub fn App.home_tip(a: App, act: HomeAct) -> str {
+    if act is .Line { at } && at < a.homes.lines.len() { return match a.home_twig(a.homes.lines[at]) { .Some(x) => if x.tip.is_empty() { x.name.clone() } else { x.tip.clone() }, .None => "" } }
+    if act is .Deed { .. } { a.home_name(act) } else { "" }
+}
+
+// --- painting ----------------------------------------------------------------------------------------
+
+/// Draws a picture `side` wide in the middle of `at`. False when there's none to draw.
+pub fn App.paint_face(mut a: App, f: codered.lsp.Face, at: ui.Rect, side: f32, ink: ui.Color, flat: bool = false) -> bool {
+    let dark = a.theme.dark
+    let c = if flat { ink } else { a.worn_ink(if dark { f.tint_dark } else { f.tint_light }) ?? ink }
+    let tone = "${byte_of(c.r)},${byte_of(c.g)},${byte_of(c.b)},${c.a}"
+    if f.letter > 0 {
+        let font = if f.font.is_empty() { join(a.homes.font, "codicon.ttf") } else { clean(f.font) }
+        let root = if f.font.is_empty() { a.homes.font.clone() } else { parent_of(font) }
+        if root.is_empty() { return false }
+        // Room around the letter, as some reach past their own square.
+        let box = side * 1.25
+        a.canvas.picture(Art { key: "$font|${f.letter}|$side|$tone", file: font, root, letter: f.letter.to_u32(), em: side, ink: .Some(c), at: rect(at.x + (at.w - box) / 2.0, at.y + (at.h - box) / 2.0, box, box) })
+        return true
+    }
+    let icon = if dark { f.dark } else { f.light }
+    if icon.is_empty() || !a.ext_icons.contains(icon) { return false }
+    // In the activity bar only its shape counts, as upstream.
+    a.canvas.picture(Art { key: "$EXT_ICON${(side * 10.0).to_u64()}:$icon${if flat { ":$tone" } else { "" }}", file: icon.clone(), root: "", letter: 0, em: 0.0, ink: if flat { .Some(c) } else { .None }, at: rect(at.x + (at.w - side) / 2.0, at.y + (at.h - side) / 2.0, side, side) })
+    true
+}
+
+/// The pictures of `deeds` from `right` to the left. Returns how far they reach.
+priv fn App.paint_deeds(mut a: App, deeds: Vec<codered.lsp.HomeDeed>, at: u64, right: f32, y: f32, high: f32, t: Theme) -> f32 {
+    let x = right - deeds.len().to_f32() * 22.0
+    for n in 0..deeds.len() {
+        let r = rect(x + n.to_f32() * 22.0, y + (high - 20.0) / 2.0, 20.0, 20.0)
+        let hot = a.canvas.spot(r, .Home { act: .Deed { at, n } }, .Hand)
+        if hot { a.canvas.fill(r, t.line, 4.0) }
+        let _ = a.paint_face(deeds[n].face, r, 14.0, if hot { t.text } else { t.dim })
+    }
+    x
+}
+
+pub fn App.paint_homes(mut a: App, at: ui.Rect) {
+    let t = a.skin(.Side)
+    a.canvas.sheet(at, .Some(t.side))
+    let .Some(k) = a.home_here() else { a.side_edge(at); return }
+    let parted = a.home_parted(k)
+    let title = a.homes.all[k].title.clone()
+    let right = at.x + at.w - 8.0
+    if !parted && !a.homes.all[k].views.is_empty() {
+        let v = a.homes.all[k].views[0].clone()
+        if v.name != title { title = "$title: ${v.name}" }
+        right = a.paint_deeds(v.acts, HOME_TOP, right, at.y + 6.0, 22.0, t)
+    }
+    let _ = a.canvas.label(rect(at.x + 14.0, at.y, std.f32.max(right - at.x - 18.0, 10.0), a.head_h()), a.head_words(std.text.ascii_upper_str(title)), T_HEAD, t.dim)
+
+    let list = rect(at.x, at.y + a.head_h(), at.w - 1.0, std.f32.max(at.h - a.head_h(), 0.0))
+    a.homes.lines = a.home_lines()
+    let n = a.homes.lines.len()
+    a.homes.high = list.h
+    a.homes.top = std.f32.clamp(a.homes.top, 0.0, std.f32.max((n + 1).to_f32() * ROW_H - list.h, 0.0))
+    a.canvas.sheet(list, .None)
+    let _ = a.canvas.spot(list, .Home { act: .Space }, .Arrow)
+    let chosen = a.home_at()
+    let first = (a.homes.top / ROW_H).to_u64()
+    for i in first..n {
+        let y = list.y + i.to_f32() * ROW_H - a.homes.top
+        if y >= list.y + list.h { break }
+        let r = rect(list.x, y, list.w, ROW_H)
+        let line = a.homes.lines[i].clone()
+        if line is .Say { to, .. } && to.is_empty() { if line is .Say { text, .. } { let _ = a.canvas.label(rect(r.x + 20.0, y, r.w - 26.0, ROW_H), text, T_UI, t.dim) }; continue }
+        let sel = chosen == Option<u64>.Some(i)
+        if line is .Say { text, main, .. } {
+            if main { a.button(rect(r.x + 14.0, y + 1.0, std.f32.max(r.w - 28.0, 20.0), ROW_H - 2.0), text, .Home { act: .Line { at: i } }, true) } else {
+                let _ = a.canvas.spot(rect(r.x + 20.0, y, a.canvas.width(text, T_UI), ROW_H), .Home { act: .Line { at: i } }, .Hand)
+                let _ = a.canvas.label(rect(r.x + 20.0, y, r.w - 26.0, ROW_H), text, T_UI, t.accent)
+            }
+            if sel && a.focus is .Homes { a.canvas.outline(rect(r.x + 12.0, y, r.w - 24.0, ROW_H), t.accent.with_alpha(0.0), t.accent, 3.0) }
+            continue
+        }
+        let hot = a.canvas.spot(r, .Home { act: .Line { at: i } }, .Hand)
+        if sel && a.focus is .Homes { a.canvas.outline(r, t.active, t.accent, 0.0) } else if sel { a.canvas.fill(r, t.active) } else if hot { a.canvas.fill(r, t.hover) }
+        let (acts, _) = a.home_deeds(line)
+        // Beside a row the actions show while it's pointed at or chosen; beside a view while it's open.
+        let end = r.x + r.w - 8.0
+        if line is .Head { view } {
+            let v = a.homes.all[k].views[view].clone()
+            let shut = a.homes.shut.contains(v.id)
+            if !shut { end = a.paint_deeds(acts, i, end, y, ROW_H, t) }
+            a.canvas.icon(rect(r.x + 4.0, y, 14.0, ROW_H), if shut { "chevron.right" } else { "chevron.down" }, 9.0, t.dim)
+            let w = a.canvas.label(rect(r.x + 20.0, y, std.f32.max(end - r.x - 22.0, 10.0), ROW_H), a.head_words(std.text.ascii_upper_str(v.name)), T_HEAD, t.dim)
+            if !v.note.is_empty() { let _ = a.canvas.label(rect(r.x + 28.0 + w, y, std.f32.max(end - r.x - w - 30.0, 4.0), ROW_H), v.note, T_SMALL, t.dim) }
+            continue
+        }
+        let .Some(twig) = a.home_twig(line) else { continue }
+        if hot || sel { end = a.paint_deeds(acts, i, end, y, ROW_H, t) }
+        let x = r.x + 8.0 + twig.depth.to_f32() * a.settings.tree_indent
+        if twig.open > 0 {
+            let _ = a.canvas.spot(rect(x, y, 14.0, ROW_H), .Home { act: .Twist { at: i } }, .Hand)
+            a.canvas.icon(rect(x, y, 14.0, ROW_H), if twig.open == 1 { "chevron.right" } else { "chevron.down" }, 9.0, t.dim)
+        }
+        x += 16.0
+        if twig.check > 0 {
+            let b = rect(x, y + (ROW_H - 14.0) / 2.0, 14.0, 14.0)
+            let _ = a.canvas.spot(b, .Home { act: .Check { at: i } }, .Hand)
+            a.canvas.outline(b, if twig.check == 2 { t.accent } else { t.side }, if twig.check == 2 { t.accent } else { t.dim }, 3.0)
+            if twig.check == 2 { a.canvas.icon(b, "checkmark", 8.0, t.on_accent) }
+            x += 20.0
+        }
+        if a.paint_face(twig.face, rect(x, y, 16.0, ROW_H), 16.0, t.text) { x += 21.0 } else if !twig.file.is_empty() { x += a.file_glyph(twig.file, base_name(twig.file), twig.folder, twig.open == 2, x, y, ROW_H) }
+        let w = a.canvas.label(rect(x, y, std.f32.max(end - x - 2.0, 10.0), ROW_H), twig.name, T_UI, t.text)
+        if w > 0.0 { x += w + 8.0 }
+        if !twig.note.is_empty() && x < end { let _ = a.canvas.label(rect(x, y, end - x - 2.0, ROW_H), twig.note, T_SMALL, t.dim) }
+    }
+    a.list_bar(.Homes, list, a.list_high(.Homes))
+    a.side_edge(at)
+}
+
+/// The number on a panel's picture: what its views say, added up.
+pub fn App.home_badge(a: App, k: u64) -> u64 { let n: u64 = 0; if k < a.homes.all.len() { for v in a.homes.all[k].views { n += v.badge } }; n }

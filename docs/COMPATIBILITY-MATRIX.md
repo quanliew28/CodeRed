@@ -36,7 +36,7 @@ PY
 | core | 61 | 58 | 95% |
 | ui | 27 | 23 | 85% |
 | workbench | 117 | 108 | 92% |
-| extensions | 7 | 0 | 0% |
+| extensions | 8 | 0 | 0% |
 | platform | 12 | 3 | 25% |
 | performance | 11 | 11 | 100% |
 | editor | 21 | 20 | 95% |
@@ -271,12 +271,13 @@ PY
 | id | P | Status | Description | Limitations |
 |---|---|---|---|---|
 | `extensions.host.process` | P2 | PARTIAL | Isolated extension host with RPC | Needs Bun, which is not shipped; One host for each window, not restarted by itself if it fails |
-| `extensions.host.activation` | P3 | PARTIAL | Activation events | onLanguage, onCommand, onStartupFinished, workspaceContains and * only |
-| `extensions.api.vscode-js` | P3 | PARTIAL | Run VS Code JavaScript extensions | No tree views, web views, debuggers, source control or terminals; Beside a configured language server, extensions only add problems, quick fixes, suggestions, hover text and formatting; Secrets are kept for one run only |
+| `extensions.host.activation` | P3 | PARTIAL | Activation events | onLanguage, onCommand, onView, onStartupFinished, workspaceContains and * only |
+| `extensions.api.vscode-js` | P3 | PARTIAL | Run VS Code JavaScript extensions | No web views, debuggers, source control or terminals; Beside a configured language server, extensions only add problems, quick fixes, suggestions, hover text and formatting; Secrets are kept for one run only; Extensions' commands are not in the command palette |
 | `extensions.api.decorations` | P2 | PARTIAL | What extensions draw in the text: backgrounds, borders, underlines, colours, words before and after, overview ruler marks, gutter icons and hover text | No pictures before and after text; one gutter icon to a line, from a file or a data: address; No bold, italic or other letter sizes on the text itself; Opacity is one fixed step; At most 20,000 of a kind in a file, and 2,000 beside the scroll bar |
+| `extensions.api.tree-views` | P2 | PARTIAL | Side panels of extensions: trees with icons, notes, checkboxes, actions and menus, welcome text with buttons, badges, and places on the activity bar | Views that are web pages only say so; Views for the Explorer, Source Control, Debug, Testing and Remote are in a panel named after the extension; No dragging, choosing several rows or filtering; At most 5,000 rows to a view; Pictures from the web are not fetched |
 | `extensions.api.declarative` | P2 | PARTIAL | Declarative contributions: themes, grammars, snippets, keymaps | Partial theme, snippet and grammar support; Icon themes: no WOFF2 fonts or bitmap pictures, no product icons; Shortcuts for built-in commands without arguments only |
 | `extensions.api.native-plugins` | P3 | NOT STARTED | Sandboxed WebAssembly or process plugins |  |
-| `extensions.marketplace.openvsx` | P3 | PARTIAL | Extensions view: installed and featured extensions with icons, pages with READMEs; find, install, update and uninstall from Open VSX | Needs Bun, which is not shipped; The featured list is fixed and chosen by hand; no recommendations by workspace, and no older versions; An extension's page has no features tab, and pictures in its README that are elsewhere on the web are not shown; No disabling without uninstalling, and no automatic updates; The first 40 results of a search |
+| `extensions.marketplace.openvsx` | P3 | PARTIAL | Extensions view: installed and featured extensions with icons, pages with READMEs; find, install, update and uninstall from Open VSX | Needs Bun, which is not shipped; The featured list is fixed and chosen by hand; no recommendations by workspace, and no older versions; An extension's page has no features tab, and pictures in its README that are elsewhere on the web are not shown; Disabling is for every folder at once, not for one workspace, and no automatic updates; The first 40 results of a search |
 
 ## platform
 

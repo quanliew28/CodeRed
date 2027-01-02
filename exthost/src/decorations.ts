@@ -73,7 +73,7 @@ const MOST_ICON = 100_000; const held = new Map<string, string | undefined>(); l
 /** Icons that `decorate` named for the first time. */
 export const newIcons = () => { const out = fresh; fresh = []; return out; };
 /** The name of a picture for the gutter, which is a file or a `data:` address. Anything elsewhere isn't fetched. */
-function icon(v: any): string | undefined {
+export function icon(v: any): string | undefined {
 	if (!v) { return undefined; }
 	try {
 		const u = typeof v === 'string' ? URI.file(v) : URI.revive(v); const from = u.toString(); if (held.has(from)) { return held.get(from); }
