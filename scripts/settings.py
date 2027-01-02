@@ -198,7 +198,6 @@ PARTLY = {
     'git.worktreeSymlinkFolders': 'On Windows a symbolic link is made, not a junction, so it needs the right to make one.',
     'git.useEditorAsCommitInput': 'Git fills the editor and CodeRed commits the file once it is closed, so a pre-commit hook runs then and prepare-commit-msg runs twice.',
     'problems.defaultViewMode': 'The table has no quick-fix light bulb, code links or column resizing, and does not interleave two servers problems for one file by place.',
-    'workbench.list.horizontalScrolling': 'The list beside a peek, the breadcrumbs lists and the debug console do not scroll sideways.',
     'explorer.compactFolders': 'Rows stay merged when a screen reader is in use.',
     'workbench.externalBrowser': "Outside macOS a browser that starts and then fails is not noticed, so the system's does not take over.",
     'workbench.startupEditor': '`terminal` opens in the panel, not in the editor area, and only in a trusted folder.',
