@@ -13,7 +13,7 @@ priv const WARE_WAIT: u64 = 500_000_000
 pub enum WareAct { Row { at: u64 }, Take { at: u64 }, Drop { at: u64 }, Head { featured: bool }, Page { file: u64, what: WareDo }, Space }
 
 @derive(Copy, Eq, Show)
-pub enum WareDo { View, Here, Featured, Check, Take, Drop, CopyId, Page, Readme, Changelog, Enable, Disable, EnableAll, DisableAll, Enabled, Disabled }
+pub enum WareDo { View, Here, Featured, Check, Take, Drop, CopyId, Page, Readme, Changelog, Enable, Disable, EnableAll, DisableAll, Enabled, Disabled, EnableWorkspace, DisableWorkspace, EnableAllWorkspace, DisableAllWorkspace, PickEnableWorkspace, PickDisableWorkspace, PickWorkspace { at: u64, off: bool } }
 
 pub struct WareView {
     pub typed: codered.core.Doc = field("")
@@ -46,6 +46,9 @@ pub struct WareView {
     pub high: f32 = 0.0,
     /// What the open menu is about.
     pub menu: Option<Ware> = .None
+    /// Effective disabled IDs (global + workspace) and candidates for workspace enable/disable pickers.
+    pub off_all: Vec<str> = []
+    pub pick_wares: Vec<Ware> = []
 }
 
 priv fn ware_row(act: WareDo, id: str, title: str, key: str) -> Command { Command { cmd: .Ware { act }, id: id.clone(), title: title.clone(), key: key.clone() } }
@@ -58,7 +61,11 @@ pub fn ware_commands() -> Vec<Command> {
         ware_row(.Enabled, "workbench.extensions.action.showEnabledExtensions", "Extensions: Show Enabled Extensions", "")
         ware_row(.Disabled, "workbench.extensions.action.showDisabledExtensions", "Extensions: Show Disabled Extensions", "")
         ware_row(.EnableAll, "workbench.extensions.action.enableAll", "Extensions: Enable All Extensions", "")
+        ware_row(.EnableAllWorkspace, "workbench.extensions.action.enableAllWorkspace", "Extensions: Enable All Extensions for this Workspace", "")
         ware_row(.DisableAll, "workbench.extensions.action.disableAll", "Extensions: Disable All Installed Extensions", "")
+        ware_row(.DisableAllWorkspace, "workbench.extensions.action.disableAllWorkspace", "Extensions: Disable All Installed Extensions for this Workspace", "")
+        ware_row(.PickEnableWorkspace, "workbench.extensions.action.enableForWorkspace", "Extensions: Enable (Workspace)...", "")
+        ware_row(.PickDisableWorkspace, "workbench.extensions.action.disableForWorkspace", "Extensions: Disable (Workspace)...", "")
         ware_row(.Check, "workbench.extensions.action.checkForUpdates", "Extensions: Check for Extension Updates", "")
     ]
 }
@@ -80,7 +87,9 @@ pub fn App.read_wares(mut a: App) needs { std.sys.Fs } {
     let was = std.mem.take(mut a.ware.here)
     if a.home.is_empty() { return }
     let dir = join(a.home, "extensions")
-    let off = exts_off(a.home)
+    let off_global = exts_off(a.home)
+    let off_workspace = a.workspace_exts_off()
+    a.ware.off_all = merge_off(off_global.clone(), off_workspace.clone())
     for e in (try std.sys.Fs.list(dir)).ok() ?? Vec.new<std.sys.DirEntry>() {
         if !(e.kind is .Dir) || e.name.starts_with(".") { continue }
         let at = join(dir, e.name)
@@ -90,7 +99,9 @@ pub fn App.read_wares(mut a: App) needs { std.sys.Fs } {
         let names = read(small_text(join(at, "package.nls.json")))
         let name = worded(json_s(v, "displayName"), names)
         let w = Ware { id: "$by.$short", name: if name.is_empty() { short.clone() } else { name }, about: worded(json_s(v, "description"), names), version: json_s(v, "version"), here: true, ours: (try std.sys.Fs.stat(join(at, ".codered-install.json"))).is_ok(), root: at.clone() }
-        w.off = ext_is_off(off, v)
+        w.off_global = ext_is_off(off_global, v)
+        w.off_workspace = ext_is_off(off_workspace, v)
+        w.off = w.off_global || w.off_workspace
         let icon = json_s(v, "icon")
         if !icon.is_empty() { w.icon = join(at, icon) }
         // An update that was found stays known until it's there.
@@ -279,7 +290,17 @@ pub fn App.ware_cmd(mut a: App, act: WareDo) needs { std.sys.Fs, std.sys.Process
         .Disabled => { a.open_wares(); a.ware.typed = field("@disabled"); a.ware_typed() }
         .Enable => if a.ware.menu is .Some(w) { a.turn_wares([w.id.clone()], false) }
         .Disable => if a.ware.menu is .Some(w) { a.turn_wares([w.id.clone()], true) }
+        .EnableWorkspace => if a.ware.menu is .Some(w) { a.turn_wares([w.id.clone()], false, true) }
+        .DisableWorkspace => if a.ware.menu is .Some(w) { a.turn_wares([w.id.clone()], true, true) }
         .EnableAll | .DisableAll => { a.read_wares(); let ids = [w.id.clone() for w in a.ware.here]; a.turn_wares(ids, act is .DisableAll) }
+        .EnableAllWorkspace | .DisableAllWorkspace => {
+            if a.bare() { a.say("Open a folder or workspace first."); return }
+            a.read_wares()
+            let ids = [w.id.clone() for w in a.ware.here]
+            a.turn_wares(ids, act is .DisableAllWorkspace, true)
+        }
+        .PickEnableWorkspace | .PickDisableWorkspace => a.ask_workspace_ware(act is .PickDisableWorkspace)
+        .PickWorkspace { at, off } => if at < a.ware.pick_wares.len() { a.turn_wares([a.ware.pick_wares[at].id.clone()], off, true) }
         .Featured => { a.open_wares(); a.ware.typed = field("@featured"); a.ware_typed() }
         .Check => {
             a.read_wares()
@@ -293,6 +314,25 @@ pub fn App.ware_cmd(mut a: App, act: WareDo) needs { std.sys.Fs, std.sys.Process
         // Only on an extension's page, which takes them itself.
         .Readme | .Changelog => ()
     }
+}
+
+priv fn App.ask_workspace_ware(mut a: App, off: bool) needs { std.sys.Fs } {
+    if a.bare() { a.say("Open a folder or workspace first."); return }
+    a.read_wares()
+    let list = [w.clone() for w in a.ware.here if if off { !w.off } else { w.off_workspace }]
+    if list.is_empty() {
+        a.say(if off { "No enabled extensions to disable for this workspace." } else { "No extensions are disabled for this workspace." })
+        return
+    }
+    let picks: Vec<Pick> = []
+    for k in 0..list.len() {
+        let w = list[k]
+        picks.push(Pick { label: w.name.clone(), detail: "${w.id}  ${w.version}${if w.about.is_empty() { "" } else { "  ${w.about}" }}", choice: .Do { cmd: .Ware { act: .PickWorkspace { at: k, off } } } })
+    }
+    a.ware.pick_wares = move list
+    a.picker = .Some(Picker { field: field(""), given: move picks, fixed: true, hint: if off { "Select an extension to disable for this workspace" } else { "Select an extension to enable for this workspace" } })
+    a.focus = .In { field: .Palette }
+    a.refill()
 }
 
 priv fn App.ware_page(mut a: App, w: Ware) { a.wants.push(.Link { url: "https://open-vsx.org/extension/${w.id.replace(".", "/")}" }) }
@@ -339,7 +379,12 @@ pub fn App.ware_menu_items(mut a: App, act: WareAct) -> Vec<(str, Cmd)> {
         if !w.update.is_empty() { out.push(("Update to ${w.update}", .Ware { act: .Take })) }
         out.push(("Uninstall", .Ware { act: .Drop }))
     }
-    if w.here { out.push(if w.off { ("Enable", .Ware { act: .Enable }) } else { ("Disable", .Ware { act: .Disable }) }) }
+    if w.here {
+        if w.off_global { out.push(("Enable", .Ware { act: .Enable })) } else { out.push(("Disable", .Ware { act: .Disable })) }
+        if !a.bare() {
+            if w.off_workspace { out.push(("Enable (Workspace)", .Ware { act: .EnableWorkspace })) } else if !w.off_global { out.push(("Disable (Workspace)", .Ware { act: .DisableWorkspace })) }
+        }
+    }
     out.push(("Open on Open VSX", .Ware { act: .Page }))
     out.push(("Copy Extension ID", .Ware { act: .CopyId }))
     a.ware.menu = .Some(move w)
@@ -397,7 +442,7 @@ pub fn App.ware_name(a: App, act: WareAct) -> str {
     let at = match act {
         .Row { at } | .Take { at } | .Drop { at } => at
         .Head { featured } => return "${if featured { "Featured" } else { "Installed" }}, ${if featured && a.ware.shut_featured || !featured && a.ware.shut_here { "closed" } else { "open" }}"
-        .Page { file, what } => return "${match what { .Take => "Install or update", .Drop => "Uninstall", .Enable => "Enable", .Disable => "Disable", .CopyId => "Copy the ID of", .Readme => "Details of", .Changelog => "Changelog of", _ => "Open on Open VSX:" }} ${match a.ware_page_of(file) { .Some(k) => a.ware.pages[k].ware.name.clone(), .None => "" }}"
+        .Page { file, what } => return "${match what { .Take => "Install or update", .Drop => "Uninstall", .Enable => "Enable", .Disable => "Disable", .EnableWorkspace => "Enable in workspace", .DisableWorkspace => "Disable in workspace", .CopyId => "Copy the ID of", .Readme => "Details of", .Changelog => "Changelog of", _ => "Open on Open VSX:" }} ${match a.ware_page_of(file) { .Some(k) => a.ware.pages[k].ware.name.clone(), .None => "" }}"
         .Space => return ""
     }
     if at >= a.ware.shown.len() { return "" }
@@ -405,7 +450,7 @@ pub fn App.ware_name(a: App, act: WareAct) -> str {
     match act {
         .Take { .. } => "${if w.here { "Update" } else { "Install" }} ${w.name}"
         .Drop { .. } => "Uninstall ${w.name}"
-        _ => "${w.name}, ${w.version}, ${ware_maker(w)}${if w.here { if w.off { ", disabled" } else { ", installed" } } else { "" }}${if w.update.is_empty() { "" } else { ", update ${w.update}" }}. ${w.about}"
+        _ => "${w.name}, ${w.version}, ${ware_maker(w)}${if w.here { if w.off_workspace && !w.off_global { ", disabled in workspace" } else if w.off { ", disabled" } else { ", installed" } } else { "" }}${if w.update.is_empty() { "" } else { ", update ${w.update}" }}. ${w.about}"
     }
 }
 
@@ -513,7 +558,7 @@ pub fn App.paint_wares(mut a: App, at: ui.Rect) {
             a.button(rect(right - bw, y + 41.0, bw, 20.0), label, .Ware { act }, main)
             right -= bw + 6.0
         }
-        let who = if busy { if a.shop.doing == "remove" { "Uninstalling..." } else { "Installing..." } } else if w.off { "${ware_maker(w)}, disabled" } else if w.here && !w.ours { "${ware_maker(w)}, added by hand" } else { ware_maker(w) }
+        let who = if busy { if a.shop.doing == "remove" { "Uninstalling..." } else { "Installing..." } } else if w.off_workspace && !w.off_global { "${ware_maker(w)}, disabled in workspace" } else if w.off { "${ware_maker(w)}, disabled" } else if w.here && !w.ours { "${ware_maker(w)}, added by hand" } else { ware_maker(w) }
         let _ = a.canvas.label(rect(x, y + 42.0, std.f32.max(right - x - 4.0, 10.0), 18.0), who, T_SMALL, t.dim)
     }
     a.list_bar(.Wares, list, a.list_high(.Wares))

@@ -267,11 +267,12 @@ function translate(p: any, dir: string) {
 	walk(p);
 }
 
-function readExtensions() {
+function readExtensions(extraOff: string[] = []) {
 	const out: any[] = []; let names: string[] = [];
 	try { names = fs.readdirSync(extensionsDir).sort(); } catch { }
-	// Those turned off, as extension_off.blood keeps them.
+	// Those turned off, as extension_off.blood keeps them (globally and per-workspace).
 	let off: string[] = []; try { off = [JSON.parse(fs.readFileSync(path.join(extensionsDir, '.disabled.json'), 'utf8'))].flat().map(x => String(x).toLowerCase()); } catch { }
+	for (const id of extraOff) { const s = String(id).toLowerCase(); if (s && !off.includes(s)) { off.push(s); } }
 	for (const n of names) {
 		const dir = path.join(extensionsDir, n);
 		try {
@@ -317,7 +318,7 @@ async function start(params: any) {
 	const given = params.initializationOptions ?? {}; trusted = given.trusted === true;
 	const folders = (params.workspaceFolders ?? []).map((f: any, index: number) => ({ uri: URI.parse(f.uri), name: f.name, index }));
 	tops = folders.map((f: any) => f.uri.fsPath); folderKey = folders.length ? Buffer.from(folders[0].uri.toString()).toString('base64url').slice(-60) : 'none';
-	extensions = readExtensions();
+	extensions = readExtensions(Array.isArray(given.disabled) ? given.disabled : []);
 	await fs.promises.mkdir(home, { recursive: true });
 	const events: any = {}; for (const e of extensions) { events[ExtensionIdentifier.toKey(e.identifier)] = activation(e); }
 	// A socket of our own in a folder only this person can enter.

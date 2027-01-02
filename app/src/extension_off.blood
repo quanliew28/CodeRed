@@ -1,11 +1,13 @@
-/// Turning an installed extension off without taking it out. Which ones are off is a list of their
-/// names beside them, `extensions/.disabled.json`. Whatever reads an extension asks it: grammars,
-/// themes, snippets, shortcuts, and the bridge that runs their code.
+/// Turning an installed extension off without taking it out. Global disables live beside the
+/// extensions in `extensions/.disabled.json`; per-workspace disables live in `work_store.blood`
+/// under `extensions_off`. Whatever reads an extension asks it: grammars, themes, snippets,
+/// shortcuts, and the bridge that runs their code.
 namespace codered
 
 priv const OFF_FILE: str = "extensions/.disabled.json"
+priv const WORK_OFF: str = "extensions_off"
 
-/// The names of those that are off, in small letters.
+/// The names of those that are off globally, in small letters.
 fn exts_off(home: str) -> Vec<str> needs { std.sys.Fs } {
     let out: Vec<str> = []
     if home.is_empty() { return out }
@@ -15,6 +17,31 @@ fn exts_off(home: str) -> Vec<str> needs { std.sys.Fs } {
     out
 }
 
+/// The names of those that are off for the open folder or workspace, in small letters.
+fn App.workspace_exts_off(a: App) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if a.home.is_empty() || a.bare() { return out }
+    for s in a.work_kept(WORK_OFF) ?? [] {
+        let low = std.text.ascii_lower_str(s.trim())
+        if !low.is_empty() && !out.contains(low) { out.push(low) }
+    }
+    out.sort()
+    out
+}
+
+/// Combines two normalized lists of disabled extension IDs without duplicates.
+fn merge_off(a: Vec<str>, b: Vec<str>) -> Vec<str> {
+    let out = [x.clone() for x in a]
+    for x in b { if !out.contains(x) { out.push(x.clone()) } }
+    out.sort()
+    out
+}
+
+/// All extensions that are off here: globally or for this workspace.
+fn App.all_exts_off(a: App) -> Vec<str> needs { std.sys.Fs } {
+    merge_off(exts_off(a.home), a.workspace_exts_off())
+}
+
 /// Whether the extension with this manifest is off.
 fn ext_is_off(off: Vec<str>, v: std.json.Value) -> bool { !off.is_empty() && off.contains(std.text.ascii_lower_str("${json_s(v, "publisher")}.${json_s(v, "name")}")) }
 
@@ -22,12 +49,32 @@ priv fn keep_off(home: str, off: Vec<str>) -> bool needs { std.sys.Fs } {
     write_private(join(home, OFF_FILE), "[${std.text.join([sync_quote(x) for x in off], ", ")}]\n")
 }
 
-/// Turns the extensions `ids` off, or on again, and has everything that reads them start anew.
-pub fn App.turn_wares(mut a: App, ids: Vec<str>, off: bool) needs { std.sys.Fs, std.sys.Process } {
-    let was = exts_off(a.home)
+priv fn updated_off(was: Vec<str>, ids: Vec<str>, off: bool) -> Vec<str> {
     let now = [x.clone() for x in was if !ids.any({ (id: str) -> bool => same_id(id, x) })]
-    if off { for id in ids { now.push(std.text.ascii_lower_str(id)) } }
+    if off {
+        for id in ids {
+            let low = std.text.ascii_lower_str(id)
+            if !low.is_empty() && !now.contains(low) { now.push(low) }
+        }
+    }
     now.sort()
+    now
+}
+
+/// Turns the extensions `ids` off, or on again, and has everything that reads them start anew.
+/// With `workspace`, changes only the open folder or workspace.
+pub fn App.turn_wares(mut a: App, ids: Vec<str>, off: bool, workspace: bool = false) needs { std.sys.Fs, std.sys.Process } {
+    if workspace {
+        if a.bare() { a.say("Open a folder or workspace first."); return }
+        let was = a.workspace_exts_off()
+        let now = updated_off(was, ids, off)
+        if now == was { return }
+        a.work_keep(WORK_OFF, now)
+        a.wares_changed()
+        return
+    }
+    let was = exts_off(a.home)
+    let now = updated_off(was, ids, off)
     if now == was { return }
     if !keep_off(a.home, now) { a.say_error("Couldn't write down which extensions are disabled."); return }
     a.wares_changed()
@@ -38,6 +85,11 @@ fn App.forget_off(mut a: App, id: str) needs { std.sys.Fs } {
     let was = exts_off(a.home)
     let now = [x.clone() for x in was if !same_id(id, x)]
     if now.len() < was.len() && !keep_off(a.home, now) { a.log("Extensions", "Couldn't forget that $id was disabled.\n") }
+    if !a.bare() {
+        let ws_was = a.workspace_exts_off()
+        let ws_now = [x.clone() for x in ws_was if !same_id(id, x)]
+        if ws_now.len() < ws_was.len() { a.work_keep(WORK_OFF, ws_now) }
+    }
 }
 
 /// Themes, grammars and snippets count at once; code starts anew.

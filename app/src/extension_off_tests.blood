@@ -1,0 +1,194 @@
+/// Per-workspace disabling and enabling of installed extensions, and how it combines with global
+/// disabling without touching other workspaces or profiles.
+namespace codered
+
+priv fn App.off_set_up(mut a: App, dir: str) needs { std.sys.Fs, std.sys.Process } {
+    a.user_home = "$dir/../person"
+    let _ = try std.sys.Fs.make_dir_all("$dir/../person/.bun/bin")
+    let _ = try write("$dir/../person/.bun/bin/${if std.os.target() is .Windows { "bun.exe" } else { "bun" }}", "")
+    a.shop.program = "/made/up/market.js"
+    for (name, text) in [
+        ("p.tidy", "{\"publisher\":\"P\",\"name\":\"tidy\",\"version\":\"1.0.0\",\"displayName\":\"Tidy\",\"main\":\"m.js\",\"activationEvents\":[\"*\"],\"contributes\":{\"themes\":[{\"label\":\"Neat\",\"uiTheme\":\"vs-dark\",\"path\":\"neat.json\"}],\"keybindings\":[{\"key\":\"cmd+f9\",\"mac\":\"cmd+f9\",\"command\":\"actions.find\"}]}}"),
+        ("q.hand", "{\"publisher\":\"Q\",\"name\":\"hand\",\"version\":\"2.0.0\",\"displayName\":\"By Hand\",\"main\":\"h.js\",\"contributes\":{\"themes\":[{\"label\":\"Craft\",\"uiTheme\":\"vs\",\"path\":\"craft.json\"}]}}")
+    ] {
+        let _ = try std.sys.Fs.make_dir_all(join(a.home, "extensions/$name"))
+        let _ = try write(join(a.home, "extensions/$name/package.json"), text)
+    }
+    let _ = try write(join(a.home, "extensions/p.tidy/neat.json"), "{\"colors\":{\"editor.background\":\"#112233\"}}")
+    let _ = try write(join(a.home, "extensions/q.hand/craft.json"), "{\"colors\":{\"editor.background\":\"#ddeeff\"}}")
+    let _ = try write(join(a.home, "extensions/p.tidy/.codered-install.json"), "{}")
+    a.load_config()
+}
+
+priv fn App.off_spot(a: App, act: WareAct) -> bool { a.canvas.spots.any({ (s: Spot) -> bool => s.act == (Act.Ware { act }) }) }
+
+test "an extension disabled for one workspace stays enabled in another and persists across reopen" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            let ws1 = dir.clone()
+            let ws2 = "$dir/../work2"
+            let _ = try std.sys.Fs.make_dir_all(ws2)
+            a.off_set_up(dir)
+            assert a.workspace_exts_off().is_empty() && installed_looks(a.home, "themes", a.workspace_exts_off()).len() == 2
+            assert a.keys.find(tidy("cmd+f9"), Context {}) is .Run { cmd: .Find }
+
+            // Extensions view offers both global Disable and Disable (Workspace).
+            a.run(.Ware { act: .View })
+            a.paint()
+            let menu = a.ware_menu_items(.Row { at: 1 })
+            assert menu.any({ (m: (str, Cmd)) -> bool => m.0 == "Disable" })
+            assert menu.any({ (m: (str, Cmd)) -> bool => m.0 == "Disable (Workspace)" })
+
+            a.ext_due = false
+            a.run(.Ware { act: .DisableWorkspace })
+            a.paint()
+            assert a.ext_due && exts_off(a.home).is_empty() && a.workspace_exts_off() == ["p.tidy"]
+            assert a.ware.off_all == ["p.tidy"] && a.extension_options().contains("\"disabled\":[\"p.tidy\"]")
+            assert a.ware.shown[1].off && a.ware.shown[1].off_workspace && !a.ware.shown[1].off_global
+            assert a.ware_name(.Row { at: 1 }).contains("disabled in workspace")
+            // Profile export records only global disables, not workspace-local ones.
+            assert !profile_build(a).contains("disabled")
+            assert installed_looks(a.home, "themes", a.workspace_exts_off()).len() == 1
+            assert !(a.keys.find(tidy("cmd+f9"), Context {}) is .Run { cmd: .Find })
+            assert any_code(a.home, a.workspace_exts_off())
+
+            // Its menu and extension page offer Enable (Workspace) and global Disable.
+            let menu2 = a.ware_menu_items(.Row { at: 1 })
+            assert menu2.any({ (m: (str, Cmd)) -> bool => m.0 == "Enable (Workspace)" })
+            assert menu2.any({ (m: (str, Cmd)) -> bool => m.0 == "Disable" })
+            assert !menu2.any({ (m: (str, Cmd)) -> bool => m.0 == "Disable (Workspace)" })
+            a.ware_press(.Row { at: 1 }, 1)
+            a.paint()
+            let file = a.files[a.here() ?? 0].id
+            assert a.off_spot(.Page { file, what: .EnableWorkspace }) && a.off_spot(.Page { file, what: .Disable })
+            assert !a.off_spot(.Page { file, what: .DisableWorkspace })
+
+            // @disabled / @enabled filters include workspace-disabled extensions.
+            a.run(.Ware { act: .Disabled })
+            a.paint()
+            assert [w.name.clone() for w in a.ware.shown] == ["Tidy"]
+            a.run(.Ware { act: .Enabled })
+            a.paint()
+            assert [w.name.clone() for w in a.ware.shown] == ["By Hand"]
+
+            // Another workspace keeps Tidy enabled, and can disable By Hand independently.
+            a.set_root(ws2)
+            a.run(.Ware { act: .View })
+            a.paint()
+            assert a.workspace_exts_off().is_empty() && a.ware.off_all.is_empty()
+            assert !a.ware.shown[1].off && installed_looks(a.home, "themes", a.workspace_exts_off()).len() == 2
+            assert a.keys.find(tidy("cmd+f9"), Context {}) is .Run { cmd: .Find }
+            let _ = a.ware_menu_items(.Row { at: 0 })
+            a.run(.Ware { act: .DisableWorkspace })
+            assert a.workspace_exts_off() == ["q.hand"]
+
+            // Reopening each workspace in a fresh App restores its own disabled list.
+            let b = App.new(a.home.clone())
+            b.trust.all = true
+            b.set_root(ws1)
+            assert b.workspace_exts_off() == ["p.tidy"] && b.ware.off_all == ["p.tidy"]
+            assert !(b.keys.find(tidy("cmd+f9"), Context {}) is .Run { cmd: .Find })
+
+            let c = App.new(a.home.clone())
+            c.trust.all = true
+            c.set_root(ws2)
+            assert c.workspace_exts_off() == ["q.hand"] && c.ware.off_all == ["q.hand"]
+            assert c.keys.find(tidy("cmd+f9"), Context {}) is .Run { cmd: .Find }
+        }?
+    }
+}
+
+test "workspace disable interacts cleanly with global disable, extension host, bare windows and uninstall" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.off_set_up(dir)
+            assert (try write("$dir/a.js", "x\n")).is_ok()
+            assert a.open("$dir/a.js")
+            a.use_extensions(["bridge"])
+            a.talk()
+            assert a.of_extensions() == 1
+
+            // Disable Tidy globally AND for this workspace.
+            a.run(.Ware { act: .View })
+            a.paint()
+            let _ = a.ware_menu_items(.Row { at: 1 })
+            a.run(.Ware { act: .DisableWorkspace })
+            assert a.of_extensions() == 0 && a.ext_due
+            a.run(.Ware { act: .Disable })
+            a.paint()
+            assert exts_off(a.home) == ["p.tidy"] && a.workspace_exts_off() == ["p.tidy"]
+            let menu = a.ware_menu_items(.Row { at: 1 })
+            assert menu.any({ (m: (str, Cmd)) -> bool => m.0 == "Enable" })
+            assert menu.any({ (m: (str, Cmd)) -> bool => m.0 == "Enable (Workspace)" })
+            assert !menu.any({ (m: (str, Cmd)) -> bool => m.0 == "Disable (Workspace)" })
+
+            // Enabling globally leaves it disabled in this workspace until Enable (Workspace) runs.
+            a.run(.Ware { act: .Enable })
+            a.paint()
+            assert exts_off(a.home).is_empty() && a.workspace_exts_off() == ["p.tidy"]
+            assert a.ware.shown[1].off && a.ware.shown[1].off_workspace && !a.ware.shown[1].off_global
+            a.ware_press(.Row { at: 1 }, 1)
+            a.paint()
+            let file = a.files[a.here() ?? 0].id
+            a.ware_press(.Page { file, what: .EnableWorkspace }, 1)
+            a.paint()
+            assert a.workspace_exts_off().is_empty() && !a.ware.shown[1].off
+
+            // Disabling both code extensions in workspace stops extension host code & views.
+            a.settings.run_code = true
+            a.ready_extensions(dir)
+            // With fake bun/bridge lacking bridge.js, check any_code & any_views directly too.
+            assert any_code(a.home, a.workspace_exts_off()) && any_views(a.home, a.workspace_exts_off())
+            a.run(.Ware { act: .DisableAllWorkspace })
+            assert !any_code(a.home, a.workspace_exts_off()) && !any_views(a.home, a.workspace_exts_off())
+            assert a.workspace_exts_off() == ["p.tidy", "q.hand"] && exts_off(a.home).is_empty()
+
+            // EnableAllWorkspace preserves global disables.
+            let _ = a.ware_menu_items(.Row { at: 0 })
+            a.run(.Ware { act: .Disable })
+            a.run(.Ware { act: .EnableAllWorkspace })
+            assert a.workspace_exts_off().is_empty() && exts_off(a.home) == ["q.hand"]
+
+            // Uninstalling forgets workspace disable too.
+            let _ = a.ware_menu_items(.Row { at: 1 })
+            a.run(.Ware { act: .DisableWorkspace })
+            assert a.workspace_exts_off() == ["p.tidy"]
+            a.shop.job = 88
+            a.shop.doing = "remove"
+            assert a.take_shop(Done { id: 88, code: 0, out: [b for b in std.bytes.of_str("{\"did\":\"removed\",\"id\":\"p.tidy\"}\n")], err: "" })
+            assert a.workspace_exts_off().is_empty()
+
+            // Without an open folder/workspace (bare), workspace actions are hidden and refuse cleanly.
+            a.set_root("")
+            a.run(.Ware { act: .View })
+            a.paint()
+            let bare_menu = a.ware_menu_items(.Row { at: 1 })
+            assert !bare_menu.any({ (m: (str, Cmd)) -> bool => m.0.contains("Workspace") })
+            a.run(.Ware { act: .DisableAllWorkspace })
+            assert a.toast.contains("Open a folder or workspace first.")
+        }?
+    }
+}
+
+test "command palette exposes workspace disable and enable commands" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.off_set_up(dir)
+            let titles = [c.title.clone() for c in ware_commands()]
+            assert titles.contains("Extensions: Disable (Workspace)...")
+            assert titles.contains("Extensions: Enable (Workspace)...")
+            assert titles.contains("Extensions: Disable All Installed Extensions for this Workspace")
+            assert titles.contains("Extensions: Enable All Extensions for this Workspace")
+
+            a.run(.Ware { act: .PickDisableWorkspace })
+            assert a.picker is .Some(p) && p.picks.len() == 2 && p.picks[0].label == "By Hand"
+            a.play("enter")
+            assert a.workspace_exts_off() == ["q.hand"]
+
+            a.run(.Ware { act: .PickEnableWorkspace })
+            assert a.picker is .Some(p) && p.picks.len() == 1 && p.picks[0].label == "By Hand"
+            a.play("enter")
+            assert a.workspace_exts_off().is_empty()
+        }?
+    }
+}
