@@ -36,6 +36,7 @@ Blood 0.0.30, pinned in `workspace.blood`. `scripts/dev` lists every command; it
 - `app/src/ruler.blood` marks for the whole file beside the scroll bar, and the waves under problems.
 - `app/src/minimap.blood` the file in small: laid out as upstream's `MinimapLayout`, coloured between frames by the window's loop.
 - `app/src/breadcrumbs.blood` the folders, file and symbols above each editor and the lists beside them; `App.crumbs_h(g)` is the room they take, below the tabs.
+- `app/src/tab_ring.blood` Tab round the parts of the window (`editor.tabFocusMode`) and the ring; `a.cell_w(g)` is a column's width in group `g`, not `a.cell`.
 - `app/src/editor_limit.blood` closing the editor used longest ago, by `workbench.editor.limit`.
 - `app/src/text_drag.blood` dragging selected text, by `editor.dragAndDrop`.
 - `app/src/tab_complete.blood` what Tab completes, by `editor.tabCompletion`.

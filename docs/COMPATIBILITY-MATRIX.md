@@ -39,7 +39,7 @@ PY
 | extensions | 6 | 0 | 0% |
 | platform | 12 | 3 | 25% |
 | performance | 11 | 11 | 100% |
-| editor | 19 | 18 | 94% |
+| editor | 20 | 19 | 95% |
 | scm | 4 | 4 | 100% |
 | lsp | 1 | 1 | 100% |
 | debug | 2 | 2 | 100% |
@@ -331,6 +331,7 @@ PY
 | `editor.color-picker` | P2 | TESTED | Colour picker on colour decorators | Writes hex, rgb and hsl only; textDocument/colorPresentation is not asked. |
 | `editor.settings.paste-inlay-preview` | P2 | TESTED | Paste As and drop selectors with Markdown links, inlay hint hover, resolve and menu, suggestion preview taking text down, Refactor Preview with difference view, folding and grouping | Files from other programs can't be dropped into text; No HTML paste; A hint's menu opens the named file before looking for references |
 | `editor.settings.row-heights-peek-editing` | P2 | TESTED | Code lens rows at upstream's height (editor.codeLensFontSize), a cursor and editing in a peek's code, and no bracket pair guides over five million bytes | No per-line heights or fonts from token themes; A peek's code has no suggestions, find or editor commands beyond moving, typing, the clipboard, undo and save; A file changed from a peek gets a tab |
+| `editor.settings.column-widths-tab-walk` | P2 | TESTED | editor.letterSpacing for each language, Tab round the parts of the window with editor.tabFocusMode, code lenses that run the editor's own commands and go to places, and a suggestion shown ahead inside a wrapped line | Tab does not stop at editor actions, breadcrumbs, view titles, the title bar or the Chat view; Notebook cells and the editor of several changes keep the spacing set for every language; In a wrapped line, text taken down to a suggestion's last line is not wrapped again |
 
 ## scm
 
