@@ -24,6 +24,45 @@ pub fn App.nb_cell_w(a: App, k: u64, c: u64) -> f32 {
     match a.index(a.books[k].file) { .Some(i) => a.cell_at(a.format_at(a.files[i].path, language)), .None => a.cell_at(a.settings.of(language)) }
 }
 
+priv fn App.nb_wraps_by_width(a: App, k: u64, c: u64) -> bool {
+    let language = language_id(a.books[k].cells[c].paint.language)
+    a.reader_on() || match a.index(a.books[k].file) { .Some(i) => a.format_at(a.files[i].path, language).advanced, .None => a.settings.of(language).advanced }
+}
+
+/// The sizes of one line of a cell, if they still fit its text.
+pub fn App.nb_runs(a: App, k: u64, c: u64, line: u64) -> Vec<codered.core.Run> {
+    let v = a.books[k].cells[c]
+    if v.sized_at == v.doc.version { for (l, runs) in v.sized { if l == line { return runs.clone() } } }
+    []
+}
+
+/// What a token theme says of lines `from..` of a cell, and keeps the sizes it gives them. Upstream
+/// lets a cell's letters be other sizes but not its lines other heights.
+priv fn App.nb_dress(mut a: App, k: u64, c: u64, from: u64, count: u64) -> Vec<Vec<Cloth>> {
+    let scoped = std.mem.take(mut a.books[k].cells[c].paint.scoped)
+    let language = language_id(a.books[k].cells[c].paint.language)
+    let f = match a.index(a.books[k].file) { .Some(i) => a.format_at(a.files[i].path, language), .None => a.settings.of(language) }
+    let sizing = a.tokens.sized && (if a.reader_on() { f.variable_fonts_read } else { f.variable_fonts })
+    let version = a.books[k].cells[c].doc.version
+    let sized = if a.books[k].cells[c].sized_at == version { a.books[k].cells[c].sized.clone() } else { [] }
+    let out: Vec<Vec<Cloth>> = []
+    for n in 0..count {
+        let looks = if n < scoped.len() { a.books[k].cells[c].paint.dress(a.tokens, a.dressed, scoped[n]) } else { [] }
+        let line = from + n
+        let runs = [x.run() for x in looks if sizing && x.other_letters()]
+        a.want_face_widths(a.books[k].cells[c].doc.row_text(line), runs[..])
+        if runs != a.nb_runs(k, c, line) {
+            sized.retain({ (p: (u64, Vec<codered.core.Run>)) -> bool => p.0 != line })
+            if !runs.is_empty() { let _ = a.finer_widths(); sized.push((line, runs.clone())) }
+            a.stale = true
+        }
+        out.push(move looks)
+    }
+    a.books[k].cells[c].sized = move sized
+    a.books[k].cells[c].sized_at = version
+    out
+}
+
 /// Whether the cell's text is shown, and not its Markdown.
 priv fn App.as_text(a: App, k: u64, c: u64) -> bool { !(a.books[k].nb.cells[c].kind is .Markdown) || (a.books[k].editing && a.books[k].at == c) }
 
@@ -36,20 +75,22 @@ priv fn App.cell_rows(a: App, k: u64, c: u64, width: f32, first: u64, last: u64)
     if lines > NB_WRAP_LINES {
         for line in std.num.min(first, lines)..std.num.min(last, lines) {
             let len = std.num.min(a.books[k].cells[c].doc.buf.line_end(line) - a.books[k].cells[c].doc.buf.line_start(line), codered.core.LINE_MAX)
-            out.push(Strip { line, cell: a.nb_cell_w(k, c), y: line.to_f32() * lh, start: a.books[k].cells[c].doc.buf.line_start(line), lo: 0, hi: len, col: 0, indent: 0, first: true, last: true })
+            out.push(Strip { line, cell: a.nb_cell_w(k, c), y: line.to_f32() * lh, start: a.books[k].cells[c].doc.buf.line_start(line), lo: 0, hi: len, col: 0, indent: 0, first: true, last: true, unit: a.adv.unit })
         }
         return (move out, lines)
     }
     let shape = codered.core.Shape { wrap: std.num.max((width / a.nb_cell_w(k, c)).to_u64(), 8), tab, indent: .Same }
     let n: u64 = 0
+    // `editor.wrappingStrategy` "advanced" wraps by widths, as in any editor.
+    let exact = a.nb_wraps_by_width(k, c)
     for line in 0..lines {
         let text = a.books[k].cells[c].doc.row_text(line)
-        let cut = codered.core.cuts(text, shape)
+        let cut = codered.core.cuts_by(text, shape, [], a.adv, exact, a.nb_runs(k, c, line)[..])
         let start = a.books[k].cells[c].doc.buf.line_start(line)
         for r in 0..cut.rows.len() {
             if n >= first && n < last {
                 let end = r + 1 == cut.rows.len()
-                out.push(Strip { line, cell: a.nb_cell_w(k, c), y: n.to_f32() * lh, start, lo: cut.rows[r].at, hi: if end { text.len() } else { cut.rows[r + 1].at }, col: cut.rows[r].col, indent: if r > 0 { cut.indent } else { 0 }, first: r == 0, last: end })
+                out.push(Strip { line, cell: a.nb_cell_w(k, c), y: n.to_f32() * lh, start, lo: cut.rows[r].at, hi: if end { text.len() } else { cut.rows[r + 1].at }, col: cut.rows[r].col, indent: if r > 0 { cut.indent } else { 0 }, first: r == 0, last: end, unit: a.adv.unit })
             }
             n += 1
         }
@@ -266,6 +307,9 @@ priv fn App.paint_cell(mut a: App, g: u64, k: u64, c: u64, box: ui.Rect, view: u
             let to = rows[rows.len() - 1].line + 1
             let shown = a.books[k].cells[c].doc.buf.clone()
             let spans = a.books[k].cells[c].paint.spans(shown, from, to)
+            let looks = a.nb_dress(k, c, from, to - from)
+            a.sized = if a.books[k].cells[c].sized_at == a.books[k].cells[c].doc.version { a.books[k].cells[c].sized.clone() } else { [] }
+            a.sized.sort_by({ (x: (u64, Vec<codered.core.Run>), y: (u64, Vec<codered.core.Run>)) -> Ordering => x.0.cmp(y.0) })
             let size = a.books[k].cells[c].doc.indent.size
             let sels = a.books[k].cells[c].doc.sels.clone()
             let head = a.books[k].cells[c].doc.cursor().head
@@ -273,7 +317,8 @@ priv fn App.paint_cell(mut a: App, g: u64, k: u64, c: u64, box: ui.Rect, view: u
             for r0 in rows {
                 let r = Strip { y: top + r0.y, ..r0 }
                 let line = a.books[k].cells[c].doc.row_text(r.line)
-                let x0 = left + (r.indent.to_f32() - r.col.to_f32()) * r.cell
+                a.want_widths(line)
+                let x0 = left + (r.indent.to_f32() - r.col.to_f32()) * r.per()
                 let (lo, hi) = (r.start + r.lo, r.start + r.hi)
                 if a.finder.open && c < a.books[k].find_ranges.len() {
                     let (rs, re) = a.books[k].find_ranges[c]
@@ -292,15 +337,15 @@ priv fn App.paint_cell(mut a: App, g: u64, k: u64, c: u64, box: ui.Rect, view: u
                         a.canvas.fill(rect(x0 + x, r.y, std.f32.min(w, box.x + box.w - x0 - x), lh), t.select)
                     }
                 }
-                let most = r.col + ((box.x + box.w - left) / r.cell).to_u64()
-                a.paint_line(line, if r.line - from < spans.len() { spans[r.line - from].clone() } else { [] }, [], r, x0, r.y + drop, r.col, most, size, ty)
+                let most = r.col + ((box.x + box.w - left) / r.per()).to_u64()
+                a.paint_line(line, if r.line - from < spans.len() { spans[r.line - from].clone() } else { [] }, [], r, x0, r.y + drop, r.col, most, size, ty, [], if r.line - from < looks.len() { looks[r.line - from].clone() } else { [] })
                 if editing && active {
                     for s in sels {
                         if s.head < lo || s.head > hi || (s.head == hi && !r.last) { continue }
-                        let x = x0 + a.text_x(line, std.num.min(s.head - r.start, line.len()), size, r.cell, r.unit)
+                        let x = x0 + a.row_x(line, std.num.min(s.head - r.start, line.len()), size, r)
                         if s.head == head { a.canvas.caret = rect(x, r.y, 1.0, lh) }
                         if s.head == head && !a.preedit.is_empty() {
-                            let w = codered.core.visual_len(a.preedit, size).to_f32() * r.cell
+                            let w = a.text_x(a.preedit, a.preedit.len(), size, r.cell, r.unit)
                             a.canvas.outline(rect(x, r.y, w + 2.0, lh), t.panel, t.accent, 2.0)
                             let making = a.preedit.clone()
                             a.canvas.text(x + 1.0, r.y + drop, making, ty, t.text)

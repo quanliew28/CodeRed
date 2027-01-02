@@ -10,7 +10,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 |---|---|---|---|---|
 | `breadcrumbs` | 33 | 1 | 0 | 0 |
 | `debug` | 33 | 2 | 0 | 0 |
-| `editor` | 237 | 16 | 3 | 40 |
+| `editor` | 238 | 15 | 3 | 40 |
 | `explorer` | 25 | 1 | 1 | 0 |
 | `files` | 26 | 3 | 0 | 0 |
 | `git` | 93 | 7 | 4 | 1 |
@@ -20,7 +20,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `window` | 18 | 6 | 5 | 4 |
 | `workbench` | 122 | 13 | 14 | 37 |
 | `zenMode` | 9 | 0 | 0 | 0 |
-| All | 662 | 51 | 27 | 87 |
+| All | 663 | 50 | 27 | 87 |
 
 ## Partly
 
@@ -30,21 +30,20 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `debug.allowBreakpointsEverywhere` | false | There are no debugger extensions to say which languages take breakpoints; a fixed list of programming languages does. |
 | `debug.autoExpandLazyVariables` | auto | A screen reader turned on or off is noticed within a second or two on a Mac and Linux (not tried with a real one), and within 30 seconds on Windows. |
 | `editor.accessibilityPageSize` | 500 | A page of more than 20,000 bytes is cut round the cursor. |
-| `editor.allowVariableFonts` | true | A token theme's `fontSize` is drawn but its `fontFamily` isn't; a line is sized once it has been shown, and pinned lines, peeks, difference views and notebook cells keep one size. |
-| `editor.allowVariableFontsInAccessibilityMode` | false | As `editor.allowVariableFonts`: `fontSize` only, on lines that have been shown, in editors of one file. |
-| `editor.allowVariableLineHeights` | true | A line takes its height once it has been shown; pinned lines, peeks and notebook cells keep the usual one. |
+| `editor.allowVariableFonts` | true | A line takes a token theme's sizes and families once it has been shown, and a family's italic is the face named `<family>-Italic`, not one slanted for it. |
+| `editor.allowVariableFontsInAccessibilityMode` | false | As `editor.allowVariableFonts`. |
+| `editor.allowVariableLineHeights` | true | A line takes its height once it has been shown. |
 | `editor.codeLens` | true | A lens can run the server's commands, CodeRed's own and going to places it names; not a command only the server's VS Code extension has. |
 | `editor.dropIntoEditor.enabled` | true | Only files dragged from the explorer can be dropped into text, not ones from other programs. |
 | `editor.fontLigatures` | EditorFontLigatures.OFF | Only macOS turns ligatures and other font features on or off, and one setting holds for every language. |
 | `editor.fontWeight` | normal | Only four weights (regular, medium, semibold and bold), so lighter ones are drawn regular, and one weight for every language. |
-| `editor.fullwidthCharacterWidth` | font | The peek, the comparison of two texts, notebook cells and the editor of several changes still give a full-width character two columns. |
 | `editor.minimap.markSectionHeaderRegex` | see source | The expression is run by PCRE, which refuses a lookbehind of no fixed length. |
 | `editor.pasteAs.enabled` | true | Only text and copied files are read from the clipboard: "Insert HTML" needs ui.desktop to read HTML, and copied pictures aren't offered. |
 | `editor.peekWidgetDefaultFocus` | tree | In a peek's code the keys that move, type and edit lines, comment, trim, copy, undo and save work; suggestions, find, formatting, rename and other commands that ask a language server don't. |
 | `editor.scrollOnMiddleClick` | false | The pointer keeps its shape: Blood's ui.PointerCursor has no all-scroll. |
 | `editor.selectionClipboard` | true | On Linux, as upstream, but what's selected is kept within CodeRed's window rather than in the system's primary selection. |
 | `editor.tabFocusMode` | false | The buttons on a row of a list, such as staging a change, and those in the find box are not reached by Tab. |
-| `editor.wrappingStrategy` | simple | `advanced` counts a character by columns until it has been on screen and measured; notebook cells always wrap by columns. |
+| `editor.wrappingStrategy` | simple | `advanced` counts a character by columns until it has been on screen and measured, in a file over 1 MB and in notebook cells. |
 | `explorer.compactFolders` | true | A screen reader turned on or off is noticed within a second or two on a Mac and Linux (not tried with a real one), and within 30 seconds on Windows. |
 | `files.autoGuessEncoding` | false | CodeRed guesses with its own detector, not upstream's jschardet, so the two can differ on short or unusual text. |
 | `files.candidateGuessEncodings` | [] | CodeRed guesses with its own detector, not upstream's jschardet, so the two can differ on short or unusual text. |
@@ -315,6 +314,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.formatOnSave` |  |
 | `editor.formatOnSaveMode` | file |
 | `editor.formatOnType` | false |
+| `editor.fullwidthCharacterWidth` | font |
 | `editor.glyphMargin` | true |
 | `editor.gotoLocation.alternativeDeclarationCommand` | editor.action.goToReferences |
 | `editor.gotoLocation.alternativeDefinitionCommand` | editor.action.goToReferences |

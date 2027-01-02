@@ -95,18 +95,6 @@ priv fn Peeked.next_of(p: Peeked, k: u64, j: u64, back: bool) -> (u64, u64) {
     if back { let to = (k + files - 1) % files; (to, p.places[to].hits.len() - 1) } else { ((k + 1) % files, 0) }
 }
 
-/// The cells before byte `at` of a line.
-priv fn cells_before(text: str, at: u64, tab: u64) -> u64 {
-    let col: u64 = 0
-    let k: u64 = 0
-    while k < at && k < text.len() {
-        let next = std.text.next_grapheme(text, k)
-        col += if text.byte(k) == '\t' { tab - col % tab } else { std.text.grapheme_width(text[k..next]) }
-        k = next
-    }
-    col
-}
-
 // --- opening and closing ---------------------------------------------------------------------------------
 
 /// Opens it under the cursor's line.
@@ -448,6 +436,8 @@ pub fn App.paint_peek(mut a: App, g: u64) {
 
 priv fn App.paint_peek_code(mut a: App, mut p: Peeked, at: ui.Rect, area: ui.Rect, t: Theme, file: Option<u64>, typing: bool) {
     let cell = match file { .Some(n) => a.cell_at(a.format_of(n)), .None => a.cell }
+    // Of one of the units places across are counted in.
+    let per = cell / a.adv.unit.to_f32()
     let shown = seen_part(at, area)
     a.canvas.sheet(shown, .Some(t.bg))
     let _ = a.canvas.spot(shown, .PeekCode, .Beam)
@@ -457,7 +447,6 @@ priv fn App.paint_peek_code(mut a: App, mut p: Peeked, at: ui.Rect, area: ui.Rec
     let count = a.files[i].doc.buf.line_count()
     let size = a.files[i].doc.indent.size
     let ty = Type { face: a.code_face(), pt: a.settings.font_size }
-    let drop = (lh - line_box(ty)) / 2.0
     let hits: Vec<LookHit> = []
     for x in p.places { if x.path == path { hits = x.hits.clone() } }
     let digits = std.num.max("$count".len(), 3).to_f32()
@@ -466,12 +455,15 @@ priv fn App.paint_peek_code(mut a: App, mut p: Peeked, at: ui.Rect, area: ui.Rec
     p.code_x = x0
     p.code_y = at.y
     let sels = a.peek_sels(i)
+    // Rows as high and letters as big as a token theme says, as in an editor.
+    let rows = a.peek_layout(i)
+    a.sized = a.sized_of(i)
     if p.centre {
         p.centre = false
         if p.line(p.at) is .Some((k, .Some(j))) {
             let h = p.places[k].hits[j].clone()
-            p.code_top = h.line.to_f64() * lh.to_f64() - ((at.h - lh) / 2.0).to_f64()
-            let end = cells_before(a.files[i].doc.row_text(std.num.min(h.line, count - 1)), h.col + h.text.len(), size).to_f32() * cell
+            p.code_top = rows.y_of(h.line, lh.to_f64()) - ((at.h - rows.height_of(h.line, lh.to_f64()).to_f32()) / 2.0).to_f64()
+            let end = a.units_before(h.line, a.files[i].doc.row_text(std.num.min(h.line, count - 1)), h.col + h.text.len(), size).to_f32() * per
             p.code_left = if end + cell * 4.0 > text.w { end + cell * 4.0 - text.w } else { 0.0 }
         }
     }
@@ -479,56 +471,73 @@ priv fn App.paint_peek_code(mut a: App, mut p: Peeked, at: ui.Rect, area: ui.Rec
         p.follow = false
         if !sels.is_empty() {
             let line = a.files[i].doc.buf.line_of(std.num.min(sels[0].head, a.files[i].doc.buf.len()))
-            let y = line.to_f64() * lh.to_f64()
-            if y < p.code_top { p.code_top = y } else if y + lh.to_f64() > p.code_top + at.h.to_f64() { p.code_top = y + lh.to_f64() - at.h.to_f64() }
-            let col = cells_before(a.files[i].doc.row_text(line), sels[0].head - a.files[i].doc.buf.line_start(line), size).to_f32() * cell
+            let y = rows.y_of(line, lh.to_f64())
+            let high = rows.height_of(line, lh.to_f64()).to_f32().to_f64()
+            if y < p.code_top { p.code_top = y } else if y + high > p.code_top + at.h.to_f64() { p.code_top = y + high - at.h.to_f64() }
+            let col = a.units_before(line, a.files[i].doc.row_text(line), sels[0].head - a.files[i].doc.buf.line_start(line), size).to_f32() * per
             if col < p.code_left { p.code_left = col } else if col + cell * 2.0 > p.code_left + text.w { p.code_left = col + cell * 2.0 - text.w }
         }
     }
-    p.code_top = std.f64.clamp(p.code_top, 0.0, std.f64.max(count.to_f64() * lh.to_f64() - at.h.to_f64(), 0.0))
-    let first = (p.code_top / lh.to_f64()).to_u64()
-    let last = std.num.min(count, first + (at.h / lh).to_u64() + 2)
+    p.code_top = std.f64.clamp(p.code_top, 0.0, std.f64.max(rows.y_of(count, lh.to_f64()) - at.h.to_f64(), 0.0))
+    let first = rows.row_at(p.code_top, lh.to_f64())
+    let last = std.num.min(count, rows.row_at(p.code_top + at.h.to_f64(), lh.to_f64()) + 2)
     if first < last {
         let spans = a.files[i].colours(first, last)
         let fmt = a.format_at(path, language_id(a.files[i].paint.language))
         let tints = if fmt.tints { std.mem.take(mut a.files[i].paint.tints) } else { [] }
         let scoped = std.mem.take(mut a.files[i].paint.scoped)
-        let from_col = (p.code_left / cell).to_u64()
-        let to_col = from_col + (text.w / cell).to_u64() + 2
+        // What's shown here is noted as in an editor, and drawn that way from the next frame.
+        let texts = [(l, a.files[i].doc.row_text(l)) for l in first..last]
+        if a.note_lifts(i, texts, scoped) { a.stale = true }
+        a.sized = a.sized_of(i)
+        let from_col = (p.code_left / per).to_u64()
+        let to_col = from_col + (text.w / per).to_u64() + 2 * a.adv.unit
         for l in first..last {
             let n = "${l + 1}"
-            a.canvas.text(x0 - (n.len().to_f32() + 2.0) * cell, at.y + (l.to_f64() * lh.to_f64() - p.code_top).to_f32() + drop, n, ty, t.faint)
+            a.canvas.text(x0 - (n.len().to_f32() + 2.0) * cell, at.y + (rows.y_of(l, lh.to_f64()) - p.code_top).to_f32() + (rows.height_of(l, lh.to_f64()).to_f32() - line_box(ty)) / 2.0, n, ty, t.faint)
         }
         a.canvas.sheet(seen_part(text, area), .None)
         for l in first..last {
-            let y = at.y + (l.to_f64() * lh.to_f64() - p.code_top).to_f32()
+            let y = at.y + (rows.y_of(l, lh.to_f64()) - p.code_top).to_f32()
+            let high = rows.height_of(l, lh.to_f64()).to_f32()
+            let drop = (high - line_box(ty)) / 2.0
             let line = a.files[i].doc.row_text(l)
             let begin = a.files[i].doc.buf.line_start(l)
             for h in hits {
                 // Only where the text is still what was found.
                 if h.line != l || h.col + h.text.len() > line.len() || line[h.col..h.col + h.text.len()] != h.text { continue }
-                let (lo, hi) = (cells_before(line, h.col, size), cells_before(line, h.col + h.text.len(), size))
-                a.canvas.fill(rect(x0 - p.code_left + lo.to_f32() * cell, y, (hi - lo).to_f32() * cell, lh), t.match_bg, 2.0)
+                let (lo, hi) = (a.units_before(l, line, h.col, size), a.units_before(l, line, h.col + h.text.len(), size))
+                a.canvas.fill(rect(x0 - p.code_left + lo.to_f32() * per, y, (hi - lo).to_f32() * per, high), t.match_bg, 2.0)
             }
             for s in sels {
                 if s.to() <= begin || s.from() > begin + line.len() || s.is_empty() { continue }
-                let lo = cells_before(line, s.from() - std.num.min(s.from(), begin), size)
-                let hi = cells_before(line, s.to() - begin, size) + if s.to() > begin + line.len() { 1u64 } else { 0 }
-                a.canvas.fill(rect(x0 - p.code_left + lo.to_f32() * cell, y, (hi - lo).to_f32() * cell, lh), t.select)
+                let lo = a.units_before(l, line, s.from() - std.num.min(s.from(), begin), size)
+                let hi = a.units_before(l, line, s.to() - begin, size) + if s.to() > begin + line.len() { a.adv.unit } else { 0u64 }
+                a.canvas.fill(rect(x0 - p.code_left + lo.to_f32() * per, y, (hi - lo).to_f32() * per, high), t.select)
             }
-            let r = Strip { line: l, cell, y, start: 0, lo: 0, hi: line.len(), col: 0, indent: 0, first: true, last: true }
+            let r = Strip { line: l, cell, y, start: 0, lo: 0, hi: line.len(), col: 0, indent: 0, first: true, last: true, unit: a.adv.unit }
+            a.want_widths(line)
             a.paint_line(line, if l - first < spans.len() { spans[l - first] } else { [] }, if l - first < tints.len() { a.inks(tints[l - first], fmt.apart) } else { [] }, r, x0 - p.code_left, y + drop, from_col, to_col, size, ty, [], if l - first < scoped.len() { a.files[i].paint.dress(a.tokens, a.dressed, scoped[l - first]) } else { [] })
             if typing {
                 for s in sels {
                     if s.head < begin || s.head > begin + line.len() { continue }
-                    let cx = x0 - p.code_left + cells_before(line, s.head - begin, size).to_f32() * cell
+                    let cx = x0 - p.code_left + a.units_before(l, line, s.head - begin, size).to_f32() * per
                     if cx < text.x { continue }
-                    a.canvas.caret = rect(cx, y, 1.0, lh)
-                    if a.focused { a.canvas.fill(rect(cx, y, 2.0, lh), a.theme.caret) }
+                    a.canvas.caret = rect(cx, y, 1.0, high)
+                    if a.focused { a.canvas.fill(rect(cx, y, 2.0, high), a.theme.caret) }
                 }
             }
         }
     }
+    a.sized = []
+}
+
+/// Where the lines of a peek's code are down it: one row to a line, none wrapped or folded.
+pub fn App.peek_layout(a: App, i: u64) -> codered.core.Rows {
+    let rows = codered.core.Rows.new()
+    rows.fit(a.files[i].doc, codered.core.Shape {}, codered.core.Folds.new())
+    rows.heights(a.files[i].doc, a.lift_heights(i))
+    rows
 }
 
 // --- what a server found --------------------------------------------------------------------------------------

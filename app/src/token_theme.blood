@@ -17,10 +17,12 @@ pub struct TokenLook {
     pub lift: Option<u32> = .None
     /// `fontSize`, in thousandths of the editor's.
     pub size: Option<u32> = .None
+    /// `fontFamily`: its place among the theme's, from 1.
+    pub family: Option<u32> = .None
 }
 
 /// One selector of a rule: `scope`, inside `parents`, the nearest first.
-pub struct TokenRule { pub scope: str, pub parents: Vec<str>, pub index: u64, pub look: TokenLook }
+pub struct TokenRule { pub scope: str, pub parents: Vec<str>, pub index: u64, pub look: TokenLook, pub family: str = "" }
 
 priv struct Ruling { depth: u64, parents: Vec<str>, look: TokenLook }
 priv struct Branch { main: Ruling, others: Vec<Ruling> = [], kids: Map<str, u64> = Map.new(), sorted: Vec<Ruling> = [] }
@@ -33,6 +35,8 @@ pub struct Cloth {
     pub lift: u32 = 0
     /// How large its letters are, in thousandths; 0 for as usual.
     pub size: u32 = 0
+    /// Which of the theme's font families they're in, from 1; 0 for the usual one.
+    pub family: u32 = 0
 }
 
 /// A theme ready for asking.
@@ -43,8 +47,10 @@ pub struct TokenTheme {
     pub empty: bool = true
     /// Whether any rule has a `lineHeight`.
     pub lifted: bool = false
-    /// Whether any rule has a `fontSize`.
+    /// Whether any rule has a `fontSize` or a `fontFamily`.
     pub sized: bool = false
+    /// The families rules name with `fontFamily`.
+    pub families: Vec<str> = []
 }
 
 // --- reading rules ----------------------------------------------------------------------------------------
@@ -58,13 +64,13 @@ priv fn style_of(text: str) -> u8 {
 }
 
 /// Adds one selector, such as `source.js string > punctuation`.
-pub fn add_rule(mut out: Vec<TokenRule>, selector: str, look: TokenLook) {
+pub fn add_rule(mut out: Vec<TokenRule>, selector: str, look: TokenLook, family: str = "") {
     let words = selector.trim().split(" ")
     let scope = words[words.len() - 1].clone()
     let parents: Vec<str> = []
     for k in 1..words.len() { parents.push(words[words.len() - 1 - k].clone()) }
     let index = out.len()
-    out.push(TokenRule { scope, parents: move parents, index, look })
+    out.push(TokenRule { scope, parents: move parents, index, look, family: family.clone() })
 }
 
 /// A multiple of the usual, such as `lineHeight`, in thousandths; what isn't one from 0.1 to 10 says nothing.
@@ -83,6 +89,12 @@ pub fn token_style(style: std.json.Value) -> TokenLook {
     }
 }
 
+/// The first of a CSS list of families, without its quotes.
+priv fn first_family(all: str) -> str {
+    let one = all.split(",")[0].trim()
+    if one.len() > 1 && (one.starts_with("'") || one.starts_with("\"")) && one.ends_with(one[..1]) { one[1..one.len() - 1].clone() } else { one.clone() }
+}
+
 /// The rules of a `tokenColors` or `textMateRules` list, after those that are there. As upstream, one
 /// without a scope says nothing.
 pub fn token_rules(v: std.json.Value, mut out: Vec<TokenRule>) {
@@ -91,17 +103,18 @@ pub fn token_rules(v: std.json.Value, mut out: Vec<TokenRule>) {
         let .Some(rule) = v.at_view(i) else { continue }
         let .Some(style) = rule.get_view("settings") else { continue }
         let look = token_style(style.to_owned())
-        if look.color is .None && look.style is .None && look.lift is .None && look.size is .None { continue }
+        let family = match style.get_view("fontFamily") { .Some(x) => first_family(x.as_str() ?? ""), .None => "" }
+        if look.color is .None && look.style is .None && look.lift is .None && look.size is .None && family.is_empty() { continue }
         let .Some(scope) = rule.get_view("scope") else { continue }
         // A list keeps its commas; only a single string is split at them.
         if scope.is_array() {
-            for k in 0..scope.len() { if scope.at_view(k) is .Some(one) && one.as_str() is .Some(s) && !s.is_empty() && out.len() < RULE_MAX { add_rule(mut out, s, look) } }
+            for k in 0..scope.len() { if scope.at_view(k) is .Some(one) && one.as_str() is .Some(s) && !s.is_empty() && out.len() < RULE_MAX { add_rule(mut out, s, look, family) } }
         } else if scope.as_str() is .Some(all) && !all.is_empty() {
             let parts = all.split(",")
             let (first, last) = (0u64, parts.len())
             while first < last && parts[first].is_empty() { first += 1 }
             while last > first && parts[last - 1].is_empty() { last -= 1 }
-            for k in first..last { if out.len() < RULE_MAX { add_rule(mut out, parts[k], look) } }
+            for k in first..last { if out.len() < RULE_MAX { add_rule(mut out, parts[k], look, family) } }
         }
     }
 }
@@ -124,6 +137,7 @@ priv fn Ruling.take(mut h: Ruling, depth: u64, look: TokenLook) {
     if look.color is .Some(_) { h.look.color = look.color }
     if look.lift is .Some(_) { h.look.lift = look.lift }
     if look.size is .Some(_) { h.look.size = look.size }
+    if look.family is .Some(_) { h.look.family = look.family }
 }
 
 priv fn Branch.child(mut all: Vec<Branch>, at: u64, part: str) -> u64 {
@@ -135,7 +149,9 @@ priv fn Branch.child(mut all: Vec<Branch>, at: u64, part: str) -> u64 {
     n
 }
 
-priv fn insert(mut all: Vec<Branch>, r: TokenRule) {
+priv fn insert(mut all: Vec<Branch>, r: TokenRule, family: Option<u32>) {
+    let said = r.look
+    said.family = family
     let at: u64 = 0
     let depth: u64 = 0
     if !r.scope.is_empty() {
@@ -145,13 +161,13 @@ priv fn insert(mut all: Vec<Branch>, r: TokenRule) {
             depth += 1
         }
     }
-    if r.parents.is_empty() { all[at].main.take(depth, r.look); return }
+    if r.parents.is_empty() { all[at].main.take(depth, said); return }
     for k in 0..all[at].others.len() {
-        if parents_order(all[at].others[k].parents, r.parents) is .Equal { all[at].others[k].take(depth, r.look); return }
+        if parents_order(all[at].others[k].parents, r.parents) is .Equal { all[at].others[k].take(depth, said); return }
     }
     // A new one starts from what the name says by itself.
     let main = all[at].main.look
-    let look = TokenLook { color: match r.look.color { .Some(c) => .Some(c), .None => main.color }, style: match r.look.style { .Some(s) => .Some(s), .None => main.style }, lift: match r.look.lift { .Some(l) => .Some(l), .None => main.lift }, size: match r.look.size { .Some(l) => .Some(l), .None => main.size } }
+    let look = TokenLook { color: match r.look.color { .Some(c) => .Some(c), .None => main.color }, style: match r.look.style { .Some(s) => .Some(s), .None => main.style }, lift: match r.look.lift { .Some(l) => .Some(l), .None => main.lift }, size: match r.look.size { .Some(l) => .Some(l), .None => main.size }, family: match family { .Some(l) => .Some(l), .None => main.family } }
     all[at].others.push(Ruling { depth, parents: r.parents.clone(), look })
 }
 
@@ -170,12 +186,21 @@ priv fn particular(a: Ruling, b: Ruling) -> Ordering {
     b.parents.len().cmp(a.parents.len())
 }
 
+pub const FAMILY_MOST: u64 = 16
+
 /// `plain` is what text has that no rule names.
 pub fn TokenTheme.new(rules: Vec<TokenRule>, plain: TokenLook) -> TokenTheme {
     let order: Vec<u64> = [k for k in 0..rules.len()]
     order.sort_by({ (x: u64, y: u64) -> Ordering => rules[x].scope.cmp(rules[y].scope).then(parents_order(rules[x].parents, rules[y].parents)).then(rules[x].index.cmp(rules[y].index)) })
     let all: Vec<Branch> = [Branch { main: Ruling { depth: 0, parents: [], look: TokenLook {} } }]
-    for k in order { insert(mut all, rules[k]) }
+    // As many families as there are faces for them.
+    let families: Vec<str> = []
+    for r in rules { if !r.family.is_empty() && !families.contains(r.family) && families.len() < FAMILY_MOST { families.push(r.family.clone()) } }
+    for k in order {
+        let family: Option<u32> = .None
+        for n in 0..families.len() { if families[n] == rules[k].family { family = .Some(n.to_u32() + 1) } }
+        insert(mut all, rules[k], family)
+    }
     for n in 0..all.len() {
         let sorted = all[n].others.clone()
         sorted.push(all[n].main.clone())
@@ -183,8 +208,8 @@ pub fn TokenTheme.new(rules: Vec<TokenRule>, plain: TokenLook) -> TokenTheme {
         all[n].sorted = move sorted
     }
     let lifted = rules.any({ (r: TokenRule) -> bool => r.look.lift is .Some(_) })
-    let sized = rules.any({ (r: TokenRule) -> bool => r.look.size is .Some(_) })
-    TokenTheme { branches: move all, plain, empty: rules.is_empty(), lifted, sized }
+    let sized = !families.is_empty() || rules.any({ (r: TokenRule) -> bool => r.look.size is .Some(_) })
+    TokenTheme { branches: move all, plain, empty: rules.is_empty(), lifted, sized, families: move families }
 }
 
 // --- asking -----------------------------------------------------------------------------------------------
@@ -239,6 +264,7 @@ pub fn TokenTheme.look(t: TokenTheme, scopes: Scopes, stack: u64, mut known: Vec
         if own.style is .Some(_) { look.style = own.style }
         if own.lift is .Some(_) { look.lift = own.lift }
         if own.size is .Some(_) { look.size = own.size }
+        if own.family is .Some(_) { look.family = own.family }
         known[n] = .Some(look)
     }
     look
