@@ -71,12 +71,12 @@ pub fn cuts(text: str, s: Shape) -> Cuts { cuts_with(text, s, []) }
 
 /// As `cuts`, with room taken among the text by what isn't in it: the byte of the line each stands
 /// before, in order, and how many columns it takes.
-pub fn cuts_with(text: str, s: Shape, extra: [(u64, u64)]) -> Cuts { cuts_by(text, s, extra, Advances.grid(), false) }
+pub fn cuts_with(text: str, s: Shape, extra: [(u64, u64)]) -> Cuts { cuts_by(text, s, extra, Advances.grid(), false, []) }
 
 /// As `cuts_with`, where characters are as wide as `m` says and the columns given are in its units.
 /// With `exact` it wraps by those widths; else by columns, as upstream's `wrappingStrategy`
 /// "simple" does.
-pub fn cuts_by(text: str, s: Shape, extra: [(u64, u64)], m: Advances, exact: bool) -> Cuts {
+pub fn cuts_by(text: str, s: Shape, extra: [(u64, u64)], m: Advances, exact: bool, runs: [Run]) -> Cuts {
     let rows: Vec<Cut> = [Cut { at: 0, col: 0 }]
     if s.wrap == 0 || text.len() <= 1 { return Cuts { rows: move rows, indent: 0 } }
     let at: u64 = 0
@@ -113,7 +113,8 @@ pub fn cuts_by(text: str, s: Shape, extra: [(u64, u64)], m: Advances, exact: boo
         let b = text.byte(at)
         let next = if b < 0x80 && (at + 1 == text.len() || text.byte(at + 1) < 0x80) { at + 1 } else { std.text.next_grapheme(text, at) }
         let one = next == at + 1
-        let w = if b == '\t' { stop - col % stop } else if one && plain { unit } else { m.wide(text[at..next]) }
+        let full = if b == '\t' { stop - col % stop } else if one && plain { unit } else { m.wide(text[at..next]) }
+        let w = if runs.len() == 0 || b == '\t' { full } else { scaled(full, scale_at(runs, at)) }
         // By columns, a tab goes to the next stop of those counted.
         let counted = if exact || unit == 1 { w } else if b == '\t' { stop - across % stop } else if one { unit } else { m.counted(text[at..next]) }
         let kind = break_of(text, at)
@@ -163,6 +164,8 @@ pub struct Rows {
     priv exact: bool = false
     priv stamp: u64 = 0
     priv resized: bool = false
+    /// The lines with letters of other sizes, in order.
+    priv sized: Vec<(u64, Vec<Run>)> = []
     /// The row each line starts on, and at the end how many there are. Empty when every line is a row.
     priv starts: Vec<u32> = []
     /// The few rows that aren't a line high, in order, and how much more than a line each and all
@@ -172,8 +175,25 @@ pub struct Rows {
     priv sum: Vec<f64> = []
 }
 
-priv fn Rows.cut(r: Rows, text: str, shape: Shape, extra: Vec<(u64, u64)>) -> Cuts {
-    match r.widths { .Some(m) => cuts_by(text, shape, extra[..], m, r.exact), .None => cuts_with(text, shape, extra[..]) }
+priv fn Rows.cut(r: Rows, line: u64, text: str, shape: Shape, extra: Vec<(u64, u64)>) -> Cuts {
+    match r.widths { .Some(m) => cuts_by(text, shape, extra[..], m, r.exact, r.runs(line)[..]), .None => cuts_with(text, shape, extra[..]) }
+}
+
+/// Takes the parts of lines that are in letters of other sizes. They only count where widths were
+/// taken with more than one unit to a column, and, as upstream's "simple" wrapping knows no sizes,
+/// rewrap only what wraps by widths.
+pub fn Rows.size_by(mut r: Rows, want: Vec<(u64, Vec<Run>)>) {
+    if r.sized == want { return }
+    r.sized = want.clone()
+    if r.exact { r.resized = true }
+}
+
+/// Those of one line.
+pub fn Rows.runs(r: Rows, line: u64) -> Vec<Run> {
+    let lo: u64 = 0
+    let hi = r.sized.len()
+    while lo < hi { let mid = (lo + hi) / 2; if r.sized[mid].0 < line { lo = mid + 1 } else { hi = mid } }
+    if lo < r.sized.len() && r.sized[lo].0 == line { r.sized[lo].1.clone() } else { [] }
 }
 
 /// Takes how wide characters are; `stamp` says which table it is, and one already taken is kept.
@@ -194,8 +214,8 @@ pub fn Rows.stamp(r: Rows) -> u64 { r.stamp }
 pub fn Rows.unit(r: Rows) -> u64 { match r.widths { .Some(m) => m.unit, .None => 1 } }
 
 /// `at` of `text` from its start, in units.
-priv fn Rows.across(r: Rows, text: str) -> u64 {
-    match r.widths { .Some(m) => m.len(text, r.shape.tab), .None => visual_len(text, r.shape.tab) }
+priv fn Rows.across(r: Rows, line: u64, text: str) -> u64 {
+    match r.widths { .Some(m) => m.len_in(text, r.shape.tab, r.runs(line)[..]), .None => visual_len(text, r.shape.tab) }
 }
 
 /// A height that isn't a line's: of the empty row right before `line`, or with `gap` off of every row
@@ -297,7 +317,7 @@ pub fn Rows.cuts_of(r: Rows, d: Doc, line: u64) -> Cuts { r.cuts_for(d, line, d.
 /// The same for one whose `row_text` is at hand, so that it isn't read twice.
 pub fn Rows.cuts_for(r: Rows, d: Doc, line: u64, text: str) -> Cuts {
     let extra = if r.extra.is_empty() || r.shape.wrap == 0 { [] } else { r.in_line(d.buf.line_start(line), text.len()) }
-    r.cut(text, r.shape, extra)
+    r.cut(line, text, r.shape, extra)
 }
 
 /// Whether nothing of the text is on a row.
@@ -410,7 +430,7 @@ priv fn Doc.measure(d: Doc, from: u64, to: u64, shape: Shape, r: Rows, mut out: 
                 // The same text as `row_text` gives, without looking it up again.
                 let stop = if end > at && bytes[end - 1] == '\r' { end - 1 } else { end }
                 if stop > at + LINE_MAX { stop = at + LINE_MAX; while stop > at && is_cont(bytes[stop]) { stop -= 1 } }
-                r.cut(std.text.from_utf8_lossy(bytes[at..stop]), shape, extra.clone()).rows.len().to_u32()
+                r.cut(line, std.text.from_utf8_lossy(bytes[at..stop]), shape, extra.clone()).rows.len().to_u32()
             })
             at = std.num.min(end + 1, bytes.len())
             line += 1
@@ -453,25 +473,25 @@ priv fn row_in(c: Cuts, at: u64) -> u64 {
 /// The row `at` is on and the column it's at there.
 pub fn Doc.place(d: Doc, r: Rows, at: u64) -> (u64, u64) {
     let line = d.buf.line_of(at)
-    if r.shape.wrap == 0 { return (r.of_line(line), match r.widths { .Some(m) => m.len(d.buf.text(d.buf.line_start(line), at), d.indent.size), .None => d.visual_col(at) }) }
+    if r.shape.wrap == 0 { return (r.of_line(line), match r.widths { .Some(m) => m.len_in(d.buf.text(d.buf.line_start(line), at), d.indent.size, r.runs(line)[..]), .None => d.visual_col(at) }) }
     let text = d.row_text(line)
     let c = r.cuts_for(d, line, text)
     let o = std.num.min(at - d.buf.line_start(line), text.len())
     let k = row_in(c, o)
-    (r.of_line(line) + if r.shown(line) { k } else { 0 }, r.across(text[..o]) - c.rows[k].col + if k > 0 { c.indent } else { 0 })
+    (r.of_line(line) + if r.shown(line) { k } else { 0 }, r.across(line, text[..o]) - c.rows[k].col + if k > 0 { c.indent } else { 0 })
 }
 
 /// The offset nearest to a row and column.
 pub fn Doc.at_place(d: Doc, r: Rows, row: u64, col: u64) -> u64 {
     let (line, k) = r.find(d, row)
-    if r.shape.wrap == 0 { return match r.widths { .Some(m) => d.buf.line_start(line) + m.byte_at(d.buf.line(line), col, d.indent.size), .None => d.at_col(line, col) } }
+    if r.shape.wrap == 0 { return match r.widths { .Some(m) => d.buf.line_start(line) + m.byte_in(d.buf.line(line), col, d.indent.size, r.runs(line)[..]), .None => d.at_col(line, col) } }
     let start = d.buf.line_start(line)
     let text = d.row_text(line)
     let c = r.cuts_for(d, line, text)
     if k >= c.rows.len() { return start }
     let in_by = if k > 0 { c.indent } else { 0 }
     let want = c.rows[k].col + if col > in_by { col - in_by } else { 0 }
-    let o = match r.widths { .Some(m) => m.byte_at(text, want, r.shape.tab), .None => at_visual(text, want, r.shape.tab) }
+    let o = match r.widths { .Some(m) => m.byte_in(text, want, r.shape.tab, r.runs(line)[..]), .None => at_visual(text, want, r.shape.tab) }
     if o < c.rows[k].at { return start + c.rows[k].at }
     // The end of a row is where the next one starts, so the last place on it is one before.
     if k + 1 < c.rows.len() && o >= c.rows[k + 1].at { d.prev_pos(start + c.rows[k + 1].at) } else { start + o }

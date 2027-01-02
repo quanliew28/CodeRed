@@ -172,6 +172,7 @@ PARTLY = {
     'editor.fontLigatures': 'Only macOS turns ligatures and other font features on or off, and one setting holds for every language.',
     'editor.fullwidthCharacterWidth': 'The peek, the comparison of two texts, notebook cells and the editor of several changes still give a full-width character two columns.',
     'editor.allowVariableLineHeights': 'A line takes its height once it has been shown; pinned lines, peeks and notebook cells keep the usual one.',
+    'editor.allowVariableFonts': "A token theme's `fontSize` is drawn but its `fontFamily` isn't; a line is sized once it has been shown, and pinned lines, peeks, difference views and notebook cells keep one size.",
     'editor.wrappingStrategy': '`advanced` counts a character by columns until it has been on screen and measured; notebook cells always wrap by columns.',
     'editor.selectionClipboard': "On Linux, as upstream, but what's selected is kept within CodeRed's window rather than in the system's primary selection.",
     'editor.scrollOnMiddleClick': "The pointer keeps its shape: Blood's ui.PointerCursor has no all-scroll.",
