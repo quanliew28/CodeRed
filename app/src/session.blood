@@ -24,6 +24,14 @@ pub struct Kept {
 
 priv fn App.sessions(a: App) -> str { join(a.shared(), "sessions") }
 priv fn key_of(root: str) -> str { let n = std.hash.fnv1a(std.bytes.of_str(root)); "f$n" }
+/// Makes a folder that only its owner may enter, for unsaved text and what terminals said. One
+/// that's there stays as it is.
+pub fn private_dir(path: str) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.stat(path)) is .Ok(s) { return s.kind is .Dir }
+    if (try std.sys.Fs.make_dir_all(parent_of(path))).is_err() { return false }
+    (try std.sys.Fs.create_dir_mode(path, 448u32)).is_ok()
+}
+
 priv fn App.own_dir(a: App) -> str { join(a.sessions(), "${key_of(a.place_key())}-${a.kept.owner}") }
 
 priv fn App.kept_version(a: App, id: u64) -> u64 { for (f, v) in a.kept.texts { if f == id { return v } }; 0 }
@@ -54,7 +62,7 @@ pub fn App.keep(mut a: App, all: bool) -> bool needs { std.sys.Fs } {
         if !a.files[i].doc.dirty() || a.kept_version(id) == v { continue }
         let gone = (a.now - std.num.min(a.files[i].since, a.now)) / MS
         if !all && gone < (if a.files[i].doc.buf.len() > BIG { PAUSE_BIG } else { PAUSE }) { continue }
-        if (try std.sys.Fs.make_dir_all(dir)).is_err() || (try std.sys.Fs.write_atomic(join(dir, "b$id"), a.files[i].doc.buf.read(0, a.files[i].doc.buf.len()))).is_err() { good = false; continue }
+        if !private_dir(dir) || (try std.sys.Fs.write_atomic(join(dir, "b$id"), a.files[i].doc.buf.read(0, a.files[i].doc.buf.len()))).is_err() { good = false; continue }
         a.kept.texts = [(f, w) for (f, w) in a.kept.texts if f != id]
         a.kept.texts.push((id, v))
         fresh = true
@@ -62,7 +70,8 @@ pub fn App.keep(mut a: App, all: bool) -> bool needs { std.sys.Fs } {
     let shape = a.session_text(false)
     if fresh || all || shape != a.kept.shape {
         let none = a.files.is_empty() && a.debug.halts.is_empty() && a.debug.watches.is_empty()
-        if none && (try std.sys.Fs.stat(dir)).is_err() { a.kept.shape = shape } else if (try std.sys.Fs.make_dir_all(dir)).is_ok() && (try std.sys.Fs.write_atomic(join(dir, "session.json"), std.bytes.of_str(a.session_text(true)))).is_ok() {
+        a.note_term_histories()
+        if none && (try std.sys.Fs.stat(dir)).is_err() { a.kept.shape = shape } else if private_dir(dir) && (try std.sys.Fs.write_atomic(join(dir, "session.json"), std.bytes.of_str(a.session_text(true)))).is_ok() {
             a.kept.shape = shape
             a.save_views()
             // Only now does nothing point at these any more.
@@ -119,8 +128,9 @@ priv fn App.session_text(a: App, exact: bool) -> str {
     w.begin_array()
     for f in a.files {
         let kept = f.doc.dirty() && a.kept_version(f.id) > 0
-        // A shell doesn't come back with the window, so neither does its tab.
-        if (f.path.is_empty() && !kept && f.page.is_empty()) || term_of_page(f.page) is .Some(_) { continue }
+        // A task's or a debugger's terminal doesn't come back, so neither does its tab.
+        let shell = a.lasting_term(f.page)
+        if (f.path.is_empty() && !kept && f.page.is_empty()) || (term_of_page(f.page) is .Some(_) && shell is .None) || is_picture_pair(f.page) { continue }
         w.begin_object()
         w.key("id")
         w.u64(f.id)
@@ -129,6 +139,12 @@ priv fn App.session_text(a: App, exact: bool) -> str {
         w.key("name")
         w.str(f.name)
         if !f.page.is_empty() { w.key("page"); w.str(f.page) }
+        if shell is .Some(t) && exact {
+            w.key("dir")
+            w.str(a.terms[t].dir)
+            w.key("history")
+            w.str(a.term_history_of(a.terms[t].id))
+        }
         if kept {
             w.key("text")
             w.str("b${f.id}")
@@ -183,11 +199,11 @@ priv fn App.session_text(a: App, exact: bool) -> str {
         for t in g.tabs {
             w.begin_object()
             w.key("file")
-            w.u64(t.file)
+            w.u64(a.own_file(t))
             if exact { w.key("top"); w.f64(t.top) }
             if t.preview { w.key("preview"); w.bool(true) }
             if t.sticky { w.key("sticky"); w.bool(true) }
-            if t.split != 0 {
+            if t.split != 0 && t.beside == 0 {
                 w.key("split")
                 w.u64(t.split.to_u64())
                 if exact {
@@ -287,6 +303,10 @@ priv fn App.restore(mut a: App, dir: str, tabs: bool) -> Option<u64> needs { std
             let was = num(f, "id")
             if word(f, "page") == "settings" {
                 if tabs && a.settings.tabbing.restore_editors { a.open_prefs_view(true); if a.here() is .Some(i) { ids.push((was, a.files[i].id)) } }
+                continue
+            }
+            if term_of_page(word(f, "page")) is .Some(_) {
+                if tabs && a.terms_persist() { a.revive_term(word(f, "name"), word(f, "dir"), word(f, "history")); if a.here() is .Some(i) { ids.push((was, a.files[i].id)) } }
                 continue
             }
             if word(f, "page") == "welcome" {

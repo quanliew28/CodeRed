@@ -159,7 +159,6 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # Read, but not all of it does what upstream does.
 PARTLY = {
-    'workbench.activityBar.autoHide': "The primary side bar's views can't be unpinned, so only the secondary side bar, which holds Chat alone, ever has just one.",
     'workbench.productIconTheme': "Only CodeRed's icons with an upstream counterpart are replaced, where two of upstream's share one of ours only one is used, and woff2 fonts are not read.",
     'window.newWindowDimensions': 'Only the Mac tells where a window is, so elsewhere "inherit" and "offset" give the size alone, and "maximized" sizes the window to the free screen rather than maximizing it.',
     'window.clickThroughInactive': 'The click is told apart by coming within 100 ms of the window getting the keyboard; not tried on a real window.',
@@ -177,7 +176,7 @@ PARTLY = {
     'editor.scrollOnMiddleClick': "The pointer keeps its shape: Blood's ui.PointerCursor has no all-scroll.",
     'editor.tabFocusMode': 'Tab stops once at each of the activity bar, side bar, tabs, editor, panel and status bar; not at editor actions, breadcrumbs, view titles, the title bar or the Chat view.',
     'editor.accessibilityPageSize': 'A page of more than 20,000 bytes is cut round the cursor.',
-    'breadcrumbs.showEditorType': 'The picker covers built-in editors only, and a comparison has no Set Default (Diff Only).',
+    'breadcrumbs.showEditorType': 'The picker covers built-in editors only, and a comparison of pictures has no breadcrumbs, so its Set Default (Diff Only) is under Reopen Editor With.',
     'workbench.tree.indent': 'the explorer only; its folder marks take the room they always did',
     'window.title': '`${folderLocation}` is empty: upstream fills it from a label that a remote or an extension provides',
     'editor.guides.bracketPairs': "The five million past which there are no pair guides counts bytes, not upstream's UTF-16 units, so some long non-ASCII files go without.",
@@ -194,8 +193,6 @@ PARTLY = {
     'git.branchRandomName.dictionary': "The word lists are CodeRed's own, and shorter.",
     'explorer.compactFolders': 'A screen reader turned on or off is noticed within a second or two on a Mac and Linux (not tried with a real one), and within 30 seconds on Windows.',
     'workbench.secondarySideBar.defaultVisibility': 'The secondary side bar holds the Chat view only; while the setting is not set and no agent is configured it stays closed, and a new installation does not show it in an empty window.',
-    'workbench.settings.openDefaultSettings': "The defaults and the user's file are two editor groups, not one split editor, and list only the settings CodeRed reads; some defaults that are made by code are left out.",
-    'workbench.settings.useSplitJSON': "The defaults and the user's file are two editor groups, not one split editor, and list only the settings CodeRed reads.",
     'search.ripgrep.maxThreads': 'How many files are read at once; the matching stays on one thread, and 0 means one, which is fastest here.',
     'files.autoGuessEncoding': "CodeRed guesses with its own detector, not upstream's jschardet, so the two can differ on short or unusual text.",
     'files.candidateGuessEncodings': "CodeRed guesses with its own detector, not upstream's jschardet, so the two can differ on short or unusual text.",
@@ -204,13 +201,17 @@ PARTLY = {
     'debug.autoExpandLazyVariables': 'A screen reader turned on or off is noticed within a second or two on a Mac and Linux (not tried with a real one), and within 30 seconds on Windows.',
     'workbench.editor.mouseBackForwardToNavigate': 'Mouse buttons 4 and 5 reach CodeRed on macOS only.',
     'workbench.editor.newTabButton': 'Its menu has the text file and Markdown entries; CodeRed has no chat editor or integrated browser.',
-    'workbench.editor.dragToOpenWindow': 'A dragged out editor opens in a new window, not where it is dropped or in a window under the pointer.',
+    'workbench.editor.dragToOpenWindow': 'A dragged out editor opens where it is dropped, but never moves into another window under the pointer, and where the system hides window places (Wayland) it opens wherever the system puts it.',
     'workbench.editor.newWindowDimensions': 'Maximized windows on macOS only, and a file with unsaved text copied into a new window is a second copy there, not one text shared with this window.',
     'workbench.editor.languageDetection': 'A hand-written guesser of sixteen languages stands in for the model upstream uses.',
     'workbench.editor.historyBasedLanguageDetection': "The guesser, which weighs that history, is not upstream's model.",
     'workbench.editor.preferHistoryBasedLanguageDetection': "The guesser, which weighs that history, is not upstream's model.",
     'workbench.editorAssociations': "Only the text editor (`default`), the notebook editor, the Markdown preview and the picture preview can be named; upstream's Markdown Editor and its audio and video players are not there.",
     'editor.pasteAs.enabled': 'Only text and copied files are read from the clipboard: "Insert HTML" needs ui.desktop to read HTML, and copied pictures aren\'t offered.',
+    'terminal.integrated.enablePersistentSessions': "Only terminals in the editor area come back, as plain text with no colours and with no shell until Enter; the panel's do not.",
+    'terminal.integrated.persistentSessionReviveProcess': '`onExit` and `onExitAndWindowClose` act alike, and the process is only started on Enter.',
+    'terminal.integrated.persistentSessionScrollback': 'Only for terminals in the editor area.',
+    'workbench.diffEditorAssociations': 'Only Git changes of pictures have a second comparison editor (`imagePreview.previewEditor` or `default`); comparisons from the history and elsewhere are of text.',
 }
 # Where CodeRed has nothing for the setting to act on: a name or a prefix ending in a dot, and why.
 NA = [

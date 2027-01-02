@@ -1,0 +1,144 @@
+/// What a Markdown preview lays out beyond what hovers have: headings in GitHub's sizes, its
+/// `> [!NOTE]` boxes, and tables in columns.
+namespace codered
+
+priv const ALERTS: [str; 5] = ["note", "tip", "important", "warning", "caution"]
+priv const ALERT_TITLES: [str; 5] = ["Note", "Tip", "Important", "Warning", "Caution"]
+/// A table wider than this many columns shows no more.
+priv const MOST_COLUMNS: u64 = 20
+
+pub fn alert_title(k: u64) -> str { ALERT_TITLES[k % 5] }
+
+/// GitHub's colour for each kind.
+pub fn alert_ink(k: u64) -> ui.Color { match k { 0 => ui.Color.from_rgb(0x4493f8, 1.0), 1 => ui.Color.from_rgb(0x3fb950, 1.0), 2 => ui.Color.from_rgb(0xab7df8, 1.0), 3 => ui.Color.from_rgb(0xd29922, 1.0), _ => ui.Color.from_rgb(0xf85149, 1.0) } }
+
+priv fn alert_kind(line: str) -> Option<u64> {
+    if !line.starts_with(">") { return .None }
+    let said = std.text.ascii_lower_str(line[1..].trim())
+    for k in 0..5 { if said == "[!${ALERTS[k]}]" { return .Some(k) } }
+    .None
+}
+
+priv fn cells_of(line: str) -> Vec<str> {
+    let inner = line.trim()
+    let inner = if inner.starts_with("|") { inner[1..].clone() } else { inner.clone() }
+    let inner = if inner.ends_with("|") && !inner.ends_with("\\|") { inner[..inner.len() - 1].clone() } else { inner }
+    // A "\|" is a bar in the cell and no edge of it.
+    [c.trim().replace("\x01", "|") for c in inner.replace("\\|", "\x01").split("|")]
+}
+
+/// The line under a table's head: dashes, colons and bars.
+priv fn rules_off(line: str) -> bool {
+    let t = line.trim()
+    t.contains("-") && t.contains("|") && t.replace("-", "").replace("|", "").replace(":", "").replace(" ", "").is_empty()
+}
+
+priv fn md_words(mut out: Vec<MdPiece>, mut held: Vec<str>, mut slug: str) {
+    if held.is_empty() { return }
+    let all = prose_of(std.text.join(held, "\n"), MD_MOST, true)
+    held.clear()
+    if !all.is_empty() { out.push(.Words { all, slug: std.mem.take(mut slug) }) }
+}
+
+/// The pieces of a run of lines without pictures of their own.
+pub fn md_chunk(mut out: Vec<MdPiece>, lines: Vec<str>, named: str) {
+    let slug = named.clone()
+    let held: Vec<str> = []
+    let fence = ""
+    let n: u64 = 0
+    while n < lines.len() {
+        let line = lines[n].clone()
+        let body = line.trim()
+        n += 1
+        if !fence.is_empty() {
+            held.push(line)
+            if body.starts_with(fence) { fence = "" }
+            continue
+        }
+        if body.starts_with("```") || body.starts_with("~~~") { fence = body[..3].clone(); held.push(line); continue }
+        let hashes: u64 = 0
+        while hashes < body.len() && body.byte(hashes) == '#' { hashes += 1 }
+        if hashes > 0 && hashes < 7 && (hashes == body.len() || body.byte(hashes) == ' ') {
+            md_words(mut out, mut held, mut slug)
+            out.push(.Head { level: hashes, all: prose_of(body[hashes..].trim(), MD_MOST, true), slug: std.mem.take(mut slug) })
+            continue
+        }
+        if alert_kind(body) is .Some(kind) {
+            md_words(mut out, mut held, mut slug)
+            let inside: Vec<str> = []
+            while n < lines.len() && lines[n].trim().starts_with(">") {
+                let next = lines[n].trim()
+                inside.push(next[if next.starts_with("> ") { 2 } else { 1 }..].clone())
+                n += 1
+            }
+            out.push(.Alert { kind, all: prose_of(std.text.join(inside, "\n"), MD_MOST, true) })
+            continue
+        }
+        if body.contains("|") && n < lines.len() && rules_off(lines[n]) && cells_of(body).len() == cells_of(lines[n]).len() {
+            md_words(mut out, mut held, mut slug)
+            let rows: Vec<Vec<str>> = [cells_of(body)]
+            n += 1
+            while n < lines.len() && lines[n].contains("|") && !lines[n].trim().is_empty() { rows.push(cells_of(lines[n])); n += 1 }
+            out.push(.Table { rows })
+            continue
+        }
+        held.push(line)
+    }
+    md_words(mut out, mut held, mut slug)
+}
+
+pub fn App.lay_head(a: App, level: u64, all: Vec<Para>, wide: f32) -> Page {
+    let scale: f32 = match level { 1 => 2.0, 2 => 1.5, 3 => 1.25, 4 => 1.0, 5 => 0.875, _ => 0.85 }
+    let ty = Type { face: T_BOLD.face, pt: T_BOLD.pt * scale }
+    let page = Page {}
+    for one in all { a.flow(mut page, one.said, 0.0, wide, true, .Some((ty, std.f32.max(ty.pt * 1.5, PROSE_LINE)))) }
+    // The two largest are ruled off.
+    if level <= 2 { page.h += 4.0; page.add(1.0, .Rule) }
+    page
+}
+
+/// The box's text, under room for its title.
+pub fn App.lay_alert(a: App, all: Vec<Para>, wide: f32) -> Page {
+    let page = Page {}
+    page.h = PROSE_LINE + 2.0
+    for one in all {
+        if one.kind is .Code { a.flow_code(mut page, one.text, one.lang, wide - 14.0) } else { a.flow(mut page, one.said, 14.0, wide, false) }
+        page.h += 4.0
+    }
+    page
+}
+
+/// Columns as wide as what's in them, made narrower alike when that is wider than the page.
+pub fn App.lay_table(a: App, rows: Vec<Vec<str>>, wide: f32) -> Page {
+    let page = Page {}
+    if rows.is_empty() { return page }
+    let n = std.num.min(rows[0].len(), MOST_COLUMNS)
+    if n == 0 { return page }
+    let widths: Vec<f32> = [24.0f32 for _ in 0..n]
+    for r in 0..rows.len() {
+        for c in 0..std.num.min(rows[r].len(), n) {
+            let said = prose_words(prose_of(rows[r][c], MD_MOST, true))
+            widths[c] = std.f32.max(widths[c], std.f32.min(a.canvas.width(said, if r == 0 { T_BOLD } else { T_UI }) + 20.0, wide))
+        }
+    }
+    let total: f32 = 0.0
+    for w in widths { total += w }
+    if total > wide { for c in 0..n { widths[c] = std.f32.max(widths[c] * wide / total, 24.0) } }
+    for r in 0..rows.len() {
+        let top = page.h + 3.0
+        let tall = PROSE_LINE
+        let x: f32 = 0.0
+        for c in 0..n {
+            if c < rows[r].len() {
+                let cell = Page {}
+                for one in prose_of(rows[r][c], MD_MOST, true) { a.flow(mut cell, one.said, x + 4.0, x + widths[c] - 6.0, r == 0) }
+                tall = std.f32.max(tall, cell.h)
+                for row in std.mem.take(mut cell.rows) { page.rows.push((top + row.0, row.1, row.2.clone())) }
+            }
+            x += widths[c]
+        }
+        page.h = top + tall + 3.0
+        page.add(1.0, .Rule)
+    }
+    page
+}

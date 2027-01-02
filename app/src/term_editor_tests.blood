@@ -83,7 +83,7 @@ test "terminal.integrated.confirmOnKill asks before a running program is ended" 
     }
 }
 
-test "startupEditor terminal opens one in the editor area, only in a trusted folder, and it isn't restored" {
+test "startupEditor terminal opens one in the editor area, only in a trusted folder, and it comes back asleep" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
         at_work { mut a, dir =>
             a.ted_set("\"workbench.startupEditor\": \"terminal\"")
@@ -102,7 +102,7 @@ test "startupEditor terminal opens one in the editor area, only in a trusted fol
             b.kept.owner = "me"
             b.set_root(dir)
             b.take_up(true)
-            assert b.terms.is_empty() && b.files.len() == 1 && b.files[0].name == "c.txt"
+            assert b.terms.len() == 1 && b.terms[0].asleep && b.files.len() == 2
         }?
     }
 }
@@ -186,6 +186,67 @@ test "going to the next terminal does nothing when every one of them is a tab" {
             assert a.term_at == id && a.terms.len() == 1
             a.drop_term(id)
             while !a.files.is_empty() { let file = a.files[0].id; a.forget(file) }
+        }?
+    }
+}
+
+test "a terminal's tab comes back with its text and runs nothing until Enter in a trusted folder" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            for (json, back) in [("", true), ("\"terminal.integrated.enablePersistentSessions\": false", false), ("\"terminal.integrated.persistentSessionReviveProcess\": \"never\"", false), ("\"terminal.integrated.persistentSessionReviveProcess\": 4", true), ("\"terminal.integrated.persistentSessionScrollback\": 0", true)] {
+                let home = "$dir/h${json.len()}"
+                assert (try std.sys.Fs.make_dir_all(home)).is_ok()
+                let one = App.new(home.clone())
+                one.trust.all = true
+                one.set_root(dir)
+                one.ted_set(json)
+                one.run(.TermEditor)
+                for n in 0..80u64 { one.terms[0].screen.feed(std.bytes.of_str("line$n\r\n")) }
+                one.kept.owner = "me"
+                assert one.keep(true)
+                let two = App.new(home.clone())
+                two.trust.all = false
+                two.ted_set(json)
+                two.kept.owner = "me"
+                two.set_root(dir)
+                two.take_up(true)
+                assert two.terms.len() == if back { 1u64 } else { 0u64 }
+                if !back { continue }
+                assert two.terms[0].asleep && two.terms[0].argv.is_empty() && two.terms[0].past.contains("line79")
+                // Without the lines above the screen, only the screen.
+                assert two.terms[0].past.contains("line0\n") != json.contains("Scrollback")
+                two.run(.TermFocus)
+                two.focus = .Term
+                two.term_at = two.terms[0].id
+                two.types("ls")
+                assert two.terms[0].out.is_empty()
+                two.keys("enter")
+                assert two.terms[0].asleep
+                two.question = .None
+                two.trust.all = true
+                two.focus = .Term
+                two.keys("enter")
+                assert !two.terms[0].asleep && !two.terms[0].argv.is_empty() && two.terms[0].out.is_empty()
+            }
+            assert unused_settings("{\"terminal.integrated.enablePersistentSessions\": true, \"terminal.integrated.persistentSessionScrollback\": 9}", true).is_empty()
+        }?
+    }
+}
+
+test "what a session keeps, unsaved text and terminal output among it, only its owner may read" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            ted_write("$dir/a.txt")
+            assert a.open("$dir/a.txt")
+            a.types("not saved")
+            a.kept.owner = "me"
+            a.home = "$dir/home"
+            assert a.keep(true)
+            assert a.write_handoff(0) != ""
+            // All of it is in folders that nobody else may enter.
+            assert system(["/bin/sh", "-c", "test $$(find \"$$1/sessions\" \"$$1/handoffs\" -type f | wc -l) -ge 4", "sh", a.shared()]) == ""
+            assert system(["/bin/sh", "-c", "for d in \"$$1\"/sessions/*/ \"$$1/handoffs\"; do case $$(ls -ld \"$$d\") in drwx------*) ;; *) echo \"$$d\" >&2; exit 1;; esac; done", "sh", a.shared()]) == ""
         }?
     }
 }

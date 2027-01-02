@@ -18,15 +18,15 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `scm` | 29 | 1 | 0 | 2 |
 | `search` | 31 | 1 | 0 | 3 |
 | `window` | 18 | 6 | 5 | 4 |
-| `workbench` | 118 | 15 | 16 | 37 |
+| `workbench` | 121 | 13 | 15 | 37 |
 | `zenMode` | 9 | 0 | 0 | 0 |
-| All | 655 | 52 | 33 | 87 |
+| All | 658 | 50 | 32 | 87 |
 
 ## Partly
 
 | Setting | Default | What differs |
 |---|---|---|
-| `breadcrumbs.showEditorType` | true | The picker covers built-in editors only, and a comparison has no Set Default (Diff Only). |
+| `breadcrumbs.showEditorType` | true | The picker covers built-in editors only, and a comparison of pictures has no breadcrumbs, so its Set Default (Diff Only) is under Reopen Editor With. |
 | `debug.allowBreakpointsEverywhere` | false | There are no debugger extensions to say which languages take breakpoints; a fixed list of programming languages does. |
 | `debug.autoExpandLazyVariables` | auto | A screen reader turned on or off is noticed within a second or two on a Mac and Linux (not tried with a real one), and within 30 seconds on Windows. |
 | `editor.accessibilityPageSize` | 500 | A page of more than 20,000 bytes is cut round the cursor. |
@@ -63,8 +63,8 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `window.newWindowDimensions` | default | Only the Mac tells where a window is, so elsewhere "inherit" and "offset" give the size alone, and "maximized" sizes the window to the free screen rather than maximizing it. |
 | `window.systemColorTheme` | default | What the system is set to is looked up within a second or two of a change on a Mac and Linux, and within 30 seconds on Windows. |
 | `window.title` | by platform | `${folderLocation}` is empty: upstream fills it from a label that a remote or an extension provides |
-| `workbench.activityBar.autoHide` | false | The primary side bar's views can't be unpinned, so only the secondary side bar, which holds Chat alone, ever has just one. |
-| `workbench.editor.dragToOpenWindow` | true | A dragged out editor opens in a new window, not where it is dropped or in a window under the pointer. |
+| `workbench.diffEditorAssociations` |  | Only Git changes of pictures have a second comparison editor (`imagePreview.previewEditor` or `default`); comparisons from the history and elsewhere are of text. |
+| `workbench.editor.dragToOpenWindow` | true | A dragged out editor opens where it is dropped, but never moves into another window under the pointer, and where the system hides window places (Wayland) it opens wherever the system puts it. |
 | `workbench.editor.historyBasedLanguageDetection` | true | The guesser, which weighs that history, is not upstream's model. |
 | `workbench.editor.languageDetection` | true | A hand-written guesser of sixteen languages stands in for the model upstream uses. |
 | `workbench.editor.mouseBackForwardToNavigate` | true | Mouse buttons 4 and 5 reach CodeRed on macOS only. |
@@ -75,8 +75,6 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `workbench.productIconTheme` | see source | Only CodeRed's icons with an upstream counterpart are replaced, where two of upstream's share one of ours only one is used, and woff2 fonts are not read. |
 | `workbench.reduceMotion` | auto | On Windows the system's choice is not read; elsewhere a change is noticed within a second or two. |
 | `workbench.secondarySideBar.defaultVisibility` | visibleInWorkspace | The secondary side bar holds the Chat view only; while the setting is not set and no agent is configured it stays closed, and a new installation does not show it in an empty window. |
-| `workbench.settings.openDefaultSettings` | false | The defaults and the user's file are two editor groups, not one split editor, and list only the settings CodeRed reads; some defaults that are made by code are left out. |
-| `workbench.settings.useSplitJSON` | false | The defaults and the user's file are two editor groups, not one split editor, and list only the settings CodeRed reads. |
 | `workbench.tree.indent` | 8 | the explorer only; its folder marks take the room they always did |
 
 ## Doesn't apply
@@ -755,6 +753,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 
 | Setting | Default |
 |---|---|
+| `workbench.activityBar.autoHide` | false |
 | `workbench.activityBar.compact` | false |
 | `workbench.activityBar.iconClickBehavior` | toggle |
 | `workbench.activityBar.location` | default |
@@ -860,7 +859,9 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `workbench.settings.applyToAllProfiles` | [] |
 | `workbench.settings.editor` | ui |
 | `workbench.settings.openDefaultKeybindings` | false |
+| `workbench.settings.openDefaultSettings` | false |
 | `workbench.settings.settingsSearchTocBehavior` | filter |
+| `workbench.settings.useSplitJSON` | false |
 | `workbench.shadows` | true |
 | `workbench.sideBar.location` | left |
 | `workbench.startupEditor` | welcomePage |
@@ -932,7 +933,6 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | Setting | Default |
 |---|---|
 | `workbench.appearanceCustomization.enabled` | false |
-| `workbench.diffEditorAssociations` |  |
 | `workbench.editor.experimental.emptyEditorHintOpenInMarkdownEditor` | false |
 | `workbench.editor.openLinksInModalOnMiddleClick` | false |
 | `workbench.editor.tabActionReserveSpace` | true |

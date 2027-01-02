@@ -24,6 +24,9 @@ priv const ZOOMS: [f32; 18] = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0,
 
 /// A piece of a Markdown file: words, or a picture that stands on a line of its own.
 pub enum MdPiece {
+    Head { level: u64, all: Vec<Para>, slug: str }
+    Table { rows: Vec<Vec<str>> }
+    Alert { kind: u64, all: Vec<Para> }
     Words { all: Vec<Para>, slug: str }
     /// `path` is empty when the picture isn't shown; `said` is then what stands for it.
     Picture { path: str, key: str, w: f32, h: f32, said: str }
@@ -32,8 +35,14 @@ pub enum MdPiece {
 /// A piece with its place from the top of the text.
 pub struct MdLaid { pub top: f32, pub high: f32, pub page: Page = Page {}, pub piece: u64 }
 
+pub struct ViewPic { pub w: u64 = 0, pub h: u64 = 0, pub bytes: u64 = 0, pub key: str = "" }
+
 pub struct Viewer {
     pub file: u64
+    /// For a comparison of pictures: the old one's file, what was read of it, and the file compared.
+    pub before: str = ""
+    pub old: ViewPic = ViewPic {}
+    pub real: str = ""
     /// The file shown.
     pub source: str
     pub picture: bool
@@ -200,6 +209,16 @@ priv fn App.inside_folders(a: App, path: str) -> bool needs { std.sys.Fs } {
     false
 }
 
+/// Whether a preview of `source` may show the picture at `path`: inside the open folders, or, for a
+/// file in none of them, beside it or below, as upstream's `getMarkdownLocalResourceRoots`.
+priv fn App.picture_reach(a: App, source: str, path: str) -> bool needs { std.sys.Fs } {
+    if !a.root_of(source).is_empty() { return a.inside_folders(path) }
+    let real = real_path(source)
+    let cut = real.len()
+    while cut > 0 && real.byte(cut - 1) != '/' && real.byte(cut - 1) != '\\' { cut -= 1 }
+    cut > 0 && real_path(path).starts_with(real[..cut])
+}
+
 /// The size of the picture in a file, its length, and what names this version of it.
 priv fn picture_of(path: str) -> Option<(u64, u64, u64, str)> needs { std.sys.Fs } {
     let .Ok(s) = try std.sys.Fs.stat(path) else { return .None }
@@ -269,7 +288,7 @@ priv fn App.md_pieces(a: App, source: str, text: str) -> Vec<MdPiece> needs { st
         let lone = lone_pictures(body)
         let head = body.starts_with("#")
         if (head || !lone.is_empty()) && !held.is_empty() {
-            out.push(.Words { all: prose_of(std.text.join(held, "\n"), MD_MOST, true), slug: std.mem.take(mut slug) })
+            md_chunk(mut out, held, std.mem.take(mut slug))
             held.clear()
         }
         if head { slug = heading_slug(body.replace("#", " ").trim()) }
@@ -277,7 +296,7 @@ priv fn App.md_pieces(a: App, source: str, text: str) -> Vec<MdPiece> needs { st
         for (alt, url) in lone {
             let far = leads(url) && !std.text.ascii_lower_str(url).starts_with("file://")
             let path = if far { "" } else { a.beside_source(source, plain_target(url)) }
-            let why = if far { "remote picture, not fetched" } else if !a.inside_folders(path) { "picture outside the open folders, not shown" } else { "" }
+            let why = if far { "remote picture, not fetched" } else if !a.picture_reach(source, path) { "picture outside the open folders, not shown" } else { "" }
             let found: Option<(u64, u64, u64, str)> = if why.is_empty() && pictures < MD_PICTURES { picture_of(path) } else { .None }
             match found {
                 .Some((w, h, _, key)) => { pictures += 1; out.push(.Picture { path, key, w: w.to_f32(), h: h.to_f32(), said: alt.clone() }) }
@@ -285,7 +304,7 @@ priv fn App.md_pieces(a: App, source: str, text: str) -> Vec<MdPiece> needs { st
             }
         }
     }
-    if !held.is_empty() { out.push(.Words { all: prose_of(std.text.join(held, "\n"), MD_MOST, true), slug: move slug }) }
+    md_chunk(mut out, held, slug)
     out
 }
 
@@ -296,7 +315,7 @@ priv fn App.open_text(a: App, path: str) -> Option<u64> {
 }
 
 /// Reads what viewer `k` shows again.
-priv fn App.read_viewer(mut a: App, k: u64) needs { std.sys.Fs } {
+fn App.read_viewer(mut a: App, k: u64) needs { std.sys.Fs } {
     let source = a.viewers[k].source.clone()
     a.stale = true
     if a.viewers[k].picture {
@@ -304,6 +323,12 @@ priv fn App.read_viewer(mut a: App, k: u64) needs { std.sys.Fs } {
         match picture_of(source) {
             .Some((w, h, bytes, key)) => { a.viewers[k].w = w; a.viewers[k].h = h; a.viewers[k].bytes = bytes; a.viewers[k].key = key }
             .None => { a.viewers[k].w = 0; a.viewers[k].h = 0; a.viewers[k].key = "" }
+        }
+        let before = a.viewers[k].before.clone()
+        let was = if before.is_empty() { Option<(u64, u64, u64, str)>.None } else { picture_of(before) }
+        a.viewers[k].old = match was {
+            .Some((w, h, bytes, key)) => ViewPic { w, h, bytes, key }
+            .None => ViewPic {}
         }
         return
     }
@@ -339,6 +364,9 @@ priv fn App.lay_viewer(mut a: App, k: u64, wide: f32) {
     let y: f32 = 0.0
     for n in 0..a.viewers[k].pieces.len() {
         let one: MdLaid = match a.viewers[k].pieces[n] {
+            .Head { level, all, .. } => { let page = a.lay_head(level, all, wide); MdLaid { top: y, high: page.h, page: move page, piece: n } }
+            .Table { rows } => { let page = a.lay_table(rows, wide); MdLaid { top: y, high: page.h, page: move page, piece: n } }
+            .Alert { all, .. } => { let page = a.lay_alert(all, wide); MdLaid { top: y, high: page.h, page: move page, piece: n } }
             .Words { all, .. } => { let page = Page {}; a.flow_all(mut page, all, wide, wide); MdLaid { top: y, high: page.h, page: move page, piece: n } }
             .Picture { path, w, h, .. } => {
                 let high = if path.is_empty() { PROSE_LINE } else { h * std.f32.min(1.0, wide / std.f32.max(w, 1.0)) }
@@ -354,10 +382,12 @@ priv fn App.lay_viewer(mut a: App, k: u64, wide: f32) {
 }
 
 /// Paints a preview page over `at`. False when the page isn't one.
+priv fn App.pair_viewer(a: App, k: u64) -> bool { a.index(a.viewers[k].file) is .Some(i) && is_picture_pair(a.files[i].page) }
+
 pub fn App.paint_viewer(mut a: App, i: u64, at: ui.Rect) -> bool {
     let .Some(k) = a.viewer_of(a.files[i].id) else { return false }
     a.canvas.sheet(at, .Some(a.theme.bg))
-    if a.viewers[k].picture { a.paint_picture(k, at) } else { a.paint_markdown(k, at) }
+    if a.pair_viewer(k) { a.paint_pair(k, at) } else if a.viewers[k].picture { a.paint_picture(k, at) } else { a.paint_markdown(k, at) }
     true
 }
 
@@ -383,7 +413,12 @@ priv fn App.paint_markdown(mut a: App, k: u64, at: ui.Rect) {
                     a.canvas.picture(Art { key: key.clone(), file: "", root: "", letter: 0, em: 0.0, ink: .None, at: rect(left, y, w * scale, h * scale) })
                 }
             }
-            .Words { .. } => for ri in 0..one.page.rows.len() {
+            _ => {
+                if a.viewers[k].pieces[one.piece] is .Alert { kind, .. } {
+                    a.canvas.fill(rect(left, y, 3.0, one.high), alert_ink(kind))
+                    a.canvas.text(left + 14.0, y + 2.0, alert_title(kind), T_BOLD, alert_ink(kind))
+                }
+                for ri in 0..one.page.rows.len() {
                 let (down, tall, row) = one.page.rows[ri]
                 let z = y + down
                 if z + tall < at.y || z > bottom { continue }
@@ -406,6 +441,7 @@ priv fn App.paint_markdown(mut a: App, k: u64, at: ui.Rect) {
                     }
                 }
             }
+            }
         }
     }
     a.viewers[k].laid = move laid
@@ -419,7 +455,7 @@ pub fn App.picture_scale(a: App, k: u64, at: ui.Rect) -> f32 {
     std.f32.min(1.0, std.f32.min((at.w - 20.0) / v.w.to_f32(), (at.h - 40.0) / v.h.to_f32()))
 }
 
-priv fn App.paint_picture(mut a: App, k: u64, at: ui.Rect) {
+fn App.paint_picture(mut a: App, k: u64, at: ui.Rect) {
     let t = a.theme
     let file = a.viewers[k].file
     if a.viewers[k].w == 0 {
@@ -498,7 +534,7 @@ pub fn App.take_view_link(mut a: App, file: u64, at: u64) needs { std.sys.Fs, st
     if url.starts_with("#") {
         let want = heading_slug(url[1..])
         for one in a.viewers[k].laid {
-            if a.viewers[k].pieces[one.piece] is .Words { slug, .. } && slug == want { a.viewers[k].top = one.top; a.stale = true; return }
+            if a.viewers[k].pieces[one.piece] is .Words { slug, .. } | .Head { slug, .. } && slug == want { a.viewers[k].top = one.top; a.stale = true; return }
         }
         return
     }
@@ -533,6 +569,7 @@ pub fn App.old_view_pictures(a: App) -> Vec<str> {
     for v in a.viewers {
         if a.index(v.file) is .None { continue }
         let _ = held.insert(v.key.clone())
+        let _ = held.insert(v.old.key.clone())
         for p in v.pieces { if p is .Picture { key, .. } { let _ = held.insert(key.clone()) } }
     }
     [key.clone() for key in a.drawn.keys() if key.starts_with(VIEW_KEY) && !held.contains(key)]
