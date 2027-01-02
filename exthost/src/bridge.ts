@@ -96,6 +96,8 @@ const GIVES: Record<string, string> = {
 	declaration: 'declarationProvider', implementation: 'implementationProvider', typeDefinition: 'typeDefinitionProvider', references: 'referencesProvider', rename: 'renameProvider',
 };
 let telling = false;
+/** When an extension last began or stopped offering something. */
+let stirred = 0;
 /** Says what each open file can be asked for now. */
 function offered() {
 	if (telling) { return; }
@@ -205,7 +207,7 @@ const serves: Record<string, (...a: any[]) => any> = {
 	'MainThreadStatusBar.$setEntry': (id, _s, _e, name, text, tooltip, _h, cmd, _c, _b, left, priority) => note('codered/status', { id, name, text, tooltip: typeof tooltip === 'string' ? tooltip : tooltip?.value ?? '', command: cmd?.id ?? '', left: !!left, priority: priority ?? 0 }),
 	'MainThreadStatusBar.$disposeEntry': id => note('codered/status', { id, text: '' }),
 	'MainThreadOutputService.$register': (label, file) => { const id = `out${nextAsk++}`; note('codered/output', { id, label, file: URI.revive(file).fsPath }); return id; },
-	'MainThreadLanguageFeatures.$unregister': handle => { const i = offers.findIndex(o => o.handle === handle); if (i >= 0) { offers.splice(i, 1); offered(); } },
+	'MainThreadLanguageFeatures.$unregister': handle => { const i = offers.findIndex(o => o.handle === handle); if (i >= 0) { offers.splice(i, 1); stirred = Date.now(); offered(); } },
 	'MainThreadExtensionService.$onExtensionActivationError': (id, e) => { log(`${id.value} couldn't start: ${e?.stack ?? e?.message}`); note('window/showMessage', { type: 1, message: `The extension ${id.value} couldn't start. ${e?.message ?? ''}` }); },
 	'MainThreadExtensionService.$onDidActivateExtension': id => log(`${id.value} started.`),
 	'MainThreadErrors.$onUnexpectedError': e => log(`An extension failed: ${e?.stack ?? e?.message ?? e}`),
@@ -302,7 +304,7 @@ async function start(params: any) {
 		rpc.set(id, new Proxy({}, {
 			get: (_t, m: any) => typeof m !== 'string' || m === 'then' ? undefined : (...a: any[]) => {
 				const k = `${name}.${m}`; if (serves[k]) { return serves[k](...a); }
-				if (name === 'MainThreadLanguageFeatures' && WHAT[m]) { offers.push({ kind: WHAT[m], handle: a[0], selector: a[1], more: a.slice(2) }); offered(); return undefined; }
+				if (name === 'MainThreadLanguageFeatures' && WHAT[m]) { offers.push({ kind: WHAT[m], handle: a[0], selector: a[1], more: a.slice(2) }); stirred = Date.now(); offered(); return undefined; }
 				if (!unknown.has(k)) { unknown.add(k); note('codered/missing', { what: k }); }
 				return undefined;
 			}
@@ -398,9 +400,12 @@ async function answer(method: string, p: any, token: CancellationToken): Promise
 		case 'textDocument/formatting': {
 			await formatting(d);
 			// As upstream: the one chosen in settings, or else the best fit.
-			const named = (x: Offer) => x.more[0]?.value.toLowerCase() === p.by?.toLowerCase(); const f = fitting('format', d), rs = fitting('formatRange', d); const r = f.some(named) ? undefined : rs.find(named) ?? (f.length ? undefined : rs[0]);
+			const once = async () => { const named = (x: Offer) => x.more[0]?.value.toLowerCase() === p.by?.toLowerCase(); const f = fitting('format', d), rs = fitting('formatRange', d); const r = f.some(named) ? undefined : rs.find(named) ?? (f.length ? undefined : rs[0]);
 			const whole = { startLineNumber: 1, startColumn: 1, endLineNumber: d.lines.length, endColumn: d.lines.at(-1)!.length + 1 };
 			const e = !r && f.length ? await F.$provideDocumentFormattingEdits((f.find(named) ?? f[0]).handle, d.uri, o, token) : r && await F.$provideDocumentRangeFormattingEdits(r.handle, d.uri, whole, o, token);
+			return e; };
+			// Prettier takes itself back and registers anew as it starts; what's asked in between gets nothing.
+			let e = await once(); for (let n = 0; n < 6 && !e?.length && Date.now() - stirred < 1000; n++) { await new Promise(y => setTimeout(y, 150)); e = await once(); }
 			return e?.map(edit) ?? null;
 		}
 		case 'textDocument/rangeFormatting': { const fs_ = fitting('formatRange', d); const f = fs_.find(x => x.more[0]?.value.toLowerCase() === p.by?.toLowerCase()) ?? fs_[0]; return f && (await F.$provideDocumentRangeFormattingEdits(f.handle, d.uri, range(p.range), o, token))?.map(edit); }
