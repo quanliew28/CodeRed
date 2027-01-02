@@ -193,7 +193,6 @@ PARTLY = {
     'git.detectWorktrees': "A worktree outside the window's folders is listed only if its folder is trusted.",
     'git.branchRandomName.enable': "The word lists are CodeRed's own, and shorter; another name is a row of the list, not a button, and a made-up name isn't checked against branches there are.",
     'git.branchRandomName.dictionary': "The word lists are CodeRed's own, and shorter.",
-    'git.useEditorAsCommitInput': 'Git fills the editor and CodeRed commits the file once it is closed, so a pre-commit hook runs then and prepare-commit-msg runs twice.',
     'problems.defaultViewMode': 'The table has no quick-fix light bulb, code links or column resizing, and does not interleave two servers problems for one file by place.',
     'workbench.list.horizontalScrolling': 'The list beside a peek, the breadcrumbs lists and the debug console do not scroll sideways.',
     'explorer.compactFolders': 'Rows stay merged when a screen reader is in use.',

@@ -1,0 +1,107 @@
+namespace codered
+
+/// Stands in for `--commit-wait` under Git's shell: the same marker, without a window to watch.
+priv const CW_EDITOR: str = "f() { : > 'MARKER.asked'; while [ -e 'MARKER' ] && ! grep -q stop 'MARKER'; do sleep 0.05; done; [ ! -e 'MARKER' ]; }; f"
+
+/// Turns the window's loop, errands and all, until `done` or a good while has gone.
+priv fn App.cw_until(mut a: App, mut live: Vec<Running>, done: fn(App) -> bool) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let end = std.sys.Clock.now() + 20_000 * MS
+    while std.sys.Clock.now() < end {
+        a.now += 20 * MS
+        a.tick(a.now)
+        a.run_errands(mut live)
+        if done(a) { return }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+}
+
+priv fn cw_hook(dir: str, name: str) needs { std.sys.Fs, std.sys.Process } {
+    let path = "$dir/.git/hooks/$name"
+    assert (try write(path, "#!/bin/sh\necho $name >> .git/cw-ran\n")).is_ok()
+    // Windows runs a hook without being told it may.
+    if !(std.os.target() is .Windows) { assert (try chmod(path, "755")).is_ok() }
+}
+
+priv fn cw_asked(a: App) -> bool { a.git.writing is .Some(w) && w.file != 0 }
+priv fn cw_over(a: App) -> bool { a.git.jobs.is_empty() && a.errands.is_empty() && !a.running }
+
+test "git.useEditorAsCommitInput keeps git commit running while its message is written, with the hooks in upstream's order" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.gt_repo(dir)
+            for h in ["pre-commit", "prepare-commit-msg", "commit-msg", "post-commit"] { cw_hook(dir, h.clone()) }
+            a.gt_with("{ \"git.enableSmartCommit\": true }")
+            a.commit_editor_as = CW_EDITOR.clone()
+            a.gc_change(dir, "edited\n")
+            let head = sh(dir, ["rev-parse", "HEAD"])
+            let live: Vec<Running> = []
+            a.run(.GitCommit)
+            a.cw_until(mut live, cw_asked)
+            assert cw_asked(a) && live.len() >= 1
+            // Git is still there, and the message is not yet written.
+            assert std.text.from_utf8_lossy((try std.sys.Fs.read("$dir/.git/cw-ran")).ok() ?? Vec.new<u8>()) == "pre-commit\nprepare-commit-msg\n"
+            assert sh(dir, ["rev-parse", "HEAD"]) == head
+            a.types("written while git waits")
+            a.keys("cmd+s")
+            a.keys("cmd+w")
+            a.cw_until(mut live, cw_over)
+            assert live.is_empty() && a.git.writing is .None && a.git.held is .None
+            assert sh(dir, ["log", "-1", "--format=%B"]) == "written while git waits"
+            assert std.text.from_utf8_lossy((try std.sys.Fs.read("$dir/.git/cw-ran")).ok() ?? Vec.new<u8>()) == "pre-commit\nprepare-commit-msg\ncommit-msg\npost-commit\n"
+            // Closed without a word: Git itself gives up.
+            a.gc_change(dir, "again\n")
+            let head = sh(dir, ["rev-parse", "HEAD"])
+            a.run(.GitCommit)
+            a.cw_until(mut live, cw_asked)
+            a.keys("cmd+w")
+            a.cw_until(mut live, cw_over)
+            assert live.is_empty() && sh(dir, ["rev-parse", "HEAD"]) == head
+            end_errands(move live)
+        }?
+    }
+}
+
+test "git.useEditorAsCommitInput leaves no git behind when the window goes or the commit is called off" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.gt_repo(dir)
+            a.gt_with("{ \"git.enableSmartCommit\": true }")
+            a.commit_editor_as = CW_EDITOR.clone()
+            a.gc_change(dir, "edited\n")
+            let head = sh(dir, ["rev-parse", "HEAD"])
+            let live: Vec<Running> = []
+            a.run(.GitCommit)
+            a.cw_until(mut live, cw_asked)
+            assert cw_asked(a)
+            // Half a message is on disk when the window goes.
+            a.types("half written")
+            a.keys("cmd+s")
+            a.stop_commit_wait()
+            a.cw_until(mut live, cw_over)
+            assert live.is_empty() && sh(dir, ["rev-parse", "HEAD"]) == head
+            assert (try std.sys.Fs.stat("$dir/.git/index.lock")).is_err()
+            end_errands(move live)
+        }?
+    }
+}
+
+test "the editor git waits on ends when the message is written, called off, or the window is gone" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        let td = try std.r#test.TempDir.with_prefix("codered-commit-wait")
+        assert td is .Ok(_)
+        if move td is .Ok(t) {
+            let dir = clean(std.r#test.TempDir.path(t))
+            let marker = "$dir/marker"
+            // No marker, and a window that holds no lock: neither is an answer to commit on.
+            assert commit_wait(dir, "nobody", marker) == 1u8
+            assert (try write(marker, "wait")).is_ok()
+            assert commit_wait(dir, "nobody", marker) == 1u8
+            assert (try std.sys.Fs.make_dir_all("$dir/sessions")).is_ok()
+            let held = (try std.sys.Fs.try_lock_path("$dir/sessions/here")).ok() ?? .None
+            assert (try write(marker, "stop")).is_ok()
+            assert commit_wait(dir, "here", marker) == 1u8
+            if move held is .Some(l) { std.sys.Fs.Lock.release(move l) }
+            std.r#test.TempDir.close_quiet(move t)
+        }
+    }
+}

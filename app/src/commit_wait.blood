@@ -1,0 +1,95 @@
+/// `git.useEditorAsCommitInput` as upstream has it: `git commit` stays running while its message is
+/// written, so the hooks run in Git's order. Git's editor is this program again, which waits on a
+/// marker file: gone means written, "stop" in it (or no window any more) means give up, and then
+/// Git gives up too.
+namespace codered
+
+/// The editor's part: 0 once the marker is gone, 1 to have Git abort.
+pub fn commit_wait(home: str, owner: str, marker: str) -> u8 needs { std.sys.Fs, std.sys.Clock } {
+    if (try std.sys.Fs.stat(marker)).is_err() { return 1 }
+    if (try std.sys.Fs.write_atomic("$marker.asked", std.bytes.of_str(""))).is_err() { return 1 }
+    loop {
+        if (try std.sys.Fs.stat(marker)).is_err() { return 0 }
+        let said = (try std.sys.Fs.read_text(marker)).ok() ?? ""
+        if said.contains("stop") { return 1 }
+        // A window that died never says "stop". One that was done takes the marker first.
+        if !lives(home, owner) { return if (try std.sys.Fs.stat(marker)).is_err() { 0 } else { 1 } }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+}
+
+/// Quoted for the shell that Git runs its editor with.
+priv fn shell_word(w: str) -> str { "'${w.replace("'", "'\\''")}'" }
+
+/// What `GIT_EDITOR` is to say; "" when this window can't be waited for.
+priv fn App.commit_editor(a: App, marker: str) -> str {
+    if !a.commit_editor_as.is_empty() { return a.commit_editor_as.replace("MARKER", marker) }
+    if a.program.is_empty() || a.kept.owner.is_empty() { return "" }
+    "${shell_word(a.program)} --commit-wait ${shell_word(a.shared())} ${shell_word(a.kept.owner)} ${shell_word(marker)}"
+}
+
+/// Starts the commit that waits for its message. False when it can't be waited for here.
+pub fn App.commit_waiting(mut a: App, all: bool, tracked: bool, empty: bool, no_verify: bool, branch: str) -> bool needs { std.sys.Fs } {
+    let marker = join(a.git.dir, "codered-commit-wait")
+    let editor = a.commit_editor(marker)
+    if editor.is_empty() { return false }
+    let _ = try std.sys.Fs.remove("$marker.asked")
+    if (try std.sys.Fs.write_atomic(marker, std.bytes.of_str("wait"))).is_err() { return false }
+    a.git.busy = "committing"
+    a.stale = true
+    if !branch.is_empty() { let _ = a.git(.Command, ["checkout", "-q", "-b", branch.clone(), "--no-track"]) }
+    if all { let _ = a.git(.Command, ["add", if tracked { "-u" } else { "-A" }]) }
+    let args: Vec<str> = if a.settings.git_opts.require_user { ["-c", "user.useConfigOnly=true"] } else { [] }
+    for w in ["commit", "--quiet", "--edit"] { args.push(w.clone()) }
+    if a.settings.git_opts.more.verbose_commit { args.push("--verbose") }
+    for w in a.commit_flags(empty, no_verify) { args.push(w.clone()) }
+    let id = a.git(.Commit, args)
+    for i in 0..a.errands.len() {
+        if a.errands[i].id != id { continue }
+        let env = [e.clone() for e in a.errands[i].env if e.0 != "GIT_EDITOR"]
+        env.push(("GIT_EDITOR", editor.clone()))
+        a.errands[i].env = move env
+    }
+    a.git.writing = .Some(Writing { path: join(a.git.dir, "COMMIT_EDITMSG"), all, tracked, empty, no_verify, branch: branch.clone(), marker: marker.clone(), id })
+    a.git_hopes_commit(all, tracked)
+    a.git_closes("*", CLOSES_WORKING | CLOSES_INDEX)
+    true
+}
+
+/// Each turn while one waits: opens the message when Git asks for it, and lets Git go on once the
+/// editor is closed.
+pub fn App.tend_commit(mut a: App) needs { std.sys.Fs, std.sys.Process } {
+    let held = a.git.writing.clone()
+    let .Some(w) = held else { return }
+    if w.marker.is_empty() { return }
+    if w.file == 0 {
+        if (try std.sys.Fs.stat("${w.marker}.asked")).is_err() { return }
+        let _ = try std.sys.Fs.remove("${w.marker}.asked")
+        // Git no longer keeps others waiting: see `run_errands`.
+        a.git.held = .Some(w.id)
+        if !a.open(w.path) { a.stop_commit_wait(); return }
+        let .Some(i) = a.here() else { a.stop_commit_wait(); return }
+        let next = w.clone()
+        next.file = a.files[i].id
+        a.git.writing = .Some(move next)
+        return
+    }
+    for g in 0..a.groups.len() { for t in a.groups[g].tabs { if t.file == w.file { return } } }
+    a.git.writing = .None
+    let _ = try std.sys.Fs.remove(w.marker)
+}
+
+/// Before the window or its folder goes: the waiting commit is called off.
+pub fn App.stop_commit_wait(mut a: App) needs { std.sys.Fs } {
+    let held = a.git.writing.clone()
+    let .Some(w) = held else { return }
+    if w.marker.is_empty() { return }
+    a.git.writing = .None
+    let _ = try std.sys.Fs.write_atomic(w.marker, std.bytes.of_str("stop"))
+}
+
+/// The commit has ended, however it did.
+pub fn App.commit_ended(mut a: App, id: u64) {
+    if a.git.held == Option<u64>.Some(id) { a.git.held = .None }
+    if a.git.writing is .Some(w) && !w.marker.is_empty() && w.id == id { a.git.writing = .None }
+}
