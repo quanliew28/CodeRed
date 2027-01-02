@@ -7,8 +7,8 @@ priv const ARTIFACT_GROUPS: [str; 4] = ["Branches", "Stashes", "Tags", "Worktree
 
 pub fn App.load_artifacts(mut a: App) {
     a.git.artifacts = []
-    let _ = a.git(.Artifacts, ["for-each-ref", "--sort=-creatordate", "--format=%(refname)%00%(objectname)", "refs/heads", "refs/tags"])
-    let _ = a.git(.ArtifactStashes, ["stash", "list", "--format=%gd%x00%H%x00%gs"])
+    let _ = a.git(.Artifacts, ["for-each-ref", "--sort=-creatordate", "--format=%(refname)%00%(objectname)%00%(contents:subject)%00%(creatordate:unix)", "refs/heads", "refs/tags"])
+    let _ = a.git(.ArtifactStashes, ["stash", "list", "--format=%gd%x00%H%x00%gs%x00%ct"])
     let _ = a.git(.ArtifactTrees, ["worktree", "list", "--porcelain", "-z"])
 }
 
@@ -29,8 +29,10 @@ pub fn App.take_artifacts(mut a: App, text: str) {
         let parts = [p.clone() for p in l.split("\x00")]
         if parts.len() < 2 { continue }
         let (full, hash) = (parts[0].clone(), parts[1].clone())
-        if full.starts_with("refs/heads/") { all.push(Artifact { group: "Branches", name: full[11..].clone(), full, hash }) }
-        else if full.starts_with("refs/tags/") { all.push(Artifact { group: "Tags", name: full[10..].clone(), full, hash }) }
+        let subject = if parts.len() > 2 { parts[2].clone() } else { "" }
+        let when: i64 = if parts.len() > 3 { (try std.num.parse_i64(parts[3])).ok() ?? 0 } else { 0 }
+        if full.starts_with("refs/heads/") { all.push(Artifact { group: "Branches", name: full[11..].clone(), full, hash, subject, when }) }
+        else if full.starts_with("refs/tags/") { all.push(Artifact { group: "Tags", name: full[10..].clone(), full, hash, subject, when }) }
     }
     a.keep_artifacts(all)
 }
@@ -44,7 +46,8 @@ pub fn App.take_artifact_stashes(mut a: App, text: str) {
         let words = parts[2].clone()
         let after = if words.starts_with("WIP on ") { words[7..].clone() } else if words.starts_with("On ") { words[3..].clone() } else { "" }
         let branch = if (try after.find(":")) is .Ok(k) { after[..k].clone() } else { "" }
-        all.push(Artifact { group: "Stashes", name: words, full: parts[0].clone(), hash: parts[1].clone(), branch })
+        let when: i64 = if parts.len() > 3 { (try std.num.parse_i64(parts[3])).ok() ?? 0 } else { 0 }
+        all.push(Artifact { group: "Stashes", name: words, full: parts[0].clone(), hash: parts[1].clone(), branch, when })
     }
     a.keep_artifacts(all)
 }
@@ -177,4 +180,81 @@ pub fn App.deleted(mut a: App, ok: bool, said: str) {
     if !ok { a.say_error(said.trim().clone()) }
     a.git.due = a.now
     a.load_artifacts()
+}
+
+/// A row under a repository: one of the artifacts, or a group or folder that folds (its `key`).
+pub struct ArtifactLine { pub at: Option<u64> = .None, pub label: str, pub note: str = "", pub depth: u64, pub key: str = "", pub open: bool = false }
+
+/// The rows as upstream's tree has them: groups and folders begin folded, and the names of
+/// branches and tags make folders at each "/".
+pub fn App.artifact_lines(a: App) -> Vec<ArtifactLine> {
+    let out: Vec<ArtifactLine> = []
+    for group in ARTIFACT_GROUPS {
+        let members = [k for k in 0..a.git.artifacts.len() if a.git.artifacts[k].group == group]
+        if members.is_empty() { continue }
+        let open = a.git.art_open.contains(group)
+        out.push(ArtifactLine { label: group.clone(), depth: 0, key: group.clone(), open })
+        if !open { continue }
+        if group == "Branches" || group == "Tags" { a.artifact_level(mut out, members, "", group, 1) }
+        else { for k in members { out.push(a.artifact_leaf(k, a.git.artifacts[k].name, 1)) } }
+    }
+    out
+}
+
+priv fn App.artifact_leaf(a: App, k: u64, label: str, depth: u64) -> ArtifactLine {
+    let x = a.git.artifacts[k]
+    let note = if x.group == "Stashes" { x.branch.clone() } else {
+        let words: Vec<str> = []
+        if x.group == "Worktrees" { words.push(if x.branch.is_empty() { "detached" } else { x.branch.clone() }) }
+        words.push(a.short_hash(x.hash))
+        let subject = x.subject.clone()
+        if subject.is_empty() { for other in a.git.artifacts { if other.hash == x.hash && !other.subject.is_empty() { subject = other.subject.clone(); break } } }
+        if !subject.is_empty() { words.push(subject) }
+        std.text.join(words, " \u{2022} ")
+    }
+    ArtifactLine { at: .Some(k), label: label.clone(), note, depth }
+}
+
+/// The branches or tags whose names begin with `prefix`: folders first, by name.
+priv fn App.artifact_level(a: App, mut out: Vec<ArtifactLine>, members: Vec<u64>, prefix: str, key: str, depth: u64) {
+    let folders: Vec<str> = []
+    for k in members {
+        let rest = a.git.artifacts[k].name[prefix.len()..].clone()
+        if (try rest.find("/")) is .Ok(n) { let head = rest[..n].clone(); if !folders.contains(head) { folders.push(head) } }
+    }
+    folders.sort()
+    for folder in folders {
+        let inside = "$prefix$folder/"
+        let under = [k for k in members if a.git.artifacts[k].name.starts_with(inside)]
+        // A folder with one thing in it is that thing, by its whole name.
+        if under.len() == 1 { out.push(a.artifact_leaf(under[0], a.git.artifacts[under[0]].name[prefix.len()..].clone(), depth)); continue }
+        // And one with only another folder in it is shown with it.
+        let label = folder.clone()
+        let path = inside.clone()
+        loop {
+            let first = a.git.artifacts[under[0]].name[path.len()..].clone()
+            let .Ok(n) = try first.find("/") else { break }
+            let next = first[..n + 1].clone()
+            if !under.all({ (k: u64) -> bool => a.git.artifacts[k].name[path.len()..].starts_with(next) }) { break }
+            label = "$label/${first[..n]}"
+            path = "$path$next"
+        }
+        let here = "$key/$label"
+        let open = a.git.art_open.contains(here)
+        out.push(ArtifactLine { label, depth, key: here.clone(), open })
+        if open { a.artifact_level(mut out, under, path, here, depth + 1) }
+    }
+    for k in members {
+        let rest = a.git.artifacts[k].name[prefix.len()..].clone()
+        if (try rest.find("/")) is .Err(_) { out.push(a.artifact_leaf(k, rest, depth)) }
+    }
+}
+
+/// A click on a group or a folder.
+pub fn App.fold_artifacts(mut a: App, at: u64) {
+    let lines = a.artifact_lines()
+    if at >= lines.len() || lines[at].key.is_empty() { return }
+    let key = lines[at].key.clone()
+    if a.git.art_open.contains(key) { a.git.art_open = [k.clone() for k in a.git.art_open if k != key] } else { a.git.art_open.push(key) }
+    a.stale = true
 }
