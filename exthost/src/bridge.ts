@@ -19,6 +19,7 @@ import { CancellationToken, CancellationTokenSource } from '../base/common/cance
 import { CompletionItemKind } from '../editor/common/languages.js';
 import { parse as parseGlob } from '../base/common/glob.js';
 import { score } from '../editor/common/languageSelector.js';
+import { addColors, addType, decorate, dropType, forget, hoverAt, hovers } from './decorations.js';
 
 const [hostFile, home, extensionsDir] = process.argv.slice(2);
 
@@ -105,7 +106,7 @@ function offered() {
 	setTimeout(() => {
 		telling = false;
 		for (const d of open.values()) {
-			const can = Object.keys(GIVES).filter(k => fitting(k, d).length || (k === 'formatRange' && false)).map(k => GIVES[k]);
+			const can = Object.keys(GIVES).filter(k => fitting(k, d).length || (k === 'hover' && hovers(d.uri.toString())) || (k === 'formatRange' && false)).map(k => GIVES[k]);
 			const letters = [...new Set(fitting('completion', d).flatMap(o => o.more[0] ?? []))];
 			const formatters = [...new Set([...fitting('format', d), ...fitting('formatRange', d)].map(o => (o.more[0]?.value ?? '').toLowerCase()).filter(Boolean))];
 			note('codered/offers', { uri: d.uri.toString(), can, letters, formatters });
@@ -181,6 +182,10 @@ const serves: Record<string, (...a: any[]) => any> = {
 		for (const [u, list] of entries) { const k = URI.revive(u).toString(); keys.add(k); if (list?.length) { by.set(k, list); } else { by.delete(k); } }
 		showWrongs(keys);
 	},
+	'MainThreadTextEditors.$registerTextEditorDecorationType': (_ext, key, options) => addType(key, options),
+	'MainThreadTextEditors.$removeTextEditorDecorationType': key => { for (const uri of dropType(key)) { note('codered/decorations', { uri, key, looks: [], marks: [] }); } },
+	'MainThreadTextEditors.$trySetDecorations': (id, key, items) => draw(id, key, items),
+	'MainThreadTextEditors.$trySetDecorationsFast': (id, key, n: number[]) => { const items: any[] = []; for (let i = 0; i + 3 < n.length; i += 4) { items.push({ range: { startLineNumber: n[i], startColumn: n[i + 1], endLineNumber: n[i + 2], endColumn: n[i + 3] } }); } draw(id, key, items); },
 	'MainThreadDiagnostics.$clear': owner => { const k = [...(wrongs.get(owner)?.keys() ?? [])]; wrongs.delete(owner); showWrongs(k); },
 	'MainThreadDocuments.$tryOpenDocument': async u => {
 		const uri = URI.revive(u); const k = uri.toString();
@@ -213,6 +218,11 @@ const serves: Record<string, (...a: any[]) => any> = {
 	'MainThreadErrors.$onUnexpectedError': e => log(`An extension failed: ${e?.stack ?? e?.message ?? e}`),
 	'MainThreadConsole.$logExtensionHostMessage': m => log((m.arguments && (() => { try { return JSON.parse(m.arguments).join(' '); } catch { return m.arguments; } })()) || ''),
 };
+function draw(id: string, key: string, items: any[]) {
+	const uri = id.slice(editorId('').length); if (!open.has(uri)) { return; }
+	const had = hovers(uri); const d = decorate(uri, key, items); if (!d) { return; }
+	note('codered/decorations', d); if (had !== hovers(uri)) { offered(); }
+}
 const unknown = new Set<string>();
 const commands = new Set<string>(); const secrets = new Map<string, string>(); const languages = new Set<string>(['plaintext']); const endings = new Map<string, string>();
 const languageOf = (f: string) => endings.get(path.basename(f).toLowerCase()) ?? endings.get(path.extname(f).toLowerCase()) ?? 'plaintext';
@@ -229,6 +239,7 @@ function readExtensions() {
 		const dir = path.join(extensionsDir, n);
 		try {
 			const p = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8')); if (!p.publisher || !p.name) { continue; }
+			addColors(p.contributes?.colors);
 			for (const l of p.contributes?.languages ?? []) { languages.add(l.id); for (const e of [...(l.extensions ?? []), ...(l.filenames ?? [])]) { endings.set(e.toLowerCase(), l.id); } }
 			const limited = p.capabilities?.untrustedWorkspaces?.supported;
 			if (!trusted && limited !== true && limited !== 'limited') { continue; }
@@ -354,7 +365,7 @@ function noted(method: string, p: any) {
 	}
 	const k = p.textDocument && URI.parse(p.textDocument.uri).toString(); const d = k && open.get(k);
 	if (method === 'textDocument/didOpen') {
-		const t = p.textDocument; if (d) { show(k, false); host('ExtHostDocumentsAndEditors').$acceptDocumentsAndEditorsDelta({ removedDocuments: [d.uri] }); }
+		const t = p.textDocument; if (d) { show(k, false); forget(k); host('ExtHostDocumentsAndEditors').$acceptDocumentsAndEditorsDelta({ removedDocuments: [d.uri] }); }
 		addDoc(URI.parse(t.uri), t.languageId, t.version, t.text, false); show(k, true); wake(`onLanguage:${t.languageId}`); wake('onLanguage'); offered();
 	} else if (method === 'textDocument/didChange' && d) {
 		const was = d.lines; const text = p.contentChanges.at(-1).text as string; const now = text.split(/\r\n|\n|\r/);
@@ -374,12 +385,18 @@ function noted(method: string, p: any) {
 		host('ExtHostDocuments').$acceptModelChanged(d.uri, { changes, eol: d.eol, versionId: d.version, isUndoing: false, isRedoing: false, isFlush: false, isEolChange: false }, true);
 	} else if (method === 'textDocument/didSave' && d) { d.dirty = false; host('ExtHostDocuments').$acceptModelSaved(d.uri); }
 	else if (method === 'codered/front' && d) { show(k, true); }
-	else if (method === 'textDocument/didClose' && d) { show(k, false); open.delete(k); host('ExtHostDocumentsAndEditors').$acceptDocumentsAndEditorsDelta({ removedDocuments: [d.uri] }); }
+	else if (method === 'codered/cursors' && d && shown.includes(k)) {
+		const at = (x: any) => ({ line: Math.min(x.line, d.lines.length - 1), character: x.character });
+		const selections = p.selections.map((s: any) => { const a = pos(at(s.anchor)), h = pos(at(s.active)); return { selectionStartLineNumber: a.lineNumber, selectionStartColumn: a.column, positionLineNumber: h.lineNumber, positionColumn: h.column }; });
+		host('ExtHostEditors').$acceptEditorPropertiesChanged(editorId(k), { options: null, selections: { selections, source: undefined }, visibleRanges: null });
+	}
+	else if (method === 'textDocument/didClose' && d) { show(k, false); open.delete(k); forget(k); host('ExtHostDocumentsAndEditors').$acceptDocumentsAndEditorsDelta({ removedDocuments: [d.uri] }); }
 }
 async function contains(event: string) {
 	const glob = event.slice('workspaceContains:'.length); if (/[*?{[]/.test(glob) ? (await findFiles(tops, [glob], ['**/node_modules'], 1)).length : tops.some(t => fs.existsSync(path.join(t, glob)))) { wake(event); }
 }
 
+const k_ = (d: Open) => d.uri.toString();
 // Answers are given back by these, since what CodeRed holds on to has to be plain data.
 const list = async (kind: string, d: Open, f: (h: number) => Promise<any>) => (await Promise.all(fitting(kind, d).map(o => f(o.handle).then(v => ({ v, h: o.handle })).catch(e => { log(String(e)); return undefined; })))).filter(x => x?.v) as { v: any; h: number }[];
 
@@ -411,7 +428,8 @@ async function answer(method: string, p: any, token: CancellationToken): Promise
 		case 'textDocument/rangeFormatting': { const fs_ = fitting('formatRange', d); const f = fs_.find(x => x.more[0]?.value.toLowerCase() === p.by?.toLowerCase()) ?? fs_[0]; return f && (await F.$provideDocumentRangeFormattingEdits(f.handle, d.uri, range(p.range), o, token))?.map(edit); }
 		case 'textDocument/hover': {
 			const got = await list('hover', d, h => F.$provideHover(h, d.uri, at, undefined, token)); for (const g of got) { F.$releaseHover(g.h, g.v.id); }
-			const text = got.flatMap(g => g.v.contents.map((c: any) => c.value)).filter((t: string) => t?.trim()); return text.length ? { contents: { kind: 'markdown', value: text.join('\n\n---\n\n') }, range: got[0].v.range && back(got[0].v.range) } : null;
+			const own = hoverAt(k_(d), at!);
+			const text = [...own.texts, ...got.flatMap(g => g.v.contents.map((c: any) => c.value)).filter((t: string) => t?.trim())]; const where = got[0]?.v.range ?? own.range; return text.length ? { contents: { kind: 'markdown', value: text.join('\n\n---\n\n') }, range: where && back(where) } : null;
 		}
 		case 'textDocument/completion': {
 			const context = { triggerKind: (p.context?.triggerKind ?? 1) - 1, triggerCharacter: p.context?.triggerCharacter };

@@ -1,0 +1,207 @@
+/// What extensions draw in the text: grounds, boxes and lines behind and under it, words before and
+/// after it, and marks beside the scroll bar. They say so through `codered/decorations`, see
+/// exthost/src/decorations.ts; here it's kept by byte and moved along with edits until they say more.
+namespace codered
+
+/// A stretch from byte to byte and which of its kind's looks it has.
+@derive(Copy, Eq, Show)
+pub struct Adorn { pub from: u64, pub to: u64, pub look: u64 }
+
+/// All of one kind in a file.
+pub struct AdornKind { pub key: str, pub looks: Vec<codered.lsp.Decor> = [], pub marks: Vec<Adorn> = [] }
+
+@derive(std.Default)
+pub struct Adorned { pub seen: u64 = 0, pub kinds: Vec<AdornKind> = [] }
+
+/// One on a row: what it looks like in this theme, and where.
+struct Clad { from: u64, to: u64, whole: bool, look: codered.lsp.Veneer }
+
+/// Marks beside the scroll bar of one kind, at most.
+priv const RULER_MOST: u64 = 2000
+/// Edits times marks; past this they wait for the extension to say again.
+priv const FOLLOW_MOST: u64 = 2_000_000
+
+/// Moves everything along with the last change.
+pub fn Adorned.follow(mut m: Adorned, d: codered.core.Doc) {
+    if m.seen == d.version { return }
+    let one = m.seen + 1 == d.version
+    m.seen = d.version
+    if m.kinds.is_empty() { return }
+    let count: u64 = 0
+    for k in m.kinds { count += k.marks.len() }
+    if !one || count * d.moved.len() > FOLLOW_MOST { m.kinds = []; return }
+    for k in 0..m.kinds.len() {
+        for n in 0..m.kinds[k].marks.len() {
+            let x = m.kinds[k].marks[n]
+            for p in d.moved { x.from = carried(x.from, p, false); x.to = carried(x.to, p, true) }
+            x.to = std.num.max(x.from, x.to)
+            m.kinds[k].marks[n] = x
+        }
+    }
+}
+
+/// Where a place is after a change. What's typed right there goes before it only when `on`.
+priv fn carried(at: u64, p: codered.core.Moved, on: bool) -> u64 {
+    if p.at > at || (p.at == at && !on) { return at }
+    if p.at + p.gone <= at { return at - p.gone + p.come }
+    p.at
+}
+
+/// Takes the place of what there was of this kind in the file at `path`.
+pub fn App.take_adorned(mut a: App, path: str, key: str, looks: Vec<codered.lsp.Decor>, marks: Vec<(codered.lsp.Range, u64)>) {
+    for i in 0..a.files.len() {
+        if a.files[i].path != path || !a.files[i].view.is_empty() { continue }
+        let all: Vec<Adorn> = []
+        for (range, look) in marks {
+            let from = offset_of(a.files[i].doc, range.start)
+            let to = std.num.max(from, offset_of(a.files[i].doc, range.end))
+            if looks[look].whole { from = a.files[i].doc.buf.line_start(a.files[i].doc.buf.line_of(from)); to = a.files[i].doc.buf.line_end(a.files[i].doc.buf.line_of(to)) }
+            all.push(Adorn { from, to, look })
+        }
+        all.sort_by({ (x: Adorn, y: Adorn) -> Ordering => x.from.cmp(y.from) })
+        // Anything still to be moved has to be moved first.
+        let was = std.mem.take(mut a.files[i].adorned)
+        was.follow(a.files[i].doc)
+        let at: Option<u64> = .None
+        for k in 0..was.kinds.len() { if was.kinds[k].key == key { at = .Some(k) } }
+        let new = AdornKind { key: key.clone(), looks: looks.clone(), marks: move all }
+        if at is .Some(k) { if marks.is_empty() { let _ = try was.kinds.remove(k) } else { was.kinds[k] = move new } } else if !marks.is_empty() { was.kinds.push(move new) }
+        a.files[i].adorned = move was
+    }
+}
+
+/// A colour as the bridge gives it: names, a value, and how much of it shows in thousandths.
+pub fn App.worn_ink(a: App, said: str) -> Option<ui.Color> {
+    let out: Option<ui.Color> = .None
+    for part in said.split(" ") {
+        if part.starts_with("*") { if out is .Some(c) { out = .Some(c.with_alpha(c.a * (part[1..].parse_u64() ?? 1000).to_f32() / 1000.0)) }; continue }
+        if out is .Some(_) || part.is_empty() { continue }
+        out = if part.starts_with("#") { hex_colour(part) } else if shade(a.shades, part) is .Some((rgb, solid)) { .Some(ui.Color.from_rgb(rgb, solid)) } else if part == "editor.foreground" { .Some(a.theme.text) } else { .None }
+    }
+    out
+}
+
+/// What's drawn on one row.
+fn App.adorned_on(a: App, i: u64, r: Strip) -> Vec<Clad> {
+    let out: Vec<Clad> = []
+    let (start, end) = (r.start + r.lo, r.start + r.hi)
+    for k in a.files[i].adorned.kinds {
+        for x in k.marks {
+            if x.from > end { break }
+            if x.to < start || (x.from == end && !r.last) || (x.to == start && x.from < start) { continue }
+            let l = k.looks[x.look]
+            out.push(Clad { from: x.from, to: x.to, whole: l.whole, look: if a.theme.dark { l.dark.clone() } else { l.light.clone() } })
+        }
+    }
+    out
+}
+
+/// What's behind the text.
+fn App.paint_adorned(mut a: App, text: str, r: Strip, all: Vec<Clad>, area: ui.Rect, x0: f32, y: f32, size: u64) {
+    let lh = a.line_h() + r.tall
+    for w in all {
+        let (x, wide) = if w.whole { (area.x, area.w) } else { let (x, n) = a.stretch(text, r, w.from, w.to, size); (x0 + x, n) }
+        if wide <= 0.0 { continue }
+        let at = rect(x, y, wide, lh)
+        let radius = std.f32.min(w.look.radius.to_f32(), lh / 2.0)
+        if a.worn_ink(w.look.back) is .Some(c) { a.canvas.fill(at, c, radius) }
+        let .Some(ink) = a.worn_ink(w.look.border) else { continue }
+        if w.look.sides == 15 { a.canvas.outline(at, ink.with_alpha(0.0), ink, radius); continue }
+        if w.look.sides & 1 != 0 { a.canvas.fill(rect(x, y, wide, 1.0), ink) }
+        if w.look.sides & 2 != 0 { a.canvas.fill(rect(x + wide - 1.0, y, 1.0, lh), ink) }
+        if w.look.sides & 4 != 0 { a.canvas.fill(rect(x, y + lh - 1.0, wide, 1.0), ink) }
+        if w.look.sides & 8 != 0 { a.canvas.fill(rect(x, y, 1.0, lh), ink) }
+    }
+}
+
+/// Lines under it and through it.
+fn App.paint_adorned_lines(mut a: App, text: str, r: Strip, all: Vec<Clad>, area: ui.Rect, x0: f32, y: f32, drop: f32, size: u64, ty: Type) {
+    for w in all {
+        if w.look.line.is_empty() && w.look.strike.is_empty() { continue }
+        let (x, wide) = a.stretch(text, r, w.from, std.num.min(w.to, r.start + r.hi), size)
+        if wide <= 0.0 { continue }
+        if a.worn_ink(w.look.line) is .Some(c) { if w.look.wavy { a.wave(x0 + x, y + a.line_h() + r.tall - 4.0, wide, area, c) } else { a.canvas.fill(rect(x0 + x, y + drop + line_box(ty) - 1.0, wide, 1.0), c) } }
+        if a.worn_ink(w.look.strike) is .Some(c) { a.canvas.fill(rect(x0 + x, y + drop + line_box(ty) * 0.52, wide, 1.0), c) }
+    }
+}
+
+/// The text's own colours in a row, with those of extensions over them; what they fade goes to `fades`.
+fn App.adorned_inks(a: App, all: Vec<Clad>, r: Strip, mut fades: Vec<(u64, u64)>, under: Vec<(u64, u64, ui.Color)>) -> Vec<(u64, u64, ui.Color)> {
+    let out = under.clone()
+    for w in all {
+        let lo = std.num.max(if w.from > r.start { w.from - r.start } else { 0 }, r.lo)
+        let hi = std.num.min(w.to - r.start, r.hi)
+        if lo >= hi { continue }
+        if w.look.faded { fades.push((lo, hi)) }
+        let .Some(ink) = a.worn_ink(w.look.ink) else { continue }
+        let next: Vec<(u64, u64, ui.Color)> = []
+        let put = false
+        for (from, to, c) in out {
+            if to <= lo { next.push((from, to, c)); continue }
+            if from < lo { next.push((from, lo, c)) }
+            if !put { next.push((lo, hi, ink)); put = true }
+            if to > hi { next.push((std.num.max(from, hi), to, c)) }
+        }
+        if !put { next.push((lo, hi, ink)) }
+        out = move next
+    }
+    out
+}
+
+/// Words before and after text, which take room in it.
+pub fn App.adorned_ghosts(a: App, i: u64, lo: u64, hi: u64, mut out: Vec<Ghost>) {
+    let cell = a.cell_w(a.group)
+    for k in a.files[i].adorned.kinds {
+        for x in k.marks {
+            if x.from > hi { break }
+            if x.to < lo { continue }
+            let look = if a.theme.dark { k.looks[x.look].dark } else { k.looks[x.look].light }
+            for (w, at) in [(look.before.clone(), x.from), (look.after.clone(), x.to)] {
+                if w.text.is_empty() || at < lo || at > hi { continue }
+                let style: u8 = (if w.italic { ITALIC } else { 0 }) | (if w.bold { BOLD } else { 0 })
+                let ty = Type { face: a.face_of(style, a.code_face()), pt: a.settings.font_size * std.num.clamp(if w.size == 0 { 1000 } else { w.size }, 300, 2000).to_f32() / 1000.0 }
+                let part = cell / 100.0
+                out.push(Ghost { at, lead: w.lead.to_f32() * part, trail: w.trail.to_f32() * part, wide: a.canvas.width(w.text, ty) + 2.0 * w.pad.to_f32() * part, text: w.text.clone(), ty, ink: a.worn_ink(w.ink) ?? a.theme.text, back: a.worn_ink(w.back) })
+            }
+        }
+    }
+}
+
+/// Marks for the whole file. `lanes` are where the left, middle and right ones begin and how wide each is.
+fn App.adorned_ruler(mut a: App, g: u64, i: u64, k: u64, area: ui.Rect, lanes: (f32, f32, f32, f32), scale: f64, over: f64) {
+    let last = a.files[i].doc.buf.line_count() - 1
+    let most = a.files[i].doc.buf.len()
+    for n in 0..a.files[i].adorned.kinds.len() {
+        let inks = [a.worn_ink(if a.theme.dark { l.dark.ruler } else { l.light.ruler }) for l in a.files[i].adorned.kinds[n].looks]
+        for which in 0..inks.len() {
+            let .Some(ink) = inks[which] else { continue }
+            let lane = a.files[i].adorned.kinds[n].looks[which].lane
+            let (x, w) = match lane { 1 => (lanes.0, lanes.3), 4 => (lanes.2, lanes.3), 7 => (lanes.0, lanes.2 - lanes.0 + lanes.3), _ => (lanes.1, lanes.3) }
+            let l = Lane { x, w, ink }
+            for m in 0..std.num.min(a.files[i].adorned.kinds[n].marks.len(), RULER_MOST) {
+                let one = a.files[i].adorned.kinds[n].marks[m]
+                if one.look != which { continue }
+                let from = a.groups[g].laid[k].rows.of_line(std.num.min(a.files[i].doc.buf.line_of(std.num.min(one.from, most)), last))
+                let to = a.groups[g].laid[k].rows.of_line(std.num.min(a.files[i].doc.buf.line_of(std.num.min(one.to, most)), last)) + 1
+                a.lane_mark(mut l, area, ((over + a.row_y(g, from)) * scale).to_f32(), ((over + a.row_y(g, to)) * scale).to_f32(), 4.0)
+            }
+            a.lane_end(l, area)
+        }
+    }
+}
+
+/// Tells extensions where the cursors are, once they know the text those are in.
+pub fn App.tell_cursors(mut a: App) {
+    let .Some(i) = a.here() else { return }
+    let own = a.server_of(i) == EXTENSIONS
+    let .Some(t) = (if own { a.talk_of(i) } else { a.beside(i) }) else { return }
+    let version = a.files[i].doc.version
+    if (if own { a.files[i].told } else { a.files[i].told_beside }) != version { return }
+    let now = [(s.anchor, s.head) for s in a.files[i].doc.sels]
+    if a.ext_cursors_in == a.files[i].id && a.ext_cursors == now { return }
+    a.ext_cursors_in = a.files[i].id
+    a.ext_cursors = now.clone()
+    let all = [(a.files[i].place_of(x), a.files[i].place_of(y)) for (x, y) in now[..std.num.min(now.len(), 1000)]]
+    let path = a.files[i].path.clone()
+    a.talks[t].session.cursors(path, all)
+}
