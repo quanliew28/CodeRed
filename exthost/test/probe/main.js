@@ -66,4 +66,64 @@ exports.activate = c => {
 		const match = execFileSync(paths[0], ['--no-config', '-n', 'bad', wsRoot], { encoding: 'utf8' }).trim();
 		v.window.showInformationMessage(`rg ${allExist} ${modsExist} ${match.includes('a.js:') && match.includes('bad(a)')}`);
 	});
+	// Webviews: panel + WebviewViewProvider + postMessage + asWebviewUri + localResourceRoots + state + serializer.
+	let panel;
+	const panelHtml = (w, label, stateVal) => {
+		const good = w.asWebviewUri(v.Uri.file(c.asAbsolutePath('dot.svg')));
+		const outside = w.asWebviewUri(v.Uri.file(path.join(path.dirname(c.extensionPath), '..', 'outside-secret.svg')));
+		return `<!DOCTYPE html><html><head><title>${label}</title></head><body>
+			<h1 id="top">${label}</h1>
+			<p id="out">${stateVal ?? 'init'}</p>
+			<img id="goodImg" src="${good}" alt="dot" width="24" height="24" />
+			<img id="badImg" src="${outside}" alt="blocked" />
+			<img id="remoteImg" src="https://example.com/pic.png" alt="remote" />
+			<a href="command:probe.ask">AllowedCmd</a> <a href="command:probe.text">BlockedCmd</a>
+			<input id="txt" type="text" value="hi" placeholder="name" />
+			<button id="btn" type="button">Send</button>
+			<script>
+				const vscode = acquireVsCodeApi();
+				vscode.setState({ count: 1 });
+				document.getElementById('btn').addEventListener('click', () => {
+					const val = document.getElementById('txt').value;
+					vscode.postMessage({ from: 'panel', val, state: vscode.getState() });
+				});
+				window.addEventListener('message', e => {
+					document.getElementById('out').textContent = 'got:' + JSON.stringify(e.data);
+					vscode.postMessage({ echo: e.data });
+				});
+			</script>
+		</body></html>`;
+	};
+	reg('probe.webview', () => {
+		panel = v.window.createWebviewPanel('probe.panel', 'Probe Panel', v.ViewColumn.One, { enableScripts: true, enableCommandUris: ['probe.ask'], localResourceRoots: [c.extensionUri] });
+		panel.iconPath = v.Uri.file(c.asAbsolutePath('dot.svg'));
+		panel.webview.onDidReceiveMessage(m => v.window.showInformationMessage('wvmsg ' + JSON.stringify(m)));
+		panel.onDidChangeViewState(e => v.window.showInformationMessage(`wvstate ${e.webviewPanel.active} ${e.webviewPanel.visible} ${e.webviewPanel.viewColumn}`));
+		panel.onDidDispose(() => v.window.showInformationMessage('wvdisposed'));
+		panel.webview.html = panelHtml(panel.webview, 'Hello Webview');
+	});
+	reg('probe.webviewPost', () => panel?.webview.postMessage({ ping: 42 }));
+	reg('probe.webviewTitle', () => { if (panel) { panel.title = 'Renamed Panel'; panel.reveal(v.ViewColumn.Two, true); } });
+	reg('probe.webviewEmptyRoots', () => {
+		const p2 = v.window.createWebviewPanel('probe.emptyRoots', 'Empty Roots', v.ViewColumn.One, { enableScripts: false, localResourceRoots: [] });
+		const dotUri = p2.webview.asWebviewUri(v.Uri.file(c.asAbsolutePath('dot.svg')));
+		p2.webview.html = `<img src="${dotUri}" alt="none" />`;
+	});
+	c.subscriptions.push(v.window.registerWebviewPanelSerializer('probe.panel', {
+		async deserializeWebviewPanel(p, state) {
+			panel = p;
+			p.webview.onDidReceiveMessage(m => v.window.showInformationMessage('wvmsg ' + JSON.stringify(m)));
+			p.webview.html = panelHtml(p.webview, 'Revived', state ? JSON.stringify(state) : 'none');
+		},
+	}));
+	c.subscriptions.push(v.window.registerWebviewViewProvider('probe.page', {
+		resolveWebviewView(wv) {
+			wv.title = 'Web Page';
+			wv.description = 'live';
+			wv.badge = { value: 2, tooltip: 'two' };
+			wv.webview.options = { enableScripts: true };
+			wv.webview.onDidReceiveMessage(m => v.window.showInformationMessage('wvview ' + JSON.stringify(m)));
+			wv.webview.html = `<div><p>Sidebar webview</p><button id="vbtn">Ping</button></div><script>const vscode = acquireVsCodeApi(); document.getElementById('vbtn').addEventListener('click', () => vscode.postMessage({ view: true }));</script>`;
+		},
+	}));
 };

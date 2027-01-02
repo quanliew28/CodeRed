@@ -21,8 +21,9 @@ import { parse as parseGlob } from '../base/common/glob.js';
 import { score } from '../editor/common/languageSelector.js';
 import { answered, askServes, readyAsks } from './asks.js';
 import { findRipgrep, prepareAppRoot } from './ripgrep.js';
-import { plainly, press, readViews, setFact, statusParts, treeServes, watch } from './views.js';
+import { plainly, press, readViews, refreshViewMeta, setFact, sign, statusParts, treeServes, viewTitle, watch } from './views.js';
 import { addColors, addType, color, decorate, dropType, forget, hoverAt, hovers, newIcons } from './decorations.js';
+import { clearWebviews, readyWebviews, reviveWebview, watchWebviews, webviewAct, webviewServes } from './webviews.js';
 
 const [hostFile, home, extensionsDir] = process.argv.slice(2);
 
@@ -168,6 +169,7 @@ async function runCommand(id: string, args: any[]) {
 const serves: Record<string, (...a: any[]) => any> = {
 	...treeServes,
 	...askServes,
+	...webviewServes,
 	'MainThreadTextEditors.$tryShowTextDocument': async (u, o) => {
 		openFor(u, o); const k = URI.revive(u).toString();
 		for (let n = 0; n < 100 && !shown.includes(k); n++) { await new Promise(y => setTimeout(y, 30)); } return shown.includes(k) ? editorId(k) : undefined;
@@ -372,7 +374,7 @@ async function start(params: any) {
 		}) as any);
 	}
 	const all = settings(extensions, given.settings); const inside = (o: any, key: string) => key.split('.').reduce((x, k) => x?.[k], o);
-	readyAsks(note, host); readViews(extensions, { fonts: path.join(home, 'fonts'), note, host, wake, log, run: runCommand, setting: k => inside(all.workspace.contents, k) ?? inside(all.userLocal.contents, k) ?? inside(all.defaults.contents, k) }, folders.length, trusted);
+	readyAsks(note, host); readyWebviews({ note, host, run: runCommand, log, roots: () => tops, extensionRoots: () => extensions.map(e => e.extensionLocation.fsPath), viewName: viewTitle, onViewMeta: refreshViewMeta, sign }); readViews(extensions, { fonts: path.join(home, 'fonts'), note, host, wake, log, run: runCommand, setting: k => inside(all.workspace.contents, k) ?? inside(all.userLocal.contents, k) ?? inside(all.defaults.contents, k) }, folders.length, trusted);
 	host('ExtHostConfiguration').$initializeConfiguration(all);
 	host('ExtHostWorkspace').$initializeWorkspace(folders.length ? { id: folderKey, name: folders[0].name, folders } : null, 'editor', trusted);
 	await host('ExtHostExtensionService').$startExtensionHost({ versionId: 1, toRemove: [], toAdd: [], addActivationEvents: {}, myToRemove: [], myToAdd: [] });
@@ -425,6 +427,8 @@ function noted(method: string, p: any) {
 	if (method === 'codered/do') { runCommand(p.command, p.arguments ?? []).catch(failed); return; }
 	if (method === 'codered/answer') { answered(p).catch(failed); return; }
 	if (method === 'codered/press') { press(p).catch(failed); return; }
+	if (method === 'codered/webviewAct') { webviewAct(p).catch(failed); return; }
+	if (method === 'codered/webviewRevive') { reviveWebview(p).catch(failed); return; }
 	const k = p.textDocument && URI.parse(p.textDocument.uri).toString(); const d = k && open.get(k);
 	if (method === 'textDocument/didOpen') {
 		const t = p.textDocument; if (d) { show(k, false); forget(k); host('ExtHostDocumentsAndEditors').$acceptDocumentsAndEditorsDelta({ removedDocuments: [d.uri] }); }
@@ -532,6 +536,7 @@ let leaving = false;
 function leave() {
 	if (leaving) { return; }
 	leaving = true;
+	clearWebviews();
 	try { wire?.send(createMessageOfType(MessageType.Terminate)); } catch { }
 	if (!child || child.exitCode !== null) { process.exit(0); }
 	child.removeAllListeners('exit'); child.on('exit', () => process.exit(0)); setTimeout(() => { child?.kill('SIGKILL'); process.exit(0); }, 5000);

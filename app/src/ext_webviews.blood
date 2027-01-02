@@ -1,0 +1,844 @@
+/// Extension webviews (`vscode.window.createWebviewPanel` and `registerWebviewViewProvider`):
+/// panels open as editor pages (`File.page = "webview:<handle>"`), and webview views render inside
+/// extension sidebar panels (`ext_homes.blood`). Content arrives as plain blocks from
+/// `exthost/src/webviews.ts`, is painted onto `Canvas`, and interactions go back via `Session`.
+namespace codered
+
+pub const PAGE_WEBVIEW: str = "webview:"
+const WEBVIEW_IMG: str = "wvimg:"
+
+/// An open WebviewPanel or WebviewView.
+pub struct WebviewEntry {
+    pub id: u64
+    pub handle: str
+    pub view_id: str = ""
+    pub view_type: str = ""
+    pub file: u64 = 0
+    pub title: str = ""
+    pub find: bool = false
+    pub retain: bool = false
+    pub content: codered.lsp.WebviewContent = codered.lsp.WebviewContent {}
+    pub top: f32 = 0.0
+    pub high: f32 = 0.0
+    pub last_active: bool = false
+    pub last_visible: bool = false
+    pub last_col: i64 = -1
+    pub disposed: bool = false
+    /// Interactive node IDs, links `(url, cmd)`, and `#anchor` offsets from the last paint.
+    pub nodes: Vec<str> = []
+    pub node_values: Map<str, str> = Map.new()
+    pub node_checked: Map<str, bool> = Map.new()
+    pub links: Vec<(str, str)> = []
+    pub anchors: Vec<(str, f32)> = []
+}
+
+/// Focused text input or textarea inside a webview.
+pub struct WebviewInput {
+    pub wv: u64
+    pub node: str
+    pub doc: codered.core.Doc
+    pub multiline: bool = false
+    pub sent: str = ""
+}
+
+pub fn webview_of_page(page: str) -> str {
+    if page.starts_with(PAGE_WEBVIEW) { page[PAGE_WEBVIEW.len()..].clone() } else { "" }
+}
+
+priv fn App.webview_by_handle(a: App, handle: str) -> Option<u64> {
+    for k in 0..a.webviews.len() { if !a.webviews[k].disposed && a.webviews[k].handle == handle { return .Some(k) } }
+    .None
+}
+
+priv fn App.webview_by_id(a: App, id: u64) -> Option<u64> {
+    for k in 0..a.webviews.len() { if !a.webviews[k].disposed && a.webviews[k].id == id { return .Some(k) } }
+    .None
+}
+
+pub fn App.webview_by_view(a: App, view_id: str) -> Option<u64> {
+    for k in 0..a.webviews.len() { if !a.webviews[k].disposed && a.webviews[k].view_id == view_id { return .Some(k) } }
+    .None
+}
+
+pub fn App.webview_of_file(a: App, file: u64) -> Option<u64> {
+    for k in 0..a.webviews.len() { if !a.webviews[k].disposed && a.webviews[k].file == file { return .Some(k) } }
+    .None
+}
+
+pub fn App.webview_here(a: App) -> Option<u64> {
+    match a.here() { .Some(i) => a.webview_of_file(a.files[i].id), .None => .None }
+}
+
+priv fn App.next_webview_id(mut a: App) -> u64 {
+    a.webview_seq += 1
+    a.webview_seq
+}
+
+/// Drops any tab of `file` other than the active tab in the current group.
+priv fn App.drop_duplicate_tab(mut a: App, file: u64) {
+    let g = a.group
+    if g >= a.groups.len() { return }
+    for k in 0..a.groups[g].tabs.len() {
+        if a.groups[g].tabs[k].file == file && k != a.groups[g].at { a.drop_tab(g, k); return }
+    }
+}
+
+priv fn App.show_in_column(mut a: App, file_id: u64, column: i64) {
+    if column == -2 {
+        if a.groups.len() > 1 {
+            a.to_group((a.group + 1) % a.groups.len())
+            a.show(file_id)
+        } else if a.tab() is .Some(_) {
+            let had = a.groups.len()
+            a.split_to(a.side_way())
+            if a.groups.len() > had {
+                let front = a.groups[a.group].tabs[a.groups[a.group].at].file
+                a.show(file_id)
+                a.drop_duplicate_tab(front)
+            } else {
+                a.show(file_id)
+            }
+        } else {
+            a.show(file_id)
+        }
+        return
+    }
+    if column >= 0 {
+        let target = column.to_u64()
+        if target < a.groups.len() {
+            a.to_group(target)
+            a.show(file_id)
+            return
+        }
+        if a.tab() is .Some(_) && a.groups.len() < GROUPS_MOST {
+            let had = a.groups.len()
+            a.split_to(a.side_way())
+            if a.groups.len() > had {
+                let front = a.groups[a.group].tabs[a.groups[a.group].at].file
+                a.show(file_id)
+                a.drop_duplicate_tab(front)
+                return
+            }
+        }
+    }
+    a.show(file_id)
+}
+
+/// Opens a `WebviewPanel` tab from `codered/webviewOpen`.
+pub fn App.open_webview_panel(mut a: App, info: codered.lsp.WebviewOpenInfo) {
+    let was_focus = a.focus
+    let was_group = a.group
+    if a.webview_by_handle(info.handle) is .Some(k) {
+        let fid = a.webviews[k].file
+        a.webviews[k].title = info.title.clone()
+        if a.index(fid) is .Some(i) { a.files[i].name = info.title.clone() }
+        a.show_in_column(fid, info.column)
+        if info.preserve_focus { a.to_group(was_group); a.focus = was_focus } else { a.focus = .Editor }
+        a.stale = true
+        return
+    }
+    let doc = codered.core.Doc.from_str("")
+    doc.read_only = true
+    let title = if info.title.is_empty() { info.view_type.clone() } else { info.title.clone() }
+    let i = a.add("", title.clone(), doc)
+    a.files[i].page = "$PAGE_WEBVIEW${info.handle}"
+    let file_id = a.files[i].id
+    let wid = a.next_webview_id()
+    a.webviews.push(WebviewEntry {
+        id: wid,
+        handle: info.handle.clone(),
+        view_type: info.view_type.clone(),
+        file: file_id,
+        title,
+        find: info.find,
+        retain: info.retain,
+    })
+    a.show_in_column(file_id, info.column)
+    if info.preserve_focus { a.to_group(was_group); a.focus = was_focus } else { a.focus = .Editor }
+    a.stale = true
+}
+
+/// Reveals a `WebviewPanel` or `WebviewView` from `codered/webviewReveal`.
+pub fn App.reveal_webview(mut a: App, handle: str, view_id: str, column: i64, has_column: bool, preserve_focus: bool) {
+    let was_focus = a.focus
+    let was_group = a.group
+    if !view_id.is_empty() {
+        a.homes.shut.retain({ (x: str) -> bool => x != view_id })
+        for k in 0..a.homes.all.len() {
+            if a.homes.all[k].views.any({ (v: codered.lsp.HomeView) -> bool => v.id == view_id }) {
+                a.show_home(k)
+                if preserve_focus { a.focus = was_focus }
+                a.stale = true
+                return
+            }
+        }
+        return
+    }
+    let .Some(k) = a.webview_by_handle(handle) else { return }
+    let fid = a.webviews[k].file
+    if fid == 0 { return }
+    if has_column {
+        a.show_in_column(fid, column)
+    } else {
+        a.show(fid)
+    }
+    if preserve_focus { a.to_group(was_group); a.focus = was_focus } else { a.focus = .Editor }
+    a.stale = true
+}
+
+/// Updates a panel's title from `codered/webviewTitle`.
+pub fn App.title_webview(mut a: App, handle: str, title: str) {
+    let .Some(k) = a.webview_by_handle(handle) else { return }
+    a.webviews[k].title = title.clone()
+    let fid = a.webviews[k].file
+    if a.index(fid) is .Some(i) { a.files[i].name = title.clone() }
+    a.stale = true
+}
+
+/// Closes a panel when the extension called `panel.dispose()` (`codered/webviewClose`).
+pub fn App.close_webview_from_ext(mut a: App, handle: str) {
+    let .Some(k) = a.webview_by_handle(handle) else { return }
+    a.webviews[k].disposed = true
+    let fid = a.webviews[k].file
+    let wid = a.webviews[k].id
+    let _ = try a.webviews.remove(k)
+    if a.webview_input is .Some(inp) && inp.wv == wid {
+        a.webview_input = .None
+        if a.focus == (Focus.In { field: .Webview }) { a.focus = .Editor }
+    }
+    if fid != 0 { a.forget(fid) }
+    a.stale = true
+}
+
+/// Called from `drop_file` when the user closes a `webview:` tab.
+pub fn App.webview_panel_closed(mut a: App, handle: str) {
+    let .Some(k) = a.webview_by_handle(handle) else { return }
+    let disposed = a.webviews[k].disposed
+    let wid = a.webviews[k].id
+    let _ = try a.webviews.remove(k)
+    if a.webview_input is .Some(inp) && inp.wv == wid {
+        a.webview_input = .None
+        if a.focus == (Focus.In { field: .Webview }) { a.focus = .Editor }
+    }
+    if !disposed && a.home_talk() is .Some(t) {
+        a.talks[t].session.webview_act(handle, "close")
+    }
+}
+
+/// Takes updated HTML/DOM blocks from `codered/webview`.
+pub fn App.take_webview(mut a: App, content: codered.lsp.WebviewContent) {
+    let idx: Option<u64> = if !content.handle.is_empty() { a.webview_by_handle(content.handle) } else { .None }
+    if idx is .None && !content.view_id.is_empty() { idx = a.webview_by_view(content.view_id) }
+    match idx {
+        .Some(k) => {
+            a.webviews[k].content = content.clone()
+            a.webviews[k].node_values = Map.new()
+            a.webviews[k].node_checked = Map.new()
+            if !content.title.is_empty() && a.webviews[k].file != 0 {
+                a.webviews[k].title = content.title.clone()
+            }
+            if a.webviews[k].file != 0 && a.index(a.webviews[k].file) is .Some(i) {
+                let summary = webview_plain_text(content.blocks)
+                a.files[i].doc = codered.core.Doc.from_str(summary)
+                a.files[i].doc.read_only = true
+            }
+        }
+        .None => {
+            let wid = a.next_webview_id()
+            a.webviews.push(WebviewEntry {
+                id: wid,
+                handle: content.handle.clone(),
+                view_id: content.view_id.clone(),
+                view_type: content.view_id.clone(),
+                title: content.title.clone(),
+                content: content.clone(),
+            })
+        }
+    }
+    a.stale = true
+}
+
+/// Saves the latest `vscode.setState` JSON string for session persistence.
+pub fn App.take_webview_state(mut a: App, view_type: str, state: str) {
+    if view_type.is_empty() { return }
+    if state.is_empty() { let _ = a.webview_states.remove(view_type) } else { a.webview_states.insert(view_type.clone(), state.clone()) }
+}
+
+/// Returns `(view_type, saved_state_json)` for a `webview:` page file, if any.
+pub fn App.webview_session_info(a: App, page: str) -> (str, str) {
+    let h = webview_of_page(page)
+    if h.is_empty() { return ("", "") }
+    if a.webview_by_handle(h) is .Some(k) {
+        let vt = a.webviews[k].view_type.clone()
+        let st = a.webview_states.lookup(vt) ?? ""
+        return (vt, st)
+    }
+    ("", "")
+}
+
+/// Queues a serialized webview panel from session restore to be revived once extensions start.
+pub fn App.queue_webview_revive(mut a: App, view_type: str, title: str, state: str, column: i64) {
+    if view_type.is_empty() { return }
+    if !state.is_empty() { a.webview_states.insert(view_type.clone(), state.clone()) }
+    a.webview_revive_queue.push((view_type.clone(), title.clone(), state.clone(), column))
+}
+
+/// Clears all extension webviews when the extension host stops.
+pub fn App.webviews_gone(mut a: App) {
+    let fids: Vec<u64> = []
+    for k in 0..a.webviews.len() {
+        a.webviews[k].disposed = true
+        if a.webviews[k].file != 0 { fids.push(a.webviews[k].file) }
+    }
+    a.webviews.clear()
+    a.webview_input = .None
+    if a.focus == (Focus.In { field: .Webview }) { a.focus = .Editor }
+    for fid in fids { a.forget(fid) }
+    a.stale = true
+}
+
+/// Sends input updates, viewState changes, and pending session revivals to the bridge.
+pub fn App.mind_webviews(mut a: App) {
+    if std.mem.take(mut a.webview_input) is .Some(inp) {
+        let cur = inp.doc.buf.all()
+        let changed = cur != inp.sent
+        if changed { inp.sent = cur.clone() }
+        let (wv_id, node_id) = (inp.wv, inp.node.clone())
+        a.webview_input = .Some(move inp)
+        if changed && a.webview_by_id(wv_id) is .Some(k) {
+            a.webviews[k].node_values.insert(node_id.clone(), cur.clone())
+            let handle = a.webviews[k].handle.clone()
+            if a.home_talk() is .Some(t) { a.talks[t].session.webview_act(handle, "input", node_id, cur) }
+        }
+    }
+    let .Some(t) = a.home_talk() else { return }
+    if !a.webview_revive_queue.is_empty() && a.talks[t].session.phase is .Ready {
+        for (vt, title, state, col) in std.mem.take(mut a.webview_revive_queue) {
+            a.talks[t].session.webview_revive(vt, title, state, col)
+        }
+    }
+    for k in 0..a.webviews.len() {
+        if a.webviews[k].disposed || a.webviews[k].file == 0 { continue }
+        let fid = a.webviews[k].file
+        let visible = false
+        let col: i64 = -1
+        for g in 0..a.groups.len() {
+            if !a.groups[g].tabs.is_empty() && a.groups[g].tabs[a.groups[g].at].file == fid {
+                visible = true
+                col = g.to_i64()
+                break
+            }
+        }
+        let active = visible && a.group < a.groups.len() && !a.groups[a.group].tabs.is_empty() && a.groups[a.group].tabs[a.groups[a.group].at].file == fid
+        if active != a.webviews[k].last_active || visible != a.webviews[k].last_visible || (col >= 0 && col != a.webviews[k].last_col) {
+            a.webviews[k].last_active = active
+            a.webviews[k].last_visible = visible
+            if col >= 0 { a.webviews[k].last_col = col }
+            let handle = a.webviews[k].handle.clone()
+            let send_col = if col >= 0 { col } else { 0 }
+            a.talks[t].session.webview_act(handle, "state", "", "", false, active, visible, send_col)
+        }
+    }
+}
+
+// --- Text extraction and image decoding ----------------------------------------------------------
+
+priv fn webview_plain_text(blocks: Vec<codered.lsp.WebBlock>) -> str {
+    let out: Vec<str> = []
+    for b in blocks {
+        match b {
+            .Head { runs, .. } | .Para { runs, .. } | .Quote { runs } | .Item { runs, .. } => {
+                let s = std.text.join([r.text.clone() for r in runs], "")
+                if !s.is_empty() { out.push(s) }
+            }
+            .Code { text, .. } => if !text.is_empty() { out.push(text.clone()) }
+            .Button { text, .. } => out.push("[$text]")
+            .Input { label, value, placeholder, .. } => out.push(if !label.is_empty() { label.clone() } else if !value.is_empty() { value.clone() } else { placeholder.clone() })
+            .TextArea { value, placeholder, .. } => out.push(if !value.is_empty() { value.clone() } else { placeholder.clone() })
+            .Select { value, .. } => out.push(value.clone())
+            .Image { alt, .. } => if !alt.is_empty() { out.push("[$alt]") }
+            .Table { rows } => for r in rows { out.push(std.text.join(r, " | ")) }
+            .Rule => out.push("---")
+        }
+    }
+    std.text.join(out, "\n")
+}
+
+/// Decodes a webview's raster image or SVG into RGBA pixels for the window loop (`fetch_art`).
+pub fn App.webview_picture(a: App, p: Art, z: f32) -> Option<(u64, u64, Vec<u8>)> {
+    if !p.key.starts_with(WEBVIEW_IMG) { return .None }
+    let .Some(raw) = a.ext_icons.lookup(p.file) else { return .None }
+    if (try image.decode(raw[..], image.Caps { max_pixels: 16_000_000 })) is .Ok(img) {
+        let (w, h) = (img.w.to_u64(), img.h.to_u64())
+        if w > 0 && h > 0 && img.pixels.len() == w * h * 4 {
+            return .Some((w, h, img.pixels.clone()))
+        }
+    }
+    let tw = std.num.clamp((p.at.w * z + 0.5).to_u64(), 1, 2048)
+    let th = std.num.clamp((p.at.h * z + 0.5).to_u64(), 1, 2048)
+    match try svg.render(raw[..], tw, th) { .Ok(s) => .Some((tw, th, s.pixels.clone())), .Err(_) => .None }
+}
+
+priv fn App.webview_image_size(a: App, src: str, w: f32, h: f32, max_w: f32) -> (f32, f32) {
+    let iw = w
+    let ih = h
+    if (iw <= 0.0 || ih <= 0.0) && a.ext_icons.lookup(src) is .Some(raw) {
+        if image.probe(raw[..], image.Caps { max_pixels: 16_000_000 }) is .Some(head) {
+            if iw <= 0.0 { iw = head.w.to_f32() }
+            if ih <= 0.0 { ih = head.h.to_f32() }
+        }
+    }
+    if iw <= 0.0 { iw = std.f32.min(max_w, 160.0) }
+    if ih <= 0.0 { ih = 96.0 }
+    let scale = std.f32.min(1.0, max_w / std.f32.max(iw, 1.0))
+    (iw * scale, ih * scale)
+}
+
+// --- Painting ------------------------------------------------------------------------------------
+
+priv fn web_said(runs: Vec<codered.lsp.WebSpan>) -> Vec<Said> {
+    let out: Vec<Said> = []
+    for r in runs {
+        let link = if !r.cmd.is_empty() { r.cmd.clone() } else { r.link.clone() }
+        out.push(Said { text: r.text.clone(), bold: r.bold, code: r.code, link })
+    }
+    out
+}
+
+priv fn App.paint_flow_page(mut a: App, page: Page, left: f32, top_y: f32, at: ui.Rect, wide: f32, wv_id: u64, mut links: Vec<(str, str)>, runs: Vec<codered.lsp.WebSpan>) {
+    let t = a.theme
+    let bottom = at.y + at.h
+    let custom_fg: Option<ui.Color> = .None
+    for r in runs {
+        if !r.fg.is_empty() && custom_fg is .None { custom_fg = a.worn_ink(r.fg) }
+    }
+    for ri in 0..page.rows.len() {
+        let (down, tall, row) = page.rows[ri]
+        let z = top_y + down
+        if z + tall < at.y || z > bottom { continue }
+        match row {
+            .Rule => a.canvas.fill(rect(left, z, wide, 1.0), t.line)
+            .Acts => ()
+            .Code { text, spans, looks, part } => {
+                let ty = Type { face: a.code_face(), pt: a.settings.font_size }
+                a.canvas.fill(rect(left - 6.0, z, wide + 12.0, tall), t.hover)
+                a.paint_line(text, spans, [], part, left, z + (tall - line_box(ty)) / 2.0, 0, 10_000, 4, ty, [], looks)
+            }
+            .Inks { all } => for s in all {
+                if s.said.code { a.canvas.fill(rect(left + s.x - 1.0, z + 1.0, s.w + 2.0, tall - 2.0), t.hover, 3.0) }
+                let linked = !s.said.link.is_empty()
+                if linked {
+                    let link_idx = links.len()
+                    let is_cmd = s.said.link.starts_with("command:")
+                    links.push((if is_cmd { "" } else { s.said.link.clone() }, if is_cmd { s.said.link.clone() } else { "" }))
+                    let _ = a.canvas.spot(rect(left + s.x, z, s.w, tall), .Webview { act: .Link { wv: wv_id, link: link_idx } }, .Hand)
+                }
+                let ink = if linked { t.accent } else { custom_fg ?? t.text }
+                a.canvas.text(left + s.x, z + (tall - line_box(s.ty)) / 2.0, s.said.text, s.ty, ink)
+            }
+        }
+    }
+}
+
+/// Paints a `WebviewPanel` page if `i` is one.
+pub fn App.paint_webview_page(mut a: App, i: u64, at: ui.Rect) -> bool {
+    let .Some(k) = a.webview_of_file(a.files[i].id) else { return false }
+    a.paint_webview_in(k, at, false)
+    true
+}
+
+/// Paints webview entry `k` into `at`. `side` uses narrower padding for sidebar views.
+pub fn App.paint_webview_in(mut a: App, k: u64, at: ui.Rect, side: bool) {
+    if k >= a.webviews.len() { return }
+    let t = if side { a.skin(.Side) } else { a.theme }
+    let bg = if side { t.side } else { t.bg }
+    a.canvas.sheet(at, .Some(bg))
+    let wv_id = a.webviews[k].id
+    let _ = a.canvas.spot(at, .Webview { act: .Body { wv: wv_id } }, .Arrow)
+    let pad_x: f32 = if side { 12.0 } else { 24.0 }
+    let wide = std.f32.max(std.f32.min(at.w - pad_x * 2.0, 900.0), 40.0)
+    let left = at.x + pad_x
+    let max_top = std.f32.max(a.webviews[k].high - at.h + 24.0, 0.0)
+    let top = std.f32.clamp(a.webviews[k].top, 0.0, max_top)
+    a.webviews[k].top = top
+
+    let blocks = a.webviews[k].content.blocks.clone()
+    let nodes: Vec<str> = []
+    let links: Vec<(str, str)> = []
+    let anchors: Vec<(str, f32)> = []
+    let y: f32 = 0.0
+    let pad_top: f32 = if side { 10.0 } else { 18.0 }
+
+    if blocks.is_empty() {
+        let _ = a.canvas.label(rect(left, at.y + pad_top, wide, 22.0), "Loading...", T_UI, t.dim)
+    }
+
+    for b in blocks {
+        let draw_y = at.y + pad_top + y - top
+        let visible_band = draw_y <= at.y + at.h
+        match b.clone() {
+            .Head { level, anchor, runs } => {
+                if !anchor.is_empty() { anchors.push((anchor.clone(), y)) }
+                let page = a.lay_head(level, [Para { kind: .Head, said: web_said(runs.clone()) }], wide)
+                if visible_band && draw_y + page.h >= at.y { a.paint_flow_page(page, left, draw_y, at, wide, wv_id, mut links, runs) }
+                y += page.h + 8.0
+            }
+            .Para { anchor, runs } => {
+                if !anchor.is_empty() { anchors.push((anchor.clone(), y)) }
+                let page = Page {}
+                a.flow(mut page, web_said(runs.clone()), 0.0, wide, false)
+                if visible_band && draw_y + page.h >= at.y { a.paint_flow_page(page, left, draw_y, at, wide, wv_id, mut links, runs) }
+                y += page.h + 8.0
+            }
+            .Quote { runs } => {
+                let page = Page {}
+                a.flow(mut page, web_said(runs.clone()), 14.0, wide, false)
+                if visible_band && draw_y + page.h >= at.y {
+                    a.canvas.fill(rect(left, draw_y, 3.0, std.f32.max(page.h, PROSE_LINE)), t.accent)
+                    a.paint_flow_page(page, left, draw_y, at, wide, wv_id, mut links, runs)
+                }
+                y += page.h + 8.0
+            }
+            .Item { depth, mark, runs } => {
+                let indent = 18.0 + depth.to_f32() * 16.0
+                let page = Page {}
+                a.flow(mut page, web_said(runs.clone()), indent, wide, false)
+                if visible_band && draw_y + page.h >= at.y {
+                    let mw = a.canvas.width(mark, T_UI)
+                    a.canvas.text(left + indent - 6.0 - mw, draw_y + (PROSE_LINE - line_box(T_UI)) / 2.0, mark, T_UI, t.dim)
+                    a.paint_flow_page(page, left, draw_y, at, wide, wv_id, mut links, runs)
+                }
+                y += page.h + 4.0
+            }
+            .Code { lang, text } => {
+                let page = Page {}
+                a.flow_code(mut page, text, lang, std.f32.max(wide - 12.0, 40.0))
+                if visible_band && draw_y + page.h >= at.y {
+                    a.paint_flow_page(page, left + 6.0, draw_y, at, std.f32.max(wide - 12.0, 40.0), wv_id, mut links, [])
+                }
+                y += page.h + 10.0
+            }
+            .Rule => {
+                if visible_band && draw_y + 2.0 >= at.y { a.canvas.fill(rect(left, draw_y + 4.0, wide, 1.0), t.line) }
+                y += 10.0
+            }
+            .Table { rows } => {
+                let page = a.lay_table(rows, wide)
+                if visible_band && draw_y + page.h >= at.y { a.paint_flow_page(page, left, draw_y, at, wide, wv_id, mut links, []) }
+                y += page.h + 10.0
+            }
+            .Image { src, alt, w, h, note } => {
+                if !src.is_empty() && a.ext_icons.contains(src) {
+                    let (dw, dh) = a.webview_image_size(src, w, h, wide)
+                    if visible_band && draw_y + dh >= at.y {
+                        a.canvas.picture(Art { key: "$WEBVIEW_IMG${dw.to_u64()}x${dh.to_u64()}:$src", file: src.clone(), root: "", letter: 0, em: 0.0, ink: .None, at: rect(left, draw_y, dw, dh) })
+                    }
+                    y += dh + 10.0
+                } else {
+                    let said = if note.is_empty() { "[$alt]" } else { "[$alt: $note]" }
+                    if visible_band && draw_y + PROSE_LINE >= at.y { a.canvas.text(left, draw_y, said, T_SMALL, t.dim) }
+                    y += PROSE_LINE + 6.0
+                }
+            }
+            .Button { id, text, primary, disabled } => {
+                let nidx = nodes.len()
+                nodes.push(id.clone())
+                let bw = std.f32.clamp(a.canvas.width(text, T_UI) + 24.0, 64.0, wide)
+                if visible_band && draw_y + 28.0 >= at.y {
+                    let r = rect(left, draw_y, bw, 28.0)
+                    if disabled {
+                        a.canvas.outline(r, t.bg, t.line, 4.0)
+                        let tw = a.canvas.width(text, T_UI)
+                        let _ = a.canvas.label(rect(r.x + std.f32.max((r.w - tw) / 2.0, 4.0), r.y, r.w, r.h), text, T_UI, t.dim)
+                    } else {
+                        a.button(r, text, .Webview { act: .Click { wv: wv_id, node: nidx } }, primary)
+                    }
+                }
+                y += 36.0
+            }
+            .Input { id, input_type, value, placeholder, label, checked, disabled } => {
+                let nidx = nodes.len()
+                nodes.push(id.clone())
+                let is_check = input_type == "checkbox" || input_type == "radio"
+                if is_check {
+                    let on = a.webviews[k].node_checked.lookup(id) ?? checked
+                    if visible_band && draw_y + 22.0 >= at.y {
+                        let r = rect(left, draw_y, std.f32.min(wide, 280.0), 22.0)
+                        if !disabled { let _ = a.canvas.spot(r, .Webview { act: .Click { wv: wv_id, node: nidx } }, .Hand) }
+                        let box = rect(left, draw_y + 4.0, 14.0, 14.0)
+                        let rad: f32 = if input_type == "radio" { 7.0 } else { 3.0 }
+                        a.canvas.outline(box, if on { t.accent } else { bg }, if on { t.accent } else { t.dim }, rad)
+                        if on { a.canvas.icon(box, "checkmark", 8.0, t.on_accent) }
+                        if !label.is_empty() { let _ = a.canvas.label(rect(left + 22.0, draw_y, wide - 24.0, 22.0), label, T_UI, if disabled { t.dim } else { t.text }) }
+                    }
+                    y += 28.0
+                } else {
+                    if !label.is_empty() {
+                        if visible_band && draw_y + 18.0 >= at.y { let _ = a.canvas.label(rect(left, draw_y, wide, 18.0), label, T_SMALL, t.dim) }
+                        y += 18.0
+                        draw_y += 18.0
+                    }
+                    let focused = a.focus == (Focus.In { field: .Webview }) && a.webview_input is .Some(inp) && inp.wv == wv_id && inp.node == id
+                    let shown = if focused { match a.webview_input { .Some(inp) => inp.doc.buf.all(), .None => value.clone() } } else { a.webviews[k].node_values.lookup(id) ?? value.clone() }
+                    if input_type == "password" && !shown.is_empty() { shown = "*".repeat(shown.len()) }
+                    if visible_band && draw_y + 28.0 >= at.y {
+                        let box = rect(left, draw_y, wide, 28.0)
+                        let it = a.skin(.Input)
+                        a.canvas.outline(box, it.bg, if focused { it.accent } else { it.line }, 4.0)
+                        if !disabled { let _ = a.canvas.spot(box, .Webview { act: .Input { wv: wv_id, node: nidx } }, .Beam) }
+                        let tx = box.x + 8.0
+                        let room = box.w - 16.0
+                        if shown.is_empty() {
+                            let _ = a.canvas.label(rect(tx, box.y, room, box.h), placeholder, T_UI, it.faint)
+                        } else {
+                            let _ = a.canvas.label(rect(tx, box.y, room, box.h), shown, T_UI, if disabled { it.dim } else { it.text })
+                        }
+                        if focused {
+                            let head = match a.webview_input { .Some(inp) => inp.doc.cursor().head, .None => 0 }
+                            let prefix = if input_type == "password" { "*".repeat(head) } else { shown[..std.num.min(head, shown.len())].clone() }
+                            let cx = tx + a.canvas.width(prefix, T_UI)
+                            a.canvas.caret = rect(cx, box.y, 1.0, box.h)
+                            if a.caret_on() { a.canvas.fill(rect(cx, box.y + 5.0, 1.5, box.h - 10.0), it.accent) }
+                        }
+                    }
+                    y += 36.0
+                }
+            }
+            .TextArea { id, value, placeholder, disabled } => {
+                let nidx = nodes.len()
+                nodes.push(id.clone())
+                let focused = a.focus == (Focus.In { field: .Webview }) && a.webview_input is .Some(inp) && inp.wv == wv_id && inp.node == id
+                let shown = if focused { match a.webview_input { .Some(inp) => inp.doc.buf.all(), .None => value.clone() } } else { a.webviews[k].node_values.lookup(id) ?? value.clone() }
+                let h: f32 = 72.0
+                if visible_band && draw_y + h >= at.y {
+                    let box = rect(left, draw_y, wide, h)
+                    let it = a.skin(.Input)
+                    a.canvas.outline(box, it.bg, if focused { it.accent } else { it.line }, 4.0)
+                    if !disabled { let _ = a.canvas.spot(box, .Webview { act: .Input { wv: wv_id, node: nidx } }, .Beam) }
+                    let tx = box.x + 8.0
+                    let room = box.w - 16.0
+                    if shown.is_empty() {
+                        let _ = a.canvas.label(rect(tx, box.y + 6.0, room, 20.0), placeholder, T_UI, it.faint)
+                    } else {
+                        let ly = box.y + 6.0
+                        for line in shown.split("\n") {
+                            if ly + 18.0 > box.y + box.h { break }
+                            let _ = a.canvas.label(rect(tx, ly, room, 18.0), line, T_UI, if disabled { it.dim } else { it.text })
+                            ly += 18.0
+                        }
+                    }
+                    if focused && a.caret_on() {
+                        let cx = tx + a.canvas.width(shown.split("\n")[shown.split("\n").len() - 1], T_UI)
+                        let lines_n = std.num.min(shown.split("\n").len(), 3)
+                        let cy = box.y + 6.0 + (lines_n - 1).to_f32() * 18.0
+                        a.canvas.caret = rect(cx, cy, 1.0, 18.0)
+                        a.canvas.fill(rect(cx, cy + 2.0, 1.5, 14.0), it.accent)
+                    }
+                }
+                y += h + 8.0
+            }
+            .Select { id, value, options, disabled } => {
+                let nidx = nodes.len()
+                nodes.push(id.clone())
+                let cur = a.webviews[k].node_values.lookup(id) ?? value.clone()
+                if cur.is_empty() && !options.is_empty() { cur = options[0].clone() }
+                let sw = std.f32.min(wide, 260.0)
+                if visible_band && draw_y + 28.0 >= at.y {
+                    let box = rect(left, draw_y, sw, 28.0)
+                    let it = a.skin(.Input)
+                    a.canvas.outline(box, it.bg, it.line, 4.0)
+                    if !disabled { let _ = a.canvas.spot(box, .Webview { act: .Select { wv: wv_id, node: nidx } }, .Hand) }
+                    let _ = a.canvas.label(rect(box.x + 8.0, box.y, box.w - 28.0, box.h), cur, T_UI, if disabled { it.dim } else { it.text })
+                    a.canvas.icon(rect(box.x + box.w - 22.0, box.y, 16.0, box.h), "chevron.down", 10.0, it.dim)
+                }
+                y += 36.0
+            }
+        }
+    }
+    a.webviews[k].high = y + pad_top
+    a.webviews[k].nodes = move nodes
+    a.webviews[k].links = move links
+    a.webviews[k].anchors = move anchors
+}
+
+// --- Input, clicks, wheel, and keyboard ----------------------------------------------------------
+
+pub fn App.webview_press(mut a: App, act: WebviewAct, x: f32, y: f32) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    a.stale = true
+    match act {
+        .Body { wv } => {
+            if a.webview_by_id(wv) is .Some(k) {
+                a.focus = if a.webviews[k].view_id.is_empty() { Focus.Editor } else { Focus.Homes }
+            }
+            if a.focus == (Focus.In { field: .Webview }) { a.focus = .Editor }
+            a.webview_input = .None
+        }
+        .Click { wv, node } => {
+            let .Some(k) = a.webview_by_id(wv) else { return }
+            if node >= a.webviews[k].nodes.len() { return }
+            let nid = a.webviews[k].nodes[node].clone()
+            let handle = a.webviews[k].handle.clone()
+            let checked = false
+            for b in a.webviews[k].content.blocks {
+                if b is .Input { id, checked: c, .. } && id == nid {
+                    let next = !(a.webviews[k].node_checked.lookup(nid) ?? c)
+                    a.webviews[k].node_checked.insert(nid.clone(), next)
+                    checked = next
+                }
+            }
+            if a.home_talk() is .Some(t) { a.talks[t].session.webview_act(handle, "click", nid, "", checked) }
+        }
+        .Input { wv, node } => {
+            let .Some(k) = a.webview_by_id(wv) else { return }
+            if node >= a.webviews[k].nodes.len() { return }
+            let nid = a.webviews[k].nodes[node].clone()
+            let val = a.webviews[k].node_values.lookup(nid) ?? ""
+            let multi = false
+            for b in a.webviews[k].content.blocks {
+                match b {
+                    .Input { id, value, .. } => if id == nid && val.is_empty() && !a.webviews[k].node_values.contains(nid) { val = value.clone() }
+                    .TextArea { id, value, .. } => if id == nid { multi = true; if val.is_empty() && !a.webviews[k].node_values.contains(nid) { val = value.clone() } }
+                    _ => ()
+                }
+            }
+            let doc = codered.core.Doc.from_str(val.clone())
+            doc.set_cursor(val.len())
+            a.webview_input = .Some(WebviewInput { wv, node: nid, doc: move doc, multiline: multi, sent: val })
+            a.focus = .In { field: .Webview }
+        }
+        .Select { wv, node } => {
+            let .Some(k) = a.webview_by_id(wv) else { return }
+            if node >= a.webviews[k].nodes.len() { return }
+            let nid = a.webviews[k].nodes[node].clone()
+            let items: Vec<(str, Cmd)> = []
+            for b in a.webviews[k].content.blocks {
+                if b is .Select { id, options, .. } && id == nid {
+                    for oi in 0..options.len() { items.push((options[oi].clone(), .WebviewSelect { wv, node, opt: oi })) }
+                }
+            }
+            if !items.is_empty() { a.menu = .Some(Menu { x, y, items }) }
+        }
+        .Link { wv, link } => {
+            let .Some(k) = a.webview_by_id(wv) else { return }
+            if link >= a.webviews[k].links.len() { return }
+            let (url, cmd) = a.webviews[k].links[link].clone()
+            if !cmd.is_empty() {
+                let handle = a.webviews[k].handle.clone()
+                if a.home_talk() is .Some(t) { a.talks[t].session.webview_act(handle, "command", "", "", false, false, false, 0, cmd) }
+                return
+            }
+            if url.starts_with("#") {
+                let want = url[1..].clone()
+                for (anc, ay) in a.webviews[k].anchors {
+                    if anc == want { a.webviews[k].top = ay; a.stale = true; return }
+                }
+                return
+            }
+            if leads(url) { a.follow_url(url, true) }
+        }
+    }
+}
+
+pub fn App.webview_select_do(mut a: App, wv: u64, node: u64, opt: u64) {
+    let .Some(k) = a.webview_by_id(wv) else { return }
+    if node >= a.webviews[k].nodes.len() { return }
+    let nid = a.webviews[k].nodes[node].clone()
+    let chosen = ""
+    for b in a.webviews[k].content.blocks {
+        if b is .Select { id, options, .. } && id == nid && opt < options.len() { chosen = options[opt].clone() }
+    }
+    if chosen.is_empty() { return }
+    a.webviews[k].node_values.insert(nid.clone(), chosen.clone())
+    let handle = a.webviews[k].handle.clone()
+    if a.home_talk() is .Some(t) { a.talks[t].session.webview_act(handle, "change", nid, chosen) }
+    a.stale = true
+}
+
+pub fn App.webview_wheel(mut a: App, file: u64, dy: f32) -> bool {
+    let .Some(k) = a.webview_of_file(file) else { return false }
+    a.webviews[k].top = std.f32.max(a.webviews[k].top + dy, 0.0)
+    a.stale = true
+    true
+}
+
+pub fn App.webview_view_wheel(mut a: App, dy: f32) -> bool {
+    if !(a.side_open && a.panel is .Homes) { return false }
+    let .Some(h) = a.home_here() else { return false }
+    if a.homes.all[h].views.len() != 1 || a.homes.all[h].views[0].tree { return false }
+    let .Some(k) = a.webview_by_view(a.homes.all[h].views[0].id) else { return false }
+    a.webviews[k].top = std.f32.max(a.webviews[k].top + dy, 0.0)
+    a.stale = true
+    true
+}
+
+pub fn App.webview_key(mut a: App, c: str) -> bool {
+    if a.focus == (Focus.In { field: .Webview }) && a.webview_input is .Some(inp) {
+        let (wv_id, nid, multi, val) = (inp.wv, inp.node.clone(), inp.multiline, inp.doc.buf.all())
+        if c == "escape" {
+            a.webview_input = .None
+            a.focus = .Editor
+            a.stale = true
+            return true
+        }
+        if c == "enter" && !multi {
+            if a.webview_by_id(wv_id) is .Some(k) && a.home_talk() is .Some(t) {
+                let handle = a.webviews[k].handle.clone()
+                a.talks[t].session.webview_act(handle, "change", nid.clone(), val.clone())
+                a.talks[t].session.webview_act(handle, "submit", nid)
+            }
+            a.stale = true
+            return true
+        }
+        return false
+    }
+    if !(a.focus is .Editor) { return false }
+    let .Some(k) = a.webview_here() else { return false }
+    let by: f32 = match c { "up" => -40.0, "down" => 40.0, "pageup" => -400.0, "pagedown" => 400.0, "home" => -1_000_000.0, "end" => 1_000_000.0, _ => return false }
+    a.webviews[k].top = std.f32.max(a.webviews[k].top + by, 0.0)
+    a.stale = true
+    true
+}
+
+pub fn App.webview_with_doc(mut a: App, f: (mut codered.core.Doc) -> ()) {
+    let held = std.mem.take(mut a.webview_input)
+    let .Some(inp) = move held else { return }
+    let q = move inp
+    f(mut q.doc)
+    a.webview_input = .Some(move q)
+    a.mind_webviews()
+}
+
+pub fn App.webview_field_text(a: App) -> (str, codered.core.Sel) {
+    match a.webview_input { .Some(inp) => (inp.doc.buf.all(), inp.doc.cursor()), .None => ("", codered.core.Sel {}) }
+}
+
+pub fn App.webview_act_name(a: App, act: WebviewAct) -> str {
+    match act {
+        .Body { .. } => ""
+        .Click { wv, node } => {
+            if a.webview_by_id(wv) is .Some(k) && node < a.webviews[k].nodes.len() {
+                let nid = a.webviews[k].nodes[node]
+                for b in a.webviews[k].content.blocks {
+                    if b is .Button { id, text, .. } && id == nid { return text.clone() }
+                    if b is .Input { id, label, .. } && id == nid { return if label.is_empty() { "Checkbox" } else { label.clone() } }
+                }
+            }
+            "Button"
+        }
+        .Input { .. } => "Input"
+        .Select { wv, node } => {
+            if a.webview_by_id(wv) is .Some(k) && node < a.webviews[k].nodes.len() {
+                let nid = a.webviews[k].nodes[node]
+                return a.webviews[k].node_values.lookup(nid) ?? "Select"
+            }
+            "Select"
+        }
+        .Link { wv, link } => {
+            if a.webview_by_id(wv) is .Some(k) && link < a.webviews[k].links.len() {
+                let (url, cmd) = a.webviews[k].links[link]
+                return "Link ${if cmd.is_empty() { url } else { cmd }}"
+            }
+            "Link"
+        }
+    }
+}

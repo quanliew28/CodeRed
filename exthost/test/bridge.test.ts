@@ -66,6 +66,45 @@ b.note('codered/do', { command: 'probe.type' }); box1 = await boxNow(p => p.inpu
 b.note('codered/do', { command: 'probe.type' }); box1 = await boxNow(p => p.input && p.id !== box1.id); say({ id: box1.id, what: 'hide' }); ok('dismissed gives nothing', !!await got('undefined'));
 b.note('codered/do', { command: 'probe.own' }); box1 = await boxNow(p => p.rows[0]?.label === 'red'); say({ id: box1.id, what: 'value', text: 'bl' }); box1 = await boxNow(p => p.rows.length === 2); ok('a list that follows typing', box1?.rows[1].label === 'typed bl' && box1.rows[1].always && !box1.put, box1); say({ id: box1.id, what: 'accept', keys: [box1.rows[1].key] }); ok('and hides itself', !!await got('["typed bl"]') && !!await got('"hidden"') && over(box1.id));
 b.note('codered/do', { command: 'probe.rg' }); ok('ripgrep via appRoot and @vscode/ripgrep', !!await b.until(() => b.notes.some(m => m.method === 'window/showMessage' && m.params.message === 'rg true true true')), b.notes.filter(m => /showMessage|logMessage/.test(m.method)));
+// Webviews: panel, localResourceRoots, postMessage, state, viewState, dispose, serializer, WebviewView.
+b.note('codered/do', { command: 'probe.webview' });
+const wvOpen = await b.until(() => b.notes.findLast(m => m.method === 'codered/webviewOpen' && m.params.viewType === 'probe.panel'))?.then((m: any) => m.params);
+const wvPage = await b.until(() => b.notes.findLast(m => m.method === 'codered/webview' && m.params.handle === wvOpen?.handle))?.then((m: any) => m.params);
+const imgs = wvPage?.blocks.filter((x: any) => x.kind === 'image') ?? [];
+const paraLinks = wvPage?.blocks.find((x: any) => x.kind === 'para' && x.runs?.some((r: any) => r.text === 'AllowedCmd'))?.runs ?? [];
+ok('webview panel opens with sanitized resources', !!wvOpen && wvOpen.title === 'Probe Panel' && imgs.length === 3 && !!imgs[0].src && !imgs[1].src && imgs[1].note?.includes('localResourceRoots') && !imgs[2].src && imgs[2].note?.includes('remote') && paraLinks.some((r: any) => r.cmd === 'command:probe.ask') && paraLinks.some((r: any) => r.text.trim() === 'BlockedCmd' && !r.cmd), { wvOpen, imgs, paraLinks });
+ok('webview setState persisted', !!await b.until(() => b.notes.some(m => m.method === 'codered/webviewSavedState' && m.params.viewType === 'probe.panel' && m.params.state.includes('"count":1'))));
+const txtNode = wvPage?.blocks.find((x: any) => x.kind === 'input')?.id;
+const btnNode = wvPage?.blocks.find((x: any) => x.kind === 'button')?.id;
+b.note('codered/webviewAct', { handle: wvOpen.handle, what: 'input', node: txtNode, value: 'typed' });
+b.note('codered/webviewAct', { handle: wvOpen.handle, what: 'click', node: btnNode });
+ok('webview click posts message to extension', !!await b.until(() => b.notes.some(m => m.method === 'window/showMessage' && m.params.message.includes('"from":"panel"') && m.params.message.includes('"val":"typed"') && m.params.message.includes('"count":1'))));
+const beforeEcho = b.notes.length;
+b.note('codered/do', { command: 'probe.webviewPost' });
+const wvEcho = await b.until(() => b.notes.slice(beforeEcho).findLast(m => m.method === 'codered/webview' && m.params.handle === wvOpen.handle && m.params.blocks.some((x: any) => x.kind === 'para' && x.runs?.[0]?.text.includes('got:{"ping":42}'))));
+ok('extension postMessage updates webview DOM', !!wvEcho && !!await b.until(() => b.notes.some(m => m.method === 'window/showMessage' && m.params.message.includes('"echo":{"ping":42}'))));
+b.note('codered/do', { command: 'probe.webviewTitle' });
+ok('webview title and reveal', !!await b.until(() => b.notes.some(m => m.method === 'codered/webviewTitle' && m.params.handle === wvOpen.handle && m.params.title === 'Renamed Panel')) && !!await b.until(() => b.notes.some(m => m.method === 'codered/webviewReveal' && m.params.handle === wvOpen.handle && m.params.column === 1 && m.params.preserveFocus === true)));
+b.note('codered/webviewAct', { handle: wvOpen.handle, what: 'state', active: false, visible: false, column: 1 });
+ok('webview onDidChangeViewState fires', !!await b.until(() => b.notes.some(m => m.method === 'window/showMessage' && m.params.message === 'wvstate false false 2')));
+b.note('codered/webviewAct', { handle: wvOpen.handle, what: 'close' });
+ok('webview onDidDispose fires on close', !!await b.until(() => b.notes.some(m => m.method === 'window/showMessage' && m.params.message === 'wvdisposed')));
+b.note('codered/do', { command: 'probe.webviewEmptyRoots' });
+const emptyOpen = await b.until(() => b.notes.findLast(m => m.method === 'codered/webviewOpen' && m.params.viewType === 'probe.emptyRoots'))?.then((m: any) => m.params);
+const emptyPage = await b.until(() => b.notes.findLast(m => m.method === 'codered/webview' && m.params.handle === emptyOpen?.handle))?.then((m: any) => m.params);
+ok('localResourceRoots: [] blocks all local images', emptyPage?.blocks[0]?.kind === 'image' && !emptyPage.blocks[0].src && emptyPage.blocks[0].note?.includes('localResourceRoots'), emptyPage);
+// WebviewViewProvider: watch probe.page, verify rendered content, badge/description, and click postMessage.
+b.note('codered/watch', { views: ['probe.page'] });
+const wvView = await b.until(() => b.notes.findLast(m => m.method === 'codered/webview' && m.params.viewId === 'probe.page'))?.then((m: any) => m.params);
+const vBtn = wvView?.blocks.find((x: any) => x.kind === 'button')?.id;
+if (vBtn) { b.note('codered/webviewAct', { handle: wvView.handle, what: 'click', node: vBtn }); }
+ok('webview view resolves and posts message', !!wvView && wvView.blocks.some((x: any) => x.kind === 'para' && x.runs?.[0]?.text === 'Sidebar webview') && !!await b.until(() => b.notes.some(m => m.method === 'window/showMessage' && m.params.message.includes('"view":true'))));
+ok('webview view title, description, badge in homes', !!await b.until(() => homes()?.[0]?.views.some((v: any) => v.id === 'probe.page' && v.name === 'Web Page' && v.note === 'live' && v.badge === 2)));
+// WebviewPanelSerializer revives panel with saved state.
+b.note('codered/webviewRevive', { viewType: 'probe.panel', title: 'Revived', state: JSON.stringify({ count: 9 }), column: 0 });
+const revOpen = await b.until(() => b.notes.findLast(m => m.method === 'codered/webviewOpen' && m.params.viewType === 'probe.panel' && m.params.handle !== wvOpen.handle))?.then((m: any) => m.params);
+const revPage = await b.until(() => b.notes.findLast(m => m.method === 'codered/webview' && m.params.handle === revOpen?.handle))?.then((m: any) => m.params);
+ok('webview serializer revives saved state', !!revPage && revPage.blocks.some((x: any) => x.kind === 'para' && x.runs?.[0]?.text.includes('"count":9')), revPage);
 b.note('exit', {}); const code = await new Promise(y => { b.p.on('exit', y); setTimeout(() => y('still running'), 7000); }); ok('leaves when told', code === 0, code);
 const noRgBridge = path.join(dir, 'no-rg-bridge'); fs.mkdirSync(noRgBridge); for (const name of ['bridge.js', 'extensionHostProcess.js', 'codicon.ttf']) { fs.copyFileSync(path.join(out, name), path.join(noRgBridge, name)); }
 const binName = process.platform === 'win32' ? 'rg.exe' : 'rg'; const sysRgDir = path.join(dir, 'sys-rg'); fs.mkdirSync(sysRgDir);

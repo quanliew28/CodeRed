@@ -11,6 +11,7 @@ import { ContextKeyExpr, ContextKeyExpression } from '../platform/contextkey/com
 import { getCodiconFontCharacters } from '../base/common/codiconsUtil.js';
 import '../base/common/codicons.js';
 import { color, icon, newIcons } from './decorations.js';
+import { watchWebviews, webviewViewMeta } from './webviews.js';
 
 interface Glyph { letter?: number; font?: string; dark?: string; light?: string }
 interface Action extends Glyph { command: string; title: string; group: string; order: number; when?: ContextKeyExpression }
@@ -59,7 +60,7 @@ function unpacked(font: string): string {
 	return to;
 }
 /** What to draw for an icon's name: a letter, and its font when that isn't VS Code's. */
-function sign(id: string): Glyph { const o = own.get(id); return typeof o === 'object' ? o : { letter: codicon(o ?? id) }; }
+export function sign(id: string): Glyph { const o = own.get(id); return typeof o === 'object' ? o : { letter: codicon(o ?? id) }; }
 
 /** An icon from a manifest: `$(name)`, a path, or one for each kind of theme. */
 function glyph(v: any, dir: string): Glyph {
@@ -136,16 +137,22 @@ function palette() {
 	const now = [...commands].filter(([id, c]) => c.name && holds(c.on) && (inPalette.get(id)?.some(w => holds(w)) ?? true)).map(([id, c]) => ({ id, name: c.name }));
 	const text = JSON.stringify(now); if (text !== toldCommands) { toldCommands = text; needs.note('codered/commands', { commands: now }); }
 }
-/** Says which panels there are. Only those with a tree: web pages can't be shown. */
+/** Says which panels there are, including webview views. */
 function layout() {
 	palette();
 	if (unpacking.size) { return; } // Once the fonts are there, or their icons would stay blank.
-	const now = homes.map(h => ({ h, views: h.views.filter(v => holds(v.when)) })).filter(x => x.views.some(v => v.tree)).map(({ h, views }) => ({
+	const now = homes.map(h => ({ h, views: h.views.filter(v => holds(v.when)) })).filter(x => x.views.length > 0).map(({ h, views }) => ({
 		id: h.id, title: h.title, letter: h.letter, font: h.font, dark: h.dark, light: h.light,
-		views: views.map(v => ({ id: v.id, name: trees.get(v.id)?.title ?? v.name, note: trees.get(v.id)?.note, badge: trees.get(v.id)?.badge, tree: v.tree, ...split(fits(anyTitle, { view: v.id }), a => a.group.startsWith('navigation')), welcome: v.tree ? greeting(v.id) : [] }))
+		views: views.map(v => {
+			const meta = !v.tree ? webviewViewMeta(v.id) : undefined;
+			const t = trees.get(v.id);
+			return { id: v.id, name: meta?.title ?? t?.title ?? v.name, note: meta?.note ?? t?.note, badge: meta?.badge ?? t?.badge, tree: v.tree, ...split(fits(anyTitle, { view: v.id }), a => a.group.startsWith('navigation')), welcome: v.tree ? greeting(v.id) : [] };
+		})
 	}));
 	const text = JSON.stringify(now); if (text === told) { return; } told = text; icons(); needs.note('codered/homes', { homes: now });
 }
+export function refreshViewMeta(_id: string) { again(); }
+export function viewTitle(id: string): string | undefined { for (const h of homes) { for (const v of h.views) { if (v.id === id) { return v.name; } } } return undefined; }
 const icons = () => { for (const i of newIcons()) { needs.note('codered/icon', i); } };
 
 let waiting = false;
@@ -220,6 +227,7 @@ export function watch(ids: string[]) {
 	for (const id of watched) { if (!now.has(id) && trees.has(id)) { H.$setVisible(id, false); } }
 	const fresh = ids.filter(id => !watched.has(id)); watched = now;
 	for (const id of fresh) { void needs.wake(`onView:${id}`); if (trees.has(id)) { H.$setVisible(id, true); if (trees.get(id)!.loaded) { send(id); } void fill(id); } }
+	watchWebviews(ids);
 }
 
 /** Something was done in a view: `turn` a row open or shut, `pick` it, `check` it, or an action of it or of the view. */

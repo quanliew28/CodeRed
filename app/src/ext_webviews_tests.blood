@@ -1,0 +1,119 @@
+/// Integration tests for extension webviews (`WebviewPanel` editor tabs and `WebviewView` sidebar panels).
+namespace codered
+
+priv fn wv_sent(mut a: App) -> str {
+    a.mind_homes()
+    match a.home_talk() {
+        .Some(t) => { let s = std.text.from_utf8_lossy(a.talks[t].session.out); a.talks[t].session.out.clear(); s }
+        .None => ""
+    }
+}
+
+priv fn wv_set_up(mut a: App) {
+    a.ext_command = ["bridge"]
+    a.trust.all = true
+    a.homes.wanted = true
+    a.mind_homes()
+    if a.home_talk() is .Some(t) {
+        let hello = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"capabilities\":{}}}"
+        a.talks[t].session.receive(std.bytes.of_str("Content-Length: ${hello.len()}\r\n\r\n$hello"))
+        a.talks[t].session.out.clear()
+    }
+}
+
+priv fn sample_blocks() -> Vec<codered.lsp.WebBlock> {
+    [
+        .Head { level: 1, anchor: "top", runs: [codered.lsp.WebSpan { text: "Title", bold: true }] },
+        .Para { anchor: "p1", runs: [codered.lsp.WebSpan { text: "Visit " }, codered.lsp.WebSpan { text: "Top", link: "#top" }, codered.lsp.WebSpan { text: " or " }, codered.lsp.WebSpan { text: "Run", cmd: "command:probe.ask" }] },
+        .Code { lang: "js", text: "const x = 1;" },
+        .Table { rows: [["Key", "Val"], ["a", "1"]] },
+        .Input { id: "in1", input_type: "text", value: "hi", placeholder: "type" },
+        .Input { id: "cb1", input_type: "checkbox", label: "Agree", checked: false },
+        .Select { id: "sel1", value: "one", options: ["one", "two"] },
+        .Button { id: "btn1", text: "Go", primary: true },
+    ]
+}
+
+test "webview panel opens in editor groups, paints blocks, handles interactions, and sends state/close" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            wv_set_up(mut a)
+            assert (try write("$dir/a.txt", "hello\n")).is_ok()
+            assert a.open("$dir/a.txt")
+            a.open_webview_panel(codered.lsp.WebviewOpenInfo { handle: "w1", view_type: "ext.panel", title: "Panel One", column: -2 })
+            assert a.groups.len() == 2 && a.here() is .Some(i) && a.files[i].page == "webview:w1" && a.files[i].name == "Panel One"
+            let s0 = wv_sent(mut a)
+            assert s0.contains("\"what\":\"state\"") && s0.contains("\"active\":true,\"visible\":true,\"column\":1")
+            a.take_webview(codered.lsp.WebviewContent { handle: "w1", title: "Panel One", blocks: sample_blocks(), scripts: true, forms: true })
+            a.title_webview("w1", "Updated Panel")
+            let panel_fid = a.webviews[0].file
+            assert a.here() is .Some(j) && a.files[j].name == "Updated Panel"
+            a.paint()
+            assert a.webviews.len() == 1 && a.webviews[0].nodes == ["in1", "cb1", "sel1", "btn1"] && a.webviews[0].links.len() == 2
+            let wid = a.webviews[0].id
+            // Click button -> sends click.
+            a.webview_press(.Click { wv: wid, node: 3 }, 0.0, 0.0)
+            assert wv_sent(mut a).contains("\"what\":\"click\",\"node\":\"btn1\"")
+            // Click checkbox -> toggles optimistic checked and sends click.
+            a.webview_press(.Click { wv: wid, node: 1 }, 0.0, 0.0)
+            let cb_sent = wv_sent(mut a)
+            assert cb_sent.contains("\"what\":\"click\",\"node\":\"cb1\",\"checked\":true")
+            // Focus text input, type, and press Enter -> sends input + change + submit.
+            a.webview_press(.Input { wv: wid, node: 0 }, 0.0, 0.0)
+            assert a.focus == (Focus.In { field: .Webview })
+            a.play("=!")
+            assert wv_sent(mut a).contains("\"what\":\"input\",\"node\":\"in1\",\"value\":\"hi!\"")
+            a.play("enter")
+            let sub = wv_sent(mut a)
+            assert sub.contains("\"what\":\"change\",\"node\":\"in1\",\"value\":\"hi!\"") && sub.contains("\"what\":\"submit\",\"node\":\"in1\"")
+            // Select dropdown opens menu and updates selection.
+            a.webview_press(.Select { wv: wid, node: 2 }, 100.0, 100.0)
+            assert a.menu is .Some(m) && m.items.len() == 2
+            a.run(.WebviewSelect { wv: wid, node: 2, opt: 1 })
+            assert wv_sent(mut a).contains("\"what\":\"change\",\"node\":\"sel1\",\"value\":\"two\"")
+            // Command link sends command act.
+            a.webview_press(.Link { wv: wid, link: 1 }, 0.0, 0.0)
+            assert wv_sent(mut a).contains("\"what\":\"command\",\"command\":\"command:probe.ask\"")
+            // Anchor link and wheel scroll.
+            assert a.webview_wheel(panel_fid, 30.0) && a.webviews[0].top > 0.0
+            a.webview_press(.Link { wv: wid, link: 0 }, 0.0, 0.0)
+            assert a.webviews[0].top == 0.0
+            // Switching active group fires state change (`active: false`).
+            a.to_group(0)
+            assert wv_sent(mut a).contains("\"active\":false,\"visible\":true")
+            // Closing tab sends close and removes webview entry.
+            a.close_tab(1, 0)
+            assert wv_sent(mut a).contains("\"what\":\"close\"") && a.webviews.is_empty()
+        }?
+    }
+}
+
+test "webview view renders in sidebar, handles reveal/scroll, and cleans up on untrusted or exit" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            wv_set_up(mut a)
+            a.take_homes([codered.lsp.Home { id: "ai", title: "AI", face: codered.lsp.Face { letter: 60000 }, views: [codered.lsp.HomeView { id: "ai.chat", name: "Chat", tree: false }] }])
+            a.run(.Home { n: 0 })
+            assert wv_sent(mut a).contains("\"views\":[\"ai.chat\"]")
+            a.take_webview(codered.lsp.WebviewContent { handle: "wv-1", view_id: "ai.chat", title: "Chat", blocks: [.Para { runs: [codered.lsp.WebSpan { text: "Hi from sidebar" }] }, .Button { id: "b1", text: "Ask" }] })
+            a.paint()
+            assert a.webview_by_view("ai.chat") is .Some(wk) && a.webviews[wk].nodes == ["b1"]
+            let view_idx = a.webview_by_view("ai.chat") ?? 0
+            assert a.webview_view_wheel(25.0) && a.webviews[view_idx].top > 0.0
+            // Reveal opens sidebar view when closed.
+            a.side_open = false
+            a.reveal_webview("wv-1", "ai.chat", -1, false, true)
+            assert a.side_open && a.panel is .Homes
+            // Session state and revive queue.
+            a.open_webview_panel(codered.lsp.WebviewOpenInfo { handle: "w2", view_type: "ext.panel", title: "Saved", column: -1 })
+            a.take_webview_state("ext.panel", "{\"step\":3}")
+            let (vt, st) = a.webview_session_info("webview:w2")
+            assert vt == "ext.panel" && st == "{\"step\":3}"
+            a.queue_webview_revive("ext.panel", "Saved", "{\"step\":3}", 0)
+            assert wv_sent(mut a).contains("codered/webviewRevive")
+            // Stopping extensions clears webviews and closes panels.
+            a.homes_gone()
+            assert a.webviews.is_empty() && a.webview_by_view("ai.chat") is .None
+        }?
+    }
+}
