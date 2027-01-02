@@ -212,6 +212,22 @@ CodeRed is built with the help of several coding agents and models:
 | **Antigravity** | Gemini Neon | Breadcrumbs & editor gaps, built-in TextMate grammars integration, Chat view completion, Testing view integration, Windows & Linux CI fixes, and multi-agent coordination |
 | **OpenCode** | DeepSeek v4.1 Flash | Resizable terminal splits, terminal profile picker & OSC 7 split cwd, Notebooks v2 (Find, multi-cell selection, kernel picker, run marks), multi-session & compound debugging, `.code-profile` export/import & Settings Sync, Remote-SSH workspaces, compact menu bar, `editor.wordSeparators` in Find/smart select, shifted shortcuts, and live LSP reload |
 
+### Tokens and cost
+
+About 2.1 billion tokens went into CodeRed from 31 December 2026 to 2 January 2027. At the makers' list prices for their APIs that would be about **$525**, or **$129** for new input and output alone, leaving out what reading and writing the cache costs. It's an estimate of value, not a bill: a subscription costs something else.
+
+| Agent | Model | New input | Cache writes | Cache reads | Output | Without cache | With cache |
+|---|---|--:|--:|--:|--:|--:|--:|
+| Claude Code | Claude Opus 5.6 | under 0.1 M | 13.6 M | 460.1 M | 3.1 M | $62 | $263 |
+| Claude Code | Claude Sonnet 5.6 | under 0.1 M | 26.6 M | 1,025.2 M | 5.6 M | $56 | $225 |
+| Claude Code | Claude Haiku 5.5 | under 0.1 M | 0.3 M | 0.8 M | under 0.1 M | $0.02 | $0.20 |
+| Codex | GPT-6.3 Astra | 0.6 M | none | 60.1 M | 0.1 M | $9 | $33 |
+| OpenCode | DeepSeek v4.1 Flash | 6.3 M | none | 468.8 M | 1.5 M | $2 | $3 |
+| Antigravity | Gemini Neon | not counted | | | | | |
+| **Total** | | **6.9 M** | **40.6 M** | **2,015 M** | **10.4 M** | **$129** | **$525** |
+
+Counted from the logs these agents keep on the computer CodeRed is written on, so anything no longer there is missing. About 97% are cache reads: an agent reads its conversation again at every step, at a small part of the usual price. Prices are those of 2 January 2027 from [Anthropic](https://platform.claude.com/docs/en/about-claude/pricing), [OpenAI](https://developers.openai.com/api/docs/models/gpt-6.3-astra) and [DeepSeek](https://api-docs.deepseek.com/quick_start/pricing), the last outside its peak hours.
+
 Loading is about four times as fast as VS Code's: a small file is on screen 0.17 s after launch, against 0.62 s, on an Apple M5 with VS Code 1.147.0 and no extensions. [How that was measured](docs/BENCHMARKS.md#loading-beside-vs-code).
 
 More to read: [Architecture](docs/ARCHITECTURE.md) · [Measurements](docs/BENCHMARKS.md) · [Progress](docs/PROGRESS.md)
