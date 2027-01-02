@@ -204,7 +204,7 @@ PARTLY = {
     'workbench.editor.newTabButton': 'Its menu has the text file and Markdown entries; CodeRed has no chat editor or integrated browser.',
     'workbench.editor.dragToOpenWindow': 'A dragged out editor opens where it is dropped, but never moves into another window under the pointer, and where the system hides window places (Wayland) it opens wherever the system puts it.',
     'workbench.editor.newWindowDimensions': 'Maximized windows on macOS only, and a file with unsaved text copied into a new window is a second copy there, not one text shared with this window.',
-    'workbench.editor.languageDetection': 'A hand-written guesser of sixteen languages stands in for the model upstream uses.',
+    'workbench.editor.languageDetection': 'A hand-written guesser of 36 languages stands in for the model upstream uses, and was measured only on short snippets written for it.',
     'workbench.editor.historyBasedLanguageDetection': "The guesser, which weighs that history, is not upstream's model.",
     'workbench.editor.preferHistoryBasedLanguageDetection': "The guesser, which weighs that history, is not upstream's model.",
     'workbench.editorAssociations': "Only the text editor (`default`), the notebook editor, the Markdown preview and the picture preview can be named; upstream's Markdown Editor and its audio and video players are not there.",
