@@ -17,10 +17,10 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `problems` | 6 | 0 | 0 | 0 |
 | `scm` | 29 | 1 | 0 | 2 |
 | `search` | 31 | 1 | 0 | 3 |
-| `window` | 18 | 6 | 5 | 4 |
-| `workbench` | 121 | 14 | 14 | 37 |
+| `window` | 18 | 7 | 4 | 4 |
+| `workbench` | 125 | 20 | 4 | 37 |
 | `zenMode` | 9 | 0 | 0 | 0 |
-| All | 659 | 54 | 27 | 87 |
+| All | 663 | 61 | 16 | 87 |
 
 ## Partly
 
@@ -63,6 +63,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `window.autoDetectColorScheme` | false | A change is noticed within a second or two on a Mac and Linux and within 3 seconds on Windows while the window has the keyboard, not tried with a real change. |
 | `window.autoDetectHighContrast` | true | A change is noticed within 3 seconds, not tried with a real one; on Windows light or dark goes by the apps' theme. |
 | `window.clickThroughInactive` | true | The click is told apart by coming within 100 ms of the window getting the keyboard; not tried on a real window. |
+| `window.density.layout` | ModernUIDensity.Default | The Layout Density menu and its commands are not there. |
 | `window.newWindowDimensions` | default | Only the Mac tells where a window is, so elsewhere "inherit" and "offset" give the size alone, and "maximized" sizes the window to the free screen rather than maximizing it. |
 | `window.systemColorTheme` | default | What the system is set to is looked up within 3 seconds of a change rather than at once. |
 | `window.title` | by platform | `${folderLocation}` is empty: upstream fills it from a label that a remote or an extension provides |
@@ -75,9 +76,15 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `workbench.editor.newTabButton` | false | Its menu has the text file and Markdown entries; CodeRed has no chat editor or integrated browser. |
 | `workbench.editor.newWindowDimensions` | default | Maximized windows on macOS only, and a file with unsaved text copied into a new window is a second copy there, not one text shared with this window. |
 | `workbench.editor.preferHistoryBasedLanguageDetection` | false | The guesser, which weighs that history, is not upstream's model. |
+| `workbench.editor.tabActionReserveSpace` | true | With it off, a clean tab under the pointer shows its button over the end of its name rather than growing. |
 | `workbench.editorAssociations` |  | Only the text editor (`default`), the notebook editor, the Markdown preview and the picture preview can be named; upstream's Markdown Editor and its audio and video players are not there. |
+| `workbench.experimental.modernUI` | true | Off by default, by choice; upstream's is on. Connected panel tabs are drawn as pills, and smaller scroll bars, rounded status items, overlay corners, 28 px section headers, notification row sizes, title bar spacing and the inactive window's shade are not there. |
+| `workbench.modernUIFrostedGlass` | true | Nothing behind is blurred: Blood 0.0.30 has no blur within a window, so pop-ups are only see-through. |
+| `workbench.modernUIFrostedGlassOpacity` | see source | Nothing behind is blurred: Blood 0.0.30 has no blur within a window, so pop-ups are only see-through. |
 | `workbench.productIconTheme` | see source | Only CodeRed's icons with an upstream counterpart are replaced, where two of upstream's share one of ours only one is used, and woff2 fonts are not read. |
 | `workbench.reduceMotion` | auto | A change is noticed within 3 seconds rather than at once, not tried with a real one. |
+| `workbench.reduceTransparency` | off | Only Modern UI's pop-ups are ever see-through, and `auto` asks the Mac and Windows but not Linux; not tried with a real change. |
+| `workbench.sash.autoHideGrippers` | true | The grips go out at once rather than fading. |
 | `workbench.secondarySideBar.defaultVisibility` | visibleInWorkspace | While no agent is configured and the setting is not set it stays closed: upstream's Chat view there is GitHub Copilot's, which CodeRed does not have. |
 | `workbench.tree.indent` | 8 | the explorer only; its folder marks take the room they always did |
 
@@ -823,6 +830,8 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `workbench.editor.useModal` | some |
 | `workbench.editor.wrapTabs` | false |
 | `workbench.editorLargeFileConfirmation` | see source |
+| `workbench.experimental.modernUIEditorTabStyle` | ModernUIEditorTabStyle.Connected |
+| `workbench.experimental.modernUIUppercaseViewHeaders` | false |
 | `workbench.externalBrowser` |  |
 | `workbench.hover.delay` | isMacintosh ? 1500: 500 |
 | `workbench.iconTheme` | Seti |
@@ -856,6 +865,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `workbench.preferredLightColorTheme` | see source |
 | `workbench.quickOpen.closeOnFocusLost` | true |
 | `workbench.quickOpen.preserveInput` | false |
+| `workbench.sash.autoHideGrippersDelay` | 2000 |
 | `workbench.sash.hoverDelay` | 300 |
 | `workbench.sash.size` | isIOS ? 20: 4 |
 | `workbench.secondarySideBar.forceMaximized` | false |
@@ -869,6 +879,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `workbench.settings.useSplitJSON` | false |
 | `workbench.shadows` | true |
 | `workbench.sideBar.location` | left |
+| `workbench.sizeCustomizations` | {} |
 | `workbench.startupEditor` | welcomePage |
 | `workbench.statusBar.visible` | true |
 | `workbench.tips.enabled` | true |
@@ -925,7 +936,6 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 |---|---|
 | `window.border` | default |
 | `window.controlsStyle` | native |
-| `window.density.layout` | ModernUIDensity.Default |
 | `window.doubleClickIconToClose` | false |
 | `window.nativeFullScreen` | true |
 
@@ -935,15 +945,5 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 |---|---|
 | `workbench.editor.experimental.emptyEditorHintOpenInMarkdownEditor` | false |
 | `workbench.editor.openLinksInModalOnMiddleClick` | false |
-| `workbench.editor.tabActionReserveSpace` | true |
-| `workbench.experimental.modernUI` | true |
-| `workbench.experimental.modernUIEditorTabStyle` | ModernUIEditorTabStyle.Connected |
-| `workbench.experimental.modernUIUppercaseViewHeaders` | false |
 | `workbench.fontAliasing` | default |
-| `workbench.modernUIFrostedGlass` | true |
-| `workbench.modernUIFrostedGlassOpacity` | see source |
-| `workbench.reduceTransparency` | off |
-| `workbench.sash.autoHideGrippers` | true |
-| `workbench.sash.autoHideGrippersDelay` | 2000 |
-| `workbench.sizeCustomizations` | {} |
 | `workbench.welcomePage.preferReducedMotion` | false |
