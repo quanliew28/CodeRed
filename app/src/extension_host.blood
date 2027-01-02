@@ -1,0 +1,83 @@
+/// Extensions that run code: VS Code's own extension host on Bun, behind a bridge (`exthost/`) that
+/// speaks the language server protocol. To the rest of CodeRed it's one more server, whose language
+/// is `EXTENSIONS`; files whose language has a server of its own in settings keep to that one.
+///
+/// Extension code can do whatever the person can. It runs only with `codered.extensions.runCode` on
+/// in their own settings, and only in folders they trust.
+namespace codered
+
+pub const EXTENSIONS: str = "*"
+
+/// The bridge's files, in the folder that holds them.
+priv const BRIDGE: [str; 2] = ["bridge.js", "extensionHostProcess.js"]
+
+/// Whether any installed extension has code to run.
+priv fn any_code(home: str) -> bool needs { std.sys.Fs } {
+    let dir = join(home, "extensions")
+    for e in (try std.sys.Fs.list(dir)).ok() ?? Vec.new<std.sys.DirEntry>() {
+        if !(e.kind is .Dir) || e.name.starts_with(".") { continue }
+        if read(small_text(join(join(dir, e.name), "package.json"))) is .Some(v) && !json_s(v, "main").is_empty() { return true }
+    }
+    false
+}
+
+/// Where Bun is, by full path; "" without it. Never looked for in a folder that's open.
+fn App.bun(a: App) -> str needs { std.sys.Fs } {
+    let name = if std.os.target() is .Windows { "bun.exe" } else { "bun" }
+    let places: Vec<str> = []
+    if !a.user_home.is_empty() { places.push(join(a.user_home, ".bun/bin")) }
+    for p in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] { places.push(p.clone()) }
+    for p in places { let at = join(p, name); if (try std.sys.Fs.stat(at)) is .Ok(s) && !(s.kind is .Dir) { return at } }
+    ""
+}
+
+/// Works out what runs the extensions, and starts or ends them when that has changed. `bridge` is
+/// the folder with the bridge's files.
+pub fn App.ready_extensions(mut a: App, bridge: str) needs { std.sys.Fs } {
+    let command: Vec<str> = []
+    if a.settings.run_code && !a.home.is_empty() && !bridge.is_empty() && any_code(a.home) {
+        let bun = a.bun()
+        let whole = true
+        for f in BRIDGE { if (try std.sys.Fs.stat(join(bridge, f))).is_err() { whole = false } }
+        if bun.is_empty() { if !a.ext_told { a.ext_told = true; a.say("Extensions that run code need Bun, from bun.sh. Install it and restart CodeRed.") } }
+        else if whole { command = [bun, "--no-install", join(bridge, BRIDGE[0]), join(bridge, BRIDGE[1]), join(a.home, "exthost"), join(a.home, "extensions")] }
+    }
+    a.use_extensions(command)
+}
+
+/// Goes over to `command`, or to none when it's empty.
+pub fn App.use_extensions(mut a: App, command: Vec<str>) {
+    if command == a.ext_command { return }
+    a.ext_command = command.clone()
+    for t in 0..a.talks.len() {
+        if a.talks[t].language != EXTENSIONS || a.talks[t].retire { continue }
+        a.drop_language(EXTENSIONS)
+        a.talks[t].retire = true
+    }
+}
+
+/// Which talk file `i` belongs to, by its language.
+pub fn App.server_of(a: App, i: u64) -> str { let l = language_id(a.files[i].paint.language); if a.named_server(l) { l } else { EXTENSIONS.clone() } }
+
+/// A talk with the extensions, for a file at `path`.
+pub fn App.extension_talk(mut a: App, path: str) -> Option<u64> {
+    if a.ext_command.is_empty() { return .None }
+    let dir = if a.root.is_empty() { parent_of(path) } else if a.space.is_empty() { a.root.clone() } else { a.base_root() }
+    a.talks.push(Talk { language: EXTENSIONS.clone(), command: a.ext_command.clone(), dir: dir.clone(), session: codered.lsp.Session.new(dir, 0, a.named_folders(), a.extension_options()) })
+    .Some(a.talks.len() - 1)
+}
+
+/// Whether settings name a server for a language.
+pub fn App.named_server(a: App, language: str) -> bool { for (name, command) in a.settings.servers { if name == language && !command.is_empty() { return true } }; false }
+
+/// What the bridge is told besides: the person's settings as they stand.
+pub fn App.extension_options(a: App) -> str { "{\"trusted\":true,\"settings\":{\"user\":${a.settings.own_json}}}" }
+
+/// Where the bridge's files are: `CODERED_EXTHOST`, or beside the program.
+pub fn bridge_folder(program: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let set = std.sys.Env.var("CODERED_EXTHOST") ?? ""
+    if !set.is_empty() { return clean(set) }
+    let here = parent_of(clean(program))
+    for p in [join(here, "exthost"), join(parent_of(here), "Resources/exthost")] { if (try std.sys.Fs.stat(join(p, BRIDGE[0]))).is_ok() { return p.clone() } }
+    ""
+}
