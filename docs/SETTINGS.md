@@ -10,7 +10,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 |---|---|---|---|---|
 | `breadcrumbs` | 33 | 1 | 0 | 0 |
 | `debug` | 33 | 2 | 0 | 0 |
-| `editor` | 234 | 15 | 7 | 40 |
+| `editor` | 235 | 14 | 7 | 40 |
 | `explorer` | 25 | 1 | 1 | 0 |
 | `files` | 26 | 3 | 0 | 0 |
 | `git` | 93 | 7 | 4 | 1 |
@@ -20,7 +20,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `window` | 18 | 6 | 5 | 4 |
 | `workbench` | 121 | 13 | 15 | 37 |
 | `zenMode` | 9 | 0 | 0 | 0 |
-| All | 658 | 50 | 32 | 87 |
+| All | 659 | 49 | 32 | 87 |
 
 ## Partly
 
@@ -36,14 +36,13 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.fontWeight` | normal | Only four weights (regular, medium, semibold and bold), so lighter ones are drawn regular, and one weight for every language. |
 | `editor.fullwidthCharacterWidth` | font | `font` still gives a full-width character two columns, and `twoCells` centres it as if its glyph were one em wide. |
 | `editor.guides.bracketPairs` | false | The five million past which there are no pair guides counts bytes, not upstream's UTF-16 units, so some long non-ASCII files go without. |
-| `editor.letterSpacing` | 0 on macOS, else 0 | Notebook cells and the editor of several changes keep the spacing set for every language. |
 | `editor.minimap.markSectionHeaderRegex` | see source | The expression is run by PCRE, which refuses a lookbehind of no fixed length. |
 | `editor.pasteAs.enabled` | true | Only text and copied files are read from the clipboard: "Insert HTML" needs ui.desktop to read HTML, and copied pictures aren't offered. |
 | `editor.peekWidgetDefaultFocus` | tree | In a peek's code the keys that move, type, copy, undo and save work; suggestions, find and other editor commands don't. |
 | `editor.scrollOnMiddleClick` | false | The pointer keeps its shape: Blood's ui.PointerCursor has no all-scroll. |
 | `editor.selectionClipboard` | true | On Linux, as upstream, but what's selected is kept within CodeRed's window rather than in the system's primary selection. |
-| `editor.suggest.preview` | false | In a wrapped line, what is taken down to the suggestion's last line is not wrapped again, and neither are the suggestion's own lines. |
-| `editor.tabFocusMode` | false | Tab stops once at each of the activity bar, side bar, tabs, editor, panel and status bar; not at editor actions, breadcrumbs, view titles, the title bar or the Chat view. |
+| `editor.suggest.preview` | false | Inlay hints, colour squares and other decorations after the cursor are not shown on text a suggestion has taken down in a wrapped line. |
+| `editor.tabFocusMode` | false | The panel's tabs and its buttons are one stop, and buttons inside a view or the Chat view, other than its box, are not reached by Tab. |
 | `explorer.compactFolders` | true | A screen reader turned on or off is noticed within a second or two on a Mac and Linux (not tried with a real one), and within 30 seconds on Windows. |
 | `files.autoGuessEncoding` | false | CodeRed guesses with its own detector, not upstream's jschardet, so the two can differ on short or unusual text. |
 | `files.candidateGuessEncodings` | [] | CodeRed guesses with its own detector, not upstream's jschardet, so the two can differ on short or unusual text. |
@@ -347,6 +346,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.language.brackets` | null |
 | `editor.language.colorizedBracketPairs` | null |
 | `editor.largeFileOptimizations` | true |
+| `editor.letterSpacing` | 0 on macOS, else 0 |
 | `editor.lightbulb.enabled` | ShowLightbulbIconMode.OnCode |
 | `editor.lineHeight` | 0 |
 | `editor.lineNumbers` | on |
