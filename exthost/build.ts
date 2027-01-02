@@ -1,4 +1,4 @@
-import { readFileSync, readdirSync, statSync, writeFileSync } from 'fs'; import { cpSync } from 'fs'; import { join, resolve } from 'path';
+import { chmodSync, cpSync, readFileSync, readdirSync, statSync, writeFileSync } from 'fs'; import { join, resolve } from 'path';
 // bun exthost/build.ts TREE OUT : TREE is VS Code's source with ours in src/vs/codered and its packages installed.
 // esbuild, as upstream: Bun's own bundler lets a namespace hide the class of the same name it uses.
 const [tree, out] = process.argv.slice(2).map(p => resolve(p)); const esbuild = (await import(Bun.resolveSync('esbuild', tree))).default;
@@ -43,8 +43,14 @@ const r = await esbuild.build({ entryPoints: names, outdir: out, bundle: true, p
 if (r.errors.length || used.size !== patches.length) { throw new Error(`Only ${used.size} of ${patches.length} patches were used.`); }
 for (const n of Object.keys(names)) { console.log(n, (statSync(join(out, n + '.js')).size / 1e6).toFixed(1) + ' MB'); }
 // The licence of everything that went in, whole, since each asks to go along.
-const packages = [...new Set(['@vscode/codicons', ...(Object.keys(r.metafile.inputs).map(f => /node_modules\/((?:@[^/]+\/)?[^/]+)\//.exec(f)?.[1]).filter(Boolean) as string[])])].sort() as string[];
+const packages = [...new Set(['@vscode/codicons', '@vscode/ripgrep-universal', ...(Object.keys(r.metafile.inputs).map(f => /node_modules\/((?:@[^/]+\/)?[^/]+)\//.exec(f)?.[1]).filter(Boolean) as string[])])].sort() as string[];
 cpSync(join(tree, 'node_modules/@vscode/codicons/dist/codicon.ttf'), join(out, 'codicon.ttf'));
+for (const t of ['darwin-arm64', 'darwin-x64', 'linux-arm64', 'linux-x64', 'win32-arm64', 'win32-x64']) {
+  const bin = t.startsWith('win32-') ? 'rg.exe' : 'rg';
+  const dst = join(out, 'rg', t, bin);
+  cpSync(join(tree, 'node_modules/@vscode/ripgrep-universal/bin', t, bin), dst);
+  if (!t.startsWith('win32-')) { chmodSync(dst, 0o755); }
+}
 const words = [`VS Code (https://github.com/microsoft/vscode)\n\n${readFileSync(join(tree, 'LICENSE.txt'), 'utf8').trim()}`];
 for (const n of packages) {
   const dir = join(tree, 'node_modules', n), p = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')); const f = readdirSync(dir).filter(x => /^(licen[cs]e|notice|copying)/i.test(x)).sort();

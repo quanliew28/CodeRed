@@ -2,8 +2,8 @@
 import { spawn } from 'child_process'; import * as fs from 'fs'; import * as os from 'os'; import * as path from 'path'; import { pathToFileURL } from 'url';
 const [out, exts] = process.argv.slice(2).map(p => path.resolve(p)); const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'crt-'))); const ws = path.join(dir, 'w s'); fs.mkdirSync(ws);
 let failed = 0; const ok = (what: string, yes: boolean, more?: any) => { console.log(yes ? 'ok   ' : 'FAIL ', what, yes ? '' : JSON.stringify(more)?.slice(0, 500)); if (!yes) { failed++; } };
-function begin(trusted: boolean, from = exts) {
-	const p = spawn(process.execPath, ['--no-install', path.join(out, 'bridge.js'), path.join(out, 'extensionHostProcess.js'), path.join(dir, 'home'), from], { cwd: ws }); let n = 1, held = Buffer.alloc(0); const wait = new Map<number, any>(); const notes: any[] = []; let err = '';
+function begin(trusted: boolean, from = exts, bridgeDir = out, homeName = 'home', env?: NodeJS.ProcessEnv) {
+	const p = spawn(process.execPath, ['--no-install', path.join(bridgeDir, 'bridge.js'), path.join(bridgeDir, 'extensionHostProcess.js'), path.join(dir, homeName), from], { cwd: ws, env }); let n = 1, held = Buffer.alloc(0); const wait = new Map<number, any>(); const notes: any[] = []; let err = '';
 	const tell = (m: any) => { const t = JSON.stringify({ jsonrpc: '2.0', ...m }); p.stdin.write(`Content-Length: ${Buffer.byteLength(t)}\r\n\r\n${t}`); };
 	p.stderr.on('data', b => err += b);
 	p.stdout.on('data', b => { held = Buffer.concat([held, b]); for (; ;) { const e = held.indexOf('\r\n\r\n'); if (e < 0) { return; } const k = Number(/: (\d+)/.exec(held.subarray(0, e).toString())![1]); if (held.length < e + 4 + k) { return; } const m = JSON.parse(held.subarray(e + 4, e + 4 + k).toString()); held = held.subarray(e + 4 + k);
@@ -65,7 +65,21 @@ b.note('codered/do', { command: 'probe.many' }); box1 = await boxNow(p => p.many
 b.note('codered/do', { command: 'probe.type' }); box1 = await boxNow(p => p.input && p.note === 'Too short'); ok('an input box that checks', box1?.value === 'x', box1); say({ id: box1.id, what: 'accept', text: 'no' }); await new Promise(y => setTimeout(y, 200)); ok('a bad answer keeps it open', !over(box1.id)); say({ id: box1.id, what: 'accept', text: 'good' }); ok('a good one closes it', !!await got('"good"') && over(box1.id));
 b.note('codered/do', { command: 'probe.type' }); box1 = await boxNow(p => p.input && p.id !== box1.id); say({ id: box1.id, what: 'hide' }); ok('dismissed gives nothing', !!await got('undefined'));
 b.note('codered/do', { command: 'probe.own' }); box1 = await boxNow(p => p.rows[0]?.label === 'red'); say({ id: box1.id, what: 'value', text: 'bl' }); box1 = await boxNow(p => p.rows.length === 2); ok('a list that follows typing', box1?.rows[1].label === 'typed bl' && box1.rows[1].always && !box1.put, box1); say({ id: box1.id, what: 'accept', keys: [box1.rows[1].key] }); ok('and hides itself', !!await got('["typed bl"]') && !!await got('"hidden"') && over(box1.id));
+b.note('codered/do', { command: 'probe.rg' }); ok('ripgrep via appRoot and @vscode/ripgrep', !!await b.until(() => b.notes.some(m => m.method === 'window/showMessage' && m.params.message === 'rg true true true')), b.notes.filter(m => /showMessage|logMessage/.test(m.method)));
 b.note('exit', {}); const code = await new Promise(y => { b.p.on('exit', y); setTimeout(() => y('still running'), 7000); }); ok('leaves when told', code === 0, code);
+const noRgBridge = path.join(dir, 'no-rg-bridge'); fs.mkdirSync(noRgBridge); for (const name of ['bridge.js', 'extensionHostProcess.js', 'codicon.ttf']) { fs.copyFileSync(path.join(out, name), path.join(noRgBridge, name)); }
+const binName = process.platform === 'win32' ? 'rg.exe' : 'rg'; const sysRgDir = path.join(dir, 'sys-rg'); fs.mkdirSync(sysRgDir);
+const bundledRg = path.join(out, 'rg', `${process.platform}-${process.arch}`, binName); const sysRg = path.join(sysRgDir, binName);
+fs.copyFileSync(bundledRg, sysRg); if (process.platform !== 'win32') { fs.chmodSync(sysRg, 0o755); }
+const pathKey = Object.keys(process.env).find(k => k.toUpperCase() === 'PATH') ?? 'PATH';
+const fb = begin(true, exts, noRgBridge, 'home-fb', { ...process.env, [pathKey]: `${sysRgDir}${path.delimiter}${process.env[pathKey] ?? ''}` });
+await fb.hello(); fb.note('initialized', {}); fb.note('textDocument/didOpen', { textDocument: { uri, languageId: 'javascript', version: 1, text } });
+await fb.until(() => fb.notes.some(m => m.method === 'codered/offers' && m.params.can.includes('hoverProvider')));
+fb.note('codered/do', { command: 'probe.rg' });
+const fbGot = await fb.until(() => fb.notes.some(m => m.method === 'window/showMessage' && m.params.message === 'rg true true true'));
+const fbLinked = fs.realpathSync(path.join(dir, 'home-fb/root/node_modules/@vscode/ripgrep/bin', binName));
+ok('ripgrep falls back to system rg on PATH', !!fbGot && (process.platform === 'win32' || fbLinked === fs.realpathSync(sysRg)), { fbGot, fbLinked });
+fb.p.stdin.end(); await new Promise(y => fb.p.on('exit', y));
 const u = begin(false); await u.hello(); u.note('initialized', {}); u.note('textDocument/didOpen', { textDocument: { uri, languageId: 'javascript', version: 1, text } }); await new Promise(y => setTimeout(y, 600)); ok('an untrusted folder runs no probe', !u.notes.some(m => JSON.stringify(m).includes('probe')), u.notes); u.p.stdin.end(); await new Promise(y => u.p.on('exit', y));
 const less = path.join(dir, 'less'); fs.cpSync(path.join(import.meta.dir, 'probe'), path.join(less, 'codered.probe'), { recursive: true }); fs.writeFileSync(path.join(less, '.disabled.json'), '["CodeRed.Probe"]');
 const d = begin(true, less); await d.hello(); d.note('initialized', {}); d.note('textDocument/didOpen', { textDocument: { uri, languageId: 'javascript', version: 1, text } }); await new Promise(y => setTimeout(y, 600)); ok('one that is turned off does not run', !d.notes.some(m => JSON.stringify(m).includes('probe')), d.notes); d.p.stdin.end(); await new Promise(y => d.p.on('exit', y));

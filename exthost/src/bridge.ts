@@ -20,6 +20,7 @@ import { CompletionItemKind } from '../editor/common/languages.js';
 import { parse as parseGlob } from '../base/common/glob.js';
 import { score } from '../editor/common/languageSelector.js';
 import { answered, askServes, readyAsks } from './asks.js';
+import { findRipgrep, prepareAppRoot } from './ripgrep.js';
 import { plainly, press, readViews, setFact, statusParts, treeServes, watch } from './views.js';
 import { addColors, addType, color, decorate, dropType, forget, hoverAt, hovers, newIcons } from './decorations.js';
 
@@ -324,6 +325,17 @@ async function start(params: any) {
 	// A socket of our own in a folder only this person can enter.
 	const room = fs.mkdtempSync(path.join(os.tmpdir(), 'codered-')); const sock = process.platform === 'win32' ? `\\\\.\\pipe\\codered-${process.pid}-${Math.random().toString(36).slice(2)}` : path.join(room, 's');
 	const at = (n: string) => URI.file(path.join(home, n));
+	const rootDir = path.join(home, 'root');
+	const rgBinary = findRipgrep(hostFile);
+	prepareAppRoot(rootDir, rgBinary);
+	const env: NodeJS.ProcessEnv = { ...process.env, VSCODE_EXTHOST_IPC_HOOK: sock, VSCODE_HANDLES_UNCAUGHT_ERRORS: 'true' };
+	if (rgBinary) {
+		const nodeModules = path.join(rootDir, 'node_modules');
+		env.NODE_PATH = env.NODE_PATH ? `${env.NODE_PATH}${path.delimiter}${nodeModules}` : nodeModules;
+		const pathKey = Object.keys(env).find(k => k.toUpperCase() === 'PATH') ?? 'PATH';
+		const rgBinDir = path.join(nodeModules, '@vscode', 'ripgrep', 'bin');
+		env[pathKey] = env[pathKey] ? `${env[pathKey]}${path.delimiter}${rgBinDir}` : rgBinDir;
+	}
 	await new Promise<void>((done, failed) => {
 		const late = setTimeout(() => failed(new Error('The extension host did not start in time.')), 20000);
 		const server = net.createServer(s => {
@@ -343,7 +355,7 @@ async function start(params: any) {
 			});
 		});
 		server.listen(sock, () => {
-			child = spawn(process.execPath, ['--no-install', hostFile], { env: { ...process.env, VSCODE_EXTHOST_IPC_HOOK: sock, VSCODE_HANDLES_UNCAUGHT_ERRORS: 'true' }, stdio: ['ignore', 'pipe', 'pipe'] });
+			child = spawn(process.execPath, ['--no-install', hostFile], { env, stdio: ['ignore', 'pipe', 'pipe'] });
 			for (const o of [child.stdout!, child.stderr!]) { o.on('data', b => process.stderr.write(b)); }
 			child.on('exit', code => { clearTimeout(late); failed(new Error(`The extension host stopped (${code}).`)); process.stderr.write(`The extension host stopped (${code}).\n`); setTimeout(() => process.exit(code ?? 1), 100); });
 		});

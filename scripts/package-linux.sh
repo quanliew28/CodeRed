@@ -19,7 +19,14 @@ mkdir -p "$root/usr/lib/codered/lib" "$root/usr/bin" "$root/usr/share/applicatio
     "$root/usr/share/icons/hicolor/scalable/apps" "$root/usr/share/icons/hicolor/1024x1024/apps"
 install -m 755 "$from/codered" "$root/usr/lib/codered/codered"
 install -m 755 "$from/lib/libwgpu_native.so" "$root/usr/lib/codered/lib/"
-if [ -d "$from/exthost" ]; then mkdir "$root/usr/lib/codered/exthost"; install -m 644 "$from/exthost/"* "$root/usr/lib/codered/exthost/"; fi
+if [ -d "$from/exthost" ]; then
+    mkdir -p "$root/usr/lib/codered/exthost"
+    for f in "$from/exthost/"*; do [ -f "$f" ] && install -m 644 "$f" "$root/usr/lib/codered/exthost/"; done
+    if [ -f "$from/exthost/rg/linux-$name/rg" ]; then
+        mkdir -p "$root/usr/lib/codered/exthost/rg/linux-$name"
+        install -m 755 "$from/exthost/rg/linux-$name/rg" "$root/usr/lib/codered/exthost/rg/linux-$name/rg"
+    fi
+fi
 ln -s ../lib/codered/codered "$root/usr/bin/codered"
 install -m 644 packaging/linux/codered.desktop "$root/usr/share/applications/"
 install -m 644 assets/icon.svg "$root/usr/share/icons/hicolor/scalable/apps/codered.svg"

@@ -1,5 +1,5 @@
 // What the bridge's test asks of an extension: a little of everything.
-const v = require('vscode');
+const { execFileSync } = require('child_process'); const fs = require('fs'); const path = require('path'); const v = require('vscode');
 exports.activate = c => {
 	const on = { language: 'javascript', scheme: 'file' }; const wrong = v.languages.createDiagnosticCollection('probe');
 	const look = d => { const out = []; for (let i = 0; i < d.lineCount; i++) { const at = d.lineAt(i).text.indexOf('bad'); if (at >= 0) { const x = new v.Diagnostic(new v.Range(i, at, i, at + 3), 'This is bad', v.DiagnosticSeverity.Warning); x.source = 'probe'; out.push(x); } } wrong.set(d.uri, out); };
@@ -38,4 +38,32 @@ exports.activate = c => {
 	const s = v.window.createStatusBarItem(); s.text = '$(check) probe'; s.tooltip = 'Probe **status**'; s.command = 'probe.ask'; s.show();
 	const sr = v.window.createStatusBarItem(v.StatusBarAlignment.Right, 200); sr.text = 'warn'; sr.backgroundColor = new v.ThemeColor('statusBarItem.warningBackground'); sr.command = { title: 'Run', command: 'probe.given', arguments: [{ say: () => 'fromStatus' }] }; sr.show();
 	reg('probe.statusHide', () => sr.hide());
+	reg('probe.rg', async () => {
+		const bin = process.platform === 'win32' ? 'rg.exe' : 'rg';
+		const root = v.env.appRoot;
+		const paths = [
+			path.join(root, 'node_modules/@vscode/ripgrep/bin', bin),
+			path.join(root, 'node_modules.asar.unpacked/@vscode/ripgrep/bin', bin),
+			path.join(root, 'node_modules/vscode-ripgrep/bin', bin),
+			path.join(root, 'node_modules.asar.unpacked/vscode-ripgrep/bin', bin),
+			path.join(root, 'node_modules/@vscode/ripgrep-universal/bin', `${process.platform}-${process.arch}`, bin),
+			path.join(root, 'node_modules.asar.unpacked/@vscode/ripgrep-universal/bin', `${process.platform}-${process.arch}`, bin),
+		];
+		const allExist = paths.every(p => fs.existsSync(p));
+		const modPaths = [
+			require('@vscode/ripgrep').rgPath,
+			require('vscode-ripgrep').rgPath,
+			require('@vscode/ripgrep-universal').rgPath,
+			require(path.join(root, 'node_modules/@vscode/ripgrep')).rgPath,
+			require(path.join(root, 'node_modules.asar.unpacked/@vscode/ripgrep')).rgPath,
+			require(path.join(root, 'node_modules/vscode-ripgrep')).rgPath,
+			require(path.join(root, 'node_modules/@vscode/ripgrep-universal')).rgPath,
+			require.resolve(path.join(root, 'node_modules/@vscode/ripgrep/bin', bin)),
+			(await import('@vscode/ripgrep')).rgPath,
+		];
+		const modsExist = modPaths.every(p => fs.existsSync(p));
+		const wsRoot = v.workspace.workspaceFolders[0].uri.fsPath;
+		const match = execFileSync(paths[0], ['--no-config', '-n', 'bad', wsRoot], { encoding: 'utf8' }).trim();
+		v.window.showInformationMessage(`rg ${allExist} ${modsExist} ${match.includes('a.js:') && match.includes('bad(a)')}`);
+	});
 };

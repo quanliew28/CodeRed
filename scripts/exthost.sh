@@ -13,5 +13,5 @@ fi
 mkdir -p "$tree/src/vs/codered"; cp exthost/src/*.ts "$tree/src/vs/codered/"
 cp exthost/package.json exthost/bun.lock "$tree/"
 (cd "$tree" && bun install --frozen-lockfile --silent)
-rm -f "$out"/*.js "$out"/*.txt "$out"/*.ttf
+rm -rf "$out"/*.js "$out"/*.txt "$out"/*.ttf "$out/rg"
 bun exthost/build.ts "$tree" "$out"
