@@ -41,6 +41,8 @@ pub fn App.put(mut a: App, text: str) {
     if a.focus is .Term { a.stop_quick(); a.term_type(text); return }
     // On a notebook's list of cells there's nothing to type into.
     if a.book_keys() is .Some(k) && !a.books[k].editing { a.stop_quick(); return }
+    // In a peek's code nothing of the editor behind it comes into it.
+    if a.in_peek_code() { a.with_doc { mut d => { if std.text.next_grapheme(text, 0) == text.len() { let _ = d.type_text(text) } else { let _ = d.type_phrase(text) } } }; return }
     // A commit character accepts the focused suggestion before the character goes in.
     if a.focus is .Editor && a.commit_accept(text) { () }
     // A snippet can say what the first letter of its name was typed over.
@@ -183,7 +185,7 @@ priv fn App.key_in(mut a: App, key: ui.KeyIn, m: ui.Mods) needs { std.sys.Fs, st
     if a.focus is .Tree && a.tree_key(c) { return }
     if a.mark_keys(c) { return }
     if a.focus is .Dock && a.dock_key(c) { return }
-    if a.focus is .Peek { let _ = a.peek_key(c); return }
+    if a.focus is .Peek { if a.in_peek_code() { a.peek_code_key(key, m, c) } else { let _ = a.peek_key(c) }; return }
     if a.focus is .Editor && c == "escape" && a.change.file != 0 { a.change = ChangePeek {}; a.stale = true; return }
     if a.focus is .Editor && c == "escape" && a.peeked is .Some(_) && a.escape_peek() { return }
     // Escape hides the empty editor hint, once there is no selection to lose.
@@ -233,7 +235,7 @@ priv fn App.go(mut a: App, m: codered.core.Motion, extend: bool) {
 }
 
 /// The keys every text field and the editor share.
-priv fn App.edit_key(mut a: App, key: ui.KeyIn, m: ui.Mods, c: str) {
+fn App.edit_key(mut a: App, key: ui.KeyIn, m: ui.Mods, c: str) {
     let mac = std.os.target() is .MacOs
     let s = m.shift
     let word = if mac { m.opt } else { m.ctrl }
@@ -250,16 +252,17 @@ priv fn App.edit_key(mut a: App, key: ui.KeyIn, m: ui.Mods, c: str) {
         _ => .None
     }
     if motion is .Some(go) { a.go(go, s); return }
-    let editor = a.focus is .Editor
+    let peek = a.in_peek_code()
+    let editor = a.focus is .Editor || peek
     match key {
         // The space bar comes as a key and never as text.
         .Space => if !m.cmd && !m.ctrl { a.put(" ") }
-        .Enter => if editor && !m.cmd && !m.ctrl { a.with_doc { mut d => { let _ = d.newline() } }; a.format_typed("\n") }
-        .Tab => if editor && a.tab_leaves() { a.leave_by_tab() } else if editor && !a.tab_key(s) { a.with_doc { mut d => { let _ = if s { d.outdent_lines() } else { d.tab() } } } }
+        .Enter => if editor && !m.cmd && !m.ctrl { a.with_doc { mut d => { let _ = d.newline() } }; if !peek { a.format_typed("\n") } }
+        .Tab => if editor && a.tab_leaves() { a.leave_by_tab() } else if editor && (peek || !a.tab_key(s)) { a.with_doc { mut d => { let _ = if s { d.outdent_lines() } else { d.tab() } } } }
         .Backspace => {
             let plain = !(mac && m.cmd) && !word
             a.with_doc { mut d => { let _ = if mac && m.cmd { d.delete_line_left() } else if word { d.delete_word_left() } else { d.backspace() } } }
-            if plain { a.reopen_after_delete() }
+            if plain && !peek { a.reopen_after_delete() }
         }
         .Delete => a.with_doc { mut d => { let _ = if mac && m.cmd { d.delete_line_right() } else if word { d.delete_word_right() } else { d.delete_right() } } }
         .Escape => if editor {
@@ -373,7 +376,7 @@ pub fn App.place_at(a: App, g: u64, x: f32, y: f32) -> (u64, u64) {
     let tab = a.groups[g].tabs[a.groups[g].at]
     let down = std.f64.max((y - f.text.y).to_f64() + tab.top - a.pads(g).0, 0.0)
     let col = std.f32.max((x - f.text.x + tab.left) / a.cell + 0.5, 0.0).to_u64()
-    ((down / a.line_h().to_f64()).to_u64(), col)
+    (a.y_row(g, down), col)
 }
 
 /// The offset in the text of group `g` nearest to a point.
@@ -481,6 +484,8 @@ priv fn App.press(mut a: App, x: f32, y: f32, m: ui.Mods, clicks: u64, button: u
         }
         .Crumb { .. } | .CrumbRow { .. } => a.press_crumb(s.act, x)
         .Tab { group, at } => { a.do_act(s.act, clicks); a.lift_tab(group, at, x, y) }
+        // The cursor goes to the press in a peek's code, and a drag selects from there.
+        .PeekCode => { a.do_act(s.act, 1); a.peek_press(x, y, m.shift); a.grab = .PeekText; if clicks > 1 && !a.peek_options().stable_peek { a.grab = .None; a.leave_peek_for() } }
         act => a.do_act(act, clicks)
     }
 }
@@ -728,6 +733,7 @@ priv fn App.drag(mut a: App, x: f32, y: f32) {
         .CentreEdge { left, x: from, l, r } => a.drag_centre(left, x - from, l, r, a.held_mods.opt)
         .CrumbScroll { group, x: from, back, per } => if group >= a.groups.len() { a.grab = .None } else { a.drag_crumb_bar(group, x, from, back, per) }
         .TabScroll { group, upper, by } => if group >= a.groups.len() || a.groups[group].tabs.is_empty() { a.grab = .None } else { a.drag_tab_scroll(group, upper, x - by) }
+        .PeekText => if a.peeked is .None { a.grab = .None } else { a.peek_press(x, y, true) }
         .Box { group, from } => if group >= a.groups.len() || a.groups[group].tabs.is_empty() { a.grab = .None } else { a.drag_box(group, .Some(from), x, y) }
         .Text { group, unit, from, to } => {
             if group >= a.groups.len() || a.groups[group].tabs.is_empty() { a.grab = .None; return }
@@ -799,7 +805,7 @@ priv fn App.wheel(mut a: App, x: f32, y: f32, dx: f32, dy: f32, m: ui.Mods) need
 
 pub fn App.pointer(a: App) -> Pointer {
     match a.grab {
-        .Side => .Across, .CentreEdge { .. } => .Across, .Chat => .Across, .TermEdge { .. } => .Across, .Edge { down, .. } => if down { .Down } else { .Across }, .Dock => if a.dock_at() is .Left | .Right { .Across } else { .Down }, .Text { .. } | .Box { .. } | .Term { .. } | .Cell | .ChatText { .. } => .Beam, .Thumb { .. } | .Map { .. } | .Across { .. } | .ListAcross { .. } | .TermMouse | .Lifted { .. } | .TabScroll { .. } | .CrumbScroll { .. } | .List { .. } => .Arrow, .OpenEdge => .Down, .Repos => .Down, .ProblemCol { .. } => .Across
+        .Side => .Across, .CentreEdge { .. } => .Across, .Chat => .Across, .TermEdge { .. } => .Across, .Edge { down, .. } => if down { .Down } else { .Across }, .Dock => if a.dock_at() is .Left | .Right { .Across } else { .Down }, .Text { .. } | .PeekText | .Box { .. } | .Term { .. } | .Cell | .ChatText { .. } => .Beam, .Thumb { .. } | .Map { .. } | .Across { .. } | .ListAcross { .. } | .TermMouse | .Lifted { .. } | .TabScroll { .. } | .CrumbScroll { .. } | .List { .. } => .Arrow, .OpenEdge => .Down, .Repos => .Down, .ProblemCol { .. } => .Across
         .None => match a.canvas.hit(a.canvas.mouse_x, a.canvas.mouse_y) { .Some(s) => if (s.act is .TermText | .TermIn { .. }) && a.term_link is .Some(_) { .Hand } else { s.pointer }, .None => .Arrow }
     }
 }

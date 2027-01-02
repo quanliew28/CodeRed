@@ -130,7 +130,7 @@ pub struct Question { pub file: u64, pub title: str, pub detail: str, pub answer
 pub enum Want { ClipSet { text: str }, ClipGet, ClipSee, FilesSet { paths: Vec<str> }, FilesGet, OpenFile, OpenFolder, OpenSpace, AddFolder, SaveSpace, CloneFolder { dir: str }, Window { path: str, profile: Option<str> = .None, maximized: bool = false, handoff: str = "" }, SaveAs { file: u64 }, FullScreen, Raise, Font, Trash { path: str }, Reveal { path: str }, Link { url: str } }
 
 @derive(Copy)
-pub enum Grab { None, Cell, OpenEdge, Text { group: u64, unit: u64, from: u64, to: u64 }, Side, Dock, Repos, ProblemCol { at: u64 }, Thumb { group: u64, by: f32 }, Map { group: u64, y: f32, top: f64 }, Across { group: u64, by: f32 }, Box { group: u64, from: (u64, u64) }, Edge { row: u64, part: u64, down: bool }, Term { unit: u64, line: u64, from: u64, to: u64 }, TermMouse, TermEdge { part: u64, by: f32 }, List { which: ListId, by: f32, track_y: f32, track_h: f32 }, Chat, ChatText { unit: u64, from: ChatPos, to: ChatPos }, Lifted { group: u64, file: u64, version: u64, from: u64, to: u64, x: f32, y: f32, over: u64, at: u64, moved: bool }, TabScroll { group: u64, upper: bool, by: f32 }, CentreEdge { left: bool, x: f32, l: f32, r: f32 }, CrumbScroll { group: u64, x: f32, back: f32, per: f32 }, ListAcross { which: ListId, by: f32 } }
+pub enum Grab { None, Cell, PeekText, OpenEdge, Text { group: u64, unit: u64, from: u64, to: u64 }, Side, Dock, Repos, ProblemCol { at: u64 }, Thumb { group: u64, by: f32 }, Map { group: u64, y: f32, top: f64 }, Across { group: u64, by: f32 }, Box { group: u64, from: (u64, u64) }, Edge { row: u64, part: u64, down: bool }, Term { unit: u64, line: u64, from: u64, to: u64 }, TermMouse, TermEdge { part: u64, by: f32 }, List { which: ListId, by: f32, track_y: f32, track_h: f32 }, Chat, ChatText { unit: u64, from: ChatPos, to: ChatPos }, Lifted { group: u64, file: u64, version: u64, from: u64, to: u64, x: f32, y: f32, over: u64, at: u64, moved: bool }, TabScroll { group: u64, upper: bool, by: f32 }, CentreEdge { left: bool, x: f32, l: f32, r: f32 }, CrumbScroll { group: u64, x: f32, back: f32, per: f32 }, ListAcross { which: ListId, by: f32 } }
 
 pub struct App {
     pub root: str = ""
@@ -1584,7 +1584,7 @@ pub fn App.show_at(mut a: App, head: u64, middle: bool) {
     a.uncover(i)
     let .Some((_, k)) = a.lay(a.group) else { return }
     let (row, col) = a.files[i].doc.place(a.groups[a.group].laid[k].rows, head)
-    let y = row.to_f64() * a.line_h().to_f64() + a.pads(a.group).0
+    let y = a.row_y(a.group, row) + a.pads(a.group).0
     let x = col.to_f32() * a.cell
     // What stands before it on its row moves it right.
     let (start, _) = a.files[i].doc.row_ends(a.groups[a.group].laid[k].rows, head)
@@ -1672,7 +1672,7 @@ pub fn App.context(a: App) -> Context {
     on(mut facts, "scmInputIsInDefaultState", a.git.message.buf.len() == 0)
     on(mut facts, "hasSearchResult", a.look.total > 0)
     on(mut facts, "explorerViewletFocus", a.focus is .Tree)
-    on(mut facts, "listFocus", a.focus is .Tree | .Peek)
+    on(mut facts, "listFocus", a.focus is .Tree || (a.focus is .Peek && !a.in_peek_code()))
     on(mut facts, "panelVisible", a.dock.open)
     on(mut facts, "panelMaximized", a.dock_full())
     facts.push(("panelPosition", a.dock_at().name()))
@@ -1835,7 +1835,8 @@ pub fn App.with_doc(mut a: App, f: (mut codered.core.Doc) -> ()) {
             a.typed_at = a.now
             a.stale = true
         }
-        .Tree | .Dock | .Scm | .Debug | .Term | .Peek | .Tests | .Results | .Timeline | .Graph => ()
+        .Peek => if a.in_peek_code() { a.peek_do(f) }
+        .Tree | .Dock | .Scm | .Debug | .Term | .Tests | .Results | .Timeline | .Graph => ()
         .Editor => {
             if a.book_here() is .Some(k) { a.nb_with_doc(k, f); return }
             let .Some(i) = a.here() else { return }
@@ -1892,7 +1893,8 @@ priv fn App.bar_room(a: App, g: u64, i: u64, k: u64) -> f64 {
 pub fn App.most_down(a: App, g: u64, i: u64, k: u64) -> (f64, f64) {
     let (above, below) = a.pads(g)
     below += a.bar_room(g, i, k)
-    (scroll_most(a.groups[g].laid[k].rows.count(a.files[i].doc), a.line_h(), a.frame().groups[g].text.h, a.format_of(i).past_end, above, below), below)
+    let count = a.groups[g].laid[k].rows.count(a.files[i].doc)
+    (scroll_most(count, a.line_h(), a.frame().groups[g].text.h, a.format_of(i).past_end, above, below, a.groups[g].laid[k].rows.extra_before(count)), below)
 }
 
 /// Keeps time for `editor.occurrencesHighlightDelay`.
@@ -1930,7 +1932,7 @@ pub fn App.pasted(mut a: App, text: str) {
     if single { clip = codered.core.Clip { text: text.replace("\r", "").replace("\n", " "), whole_line: false, parts: [] } }
     // With one cursor, what was pasted runs from where the selection began to the cursor.
     let from: Option<(u64, u64, u64)> = match a.here() { .Some(i) => if a.focus is .Editor && a.files[i].doc.sels.len() == 1 { .Some((i, a.files[i].doc.cursor().from(), a.files[i].doc.version)) } else { .None }, .None => .None }
-    if a.paste_offered(text, clip.clone()) { return }
+    if !a.in_peek_code() && a.paste_offered(text, clip.clone()) { return }
     a.with_doc { mut d => { let _ = d.paste(clip) } }
     if from is .Some((i, at, was)) && a.files[i].doc.version != was { a.indent_after_paste(i, at); a.format_pasted(i, at); a.check_ends(i) }
 }
@@ -2085,7 +2087,8 @@ priv fn App.run_command(mut a: App, cmd: Cmd) needs { std.sys.Fs, std.os.Libc, s
         .OpenRecent => a.pick_recent()
         .PrefReset | .PrefCopyId | .PrefCopyJson | .PrefAll => a.pref_do(cmd)
         .OpenSpace | .CloseFolder | .SpaceFile | .AddFolder | .DropFolder | .DropChosen | .SaveSpaceAs | .CopySpace | .NewWindow => a.space_do(cmd)
-        .Save => if a.here() is .Some(i) { a.save_formatted(i) }
+        // In a peek's code it's the file shown there that's saved.
+        .Save => if a.in_peek_code() && a.peek_file() is .Some(i) { a.save_formatted(i) } else if a.here() is .Some(i) { a.save_formatted(i) }
         .SaveAs => if a.here() is .Some(i) && a.files[i].page.is_empty() { a.wants.push(.SaveAs { file: a.files[i].id }) }
         .SaveAll => a.save_all()
         .Revert => if a.here() is .Some(i) { a.reload(i) }
@@ -2339,7 +2342,7 @@ priv fn App.run_command(mut a: App, cmd: Cmd) needs { std.sys.Fs, std.os.Libc, s
 }
 
 /// For commands about lines and cursors, which mean nothing in a text field.
-priv fn App.edit(mut a: App, f: (mut codered.core.Doc) -> ()) { if a.focus is .Editor { a.with_doc(f) } }
+priv fn App.edit(mut a: App, f: (mut codered.core.Doc) -> ()) { if a.focus is .Editor || a.in_peek_code() { a.with_doc(f) } }
 
 /// Settings take effect when they're saved.
 pub fn App.after_save(mut a: App, i: u64) needs { std.sys.Fs, std.sys.Process } {
@@ -2476,7 +2479,7 @@ pub fn App.colouring(a: App) -> bool { a.behind() || a.readying() }
 priv fn App.behind(a: App) -> bool {
     for g in a.groups { if !g.tabs.is_empty() && a.index(g.tabs[g.at].file) is .Some(i) && a.files[i].paint.behind() { return true } }
     for o in a.olds { if o.file.paint.behind() { return true } }
-    a.peeked is .Some(p) && p.code is .Some(f) && f.paint.behind()
+    a.peek_file() is .Some(i) && a.files[i].paint.behind()
 }
 
 /// Blinks while there's typing going on, and rests lit when there hasn't been for a while.

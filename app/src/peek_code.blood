@@ -1,0 +1,142 @@
+/// The code in a peek is the file itself, as any editor has it: a cursor of its own there, edits
+/// that make the file unsaved, and the same question before they're lost. As the embedded editor of
+/// upstream's referencesWidget.ts. A file nobody had open is read for the look, and gets a tab
+/// with the first change.
+namespace codered
+
+/// The number the peek's own cursors are kept under among those put aside, and the one the editor's
+/// wait under while a change is made from the peek.
+priv const PEEK_CARET: u64 = 18_446_744_073_709_551_614
+priv const PEEK_KEPT: u64 = 18_446_744_073_709_551_613
+
+/// The file the code is of, among those open.
+pub fn App.peek_file(a: App) -> Option<u64> {
+    let .Some(p) = a.peeked else { return .None }
+    match p.code { .Some(id) => a.index(id), .None => .None }
+}
+
+/// Whether the keyboard is on the code of a peek.
+pub fn App.in_peek_code(a: App) -> bool { a.focus is .Peek && (a.peeked is .Some(p) && p.in_code) && a.peek_file() is .Some(_) }
+
+/// The cursors the peek has in its code.
+pub fn App.peek_sels(a: App, i: u64) -> Vec<codered.core.Sel> {
+    for x in a.files[i].doc.asides { if x.id == PEEK_CARET { return x.sels.clone() } }
+    []
+}
+
+/// Puts the peek's cursor on a place, the whole of it selected as upstream does.
+pub fn App.peek_mark(mut a: App, i: u64, line: u64, col: u64, len: u64) {
+    let buf = a.files[i].doc.buf
+    let line = std.num.min(line, buf.line_count() - 1)
+    let from = std.num.min(buf.line_start(line) + col, buf.line_end(line))
+    let to = std.num.min(from + len, buf.line_end(line))
+    a.files[i].doc.asides.retain({ (x: codered.core.Aside) -> bool => x.id != PEEK_CARET })
+    a.files[i].doc.asides.push(codered.core.Aside { id: PEEK_CARET, sels: [codered.core.Sel { anchor: a.files[i].doc.snap(from), head: a.files[i].doc.snap(to) }], main: 0 })
+}
+
+/// Takes what's aside under `id` out, and gives it.
+priv fn take_aside(mut d: codered.core.Doc, id: u64) -> Option<(Vec<codered.core.Sel>, u64)> {
+    for k in 0..d.asides.len() {
+        if d.asides[k].id != id { continue }
+        let found = (d.asides[k].sels.clone(), d.asides[k].main)
+        d.asides.retain({ (x: codered.core.Aside) -> bool => x.id != id })
+        return .Some(found)
+    }
+    .None
+}
+
+/// Does `f` to the file with the peek's cursors in place of the editor's, which move along with
+/// whatever it changes.
+pub fn App.peek_do(mut a: App, f: (mut codered.core.Doc) -> ()) {
+    let .Some(i) = a.peek_file() else { return }
+    let id = a.files[i].id
+    let v = a.files[i].doc.version
+    let lines = a.files[i].doc.buf.line_count()
+    a.files[i].doc.language = language_id(a.files[i].paint.language)
+    let fmt = a.format_at(a.files[i].path, a.files[i].doc.language)
+    a.files[i].doc.manner = fmt.manner
+    a.files[i].doc.marks = fmt.marks.clone()
+    a.files[i].doc.replacing = a.overtype
+    let own = (a.files[i].doc.sels.clone(), a.files[i].doc.main)
+    a.files[i].doc.asides.push(codered.core.Aside { id: PEEK_KEPT, sels: own.0.clone(), main: own.1 })
+    let mine = take_aside(mut a.files[i].doc, PEEK_CARET) ?? (own.0.clone(), own.1)
+    a.files[i].doc.sels = mine.0.clone()
+    a.files[i].doc.main = mine.1
+    let head = a.files[i].doc.buf.line_of(a.files[i].doc.cursor().head)
+    f(mut a.files[i].doc)
+    a.files[i].doc.asides.push(codered.core.Aside { id: PEEK_CARET, sels: a.files[i].doc.sels.clone(), main: a.files[i].doc.main })
+    let back = take_aside(mut a.files[i].doc, PEEK_KEPT) ?? (own.0.clone(), own.1)
+    a.files[i].doc.sels = back.0.clone()
+    a.files[i].doc.main = back.1
+    a.tell_limit(i)
+    if a.files[i].doc.version != v {
+        a.edited(i)
+        a.peek_keep(id)
+        a.peek_moved(id, head, lines, a.files[i].doc.buf.line_count())
+    }
+    a.typed_at = a.now
+    a.stale = true
+    let held = std.mem.take(mut a.peeked)
+    if move held is .Some(was) { let p = move was; p.follow = true; a.peeked = .Some(move p) }
+}
+
+/// Places below a change of line count move with their lines.
+priv fn App.peek_moved(mut a: App, id: u64, from: u64, was: u64, now: u64) {
+    if was == now { return }
+    let .Some(i) = a.index(id) else { return }
+    let path = a.files[i].path.clone()
+    let held = std.mem.take(mut a.peeked)
+    let .Some(kept) = move held else { return }
+    let p = move kept
+    for k in 0..p.places.len() {
+        if p.places[k].path != path { continue }
+        for j in 0..p.places[k].hits.len() {
+            let line = p.places[k].hits[j].line
+            if line <= from { continue }
+            p.places[k].hits[j].line = if now > was { line + (now - was) } else if line >= was - now { line - (was - now) } else { 0 }
+        }
+    }
+    a.peeked = .Some(move p)
+}
+
+/// A changed file is never left where nothing shows it: it gets a tab behind the others.
+priv fn App.peek_keep(mut a: App, id: u64) {
+    for g in a.groups { for t in g.tabs { if t.file == id { return } } }
+    let g = a.group
+    a.groups[g].tabs.push(Tab { file: id })
+}
+
+/// Takes the peek's cursors away from every file.
+pub fn App.peek_uncursor(mut a: App) { for i in 0..a.files.len() { a.files[i].doc.asides.retain({ (x: codered.core.Aside) -> bool => x.id != PEEK_CARET }) } }
+
+/// Lets go of a file that was read for the peek alone. With changes it stays, in a tab.
+pub fn App.peek_release(mut a: App, id: u64) {
+    let .Some(i) = a.index(id) else { return }
+    for g in a.groups { for t in g.tabs { if t.file == id { return } } }
+    if a.files[i].doc.dirty() { a.peek_keep(id); return }
+    a.drop_file(i)
+}
+
+/// A key while the keyboard is on the code: those of any editor.
+pub fn App.peek_code_key(mut a: App, key: ui.KeyIn, m: ui.Mods, c: str) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    match c {
+        "escape" => { let _ = a.escape_peek() }
+        "ctrl+enter" => { let _ = a.peek_key(c) }
+        _ => a.edit_key(key, m, c)
+    }
+}
+
+/// A press on the code puts the cursor there, or with shift selects up to there.
+pub fn App.peek_press(mut a: App, x: f32, y: f32, extend: bool) {
+    let .Some(i) = a.peek_file() else { return }
+    let .Some(p) = a.peeked else { return }
+    let down = std.f64.max((y - p.code_y).to_f64() + p.code_top, 0.0)
+    let line = std.num.min((down / a.line_h().to_f64()).to_u64(), a.files[i].doc.buf.line_count() - 1)
+    let col = std.f32.max((x - p.code_x + p.code_left) / a.cell + 0.5, 0.0).to_u64()
+    let at = a.files[i].doc.at_col(line, col)
+    let anchor = if extend { let s = a.peek_sels(i); if s.is_empty() { at } else { s[0].anchor } } else { at }
+    a.files[i].doc.asides.retain({ (s: codered.core.Aside) -> bool => s.id != PEEK_CARET })
+    a.files[i].doc.asides.push(codered.core.Aside { id: PEEK_CARET, sels: [codered.core.Sel { anchor, head: at }], main: 0 })
+    a.files[i].doc.seal()
+    a.stale = true
+}
