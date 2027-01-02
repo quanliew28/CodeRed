@@ -138,11 +138,15 @@ An agent starts only in a folder you trust, and ending it ends the processes it 
 | **Find and replace** | **Welcome** |
 | ![Find and replace](docs/images/find.png) | ![The welcome screen](docs/images/welcome.png) |
 
+**Markdown, with its preview**
+
+![A Markdown file beside its preview](docs/images/preview.png)
+
 **Every problem in one list**
 
 ![The problems panel, with errors from clangd](docs/images/problems.png)
 
-**Git: every change beside what it was**
+**Git: every change beside what it was, and the history as a graph**
 
 ![The Source Control panel, and a file compared with its last version](docs/images/git.png)
 

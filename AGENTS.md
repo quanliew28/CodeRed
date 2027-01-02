@@ -103,6 +103,7 @@ Blood 0.0.30, pinned in `workspace.blood`. `scripts/dev` lists every command; it
 - `scripts/window-test.sh` works in a real window on Linux, on a display nobody sees; CI runs it on every build. "random use" in `app_tests.blood` presses anything at all: when it fails, replay what it prints, as the bug is almost always real.
 - `menubar/` the Mac's menu bar, the only native code of our own; what's in the menus is `app/src/menubar.blood`. Elsewhere the same menus are painted in the window; `a.bar_here` turns that on in a test.
 - `assets/icon.svg` the icon. After a change, make `icon.png` from it with `sips -s format png`.
+- `scripts/screenshots.sh PROGRAM` takes the README's and the website's pictures again, with a made-up project and person; run it after the window's looks change, and look at each picture.
 - `scripts/publish.sh` releases: CI runs it on `main`, and a version that isn't out yet is published at once, for everyone. So change the version (`app/package.blood`, `app/src/main.blood`, `scripts/Info.plist`) only when its release has been agreed to, with notes in `docs/releases/vX.Y.Z.md`.
 - `probes/` a separate package that proves what the compiler can do.
 
