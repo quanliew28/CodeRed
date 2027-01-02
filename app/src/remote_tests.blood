@@ -125,6 +125,110 @@ if ($cmd.Contains('# codered-write')) {
   Out-Text ("CODERED1 " + (File-Stamp $f) + "`n")
   exit 0
 }
+if ($cmd.Contains('# codered-files')) {
+  $d = Get-Field 'd'
+  if (-not [IO.Directory]::Exists($d)) { Write-Err 'Not a folder.'; exit 4 }
+  $follow = Get-Field 'follow'
+  $o = [Console]::OpenStandardOutput()
+  $rootFull = [IO.Path]::GetFullPath($d).TrimEnd('\', '/')
+  $stack = New-Object Collections.Generic.Stack[string]
+  $stack.Push($rootFull)
+  while ($stack.Count -gt 0) {
+    $cur = $stack.Pop()
+    foreach ($dir in [IO.Directory]::GetDirectories($cur)) {
+      $name = [IO.Path]::GetFileName($dir)
+      if ($name -eq '.git') { continue }
+      $di = New-Object IO.DirectoryInfo($dir)
+      if ($follow -ne '1' -and ($di.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
+      $stack.Push($dir)
+    }
+    foreach ($file in [IO.Directory]::GetFiles($cur)) {
+      $rel = $file.Substring($rootFull.Length).TrimStart('\', '/').Replace('\', '/')
+      if ([string]::IsNullOrEmpty($rel)) { continue }
+      $b = [Text.Encoding]::UTF8.GetBytes($rel)
+      $o.Write($b, 0, $b.Length); $o.WriteByte(0)
+    }
+  }
+  $o.Flush()
+  exit 0
+}
+if ($cmd.Contains('# codered-mkfile')) {
+  $d = Get-Field 'd'
+  $p = Get-Field 'p'
+  if ([IO.File]::Exists($p) -or [IO.Directory]::Exists($p)) { Write-Err 'Already exists.'; exit 5 }
+  [void][IO.Directory]::CreateDirectory($d)
+  $fs = [IO.File]::Open($p, [IO.FileMode]::CreateNew)
+  $fs.Close()
+  exit 0
+}
+if ($cmd.Contains('# codered-mkdir')) {
+  $p = Get-Field 'p'
+  if ([IO.File]::Exists($p) -or [IO.Directory]::Exists($p)) { Write-Err 'Already exists.'; exit 5 }
+  [void][IO.Directory]::CreateDirectory($p)
+  exit 0
+}
+if ($cmd.Contains('# codered-rename')) {
+  $from = Get-Field 'from'
+  $to = Get-Field 'to'
+  $isDir = [IO.Directory]::Exists($from)
+  $isFile = [IO.File]::Exists($from)
+  if (-not $isDir -and -not $isFile) { Write-Err 'It is no longer on the remote host.'; exit 4 }
+  if ($from -ne $to -and ([IO.File]::Exists($to) -or [IO.Directory]::Exists($to))) {
+    if ($from.ToLowerInvariant() -ne $to.ToLowerInvariant()) { Write-Err 'Already exists.'; exit 5 }
+  }
+  if ($isDir) { [IO.Directory]::Move($from, $to) } else { [IO.File]::Move($from, $to) }
+  if ([IO.Directory]::Exists($to)) { Out-Text "d`n" } else { Out-Text "f`n" }
+  exit 0
+}
+if ($cmd.Contains('# codered-delete')) {
+  $p = Get-Field 'p'
+  if ([IO.Directory]::Exists($p)) {
+    [IO.Directory]::Delete($p, $true)
+    exit 0
+  }
+  if ([IO.File]::Exists($p)) {
+    [IO.File]::Delete($p)
+    exit 0
+  }
+  Write-Err 'It is no longer on the remote host.'
+  exit 4
+}
+if ($cmd.Contains('# codered-search')) {
+  $d = Get-Field 'd'
+  $pat = Get-Field 'pat'
+  $fixed = Get-Field 'fixed'
+  $icase = Get-Field 'icase'
+  $word = Get-Field 'word'
+  if (-not [IO.Directory]::Exists($d)) { Write-Err 'Not a folder.'; exit 4 }
+  $rxPat = if ($fixed -eq '1') { [regex]::Escape($pat) } else { $pat }
+  if ($word -eq '1') { $rxPat = '\b(?:' + $rxPat + ')\b' }
+  $opts = if ($icase -eq '1') { [Text.RegularExpressions.RegexOptions]::IgnoreCase } else { [Text.RegularExpressions.RegexOptions]::None }
+  $rx = [regex]::new($rxPat, $opts)
+  $rootFull = [IO.Path]::GetFullPath($d).TrimEnd('\', '/')
+  $stack = New-Object Collections.Generic.Stack[string]
+  $stack.Push($rootFull)
+  while ($stack.Count -gt 0) {
+    $cur = $stack.Pop()
+    foreach ($dir in [IO.Directory]::GetDirectories($cur)) {
+      if ([IO.Path]::GetFileName($dir) -eq '.git') { continue }
+      $stack.Push($dir)
+    }
+    foreach ($file in [IO.Directory]::GetFiles($cur)) {
+      $bytes = [IO.File]::ReadAllBytes($file)
+      $lim = [Math]::Min($bytes.Length, 8000)
+      $bin = $false
+      for ($k = 0; $k -lt $lim; $k++) { if ($bytes[$k] -eq 0) { $bin = $true; break } }
+      if ($bin) { continue }
+      $rel = $file.Substring($rootFull.Length).TrimStart('\', '/').Replace('\', '/')
+      $ln = 0
+      foreach ($line in [IO.File]::ReadLines($file)) {
+        $ln += 1
+        if ($rx.IsMatch($line)) { Out-Text ($rel + ':' + $ln + ':' + $line + "`n") }
+      }
+    }
+  }
+  exit 0
+}
 Write-Err 'Unknown remote command.'
 exit 2
 "#
@@ -142,6 +246,24 @@ priv fn App.with_fake_ssh(mut a: App, dir: str) needs { std.sys.Fs, std.sys.Env,
         assert (try write("$dir/fake-ssh.sh", FAKE_SH)).is_ok()
         a.ssh_command = ["/bin/sh", "$dir/fake-ssh.sh"]
     }
+}
+
+priv fn remote_settle(mut a: App) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let live: Vec<Running> = []
+    let end = std.sys.Clock.now() + 15_000 * MS
+    let calm: u64 = 0
+    while calm < 3 && std.sys.Clock.now() < end {
+        a.now += if a.running || a.remote_busy() || a.lister.busy() || a.look.busy() || a.look.due > 0 { 5 * MS } else { 150 * MS }
+        a.focused = false
+        a.tick(a.now)
+        a.run_errands(mut live)
+        a.seek()
+        a.quick()
+        calm = if a.running || a.remote_busy() || a.lister.busy() || a.look.busy() || a.look.due > 0 { 0 } else { calm + 1 }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    a.focused = true
+    end_errands(move live)
 }
 
 priv fn pick_at(a: App, label: str) -> Option<u64> {
@@ -228,6 +350,7 @@ test "remote: connect with a fake ssh, browse, edit, save, report conflicts, and
             assert a.picker is .Some(p) && p.remote == "path"
             a.types(remote_root)
             a.take_pick(0)
+            remote_settle(mut a)
             assert a.remote.connected() && a.remote.host == "box" && a.remote.target == "box" && a.remote.root == remote_root
             assert a.remote.user == "dev" && a.remote.port == 2222 && a.root == remote_root
             assert a.rows.len() == 2 && a.rows[0].name == "sub" && a.rows[0].dir && a.rows[1].name == "a.txt"
@@ -235,10 +358,12 @@ test "remote: connect with a fake ssh, browse, edit, save, report conflicts, and
             let sub = row_at(a, "sub") ?? 9
             a.row = .Some(sub)
             a.pick_row(sub)
+            remote_settle(mut a)
             assert a.rows.len() == 3 && row_at(a, "b.txt") is .Some(i) && a.rows[i].depth == 1
             let a_at = row_at(a, "a.txt") ?? 9
             a.row = .Some(a_at)
             a.pick_row(a_at)
+            remote_settle(mut a)
             a.focus = .Editor
             assert a.files.len() == 1 && a.files[0].path == "$remote_root/a.txt" && a.text() == "one\ntwo\n"
             assert a.files[0].paint.language == "Plain Text"
@@ -255,6 +380,7 @@ test "remote: connect with a fake ssh, browse, edit, save, report conflicts, and
             a.types("X")
             assert a.text() == "Xone\ntwo\n" && a.files[0].doc.dirty()
             a.keys("cmd+s")
+            remote_settle(mut a)
             assert !a.files[0].doc.dirty() && a.question is .None
             assert (try std.sys.Fs.read_text("$remote_root/a.txt")).ok() == .Some("Xone\ntwo\n")
             a.keys("cmd+z")
@@ -265,24 +391,30 @@ test "remote: connect with a fake ssh, browse, edit, save, report conflicts, and
             assert (try write("$remote_root/a.txt", "theirs\n")).is_ok()
             a.types("mine ")
             a.keys("cmd+s")
+            remote_settle(mut a)
             assert a.question is .Some(q) && q.title.contains("remote host")
             assert (try std.sys.Fs.read_text("$remote_root/a.txt")).ok() == .Some("theirs\n")
             assert a.text() == "Xmine one\ntwo\n" && a.files[0].doc.dirty()
             a.keys("escape")
             assert a.question is .None && a.files[0].doc.dirty()
             a.keys("cmd+s")
+            remote_settle(mut a)
             assert a.question is .Some(_)
             a.answer(0)
+            remote_settle(mut a)
             assert (try std.sys.Fs.read_text("$remote_root/a.txt")).ok() == .Some("Xmine one\ntwo\n") && !a.files[0].doc.dirty()
             // Choosing the version on the remote host reloads it and clears the conflict.
             assert (try write("$remote_root/a.txt", "other\n")).is_ok()
             a.types("zz")
             a.keys("cmd+s")
+            remote_settle(mut a)
             assert a.question is .Some(_)
             a.answer(1)
+            remote_settle(mut a)
             assert a.text() == "other\n" && !a.files[0].doc.dirty() && a.question is .None
             assert (try write("$remote_root/a.txt", "Xmine one\ntwo\n")).is_ok()
             a.reload(0)
+            remote_settle(mut a)
             assert a.text() == "Xmine one\ntwo\n" && !a.files[0].doc.dirty()
             // Local history keeps the remote file too, filed apart from a local one of its path.
             let kept = a.history_of("$remote_root/a.txt")
@@ -310,6 +442,7 @@ test "remote: connect with a fake ssh, browse, edit, save, report conflicts, and
             a.run(.Remote { act: .Close })
             assert a.question is .Some(_)
             a.answer(0)
+            remote_settle(mut a)
             assert !a.remote.connected() && a.root.is_empty() && a.files.all({ (f: File) -> bool => f.page == "welcome" })
             assert (try std.sys.Fs.read_text("$remote_root/a.txt")).ok() == .Some("dirty Xmine one\ntwo\n")
             // Typed user@host:/path connects without a second question, and user@host defaults to home.
@@ -319,6 +452,7 @@ test "remote: connect with a fake ssh, browse, edit, save, report conflicts, and
             let typed = pick_at(a, "Connect to deploy@box:$remote_root") ?? 99
             assert typed < 9
             a.take_pick(typed)
+            remote_settle(mut a)
             assert a.remote.connected() && a.remote.host == "deploy@box" && a.remote.target == "deploy@box" && a.remote.root == remote_root
             assert a.remote_name() == "SSH: deploy@box"
             a.run(.Remote { act: .Close })
@@ -330,6 +464,7 @@ test "remote: connect with a fake ssh, browse, edit, save, report conflicts, and
             a.take_pick(by_hand)
             assert a.picker is .Some(p) && p.remote == "path" && p.remote_host == "deploy@box"
             a.keys("enter")
+            remote_settle(mut a)
             assert a.remote.connected() && a.remote.root == "$dir/home"
         }?
     }
@@ -354,6 +489,7 @@ test "remote: quoting and validation keep shell input safe, and odd paths work" 
             // A hostile remote path is a path, never a command.
             let marker = "$dir/escaped"
             a.connect_remote("box", "$remote/'; touch $marker; echo '")
+            remote_settle(mut a)
             assert !a.remote.connected()
             assert (try std.sys.Fs.stat(marker)).is_err()
             // Apostrophes and spaces in a folder and file name still work.
@@ -362,12 +498,16 @@ test "remote: quoting and validation keep shell input safe, and odd paths work" 
             let file = "$odd/file name's.txt"
             assert (try write(file, "quoted\n")).is_ok()
             a.connect_remote("box", odd)
+            remote_settle(mut a)
             assert a.remote.connected() && a.remote.root == odd
             assert a.rows.len() == 1 && a.rows[0].name == "file name's.txt"
-            assert a.open(file) && a.text() == "quoted\n"
+            let _ = a.open(file)
+            remote_settle(mut a)
+            assert a.text() == "quoted\n"
             a.focus = .Editor
             a.types("ok ")
             a.keys("cmd+s")
+            remote_settle(mut a)
             assert (try std.sys.Fs.read_text(file)).ok() == .Some("ok quoted\n")
         }?
     }
@@ -391,10 +531,12 @@ test "remote: files.readonlyInclude, readonlyExclude and readonlyFromPermissions
             let shut = remote_lock("$root/shut.txt")
             a.with_fake_ssh(dir)
             a.connect_remote("box", root)
+            remote_settle(mut a)
             assert a.remote.connected()
             a.settings = Settings.parse("{\"files.readonlyInclude\": {\"gen/*\": true}, \"files.readonlyExclude\": {\"**/keep.txt\": true}}")
             for (name, ro) in [("gen/made.txt", true), ("gen/keep.txt", false), ("shut.txt", false)] {
-                assert a.open("$root/$name")
+                let _ = a.open("$root/$name")
+                remote_settle(mut a)
                 assert a.files[a.files.len() - 1].doc.read_only == ro
             }
             // The permissions count only when the setting says so, on open and for files already open.
@@ -402,6 +544,7 @@ test "remote: files.readonlyInclude, readonlyExclude and readonlyFromPermissions
             a.reseal()
             assert !a.files[0].doc.read_only && a.files[2].doc.read_only == shut
             a.reload(2)
+            remote_settle(mut a)
             assert a.files[2].doc.read_only == shut && a.files[2].locked == shut
         }?
     }
@@ -416,12 +559,235 @@ test "remote: a file over editorLargeFileConfirmation waits for Open Anyway" {
             let big = "0123456789012345678901234567890\n".repeat(40000)
             assert (try write("$remote_root/large.txt", big)).is_ok()
             a.connect_remote("box", remote_root)
+            remote_settle(mut a)
             a.settings = Settings.parse("{ \"workbench.editorLargeFileConfirmation\": 1 }")
-            assert !a.open("$remote_root/large.txt")
+            let _ = a.open("$remote_root/large.txt")
+            remote_settle(mut a)
             assert a.page_here() == "large:$remote_root/large.txt"
             a.focus = .Editor
             a.keys("enter")
+            remote_settle(mut a)
             assert a.page_here().is_empty() && a.text() == big
+        }?
+    }
+}
+
+test "remote: listing, opening and saving run non-blocking via errand" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.with_fake_ssh(dir)
+            let root = "$dir/remote/async"
+            assert (try std.sys.Fs.make_dir_all("$root/sub")).is_ok()
+            assert (try write("$root/a.txt", "hello\n")).is_ok()
+            assert (try write("$root/sub/b.txt", "world\n")).is_ok()
+            a.connect_remote("box", root)
+            // Connecting queues an errand without blocking the caller.
+            assert !a.remote.connected() && a.remote_busy() && !a.errands.is_empty()
+            a.paint()
+            remote_settle(mut a)
+            assert a.remote.connected() && !a.remote_busy() && a.rows.len() == 2
+            // Refreshing the tree queues an errand without blocking.
+            assert (try write("$root/c.txt", "new\n")).is_ok()
+            a.run(.RefreshTree)
+            assert a.remote_busy() && row_at(a, "c.txt") is .None
+            remote_settle(mut a)
+            assert row_at(a, "c.txt") is .Some(_)
+            // Opening a remote file queues an errand without blocking.
+            let _ = a.open("$root/a.txt")
+            assert a.remote_busy() && a.files.is_empty()
+            a.paint()
+            remote_settle(mut a)
+            assert a.files.len() == 1 && a.text() == "hello\n"
+            // Saving queues an errand without blocking; typing while in flight keeps the newer edit dirty.
+            a.focus = .Editor
+            a.types("one ")
+            a.keys("cmd+s")
+            assert a.remote_busy() && a.remote_saving(a.files[0].id) && a.files[0].doc.dirty()
+            a.types("two ")
+            a.paint()
+            remote_settle(mut a)
+            assert (try std.sys.Fs.read_text("$root/a.txt")).ok() == .Some("one hello\n")
+            assert a.text() == "one two hello\n" && a.files[0].doc.dirty()
+            a.keys("cmd+s")
+            remote_settle(mut a)
+            assert !a.files[0].doc.dirty() && (try std.sys.Fs.read_text("$root/a.txt")).ok() == .Some("one two hello\n")
+        }?
+    }
+}
+
+test "remote: Quick Open lists, fuzzy-ranks and opens remote files" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.with_fake_ssh(dir)
+            let root = "$dir/remote/quick"
+            assert (try std.sys.Fs.make_dir_all("$root/sub")).is_ok()
+            assert (try std.sys.Fs.make_dir_all("$root/deep/nested")).is_ok()
+            assert (try std.sys.Fs.make_dir_all("$root/.git")).is_ok()
+            assert (try write("$root/alpha.txt", "alpha\n")).is_ok()
+            assert (try write("$root/sub/hello_world.txt", "hw line\n")).is_ok()
+            assert (try write("$root/deep/nested/target.txt", "first\nsecond line\nthird\n")).is_ok()
+            assert (try write("$root/.git/HEAD", "ref: refs/heads/main\n")).is_ok()
+            a.connect_remote("box", root)
+            remote_settle(mut a)
+            a.keys("cmd+p")
+            assert a.picker is .Some(_) && a.lister.running
+            remote_settle(mut a)
+            assert !a.lister.running && a.lister.files.len() == 3
+            assert !a.lister.files.any({ (p: str) -> bool => p.contains(".git") })
+            a.types("hw")
+            assert a.picker is .Some(p) && !p.picks.is_empty() && p.picks[0].label == "hello_world.txt"
+            a.keys("enter")
+            remote_settle(mut a)
+            assert a.text() == "hw line\n" && a.files[0].path == "$root/sub/hello_world.txt"
+            // Quick Open also supports :line:col on remote files.
+            a.keys("cmd+p")
+            remote_settle(mut a)
+            a.types("target.txt:2:4")
+            a.keys("enter")
+            remote_settle(mut a)
+            let .Some(hi) = a.here() else { assert false; return }
+            assert a.files[hi].path == "$root/deep/nested/target.txt"
+            let cur = a.files[hi].doc.cursor().head
+            assert a.files[hi].doc.buf.line_of(cur) == 1 && cur - a.files[hi].doc.buf.line_start(1) == 3
+        }?
+    }
+}
+
+test "remote: explorer create, rename and delete with confirmation" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.with_fake_ssh(dir)
+            let root = "$dir/remote/fs"
+            assert (try std.sys.Fs.make_dir_all("$root/sub")).is_ok()
+            assert (try write("$root/keep.txt", "keep\n")).is_ok()
+            assert (try write("$root/sub/inside.txt", "inside\n")).is_ok()
+            a.connect_remote("box", root)
+            remote_settle(mut a)
+            // Create a nested file from the explorer.
+            a.row = .None
+            a.run(.TreeFile)
+            assert a.focus == (Focus.In { field: .Name })
+            a.types("fresh/note.txt")
+            a.keys("enter")
+            remote_settle(mut a)
+            assert (try std.sys.Fs.stat("$root/fresh/note.txt")).is_ok()
+            assert row_at(a, "fresh") is .Some(_) && row_at(a, "note.txt") is .Some(_)
+            assert a.files.any({ (f: File) -> bool => f.path == "$root/fresh/note.txt" })
+            // Create a folder.
+            a.row = row_at(a, "fresh")
+            a.run(.TreeFolder)
+            a.types("empty_dir")
+            a.keys("enter")
+            remote_settle(mut a)
+            assert (try std.sys.Fs.stat("$root/fresh/empty_dir")) is .Ok(st) && st.kind is .Dir
+            assert row_at(a, "empty_dir") is .Some(_)
+            // Rename the created file (the extension stays unselected, as upstream does) and verify the open tab follows it.
+            a.row = row_at(a, "note.txt")
+            a.run(.Rename)
+            a.types("renamed")
+            a.keys("enter")
+            remote_settle(mut a)
+            assert (try std.sys.Fs.stat("$root/fresh/note.txt")).is_err()
+            assert (try std.sys.Fs.stat("$root/fresh/renamed.txt")).is_ok()
+            assert row_at(a, "renamed.txt") is .Some(_)
+            assert a.files.any({ (f: File) -> bool => f.path == "$root/fresh/renamed.txt" })
+            // Rename a folder and verify open files under it follow the new path.
+            a.row = row_at(a, "fresh")
+            a.run(.Rename)
+            a.types("moved_dir")
+            a.keys("enter")
+            remote_settle(mut a)
+            assert (try std.sys.Fs.stat("$root/fresh")).is_err()
+            assert (try std.sys.Fs.stat("$root/moved_dir/renamed.txt")).is_ok()
+            assert a.files.any({ (f: File) -> bool => f.path == "$root/moved_dir/renamed.txt" })
+            // Destructive delete always asks for confirmation first; cancelling keeps the file.
+            a.row = row_at(a, "renamed.txt")
+            a.run(.Delete)
+            assert a.question is .Some(q) && q.title.contains("permanently delete")
+            a.keys("escape")
+            assert a.question is .None
+            assert (try std.sys.Fs.stat("$root/moved_dir/renamed.txt")).is_ok()
+            // Deleting a file with unsaved changes asks about unsaved changes first.
+            let _ = a.open("$root/moved_dir/renamed.txt")
+            remote_settle(mut a)
+            a.focus = .Editor
+            a.types("unsaved")
+            a.focus = .Tree
+            a.row = row_at(a, "renamed.txt")
+            a.run(.Delete)
+            assert a.question is .Some(q) && q.title.contains("unsaved changes")
+            a.keys("escape")
+            assert (try std.sys.Fs.stat("$root/moved_dir/renamed.txt")).is_ok()
+            // Confirming delete removes the file from host and explorer.
+            a.run(.Delete)
+            assert a.question is .Some(_)
+            a.answer(0)
+            remote_settle(mut a)
+            assert (try std.sys.Fs.stat("$root/moved_dir/renamed.txt")).is_err()
+            assert row_at(a, "renamed.txt") is .None
+            // Deleting a folder asks irreversible confirmation and removes its contents.
+            a.row = row_at(a, "sub")
+            a.run(.Delete)
+            assert a.question is .Some(q) && q.title.contains("'sub' and its contents")
+            a.answer(0)
+            remote_settle(mut a)
+            assert (try std.sys.Fs.stat("$root/sub")).is_err()
+            assert row_at(a, "sub") is .None
+        }?
+    }
+}
+
+test "remote: folder search searches remote files over ssh and opens matches" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.with_fake_ssh(dir)
+            let root = "$dir/remote/search"
+            assert (try std.sys.Fs.make_dir_all("$root/sub")).is_ok()
+            assert (try std.sys.Fs.make_dir_all("$root/.git")).is_ok()
+            assert (try write("$root/alpha.txt", "first needle here\nneedless line\n")).is_ok()
+            assert (try write("$root/sub/beta.txt", "other\nfind NEEDLE again\nnum 42\n")).is_ok()
+            assert (try write("$root/.git/HEAD", "needle in git\n")).is_ok()
+            a.connect_remote("box", root)
+            remote_settle(mut a)
+            a.keys("cmd+shift+f")
+            assert a.panel is .Search && a.focus == (Focus.In { field: .Look })
+            a.types("needle")
+            remote_settle(mut a)
+            assert !a.look.running && a.look.total == 3 && a.look.found.len() == 2
+            assert !a.look.found.any({ (f: LookFile) -> bool => f.path.contains(".git") })
+            // Whole-word toggle drops "needless".
+            a.flip_look(1)
+            remote_settle(mut a)
+            assert a.look.total == 2 && a.look.found.len() == 2
+            // Case-sensitive toggle narrows to lowercase match only.
+            a.flip_look(0)
+            remote_settle(mut a)
+            assert a.look.total == 1 && a.look.found[0].path == "$root/alpha.txt"
+            // Clicking / taking a result opens the remote file at the matched line and column.
+            a.take_look(1)
+            remote_settle(mut a)
+            let .Some(hi) = a.here() else { assert false; return }
+            assert a.files[hi].path == "$root/alpha.txt"
+            let sel = a.files[hi].doc.cursor()
+            assert a.files[hi].doc.buf.text(sel.from(), sel.to()) == "needle"
+            assert a.files[hi].doc.buf.line_of(sel.from()) == 0 && sel.from() == 6
+            // Dirty open buffers are searched in memory instead of stale disk text.
+            a.focus = .Editor
+            a.files[hi].doc.set_cursor(0)
+            a.types("prefix ")
+            a.look_again(false)
+            remote_settle(mut a)
+            assert a.look.total == 1 && a.look.found[0].hits[0].col == 13
+            // Regex and include filters work over remote search.
+            a.flip_look(0)
+            a.flip_look(1)
+            a.flip_look(2)
+            a.look.what = field("\\d+")
+            a.look.details = true
+            a.look.only = field("sub/**")
+            a.look_again(false)
+            remote_settle(mut a)
+            assert a.look.total == 1 && a.look.found.len() == 1 && a.look.found[0].path == "$root/sub/beta.txt" && a.look.found[0].hits[0].text == "42"
         }?
     }
 }

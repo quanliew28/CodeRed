@@ -21,6 +21,21 @@ pub const SSH_CONFIG_MAX_HOSTS: u64 = 2000
 @derive(Eq)
 pub struct SshHost { pub alias: str, pub hostname: str = "", pub user: str = "", pub port: u64 = 0 }
 
+/// In-flight SSH errands for a remote workspace.
+pub enum RemoteJob {
+    Home { target: str, given: str, gen: u64 }
+    CheckRoot { target: str, root: str, gen: u64 }
+    ListDir { dir: str, gen: u64 }
+    Read { path: str, peek: bool, ungated: bool, replace_id: u64, line: Option<u64>, col: u64, to_line: Option<u64>, to_col: u64, hit: Option<LookHit>, reload_id: u64, gen: u64 }
+    Write { file_id: u64, path: str, version: u64, raw: Vec<u8>, auto: bool, gen: u64 }
+    QuickFiles { gen: u64, quick_gen: u64 }
+    MkFile { path: str, gen: u64 }
+    MkDir { path: str, gen: u64 }
+    Rename { from: str, to: str, gen: u64 }
+    Delete { path: str, dir: bool, gen: u64 }
+    Search { gen: u64, search_gen: u64, quick: bool }
+}
+
 /// The remote connection of this window. Empty `host` means a local window.
 pub struct Remote {
     /// The name shown in `SSH: <host>` and `${remoteName}`, usually the alias.
@@ -34,6 +49,17 @@ pub struct Remote {
     pub port: u64 = 0
     /// Why the last listing failed, if it did.
     pub problem: str = ""
+    /// Monotonic generation so stale errands from an earlier connection are ignored.
+    pub gen: u64 = 0
+    /// In-flight remote errands.
+    pub jobs: Vec<(u64, RemoteJob)> = []
+    /// Cached listings of remote folders, keyed by path.
+    pub dir_entries: Map<str, Vec<RemoteEntry>> = Map.new()
+    /// Path to select in the explorer tree once its listing arrives.
+    pub select_after: str = ""
+    /// Monotonic search and Quick Open generations so superseded errands are ignored.
+    pub search_gen: u64 = 0
+    pub quick_gen: u64 = 0
 }
 
 pub fn Remote.connected(r: Remote) -> bool { !r.host.is_empty() && !r.target.is_empty() && !r.root.is_empty() }
@@ -443,6 +469,9 @@ cat -- "$f" || exit 4
     s
 }
 
+/// What one remote Quick Open listing may hold.
+pub const REMOTE_QUICK_MAX: u64 = 50_000
+
 pub fn write_script(path: str, expect: str) -> str {
     let s = "# codered-write\nf="
     s.push(quote_posix(path))
@@ -469,6 +498,128 @@ printf 'CODERED1 %s\n' "$st"
     s
 }
 
+pub fn files_script(dir: str, follow: bool) -> str {
+    let s = "# codered-files\nd="
+    s.push(quote_posix(dir))
+    s.push("\nfollow=")
+    s.push(if follow { "1" } else { "0" })
+    s.push("\n")
+    s.push(r#"[ -d "$d" ] || { echo 'Not a folder.' >&2; exit 4; }
+cd -- "$d" || { echo 'Cannot open the folder.' >&2; exit 4; }
+if [ "$follow" = "1" ]; then
+  find -L . -name .git -prune -o -type f -exec printf '%s\000' {} +
+else
+  find . -name .git -prune -o \( -type f -o -type l \) -exec printf '%s\000' {} +
+fi
+exit 0
+"#)
+    s
+}
+
+pub fn mkfile_script(dir: str, path: str) -> str {
+    let s = "# codered-mkfile\nd="
+    s.push(quote_posix(dir))
+    s.push("\np=")
+    s.push(quote_posix(path))
+    s.push("\n")
+    s.push(r#"if [ -e "$p" ] || [ -L "$p" ]; then echo 'Already exists.' >&2; exit 5; fi
+mkdir -p -- "$d" || exit 2
+(set -C; : > "$p") || { echo 'Already exists.' >&2; exit 5; }
+exit 0
+"#)
+    s
+}
+
+pub fn mkdir_script(path: str) -> str {
+    let s = "# codered-mkdir\np="
+    s.push(quote_posix(path))
+    s.push("\n")
+    s.push(r#"if [ -e "$p" ] || [ -L "$p" ]; then echo 'Already exists.' >&2; exit 5; fi
+mkdir -p -- "$p" || exit 2
+exit 0
+"#)
+    s
+}
+
+pub fn rename_script(from: str, to: str) -> str {
+    let s = "# codered-rename\nfrom="
+    s.push(quote_posix(from))
+    s.push("\nto=")
+    s.push(quote_posix(to))
+    s.push("\n")
+    s.push(r#"[ -e "$from" ] || [ -L "$from" ] || { echo 'It is no longer on the remote host.' >&2; exit 4; }
+if [ "$from" != "$to" ] && { [ -e "$to" ] || [ -L "$to" ]; }; then
+  if [ "$from" -ef "$to" ] 2>/dev/null; then
+    :
+  else
+    echo 'Already exists.' >&2; exit 5
+  fi
+fi
+mv -- "$from" "$to" || exit 2
+if [ -d "$to" ]; then printf 'd\n'; else printf 'f\n'; fi
+"#)
+    s
+}
+
+pub fn delete_script(path: str) -> str {
+    let s = "# codered-delete\np="
+    s.push(quote_posix(path))
+    s.push("\n")
+    s.push(r#"[ -e "$p" ] || [ -L "$p" ] || { echo 'It is no longer on the remote host.' >&2; exit 4; }
+if [ -d "$p" ] && [ ! -L "$p" ]; then rm -rf -- "$p" || exit 2; else rm -f -- "$p" || exit 2; fi
+exit 0
+"#)
+    s
+}
+
+priv fn grep_regex_pat(pat: str) -> str {
+    pat.replace("\\d", "[0-9]").replace("\\w", "[[:alnum:]_]").replace("\\s", "[[:space:]]")
+}
+
+pub fn search_script(dir: str, pat: str, fixed: bool, icase: bool, word: bool, follow: bool) -> str {
+    let gpat = if fixed { pat.clone() } else { grep_regex_pat(pat) }
+    let s = "# codered-search\nd="
+    s.push(quote_posix(dir))
+    s.push("\npat=")
+    s.push(quote_posix(pat))
+    s.push("\ngpat=")
+    s.push(quote_posix(gpat))
+    s.push("\nfixed=")
+    s.push(if fixed { "1" } else { "0" })
+    s.push("\nicase=")
+    s.push(if icase { "1" } else { "0" })
+    s.push("\nword=")
+    s.push(if word { "1" } else { "0" })
+    s.push("\nfollow=")
+    s.push(if follow { "1" } else { "0" })
+    s.push("\n")
+    s.push(r#"[ -d "$d" ] || { echo 'Not a folder.' >&2; exit 4; }
+cd -- "$d" || { echo 'Cannot open the folder.' >&2; exit 4; }
+if command -v rg >/dev/null 2>&1; then
+  set -- --no-heading --with-filename --line-number --no-messages --color=never --hidden --glob '!.git'
+  [ "$fixed" = "1" ] && set -- "$@" -F
+  [ "$icase" = "1" ] && set -- "$@" -i
+  [ "$word" = "1" ] && set -- "$@" -w
+  [ "$follow" = "1" ] && set -- "$@" -L
+  rg "$@" -- "$pat" .
+  r=$?
+  [ "$r" -le 1 ] && exit 0
+  exit "$r"
+fi
+gopts="-HnI"
+[ "$fixed" = "1" ] && gopts="$gopts -F" || gopts="$gopts -E"
+[ "$icase" = "1" ] && gopts="$gopts -i"
+[ "$word" = "1" ] && gopts="$gopts -w"
+if [ "$follow" = "1" ]; then
+  find -L . -name .git -prune -o -type f -exec sh -c 'opts="$1"; pat="$2"; shift 2; grep $opts -- "$pat" /dev/null "$@"; r=$?; [ "$r" -le 1 ]' _ "$gopts" "$gpat" {} +
+else
+  find . -name .git -prune -o -type f -exec sh -c 'opts="$1"; pat="$2"; shift 2; grep $opts -- "$pat" /dev/null "$@"; r=$?; [ "$r" -le 1 ]' _ "$gopts" "$gpat" {} +
+fi
+exit $?
+"#)
+    s
+}
+
 /// What an interactive terminal on the host runs: the login shell in the remote folder.
 pub fn login_script(root: str) -> str {
     let s = "cd -- "
@@ -485,23 +636,24 @@ pub fn App.remote_term_launch(a: App) -> Launch {
     Launch { name: "SSH: ${a.remote.host}", program, args, cwd: if !a.user_home.is_empty() { a.user_home.clone() } else { a.home.clone() } }
 }
 
-/// Runs the remote home command and returns the host's login folder.
-pub fn App.remote_home(a: App, target: str) -> Result<str, str> needs { std.sys.Process } {
-    let r = ssh_capture(a, target, home_script(), 16_384)
-    if r.timed_out || r.cut || r.code != 0 { return .Err(ssh_problem(r)) }
-    let text = std.text.from_utf8_lossy(r.out)
+priv fn parse_remote_home(out: Vec<u8>) -> Result<str, str> {
+    let text = std.text.from_utf8_lossy(out)
     let line = ""
     for l in text.lines() { if !l.trim().is_empty() { line = l.trim(); break } }
     if line.is_empty() || !valid_remote_path(line) { return .Err("The host didn't say where your home folder is.") }
     .Ok(tidy_path(clean(line)))
 }
 
+/// Runs the remote home command and returns the host's login folder.
+pub fn App.remote_home(a: App, target: str) -> Result<str, str> needs { std.sys.Process } {
+    let r = ssh_capture(a, target, home_script(), 16_384)
+    if r.timed_out || r.cut || r.code != 0 { return .Err(ssh_problem(r)) }
+    parse_remote_home(r.out)
+}
+
 pub struct RemoteEntry { pub name: str, pub dir: bool }
 
-pub fn App.remote_list(a: App, target: str, dir: str) -> Result<Vec<RemoteEntry>, str> needs { std.sys.Process } {
-    let r = ssh_capture(a, target, list_script(dir), REMOTE_LIST_BYTES)
-    if r.timed_out || r.cut || r.code != 0 { return .Err(ssh_problem(r)) }
-    let data = r.out
+priv fn parse_remote_list(data: [u8]) -> Result<Vec<RemoteEntry>, str> {
     let entries: Vec<RemoteEntry> = []
     let i: u64 = 0
     while i < data.len() {
@@ -522,6 +674,82 @@ pub fn App.remote_list(a: App, target: str, dir: str) -> Result<Vec<RemoteEntry>
     .Ok(entries)
 }
 
+pub fn App.remote_list(a: App, target: str, dir: str) -> Result<Vec<RemoteEntry>, str> needs { std.sys.Process } {
+    let r = ssh_capture(a, target, list_script(dir), REMOTE_LIST_BYTES)
+    if r.timed_out || r.cut || r.code != 0 { return .Err(ssh_problem(r)) }
+    parse_remote_list(r.out)
+}
+
+// --- async errand helpers ---------------------------------------------------------------------------
+
+pub fn App.remote_busy(a: App) -> bool { !a.remote.jobs.is_empty() }
+
+pub fn App.remote_has_errand(a: App, id: u64) -> bool {
+    for (jid, _) in a.remote.jobs { if jid == id { return true } }
+    false
+}
+
+pub fn App.remote_saving(a: App, file_id: u64) -> bool {
+    for (_, j) in a.remote.jobs {
+        if j is .Write { file_id: fid, .. } && fid == file_id { return true }
+    }
+    false
+}
+
+pub fn App.remote_reloading(a: App, file_id: u64) -> bool {
+    for (_, j) in a.remote.jobs {
+        if j is .Read { reload_id: rid, .. } && rid == file_id { return true }
+    }
+    false
+}
+
+priv fn App.remote_listing_dir(a: App, dir: str) -> bool {
+    for (_, j) in a.remote.jobs {
+        if j is .ListDir { dir: d, gen } && d == dir && gen == a.remote.gen { return true }
+    }
+    false
+}
+
+/// Drops queued remote errands not yet started and invalidates any in-flight ones.
+pub fn App.cancel_remote_errands(mut a: App) {
+    a.errands = [e.clone() for e in a.errands if !e.lane.starts_with("remote-")]
+    a.remote.jobs.clear()
+}
+
+priv fn done_problem(d: Done) -> str {
+    if !d.err.trim().is_empty() {
+        for l in d.err.lines() {
+            let t = l.trim()
+            if !t.is_empty() { return t.clone() }
+        }
+    }
+    "SSH ended with code ${d.code}."
+}
+
+priv fn App.queue_remote(mut a: App, lane: str, target: str, script: str, move input: Vec<u8>, move job: RemoteJob) -> u64 {
+    a.errand_ids += 1
+    let id = a.errand_ids
+    let argv = ssh_argv(a, target, script, false)
+    a.errands.push(Errand { id, lane: lane.clone(), argv, dir: "", env: [], input: move input })
+    a.remote.jobs.push((id, move job))
+    id
+}
+
+priv fn App.drop_queued_lane(mut a: App, lane: str) {
+    let keep_ids = [e.id for e in a.errands if e.lane != lane]
+    a.errands = [e.clone() for e in a.errands if e.lane != lane]
+    a.remote.jobs = [(id, j.clone()) for (id, j) in a.remote.jobs if !a.errands_dropped(id, lane, keep_ids)]
+}
+
+priv fn App.errands_dropped(a: App, id: u64, lane: str, keep_ids: Vec<u64>) -> bool {
+    if keep_ids.contains(id) { return false }
+    for (_, j) in a.remote.jobs {
+        if lane == "remote-search" && j is .Search { .. } { return true }
+        if lane == "remote-quick" && j is .QuickFiles { .. } { return true }
+    }
+    false
+}
+
 // --- connecting, the explorer and closing -----------------------------------------------------------
 
 /// Connects to `host` and opens `path` there, after any unsaved files have had their say.
@@ -534,24 +762,51 @@ pub fn App.connect_remote(mut a: App, host: str, path: str) needs { std.sys.Fs, 
     a.go_on()
 }
 
-/// Does the work after unsaved files are dealt with.
-pub fn App.begin_remote(mut a: App, host: str, path: str) needs { std.sys.Fs, std.sys.Process } {
+priv fn resolve_remote_root(given: str, home: str) -> str {
+    let absolute = given.starts_with("/") || (given.len() > 1 && given.byte(1) == ':')
+    if given.is_empty() || given == "~" { home.clone() }
+    else if given.starts_with("~/") { tidy_path(join(home, given[2..].clone())) }
+    else if absolute { tidy_path(clean(given)) }
+    else { tidy_path(join(home, given)) }
+}
+
+/// Starts connecting asynchronously via `errand` after unsaved files are dealt with.
+pub fn App.begin_remote(mut a: App, host: str, path: str) {
     let (target, extra) = split_target(host)
     let given = if !path.is_empty() { path.clone() } else { extra.clone() }
     if !valid_target(target) || !valid_remote_path(given) { a.say_error("That host or folder can't be used."); return }
+    a.remote.gen += 1
+    let gen = a.remote.gen
     let absolute = given.starts_with("/") || (given.len() > 1 && given.byte(1) == ':')
     let needs_home = given.is_empty() || given == "~" || given.starts_with("~/") || !absolute
-    let home = if needs_home {
-        match a.remote_home(target) { .Ok(h) => h, .Err(why) => { a.say_error("Couldn't connect to $target. $why"); return } }
-    } else { "" }
-    let root = if given.is_empty() || given == "~" { home.clone() } else if given.starts_with("~/") { tidy_path(join(home.clone(), given[2..].clone())) } else if absolute { tidy_path(clean(given)) } else { tidy_path(join(home.clone(), given)) }
-    if root.is_empty() || !root.starts_with("/") && !(root.len() > 1 && root.byte(1) == ':') { a.say_error("Couldn't connect to $target. The folder path isn't whole."); return }
-    // It has to be a folder there before the window moves onto it.
-    match a.remote_list(target, root) { .Ok(_) => (), .Err(why) => { a.say_error("Can't open the remote folder $root. $why"); return } }
+    if needs_home {
+        let _ = a.queue_remote("remote-connect", target.clone(), home_script(), [], .Home { target, given, gen })
+    } else {
+        let root = resolve_remote_root(given, "")
+        if root.is_empty() || (!root.starts_with("/") && !(root.len() > 1 && root.byte(1) == ':')) {
+            a.say_error("Couldn't connect to $target. The folder path isn't whole.")
+            return
+        }
+        let _ = a.queue_remote("remote-connect", target.clone(), list_script(root.clone()), [], .CheckRoot { target, root, gen })
+    }
+    a.stale = true
+}
+
+priv fn App.finish_remote_connect(mut a: App, target: str, root: str, move initial: Vec<RemoteEntry>, gen: u64) needs { std.sys.Fs, std.sys.Process } {
+    if gen != a.remote.gen { return }
     let known = a.find_ssh_host(target)
-    let label = if known is .Some(_) { target.clone() } else { target.clone() }
     a.set_root("")
-    let h = Remote { host: label, target: target.clone(), root: root.clone(), hostname: match known { .Some(x) => x.hostname.clone(), .None => "" }, user: match known { .Some(x) => x.user.clone(), .None => "" }, port: match known { .Some(x) => x.port, .None => 0 } }
+    let active_gen = a.remote.gen
+    let h = Remote {
+        host: target.clone()
+        target: target.clone()
+        root: root.clone()
+        hostname: match known { .Some(x) => x.hostname.clone(), .None => "" }
+        user: match known { .Some(x) => x.user.clone(), .None => "" }
+        port: match known { .Some(x) => x.port, .None => 0 }
+        gen: active_gen
+    }
+    h.dir_entries.insert(root.clone(), move initial)
     a.remote = move h
     a.root = root.clone()
     let _ = a.opened.insert(root.clone())
@@ -567,38 +822,69 @@ pub fn App.close_remote(mut a: App) needs { std.sys.Fs, std.os.Libc, std.sys.Pro
     a.open_folder("")
 }
 
-fn App.list_remote_into(mut a: App, dir: str, depth: u64, mut out: Vec<Row>) needs { std.sys.Process } {
+priv fn App.build_remote_rows_into(a: App, dir: str, depth: u64, mut out: Vec<Row>) {
     if depth >= 20 || out.len() >= REMOTE_LIST_MAX { return }
+    let .Some(list) = a.remote.dir_entries.lookup(dir) else { return }
+    let how = a.settings.lexical()
+    let ordered = list.clone()
+    ordered.sort_by({ (x: RemoteEntry, y: RemoteEntry) -> Ordering => if x.dir != y.dir { if x.dir { .Less } else { .Greater } } else if a.settings.sort_reverse { codered.core.name_order(y.name, x.name, how) } else { codered.core.name_order(x.name, y.name, how) } })
+    for e in ordered {
+        let path = join(dir, e.name)
+        let open = e.dir && a.opened.contains(path)
+        out.push(Row { path: path.clone(), name: e.name.clone(), depth, dir: e.dir, open })
+        if open && out.len() < REMOTE_LIST_MAX { a.build_remote_rows_into(path, depth + 1, mut out) }
+    }
+}
+
+priv fn App.rebuild_remote_rows(mut a: App) {
+    let pick = std.mem.take(mut a.remote.select_after)
+    let keep: Option<str> = if !pick.is_empty() { .Some(pick) } else { match a.row { .Some(i) => if i < a.rows.len() { .Some(a.rows[i].path.clone()) } else { .None }, .None => .None } }
+    let rows: Vec<Row> = []
+    if !a.root.is_empty() { a.build_remote_rows_into(a.root.clone(), 0, mut rows) }
+    a.rows = move rows
+    a.row = .None
+    if keep is .Some(p) { for i in 0..a.rows.len() { if a.rows[i].path == p { a.row = .Some(i); break } } }
+    a.stale = true
+}
+
+priv fn App.queue_remote_list_dir(mut a: App, dir: str) {
+    if !a.remote.connected() || a.remote_listing_dir(dir) { return }
     let target = a.remote.target.clone()
-    let got = a.remote_list(target, dir)
-    match got {
-        .Err(why) => {
-            if a.remote.problem != why { a.remote.problem = why.clone(); a.say_error("The remote folder couldn't be read. $why") }
-            return
-        }
-        .Ok(list) => {
-            a.remote.problem = ""
-            let how = a.settings.lexical()
-            let ordered = list
-            ordered.sort_by({ (x: RemoteEntry, y: RemoteEntry) -> Ordering => if x.dir != y.dir { if x.dir { .Less } else { .Greater } } else if a.settings.sort_reverse { codered.core.name_order(y.name, x.name, how) } else { codered.core.name_order(x.name, y.name, how) } })
-            for e in ordered {
-                let path = join(dir, e.name)
-                let open = e.dir && a.opened.contains(path)
-                out.push(Row { path: path.clone(), name: e.name.clone(), depth, dir: e.dir, open })
-                if open && out.len() < REMOTE_LIST_MAX { a.list_remote_into(path, depth + 1, mut out) }
-            }
+    let gen = a.remote.gen
+    let _ = a.queue_remote("remote-tree", target, list_script(dir.clone()), [], .ListDir { dir: dir.clone(), gen })
+}
+
+priv fn App.queue_missing_remote_dirs(mut a: App, dir: str, depth: u64) {
+    if depth >= 20 { return }
+    let .Some(list) = a.remote.dir_entries.lookup(dir) else { a.queue_remote_list_dir(dir); return }
+    for e in list {
+        if e.dir {
+            let path = join(dir, e.name)
+            if a.opened.contains(path) { a.queue_missing_remote_dirs(path, depth + 1) }
         }
     }
 }
 
-pub fn App.load_remote_tree(mut a: App) needs { std.sys.Process } {
-    let keep: Option<str> = match a.row { .Some(i) => if i < a.rows.len() { .Some(a.rows[i].path.clone()) } else { .None }, .None => .None }
-    let rows: Vec<Row> = []
-    if !a.root.is_empty() { a.list_remote_into(a.root.clone(), 0, mut rows) }
-    a.rows = move rows
-    a.row = .None
-    if keep is .Some(p) { for i in 0..a.rows.len() { if a.rows[i].path == p { a.row = .Some(i) } } }
-    a.stale = true
+/// Rebuilds the remote tree from cache and asynchronously fetches any uncached open folders.
+pub fn App.load_remote_tree(mut a: App) {
+    if !a.remote.connected() || a.root.is_empty() { return }
+    a.rebuild_remote_rows()
+    a.queue_missing_remote_dirs(a.root.clone(), 0)
+}
+
+/// Re-fetches a single remote folder asynchronously.
+pub fn App.refresh_remote_dir(mut a: App, dir: str) {
+    if !a.remote.connected() || dir.is_empty() { return }
+    a.queue_remote_list_dir(dir)
+}
+
+/// Re-fetches the remote root and all currently open folders asynchronously.
+pub fn App.refresh_remote_tree(mut a: App) {
+    if !a.remote.connected() || a.root.is_empty() { return }
+    a.queue_remote_list_dir(a.root.clone())
+    for d in a.opened.items_view() {
+        if d != a.root && within(d, a.root) { a.queue_remote_list_dir(d.clone()) }
+    }
 }
 
 // --- files over ssh ---------------------------------------------------------------------------------
@@ -630,6 +916,17 @@ priv fn split_header(out: Vec<u8>, with_body: bool) -> Result<(Stamp, Vec<u8>, b
     .Ok((Stamp { modified: modified.to_i64(), len }, move body, line.trim().ends_with(" locked")))
 }
 
+priv fn parse_remote_read(d: Done) -> Result<(Vec<u8>, Stamp, bool), str> {
+    if d.code == 6 { return .Err("It is too large to open from a remote host.") }
+    if d.code == 4 { return .Err("It isn't there or can't be read.") }
+    if d.code != 0 { return .Err(done_problem(d)) }
+    if d.out.len() > REMOTE_FILE_MAX + 4096 { return .Err("The answer from the host was too large.") }
+    match split_header(d.out, true) {
+        .Ok((stamp, body, locked)) => if body.len() != stamp.len { .Err("The file came back shorter than the host said.") } else { .Ok((body, stamp, locked)) }
+        .Err(why) => .Err(why)
+    }
+}
+
 /// The file's bytes, its stamp, and whether its owner may not write it.
 pub fn App.remote_read(a: App, target: str, path: str) -> Result<(Vec<u8>, Stamp, bool), str> needs { std.sys.Process } {
     let r = ssh_capture(a, target, read_script(path), REMOTE_FILE_MAX + 4096)
@@ -643,34 +940,14 @@ pub fn App.remote_read(a: App, target: str, path: str) -> Result<(Vec<u8>, Stamp
     }
 }
 
-pub fn App.remote_write(a: App, target: str, path: str, bytes: Vec<u8>, overwrite: bool, was: Stamp) -> Result<Stamp, SaveError> needs { std.sys.Process } {
-    let expect = if overwrite { "*" } else { "${was.modified} ${was.len}" }
-    let r = ssh_feed(a, target, write_script(path, expect), bytes, 4096)
-    if r.timed_out || r.cut { return .Err(.Failed { why: ssh_problem(r) }) }
-    if r.code == 3 { return .Err(.Changed) }
-    if r.code != 0 { return .Err(.Failed { why: ssh_problem(r) }) }
-    match split_header(r.out, false) {
-        .Ok((stamp, _, _)) => .Ok(stamp)
-        .Err(why) => .Err(.Failed { why })
-    }
-}
-
-pub fn App.save_remote(mut a: App, path: str, raw: Vec<u8>, overwrite: bool, was: Stamp) -> Result<Stamp, SaveError> needs { std.sys.Process } {
-    let target = a.remote.target.clone()
-    a.remote_write(target, path, raw, overwrite, was)
-}
-
-pub fn App.reload_remote(mut a: App, i: u64) needs { std.sys.Process } {
+priv fn App.apply_remote_reload(mut a: App, i: u64, bytes: Vec<u8>, stamp: Stamp, locked: bool) {
     let path = a.files[i].path.clone()
-    let target = a.remote.target.clone()
-    let got = a.remote_read(target, path)
-    let (bytes, stamp, locked) = match got { .Ok(x) => x, .Err(why) => { let n = a.files[i].name.clone(); a.say_error("Can't read $n from the remote host. $why"); return } }
     let f = a.format_of(i)
     let want = if a.files[i].chosen { a.files[i].encoding.clone() } else { "" }
     let usual = if f.guess && want.is_empty() { guessed_or(bytes, f.encoding, f.candidates) } else { f.encoding.clone() }
     let encoding = encoding_of(bytes, want, usual)
     let good = true
-    let raw = bytes
+    let raw = bytes.clone()
     if encoding != "utf8" || (try std.bytes.validate_utf8(raw)).is_err() {
         let (text, fine) = codered.core.decode(encoding, raw)
         raw = move text
@@ -696,19 +973,17 @@ pub fn App.reload_remote(mut a: App, i: u64) needs { std.sys.Process } {
     a.stale = true
 }
 
-pub fn App.load_remote_file(mut a: App, path: str) -> Option<u64> needs { std.sys.Process, std.sys.Fs } {
-    let target = a.remote.target.clone()
-    let got = a.remote_read(target, path)
-    let (bytes, stamp, locked) = match got { .Ok(x) => x, .Err(why) => { a.say_error("Can't open ${base_name(path)}. $why"); return .None } }
-    if a.past_limit(bytes.len()) {
+priv fn App.install_remote_file(mut a: App, path: str, bytes: Vec<u8>, stamp: Stamp, locked: bool, peek: bool, ungated: bool) -> Option<u64> needs { std.sys.Fs } {
+    if !ungated && a.past_limit(bytes.len()) {
         a.open_page("large:$path", base_name(path), "The file is not displayed in the text editor because it is very large (${bytes.len() / 1024}KB).")
+        if peek && a.settings.preview && !a.groups[a.group].tabs.is_empty() { let at = a.groups[a.group].at; a.groups[a.group].tabs[at].preview = true }
         return .None
     }
     let how = a.format_at(path, language_id(a.highlighter(base_name(path), path, "").language))
     let usual = if how.guess { guessed_or(bytes, how.encoding, how.candidates) } else { how.encoding.clone() }
     let encoding = encoding_of(bytes, "", usual)
     let good = true
-    let raw = bytes
+    let raw = bytes.clone()
     if encoding != "utf8" || (try std.bytes.validate_utf8(raw)).is_err() {
         let (text, fine) = codered.core.decode(encoding, raw)
         raw = move text
@@ -726,29 +1001,512 @@ pub fn App.load_remote_file(mut a: App, path: str) -> Option<u64> needs { std.sy
     a.files[i].damaged = !good
     a.files[i].locked = locked
     if !good { a.say("${base_name(path)} isn't ${encoding_name(encoding)}. It's open read-only, with the unreadable parts shown as \u{FFFD}.") }
-    .Some(i)
+    .Some(a.files[i].id)
 }
 
-pub fn App.open_remote(mut a: App, given: str) -> bool needs { std.sys.Process, std.sys.Fs } {
-    let path = given.clone()
-    for f in a.files { if f.path == path { let id = f.id; a.show(id); return true } }
-    let .Some(i) = a.load_remote_file(path) else { return false }
+priv fn App.start_remote_read(mut a: App, path: str, peek: bool, ungated: bool, replace_id: u64, line: Option<u64>, col: u64, to_line: Option<u64>, to_col: u64, hit: Option<LookHit>, reload_id: u64) {
+    if !a.remote.connected() { return }
+    let gen = a.remote.gen
+    if reload_id == 0 {
+        for k in 0..a.remote.jobs.len() {
+            if a.remote.jobs[k].1 is .Read { path: p, reload_id: 0, gen: g, .. } && p == path && g == gen {
+                let keep_peek = a.remote.jobs[k].1 is .Read { peek: was_peek, .. } && was_peek && peek
+                a.remote.jobs[k].1 = .Read { path: path.clone(), peek: keep_peek, ungated, replace_id, line, col, to_line, to_col, hit: hit.clone(), reload_id: 0, gen }
+                return
+            }
+        }
+    }
+    let target = a.remote.target.clone()
+    let _ = a.queue_remote("remote-file:$path", target, read_script(path.clone()), [], .Read { path: path.clone(), peek, ungated, replace_id, line, col, to_line, to_col, hit: hit.clone(), reload_id, gen })
+}
+
+pub fn App.reload_remote(mut a: App, i: u64) {
+    if !a.remote.connected() || i >= a.files.len() { return }
+    let path = a.files[i].path.clone()
     let id = a.files[i].id
-    a.show(id)
-    true
+    a.start_remote_read(path, false, true, 0, .None, 1, .None, 1, .None, id)
 }
 
-pub fn App.peek_remote(mut a: App, given: str) -> bool needs { std.sys.Process, std.sys.Fs } {
+pub fn App.open_remote(mut a: App, given: str) -> bool {
+    let path = given.clone()
+    for f in a.files { if f.path == path { let id = f.id; a.show(id); a.remember(path); return true } }
+    a.start_remote_read(path, false, a.ungated, 0, .None, 1, .None, 1, .None, 0)
+    false
+}
+
+pub fn App.peek_remote(mut a: App, given: str) -> bool {
     if !a.settings.preview { return a.open_remote(given) }
     let path = given.clone()
-    let id: u64 = 0
-    for f in a.files { if f.path == path { id = f.id } }
-    if id == 0 {
-        let .Some(i) = a.load_remote_file(path) else { return false }
-        id = a.files[i].id
+    for f in a.files { if f.path == path { let id = f.id; a.peek_at(id); return true } }
+    a.start_remote_read(path, true, a.ungated, 0, .None, 1, .None, 1, .None, 0)
+    false
+}
+
+pub fn App.open_remote_at(mut a: App, path: str, peek: bool, place: Option<((u64, u64), (u64, u64))>) {
+    let (line, col, to_line, to_col): (Option<u64>, u64, Option<u64>, u64) = match place {
+        .Some((from, to)) => (.Some(from.0), from.1, if to == from { .None } else { .Some(to.0) }, to.1)
+        .None => (.None, 1, .None, 1)
     }
-    a.peek_at(id)
-    true
+    a.start_remote_read(path, peek, a.ungated, 0, line, col, to_line, to_col, .None, 0)
+}
+
+pub fn App.open_remote_hit(mut a: App, path: str, h: LookHit) {
+    a.start_remote_read(path, true, a.ungated, 0, .None, 1, .None, 1, .Some(h.clone()), 0)
+}
+
+pub fn App.open_remote_anyway(mut a: App, path: str, replace_id: u64) {
+    a.start_remote_read(path, false, true, replace_id, .None, 1, .None, 1, .None, 0)
+}
+
+/// Queues an asynchronous atomic write over `ssh`.
+pub fn App.start_remote_save(mut a: App, i: u64, raw: Vec<u8>, overwrite: bool, auto: bool) {
+    if !a.remote.connected() || i >= a.files.len() { return }
+    let file_id = a.files[i].id
+    let version = a.files[i].doc.version
+    for (_, j) in a.remote.jobs {
+        if j is .Write { file_id: fid, version: v, .. } && fid == file_id && v == version { return }
+    }
+    let path = a.files[i].path.clone()
+    let was = a.files[i].stamp
+    let expect = if overwrite { "*" } else { "${was.modified} ${was.len}" }
+    let target = a.remote.target.clone()
+    let gen = a.remote.gen
+    let _ = a.queue_remote("remote-file:$path", target, write_script(path.clone(), expect), raw.clone(), .Write { file_id, path, version, raw: raw.clone(), auto, gen })
+}
+
+// --- quick open, explorer mutations and search over ssh -------------------------------------------
+
+pub fn App.start_remote_quick(mut a: App) {
+    if !a.remote.connected() || a.root.is_empty() { return }
+    a.remote.quick_gen += 1
+    let quick_gen = a.remote.quick_gen
+    let gen = a.remote.gen
+    a.drop_queued_lane("remote-quick")
+    let target = a.remote.target.clone()
+    let _ = a.queue_remote("remote-quick", target, files_script(a.root.clone(), a.settings.searching.follow), [], .QuickFiles { gen, quick_gen })
+}
+
+pub fn App.is_remote_dir(a: App, path: str) -> bool {
+    if a.is_root(path) { return true }
+    let parent = parent_of(path)
+    let name = base_name(path)
+    if a.remote.dir_entries.lookup(parent) is .Some(entries) {
+        for e in entries { if e.name == name { return e.dir } }
+    }
+    for r in a.rows { if r.path == path { return r.dir } }
+    a.remote.dir_entries.contains(path)
+}
+
+pub fn App.remote_path_exists(a: App, path: str, was: str) -> bool {
+    let parent = parent_of(path)
+    let name = base_name(path)
+    let .Some(entries) = a.remote.dir_entries.lookup(parent) else { return false }
+    if was.is_empty() {
+        for e in entries { if e.name == name { return true } }
+        return false
+    }
+    if std.text.ascii_lower_str(path) == std.text.ascii_lower_str(was) { return false }
+    for e in entries { if e.name == name { return true } }
+    false
+}
+
+pub fn App.start_remote_create(mut a: App, path: str, folder: bool) {
+    if !a.remote.connected() || !valid_remote_path(path) { return }
+    let target = a.remote.target.clone()
+    let gen = a.remote.gen
+    if folder {
+        let _ = a.queue_remote("remote-fs", target, mkdir_script(path.clone()), [], .MkDir { path: path.clone(), gen })
+    } else {
+        let _ = a.queue_remote("remote-fs", target, mkfile_script(parent_of(path), path.clone()), [], .MkFile { path: path.clone(), gen })
+    }
+}
+
+pub fn App.start_remote_rename(mut a: App, from: str, to: str) {
+    if !a.remote.connected() || !valid_remote_path(from) || !valid_remote_path(to) { return }
+    let target = a.remote.target.clone()
+    let gen = a.remote.gen
+    let _ = a.queue_remote("remote-fs", target, rename_script(from.clone(), to.clone()), [], .Rename { from: from.clone(), to: to.clone(), gen })
+}
+
+pub fn App.start_remote_delete(mut a: App, paths: Vec<str>) {
+    if !a.remote.connected() { return }
+    let target = a.remote.target.clone()
+    let gen = a.remote.gen
+    for path in paths {
+        if path.is_empty() || a.is_root(path) || !valid_remote_path(path) { continue }
+        let dir = a.is_remote_dir(path)
+        let _ = a.queue_remote("remote-fs", target.clone(), delete_script(path.clone()), [], .Delete { path: path.clone(), dir, gen })
+    }
+}
+
+priv fn App.remote_moved(mut a: App, was: str, now: str) {
+    for i in 0..a.files.len() {
+        let p = a.files[i].path.clone()
+        if p != was && !within(p, was) { continue }
+        let to = "$now${p[was.len()..]}"
+        a.files[i].path = to.clone()
+        a.files[i].name = base_name(to)
+        a.files[i].paint = a.highlighter(base_name(to), to, first_line(a.files[i].doc.buf))
+    }
+    a.recent = [if p == was || within(p, was) { "$now${p[was.len()..]}" } else { p.clone() } for p in a.recent]
+    let open: Set<str> = Set.new()
+    for p in a.nests_open.items_view() { let _ = open.insert(if p == was || within(p, was) { "$now${p[was.len()..]}" } else { p.clone() }) }
+    a.nests_open = move open
+    let closed: Set<str> = Set.new()
+    for p in a.nests_closed.items_view() { let _ = closed.insert(if p == was || within(p, was) { "$now${p[was.len()..]}" } else { p.clone() }) }
+    a.nests_closed = move closed
+    a.reopen_dirs(was, now)
+}
+
+pub fn App.start_remote_look(mut a: App, quick: bool) {
+    if !a.remote.connected() || a.root.is_empty() { return }
+    a.remote.search_gen += 1
+    let search_gen = a.remote.search_gen
+    let gen = a.remote.gen
+    a.drop_queued_lane("remote-search")
+    let q = a.look.query(a.settings.smart_case)
+    let target = a.remote.target.clone()
+    let script = search_script(a.root.clone(), q.text, !q.regex, !q.match_case, q.whole_word, a.settings.searching.follow)
+    let _ = a.queue_remote("remote-search", target, script, [], .Search { gen, search_gen, quick })
+}
+
+priv fn parse_search_line(line: str) -> Option<(str, u64, str)> {
+    let clean_line = if line.ends_with("\r") { line[..line.len() - 1].clone() } else { line.clone() }
+    let i: u64 = 0
+    while i < clean_line.len() {
+        if clean_line.byte(i) == ':' {
+            let j = i + 1
+            let k = j
+            while k < clean_line.len() && clean_line.byte(k) >= '0' && clean_line.byte(k) <= '9' { k += 1 }
+            if k > j && k < clean_line.len() && clean_line.byte(k) == ':' {
+                let parsed: Option<u64> = try std.num.parse_u64(clean_line[j..k])
+                if parsed is .Some(ln) {
+                    if ln > 0 {
+                        let rel = clean_line[..i].clone()
+                        if rel.starts_with("./") { rel = rel[2..].clone() }
+                        return .Some((rel, ln, clean_line[k + 1..].clone()))
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn App.finish_remote_search(mut a: App, d: Done) {
+    let text = std.text.from_utf8_lossy(d.out)
+    let s = a.look.query(a.settings.smart_case).compile()
+    if s is .Empty | .Bad { .. } { a.look.running = false; return }
+    let only_rules = if a.look.details { look_rules(a.look.only.buf.all()) } else { [] }
+    let but_rules = if a.look.details { look_rules(a.look.but.buf.all()) } else { [] }
+    let dirty_paths: Set<str> = Set.new()
+    for f in a.files { if f.doc.dirty() && a.remote_file(f.path) { let _ = dirty_paths.insert(f.path.clone()) } }
+    let most = a.settings.search_max
+    let cur_path = ""
+    let cur_hits: Vec<LookHit> = []
+    for raw_line in text.lines() {
+        if raw_line.is_empty() { continue }
+        let .Some((rel, ln, content)) = parse_search_line(raw_line) else { continue }
+        if rel.is_empty() || rel == ".git" || rel.starts_with(".git/") || rel.contains("/.git/") { continue }
+        let path = join(a.remote.root, rel)
+        if dirty_paths.contains(path) { continue }
+        if a.passed_by(path, rel, []) || hidden(but_rules.clone(), rel, []) { continue }
+        if !only_rules.is_empty() && !hidden(only_rules.clone(), rel, []) { continue }
+        let room = if most > a.look.total + cur_hits.len() { most - a.look.total - cur_hits.len() } else { 0 }
+        if room == 0 { a.look.cut = true; break }
+        let bytes = std.bytes.of_str(content)
+        let got = s.matches(bytes, room + 1)
+        if got.is_empty() { continue }
+        if path != cur_path && !cur_hits.is_empty() {
+            let mode = a.settings.search_folds.clone()
+            let open = !(mode == "alwaysCollapse" || (mode == "auto" && cur_hits.len() > 10))
+            a.look.total += cur_hits.len()
+            a.look.found.push(LookFile { path: cur_path.clone(), hits: std.mem.take(mut cur_hits), open, written: 0 })
+        }
+        cur_path = path
+        let room_now = if most > a.look.total + cur_hits.len() { most - a.look.total - cur_hits.len() } else { 0 }
+        for f in got {
+            if cur_hits.len() >= room_now { a.look.cut = true; break }
+            cur_hits.push(look_hit(bytes, ln - 1, 0, f.hit, f.groups))
+        }
+        if a.look.cut { break }
+    }
+    if !cur_hits.is_empty() {
+        let mode = a.settings.search_folds.clone()
+        let open = !(mode == "alwaysCollapse" || (mode == "auto" && cur_hits.len() > 10))
+        a.look.total += cur_hits.len()
+        a.look.found.push(LookFile { path: cur_path, hits: move cur_hits, open, written: 0 })
+    }
+    a.look.running = false
+    a.look_done()
+    a.stale = true
+}
+
+priv fn parse_quick_files(a: App, data: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let i: u64 = 0
+    while i < data.len() {
+        let from = i
+        while i < data.len() && data[i] != 0 { i += 1 }
+        let raw = std.text.from_utf8_lossy(data[from..i].to_vec())
+        if i < data.len() { i += 1 }
+        let rel = if raw.starts_with("./") { raw[2..].clone() } else { raw }
+        if rel.is_empty() || rel == "." || rel == ".." || rel == ".git" || rel.starts_with(".git/") || rel.contains("/.git/") { continue }
+        let full = join(a.remote.root, rel.clone())
+        if a.passed_by(full, rel.clone(), []) { continue }
+        if seen.contains(rel) { continue }
+        let _ = seen.insert(rel.clone())
+        out.push(rel)
+        if out.len() >= REMOTE_QUICK_MAX { break }
+    }
+    out
+}
+
+pub fn App.remote_errand_done(mut a: App, d: Done) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let job: Option<RemoteJob> = .None
+    for (id, j) in a.remote.jobs { if id == d.id { job = .Some(j.clone()) } }
+    let .Some(j) = job else { return }
+    a.remote.jobs = [(id, k.clone()) for (id, k) in a.remote.jobs if id != d.id]
+    match j {
+        .Home { target, given, gen } => {
+            if gen != a.remote.gen { return }
+            if d.code != 0 { a.say_error("Couldn't connect to $target. ${done_problem(d)}"); return }
+            match parse_remote_home(d.out) {
+                .Err(why) => { a.say_error("Couldn't connect to $target. $why"); return }
+                .Ok(home) => {
+                    let root = resolve_remote_root(given, home)
+                    if root.is_empty() || (!root.starts_with("/") && !(root.len() > 1 && root.byte(1) == ':')) {
+                        a.say_error("Couldn't connect to $target. The folder path isn't whole.")
+                        return
+                    }
+                    let _ = a.queue_remote("remote-connect", target.clone(), list_script(root.clone()), [], .CheckRoot { target, root, gen })
+                }
+            }
+        }
+        .CheckRoot { target, root, gen } => {
+            if gen != a.remote.gen { return }
+            if d.code != 0 || d.out.len() > REMOTE_LIST_BYTES {
+                let why = if d.out.len() > REMOTE_LIST_BYTES { "The answer from the host was too large." } else { done_problem(d) }
+                a.say_error("Can't open the remote folder $root. $why")
+                return
+            }
+            match parse_remote_list(d.out) {
+                .Ok(entries) => a.finish_remote_connect(target, root, move entries, gen)
+                .Err(why) => a.say_error("Can't open the remote folder $root. $why")
+            }
+        }
+        .ListDir { dir, gen } => {
+            if !a.remote.connected() || gen != a.remote.gen { return }
+            if d.code != 0 || d.out.len() > REMOTE_LIST_BYTES {
+                let why = if d.out.len() > REMOTE_LIST_BYTES { "The answer from the host was too large." } else { done_problem(d) }
+                if a.remote.problem != why { a.remote.problem = why.clone(); a.say_error("The remote folder couldn't be read. $why") }
+                return
+            }
+            match parse_remote_list(d.out) {
+                .Err(why) => if a.remote.problem != why { a.remote.problem = why.clone(); a.say_error("The remote folder couldn't be read. $why") }
+                .Ok(entries) => {
+                    a.remote.problem = ""
+                    a.remote.dir_entries.insert(dir.clone(), move entries)
+                    a.rebuild_remote_rows()
+                    a.queue_missing_remote_dirs(a.root.clone(), 0)
+                }
+            }
+        }
+        .Read { path, peek, ungated, replace_id, line, col, to_line, to_col, hit, reload_id, gen } => {
+            if !a.remote.connected() || gen != a.remote.gen { return }
+            if reload_id > 0 {
+                let .Some(i) = a.index(reload_id) else { return }
+                match parse_remote_read(d) {
+                    .Err(why) => {
+                        let n = a.files[i].name.clone()
+                        a.say_error("Can't read $n from the remote host. $why")
+                        a.leaving = .None
+                    }
+                    .Ok((bytes, stamp, locked)) => {
+                        a.apply_remote_reload(i, bytes, stamp, locked)
+                        if a.leaving is .Some(_) && a.question is .None { a.go_on() }
+                    }
+                }
+                return
+            }
+            let id: u64 = 0
+            for f in a.files { if f.path == path { id = f.id; break } }
+            if id == 0 {
+                match parse_remote_read(d) {
+                    .Err(why) => { a.say_error("Can't open ${base_name(path)}. $why"); return }
+                    .Ok((bytes, stamp, locked)) => {
+                        let .Some(made) = a.install_remote_file(path.clone(), bytes, stamp, locked, peek, ungated) else { return }
+                        id = made
+                    }
+                }
+            }
+            if peek && a.settings.preview { a.peek_at(id) } else { a.show(id) }
+            if replace_id > 0 { a.forget(replace_id) }
+            a.remember(path)
+            if hit is .Some(h) {
+                if a.here() is .Some(i) {
+                    let buf = a.files[i].doc.buf
+                    let ln = std.num.min(h.line, buf.line_count() - 1)
+                    let from = buf.line_start(ln) + h.col
+                    let to = from + h.text.len()
+                    if to <= buf.len() && buf.read(from, to) == std.bytes.of_str(h.text) { a.files[i].doc.set_sel(from, to) } else { a.files[i].doc.set_cursor(buf.line_start(ln)) }
+                    a.center()
+                }
+            } else if line is .Some(from_line) {
+                a.go_to(std.num.max(from_line, 1) - 1, col)
+                if to_line is .Some(tl) {
+                    if a.here() is .Some(i) {
+                        let start = a.files[i].doc.cursor().head
+                        a.go_to(std.num.max(tl, 1) - 1, to_col)
+                        let end = a.files[i].doc.cursor().head
+                        let _ = a.files[i].doc.select([codered.core.Sel { anchor: start, head: end }], 0)
+                        a.reveal()
+                    }
+                }
+            }
+        }
+        .Write { file_id, path, version, raw, auto, gen } => {
+            if !a.remote.connected() || gen != a.remote.gen { return }
+            let .Some(i) = a.index(file_id) else { return }
+            let name = a.files[i].name.clone()
+            if d.code == 3 {
+                if auto {
+                    a.files[i].conflict = true
+                    a.say("$name has changed on the remote host, so it wasn't saved by itself. Save it to decide.")
+                } else {
+                    a.question = .Some(Question { file: file_id, title: "$name has changed on the remote host.", detail: "Saving now replaces what was written there since you opened it.", answers: [("Overwrite", .Overwrite), ("Use Version on Disk", .Reload), ("Cancel", .Cancel)] })
+                }
+                a.stale = true
+                return
+            }
+            if d.code != 0 || d.out.len() > 4096 {
+                let why = if d.out.len() > 4096 { "The answer from the host was too large." } else { done_problem(d) }
+                a.say_error("Couldn't save $name. $why Your changes are still here.")
+                if !auto { a.leaving = .None }
+                a.stale = true
+                return
+            }
+            match split_header(d.out, false) {
+                .Err(why) => {
+                    a.say_error("Couldn't save $name. $why Your changes are still here.")
+                    if !auto { a.leaving = .None }
+                }
+                .Ok((stamp, _, _)) => {
+                    a.files[i].stamp = stamp
+                    a.files[i].conflict = false
+                    a.files[i].unborn = false
+                    if a.files[i].doc.version == version { a.files[i].doc.mark_saved() }
+                    a.tell_saved(i)
+                    a.keep_history(i, raw)
+                    a.after_save(i)
+                    if a.leaving is .Some(_) && a.question is .None { a.go_on() }
+                }
+            }
+            a.stale = true
+        }
+        .QuickFiles { gen, quick_gen } => {
+            if !a.remote.connected() || gen != a.remote.gen || quick_gen != a.remote.quick_gen { return }
+            a.lister.running = false
+            if d.code != 0 {
+                a.say_error("Couldn't list remote files. ${done_problem(d)}")
+                return
+            }
+            let files = parse_quick_files(a, d.out)
+            a.lister.files = move files
+            a.lister.of = []
+            a.lister.fits_for = ""
+            a.lister.hunt = .None
+            if a.wants_files() {
+                let typed = match a.picker { .Some(p) => p.field.buf.all(), .None => "" }
+                a.find_files(typed)
+            }
+            a.stale = true
+        }
+        .MkFile { path, gen } => {
+            if !a.remote.connected() || gen != a.remote.gen { return }
+            if d.code != 0 {
+                a.say_error("Couldn't create ${base_name(path)}. ${done_problem(d)}")
+                a.refresh_remote_dir(parent_of(path))
+                return
+            }
+            a.lister.due = true
+            a.remote.select_after = path.clone()
+            let p = parent_of(path.clone())
+            while a.holds(p) { let _ = a.opened.insert(p.clone()); a.refresh_remote_dir(p.clone()); p = parent_of(p) }
+            a.refresh_remote_dir(a.root.clone())
+            let _ = a.open_remote(path)
+        }
+        .MkDir { path, gen } => {
+            if !a.remote.connected() || gen != a.remote.gen { return }
+            if d.code != 0 {
+                a.say_error("Couldn't create ${base_name(path)}. ${done_problem(d)}")
+                a.refresh_remote_dir(parent_of(path))
+                return
+            }
+            a.lister.due = true
+            a.remote.select_after = path.clone()
+            let p = parent_of(path.clone())
+            while a.holds(p) { let _ = a.opened.insert(p.clone()); a.refresh_remote_dir(p.clone()); p = parent_of(p) }
+            a.refresh_remote_dir(a.root.clone())
+        }
+        .Rename { from, to, gen } => {
+            if !a.remote.connected() || gen != a.remote.gen { return }
+            if d.code != 0 {
+                a.say_error("Couldn't rename ${base_name(from)}. ${done_problem(d)}")
+                a.refresh_remote_dir(parent_of(from))
+                return
+            }
+            a.lister.due = true
+            a.remote.select_after = to.clone()
+            a.remote_moved(from.clone(), to.clone())
+            let _ = a.opened.insert(parent_of(to.clone()))
+            a.refresh_remote_dir(parent_of(to.clone()))
+            for o in a.opened.items_view() {
+                if o == to || within(o, to) { a.refresh_remote_dir(o.clone()) }
+            }
+        }
+        .Delete { path, dir, gen } => {
+            if !a.remote.connected() || gen != a.remote.gen { return }
+            if d.code != 0 {
+                a.say_error("${base_name(path)} couldn't be deleted. ${done_problem(d)}")
+                a.refresh_remote_dir(parent_of(path))
+                return
+            }
+            a.lister.due = true
+            let gone = [f.id for f in a.files if (f.path == path || within(f.path, path)) && !f.doc.dirty()]
+            for id in gone { a.forget(id) }
+            if dir {
+                let _ = a.opened.remove(path.clone())
+                let _ = a.remote.dir_entries.remove(path.clone())
+            }
+            a.refresh_remote_dir(parent_of(path))
+        }
+        .Search { gen, search_gen, quick } => {
+            if !a.remote.connected() || gen != a.remote.gen || search_gen != a.remote.search_gen { return }
+            if quick {
+                let mine = std.mem.replace(mut a.quick_text, blank_look())
+                let panel = std.mem.replace(mut a.look, move mine)
+                if d.code > 1 { a.look.problem = done_problem(d); a.look.running = false } else { a.finish_remote_search(d) }
+                a.quick_text = std.mem.replace(mut a.look, move panel)
+                if a.picker is .Some(p) && !p.fixed && p.field.buf.all().starts_with("%") {
+                    let typed = p.field.buf.all()
+                    let picks = a.quick_text_picks(typed)
+                    a.set_picks(move picks)
+                }
+                a.stale = true
+                return
+            }
+            if d.code > 1 {
+                if a.look.problem.is_empty() { a.look.problem = done_problem(d) }
+                a.look.running = false
+                a.stale = true
+                return
+            }
+            a.finish_remote_search(d)
+        }
+    }
 }
 
 // --- commands ---------------------------------------------------------------------------------------

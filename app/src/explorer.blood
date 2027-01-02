@@ -36,7 +36,6 @@ pub fn App.chosen(a: App) -> Option<Row> {
 }
 
 pub fn App.start_new(mut a: App, folder: bool) needs { std.sys.Fs, std.sys.Process } {
-    if a.remote.connected() { a.say("Creating files isn't available in a remote folder yet."); return }
     if a.root.is_empty() { a.say("Open a folder first."); return }
     let dir = match a.chosen() { .Some(r) => if r.dir { r.path } else { parent_of(r.path) }, .None => a.base_root() }
     a.open_dir(dir)
@@ -48,7 +47,6 @@ pub fn App.start_new(mut a: App, folder: bool) needs { std.sys.Fs, std.sys.Proce
 }
 
 pub fn App.start_rename(mut a: App) {
-    if a.remote.connected() { a.say("Renaming isn't available in a remote folder yet."); return }
     let .Some(r) = a.chosen() else { return }
     if a.is_root(r.path) { a.say("Open the workspace's file to change what this folder is called here."); return }
     let d = codered.core.Doc.from_str(r.name)
@@ -69,11 +67,11 @@ pub fn App.stop_naming(mut a: App) {
 }
 
 /// Says what's wrong with a name, or nothing. A new one may hold "/" for folders on the way.
-priv fn bad_name(name: str, deep: bool) -> str {
+priv fn bad_name(name: str, deep: bool, remote: bool = false) -> str {
     if name.trim().is_empty() { return "Type a name." }
     if name.contains("\0") { return "A name can't hold that character." }
     if name.starts_with("/") || name.ends_with("/") || (!deep && name.contains("/")) { return "A name can't have a slash there." }
-    if std.os.target() is .Windows { for b in std.bytes.of_str(name) { for m in b"\\:*?\"<>|" { if b == m { return "Windows doesn't allow \\ : * ? \" < > | in a name." } } } }
+    if !remote && std.os.target() is .Windows { for b in std.bytes.of_str(name) { for m in b"\\:*?\"<>|" { if b == m { return "Windows doesn't allow \\ : * ? \" < > | in a name." } } } }
     for p in name.split("/") { if p.is_empty() || p == "." || p == ".." { return "\"$name\" isn't a name." } }
     ""
 }
@@ -85,7 +83,33 @@ pub fn App.finish_name(mut a: App) needs { std.sys.Fs, std.os.Libc, std.sys.Proc
         a.history_rename(path, id, name)
         return
     }
-    if a.remote.connected() { a.stop_naming(); return }
+    if a.remote.connected() {
+        let held = std.mem.take(mut a.naming)
+        let .Some(n) = move held else { return }
+        let name = n.field.buf.all()
+        a.focus = .Tree
+        a.stale = true
+        if name.is_empty() { return }
+        let (dir, was) = match n.what { .File { dir } | .Folder { dir } => (dir.clone(), ""), .Rename { path } => (parent_of(path), path.clone()), .Past { .. } => return }
+        let path = join(dir, name)
+        if path == was { return }
+        let wrong = bad_name(name, was.is_empty(), true)
+        if wrong.is_empty() && !valid_remote_path(path) { wrong = "That path can't be used on the remote host." }
+        if wrong.is_empty() && a.remote_path_exists(path, was) { wrong = "There's already something called $name." }
+        if !wrong.is_empty() {
+            a.say_error(wrong)
+            a.naming = .Some(move n)
+            a.focus = .In { field: .Name }
+            return
+        }
+        match n.what {
+            .File { .. } => a.start_remote_create(path, false)
+            .Folder { .. } => a.start_remote_create(path, true)
+            .Rename { path: old } => a.start_remote_rename(old, path)
+            .Past { .. } => ()
+        }
+        return
+    }
     let held = std.mem.take(mut a.naming)
     let .Some(n) = move held else { return }
     let name = n.field.buf.all()
@@ -172,14 +196,13 @@ pub fn App.moved(mut a: App, was: str, now: str) needs { std.sys.Fs } {
 }
 
 pub fn App.ask_delete(mut a: App) needs { std.sys.Fs, std.sys.Process } {
-    if a.remote.connected() { a.say("Deleting isn't available in a remote folder yet."); return }
     let all = a.chosen_loose()
     if all.is_empty() { return }
     let unsaved: u64 = 0
     for f in a.files { for p in all { if (f.path == p || within(f.path, p)) && f.doc.dirty() { unsaved += 1 } } }
     a.doomed = all.clone()
     a.stale = true
-    let trash = a.settings.keeping.enable_trash
+    let trash = !a.remote.connected() && a.settings.keeping.enable_trash
     // Deleting for good drops unsaved changes only after upstream's question about them.
     if !trash && unsaved > 0 {
         let title = if all.len() > 1 { "You are deleting files with unsaved changes. Do you want to continue?" }
@@ -191,7 +214,7 @@ pub fn App.ask_delete(mut a: App) needs { std.sys.Fs, std.sys.Process } {
     if unsaved == 0 && all.any({ (p: str) -> bool => a.configured_readonly(p) == Option<bool>.Some(true) }) {
         let shut = [p.clone() for p in all if a.configured_readonly(p) == Option<bool>.Some(true)]
         let title = if shut.len() > 1 { "You are deleting files that are configured to be read-only. Do you want to continue?" }
-            else if plain_folder(shut[0]) { "You are deleting a folder ${base_name(shut[0])} that is configured to be read-only. Do you want to continue?" }
+            else if a.is_tree_dir(shut[0]) { "You are deleting a folder ${base_name(shut[0])} that is configured to be read-only. Do you want to continue?" }
             else { "You are deleting a file ${base_name(shut[0])} that is configured to be read-only. Do you want to continue?" }
         a.question = .Some(Question { file: 0, title, detail: "The read-only protection will be overridden if you continue.", answers: [("Continue", .DeleteReadonly), ("Cancel", .Cancel)] })
         return
@@ -201,28 +224,30 @@ pub fn App.ask_delete(mut a: App) needs { std.sys.Fs, std.sys.Process } {
 
 priv fn plain_folder(path: str) -> bool needs { std.sys.Fs } { match try std.sys.Fs.lstat(path) { .Ok(s) => s.kind is .Dir, .Err(_) => false } }
 
+priv fn App.is_tree_dir(a: App, path: str) -> bool needs { std.sys.Fs } { if a.remote.connected() { a.is_remote_dir(path) } else { plain_folder(path) } }
+
 /// `explorer.confirmDelete`: asks about what's in `doomed`, or goes ahead.
 pub fn App.confirm_delete(mut a: App) needs { std.sys.Fs, std.sys.Process } {
     let all = a.doomed.clone()
     if all.is_empty() { return }
-    let trash = a.settings.keeping.enable_trash
+    let trash = !a.remote.connected() && a.settings.keeping.enable_trash
     let unsaved: u64 = 0
     for f in a.files { for p in all { if (f.path == p || within(f.path, p)) && f.doc.dirty() { unsaved += 1 } } }
     if !a.settings.ask_delete && unsaved == 0 { if trash { a.trash_now() } else { a.delete_now() }; return }
     a.stale = true
     if !trash {
-        let folders = [p.clone() for p in all if plain_folder(p)].len()
+        let folders = [p.clone() for p in all if a.is_tree_dir(p)].len()
         let title = if folders > 0 && folders < all.len() { "Are you sure you want to permanently delete the following ${all.len()} files/directories and their contents?" }
             else if all.len() > 1 && folders > 0 { "Are you sure you want to permanently delete the following ${all.len()} directories and their contents?" }
             else if all.len() > 1 { "Are you sure you want to permanently delete the following ${all.len()} files?" }
             else if folders > 0 { "Are you sure you want to permanently delete '${base_name(all[0])}' and its contents?" }
             else { "Are you sure you want to permanently delete '${base_name(all[0])}'?" }
-        let end = if folders > 0 { "This action is irreversible!" } else if all.len() > 1 { "You can restore these files using the Undo command." } else { "You can restore this file using the Undo command." }
+        let end = if folders > 0 || a.remote.connected() { "This action is irreversible!" } else if all.len() > 1 { "You can restore these files using the Undo command." } else { "You can restore this file using the Undo command." }
         let detail = if all.len() > 1 { "${some_names(all)}. $end" } else { end.clone() }
         a.question = .Some(Question { file: 0, title, detail, answers: [("Delete", .DeleteForever), ("Cancel", .Cancel)] })
         return
     }
-    let dir = plain_folder(all[0])
+    let dir = a.is_tree_dir(all[0])
     let what = if all.len() > 1 { "these ${all.len()} items" } else if dir { "the folder ${base_name(all[0])} and everything in it" } else { base_name(all[0]) }
     let detail = if unsaved > 1 || (unsaved == 1 && all.len() > 1) { "${plural(unsaved, "file")} with unsaved changes will stay open here until you close them." } else if unsaved > 0 { "It has unsaved changes here. They stay open until you close them." } else { "You can put ${if all.len() > 1 { "them" } else { "it" }} back from the Trash." }
     if all.len() > 1 { detail = "${some_names(all)}. $detail" }
@@ -232,6 +257,12 @@ pub fn App.confirm_delete(mut a: App) needs { std.sys.Fs, std.sys.Process } {
 /// `files.enableTrash` off: deletes `doomed` for good. What was a file can still be undone, as
 /// upstream has it; a folder can't.
 pub fn App.delete_now(mut a: App) needs { std.sys.Fs, std.sys.Process } {
+    if a.remote.connected() {
+        let all = std.mem.take(mut a.doomed)
+        a.start_remote_delete(all)
+        a.pick_one()
+        return
+    }
     if a.hold_delete(false) { return }
     let all = std.mem.take(mut a.doomed)
     a.did_delete([p.clone() for p in all if !plain_folder(p)])
@@ -338,7 +369,7 @@ priv fn reveal_matches(a: App, path: str, root: str) -> bool needs { std.sys.Fs 
         if !r.when.is_empty() { check_siblings = true }
     }
     let siblings: Vec<str> = []
-    if check_siblings {
+    if check_siblings && !a.remote.connected() {
         for e in (try std.sys.Fs.list(parent_of(path))).ok() ?? Vec.new<std.sys.DirEntry>() { siblings.push(e.name.clone()) }
     }
     let rel = below_dir(path, root)
@@ -412,6 +443,7 @@ pub fn App.toggle_tree_row(mut a: App, i: u64) needs { std.sys.Fs, std.sys.Proce
         a.row = .Some(i)
         if !a.deep_fold(i) { a.fold_row(i) }
         a.load_tree()
+        if a.remote.connected() && a.opened.contains(row.path) { a.refresh_remote_dir(row.path) }
         a.focus = .Tree
         a.stale = true
         return
@@ -463,7 +495,7 @@ pub fn App.open_menu(mut a: App, x: f32, y: f32, act: Act) needs { std.sys.Fs } 
             if !a.is_picked(at) { a.pick_one() }
             a.row = .Some(at)
             a.focus = .Tree
-            if a.is_root(a.rows[at].path) { [("New File...", .TreeFile), ("New Folder...", .TreeFolder), (reveal_name(), .Reveal), ("Add Folder to Workspace...", .AddFolder), ("Open Workspace File", .SpaceFile), ("Remove Folder from Workspace", .DropChosen), ("Copy", .Copy), ("Paste", .Paste), ("Copy Path", .CopyPath), ("Copy Relative Path", .CopyRelative)] } else { [("New File...", .TreeFile), ("New Folder...", .TreeFolder), (reveal_name(), .Reveal), ("Cut", .Cut), ("Copy", .Copy), ("Paste", .Paste), ("Copy Path", .CopyPath), ("Copy Relative Path", .CopyRelative), ("Rename...", .Rename), (if a.settings.keeping.enable_trash { "Move to Trash" } else { "Delete Permanently" }, .Delete)] }
+            if a.is_root(a.rows[at].path) { [("New File...", .TreeFile), ("New Folder...", .TreeFolder), (reveal_name(), .Reveal), ("Add Folder to Workspace...", .AddFolder), ("Open Workspace File", .SpaceFile), ("Remove Folder from Workspace", .DropChosen), ("Copy", .Copy), ("Paste", .Paste), ("Copy Path", .CopyPath), ("Copy Relative Path", .CopyRelative)] } else { [("New File...", .TreeFile), ("New Folder...", .TreeFolder), (reveal_name(), .Reveal), ("Cut", .Cut), ("Copy", .Copy), ("Paste", .Paste), ("Copy Path", .CopyPath), ("Copy Relative Path", .CopyRelative), ("Rename...", .Rename), (if a.settings.keeping.enable_trash && !a.remote.connected() { "Move to Trash" } else { "Delete Permanently" }, .Delete)] }
         }
         .Scm { at } => { a.git.at = .Some(at); a.focus = .Scm; a.scm_items() }
         .Bug { at } | .BugDrop { at } => { a.debug.at = .Some(at); a.focus = .Debug; [("Enable All Breakpoints", .HaltsOn), ("Disable All Breakpoints", .HaltsOff), ("Remove All Breakpoints", .HaltsClear), ("Open launch.json", .DebugSetup)] }

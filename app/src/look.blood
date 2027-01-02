@@ -68,6 +68,8 @@ pub struct Look {
     pub chosen_view: Option<bool> = .None
     pub shut: Set<str> = Set.new()
     pub bases: Vec<str> = []
+    /// Whether this Look belongs to Quick Search (`%`).
+    pub quick: bool = false
 }
 
 /// `smart` is `search.smartCase`: a capital in what's looked for means that case counts.
@@ -179,7 +181,21 @@ priv fn App.start_look(mut a: App) {
     let s = a.look.query(a.settings.smart_case).compile()
     a.look.problem = match s { .Bad { why } => why.clone(), _ => "" }
     a.look.running = !a.roots().is_empty() && !(s is .Empty | .Bad { .. })
-    if a.look.running { a.look.ignores = Ignores {}; a.look.only_rules = if a.look.details { look_rules(a.look.only.buf.all()) } else { [] }; a.look.but_rules = if a.look.details { look_rules(a.look.but.buf.all()) } else { [] }; for r in a.roots() { let _ = try a.look.todo.insert(0, (r.clone(), true, .None)) } }
+    if a.look.running {
+        a.look.ignores = Ignores {}
+        a.look.only_rules = if a.look.details { look_rules(a.look.only.buf.all()) } else { [] }
+        a.look.but_rules = if a.look.details { look_rules(a.look.but.buf.all()) } else { [] }
+        if a.remote.connected() {
+            for i in 0..a.files.len() {
+                if a.files[i].doc.dirty() && a.remote_file(a.files[i].path) {
+                    a.look_at_dirty(i, s)
+                }
+            }
+            if a.look.cut { a.look.running = false; a.look_done() } else { a.start_remote_look(a.look.quick) }
+        } else {
+            for r in a.roots() { let _ = try a.look.todo.insert(0, (r.clone(), true, .None)) }
+        }
+    }
     a.stale = true
 }
 
@@ -191,7 +207,7 @@ pub fn App.seek(mut a: App) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.
         return
     }
     if a.look.due > 0 && a.now >= a.look.due { a.start_look() }
-    if !a.look.running { return }
+    if !a.look.running || a.remote.connected() { return }
     let s = a.look.query(a.settings.smart_case).compile()
     let end = std.sys.Clock.now() + LOOK_SLICE
     while std.sys.Clock.now() < end {
@@ -233,6 +249,36 @@ priv fn App.look_in(mut a: App, dir: str, up: Option<u64>) needs { std.sys.Fs } 
     some.sort_by({ (x: (str, bool, Option<u64>), y: (str, bool, Option<u64>)) -> Ordering => y.0.cmp(x.0) })
     a.look.ignores = move g
     a.look.todo.append_move(move some)
+}
+
+priv fn App.look_at_dirty(mut a: App, i: u64, s: codered.core.Searcher) {
+    let path = a.files[i].path.clone()
+    let rel = a.inside(path.clone())
+    if a.passed_by(path.clone(), rel.clone(), []) || hidden(a.look.but_rules, rel.clone(), []) { return }
+    if !a.look.only_rules.is_empty() && !hidden(a.look.only_rules, rel, []) { return }
+    let d = a.files[i].doc.buf.read(0, a.files[i].doc.buf.len())
+    let most = a.settings.search_max
+    let room = if most > a.look.total { most - a.look.total } else { 0 }
+    let got = s.matches(d, room + 1)
+    if got.is_empty() { return }
+    if got.len() > room { a.look.cut = true }
+    let hits: Vec<LookHit> = []
+    let line: u64 = 0
+    let start: u64 = 0
+    let k: u64 = 0
+    for f in got {
+        let h = f.hit
+        if hits.len() >= room { break }
+        while k < h.from { if d[k] == '\n' { line += 1; start = k + 1 }; k += 1 }
+        hits.push(look_hit(d, line, start, h, f.groups))
+    }
+    a.look.total += hits.len()
+    if !hits.is_empty() {
+        let mode = a.settings.search_folds.clone()
+        let open = !(mode == "alwaysCollapse" || (mode == "auto" && hits.len() > 10))
+        a.look.found.push(LookFile { path, hits: move hits, open, written: 0 })
+    }
+    a.stale = true
 }
 
 priv fn App.look_at(mut a: App, path: str, s: codered.core.Searcher, read: ReadIn) needs { std.sys.Fs } {
@@ -281,7 +327,7 @@ priv fn App.look_at(mut a: App, path: str, s: codered.core.Searcher, read: ReadI
 }
 
 /// `search.sortOrder`, once everything's in; and a lone file with few matches is unfolded.
-priv fn App.look_done(mut a: App) {
+pub fn App.look_done(mut a: App) {
     if a.look.found.len() == 1 && a.look.found[0].hits.len() < 50 && a.settings.search_folds != "alwaysCollapse" { a.look.found[0].open = true }
     if a.look.tree { a.order_found(); return }
     let how = a.settings.search_order.clone()
@@ -336,6 +382,10 @@ pub fn App.take_look(mut a: App, n: u64) needs { std.sys.Fs, std.sys.Process } {
 
 /// Opens a file with what was found in it selected.
 pub fn App.show_hit(mut a: App, path: str, h: LookHit) needs { std.sys.Fs, std.sys.Process } {
+    if a.remote_file(path) && !a.files.any({ (f: File) -> bool => f.path == path }) {
+        a.open_remote_hit(path, h)
+        return
+    }
     if !a.peek(path) { return }
     let .Some(i) = a.here() else { return }
     if h.cell > 0 { a.show_cell_hit(h); return }
