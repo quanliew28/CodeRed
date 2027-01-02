@@ -193,7 +193,7 @@ PARTLY = {
     'git.branchRandomName.enable': "The word lists are CodeRed's own, and shorter.",
     'git.branchRandomName.dictionary': "The word lists are CodeRed's own, and shorter.",
     'explorer.compactFolders': 'A screen reader turned on or off is noticed within a second or two on a Mac and Linux (not tried with a real one), and within 30 seconds on Windows.',
-    'workbench.secondarySideBar.defaultVisibility': 'The secondary side bar holds the Chat view only; while the setting is not set and no agent is configured it stays closed, and a new installation does not show it in an empty window.',
+    'workbench.secondarySideBar.defaultVisibility': "While no agent is configured and the setting is not set it stays closed: upstream's Chat view there is GitHub Copilot's, which CodeRed does not have.",
     'search.ripgrep.maxThreads': 'How many files are read at once; the matching stays on one thread, and 0 means one, which is fastest here.',
     'files.autoGuessEncoding': "CodeRed guesses with its own detector, not upstream's jschardet, so the two can differ on short or unusual text.",
     'files.candidateGuessEncodings': "CodeRed guesses with its own detector, not upstream's jschardet, so the two can differ on short or unusual text.",
