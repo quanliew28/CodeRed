@@ -1,0 +1,51 @@
+/// `search.ripgrep.maxThreads`: the files that come next in a folder search are read on as many
+/// threads before `seek` searches them, one after the other in their order. Only the window's loop
+/// does this; a search nobody reads ahead for reads each file itself.
+namespace codered
+
+/// A file as it was read for the search: too big to be, or its bytes, none if it couldn't be.
+pub enum ReadIn { TooBig, Bytes { data: Vec<u8> }, Gone }
+
+/// How many files are read in one go for each thread, and how much they may come to.
+priv const AHEAD_EACH: u64 = 16
+priv const AHEAD_BYTES: u64 = 32 * 1024 * 1024
+
+pub fn read_in(path: str, most: u64) -> ReadIn needs { std.sys.Fs } {
+    let .Ok(st) = try std.sys.Fs.stat(path) else { return .Gone }
+    if st.len > most { return .TooBig }
+    .Bytes { data: (try std.sys.Fs.read(path)).ok() ?? Vec.new<u8>() }
+}
+
+/// Reads the files that `l` comes to next, up to the next folder. The setting is how many are read
+/// at once; 0 leaves it to the machine, as ripgrep's `--threads` does.
+pub fn Look.read_ahead(mut l: Look, setting: u64) needs { std.sys.Fs, std.tasks.Tasks } {
+    let threads = if setting > 0 { std.num.min(setting, 64) } else { std.num.clamp(std.tasks.Tasks.width(), 1, 8) }
+    l.parallel = l.running && threads > 1
+    if !l.parallel || !l.ahead.is_empty() { return }
+    let paths: Vec<str> = []
+    let bytes: u64 = 0
+    let k = l.todo.len()
+    while k > 0 && !l.todo[k - 1].1 && paths.len() < threads * AHEAD_EACH && bytes < AHEAD_BYTES {
+        k -= 1
+        let path = l.todo[k].0.clone()
+        if (try std.sys.Fs.stat(path)) is .Ok(st) { bytes += std.num.min(st.len, AHEAD_BYTES) }
+        paths.push(move path)
+    }
+    if paths.is_empty() { return }
+    // As many pieces as threads, so that no more than those are read at once.
+    let pieces: Vec<Vec<str>> = []
+    for n in 0..std.num.min(threads, paths.len()) {
+        let piece: Vec<str> = []
+        let i = n
+        while i < paths.len() { piece.push(paths[i].clone()); i += threads }
+        pieces.push(move piece)
+    }
+    let read = std.tasks.par_map(pieces, { (piece: Vec<str>) -> Vec<ReadIn> => [read_in(p, LOOK_FILE_MAX) for p in piece] })
+    // Kept last first, to be taken from the end as `todo` is.
+    let i = paths.len()
+    while i > 0 {
+        i -= 1
+        let got = match read[i % threads][i / threads] { .TooBig => ReadIn.TooBig, .Gone => ReadIn.Gone, .Bytes { data } => ReadIn.Bytes { data: data.clone() } }
+        l.ahead.push((paths[i].clone(), move got))
+    }
+}
