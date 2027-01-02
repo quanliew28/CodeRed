@@ -178,7 +178,6 @@ PARTLY = {
     'breadcrumbs.showEditorType': 'The picker covers built-in editors only, and a comparison has no Set Default (Diff Only).',
     'workbench.tree.indent': 'the explorer only; its folder marks take the room they always did',
     'window.title': '`${folderLocation}` is empty: upstream fills it from a label that a remote or an extension provides',
-    'debug.console.fontFamily': 'Rows with characters outside ASCII in a font of your own are wrapped by an estimate.',
     'editor.rename.enablePreview': 'The Refactor Preview opens the file at a change instead of showing the difference, and has no folding or grouping of its list.',
     'editor.guides.bracketPairs': 'In files over 5 MB only pairs that open within 500 lines above the view are drawn.',
     'editor.inlayHints.enabled': 'A hint\'s tooltip shows at once, not after `editor.hover.delay`, as plain text; hints are not resolved lazily and have no context menu.',
