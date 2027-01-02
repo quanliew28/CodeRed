@@ -69,13 +69,13 @@ function glyph(v: any, dir: string): Glyph {
 
 /** Reads what `extensions` say of panels. `words` looks up a `%name%`. */
 export function readViews(extensions: any[], given: Needs, folders: number, trusted: boolean) {
-	needs = given; homes = []; onItem.length = 0; anyTitle = []; inTitle.clear(); welcomes.length = 0; commands.clear();
+	needs = given; homes = []; onItem.length = 0; anyTitle = []; inTitle.clear(); welcomes.length = 0; commands.clear(); inPalette.clear();
 	for (const [k, v] of Object.entries({ workspaceFolderCount: folders, workbenchState: folders ? 'folder' : 'empty', isWorkspaceTrusted: trusted, isLinux: process.platform === 'linux', isMac: process.platform === 'darwin', isWindows: process.platform === 'win32', isWeb: false })) { facts.set(k, v); }
 	own.clear(); for (const e of extensions) { addIcons(e.contributes ?? {}, e.extensionLocation.fsPath); }
 	for (const e of extensions) {
 		try {
 			const c = e.contributes ?? {}; const dir = e.extensionLocation.fsPath; const mine = new Map<string, Home>();
-			for (const x of list(c.commands)) { if (typeof x?.command === 'string') { commands.set(x.command, { title: wording(x.shortTitle ?? x.title), face: glyph(x.icon, dir), on: when(x.enablement) }); } }
+			for (const x of list(c.commands)) { if (typeof x?.command === 'string') { const full = wording(x.title), group = wording(x.category); commands.set(x.command, { name: group ? `${group}: ${full}` : full, title: wording(x.shortTitle ?? x.title), face: glyph(x.icon, dir), on: when(x.enablement) }); } }
 			for (const place of Object.values<any>(c.viewsContainers ?? {})) { for (const x of list(place)) { if (x?.id) { mine.set(x.id, { id: x.id, title: wording(x.title) || x.id, ...glyph(x.icon, dir), views: [] }); } } }
 			homes.push(...mine.values());
 			for (const [at, all] of Object.entries<any>(c.views ?? {})) {
@@ -84,6 +84,7 @@ export function readViews(extensions: any[], given: Needs, folders: number, trus
 				for (const x of list(all)) { if (x?.id && !to.views.some(v => v.id === x.id)) { to.views.push({ id: x.id, name: wording(x.name) || x.id, tree: x.type !== 'webview', when: when(x.when) }); } }
 			}
 			for (const x of list(c.viewsWelcome)) { if (x?.view && typeof x.contents === 'string') { welcomes.push({ view: x.view, text: x.contents, when: when(x.when) }); } }
+			for (const x of list(c.menus?.commandPalette)) { if (typeof x?.command === 'string') { const was = inPalette.get(x.command); const w = when(x.when); if (was) { was.push(w); } else { inPalette.set(x.command, [w]); } } }
 			for (const [where, to] of [['view/title', anyTitle], ['view/item/context', onItem]] as [string, Action[]][]) {
 				for (const x of list(c.menus?.[where])) { if (typeof x?.command !== 'string') { continue; } const [group, order] = String(x.group ?? '').split('@'); const k = commands.get(x.command); to.push({ command: x.command, title: k?.title || x.command, ...(k?.face ?? {}), group, order: Number(order) || 0, when: when(x.when) }); }
 			}
@@ -117,8 +118,15 @@ function greeting(view: string) {
 }
 const plainly = (t: string) => t.replace(/\$\([\w~-]+\)\s*/g, '').replace(/[*`]/g, '').trim();
 
+/** When each command that says so is in the command palette; the others always are. */
+const inPalette = new Map<string, (ContextKeyExpression | undefined)[]>(); let toldCommands = '';
+function palette() {
+	const now = [...commands].filter(([id, c]) => c.name && holds(c.on) && (inPalette.get(id)?.some(w => holds(w)) ?? true)).map(([id, c]) => ({ id, name: c.name }));
+	const text = JSON.stringify(now); if (text !== toldCommands) { toldCommands = text; needs.note('codered/commands', { commands: now }); }
+}
 /** Says which panels there are. Only those with a tree: web pages can't be shown. */
 function layout() {
+	palette();
 	if (unpacking.size) { return; } // Once the fonts are there, or their icons would stay blank.
 	const now = homes.map(h => ({ h, views: h.views.filter(v => holds(v.when)) })).filter(x => x.views.some(v => v.tree)).map(({ h, views }) => ({
 		id: h.id, title: h.title, letter: h.letter, font: h.font, dark: h.dark, light: h.light,

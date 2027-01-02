@@ -1,0 +1,167 @@
+/// Pick lists and input boxes that extensions ask for, and their commands in the command palette. The
+/// bridge (`exthost/src/asks.ts`) says how a box looks and when it's over; here it's shown in the
+/// palette's box, and what's typed and chosen goes back. Upstream's is mainThreadQuickOpen.ts.
+namespace codered
+
+/// The box an extension asks for. `shown` once it's on the screen: it waits for another box to close.
+pub struct ExtAsk { pub look: codered.lsp.AskBox, pub shown: bool = false, pub typed: str = "", pub active: Option<u64> = .None }
+
+/// The row of a list of several that takes what's ticked.
+priv const ALL_TICKED: u64 = 18_446_744_073_709_551_615
+
+priv fn App.tell_ask(mut a: App, id: str, what: str, keys: Vec<u64>, text: str) { if a.home_talk() is .Some(t) { a.talks[t].session.answer_ask(id, what, keys, text) } }
+
+pub fn App.take_ask(mut a: App, look: codered.lsp.AskBox) {
+    a.stale = true
+    if a.ext_ask is .Some(x) && x.look.id == look.id {
+        let (shown, typed, active) = (x.shown, x.typed.clone(), x.active)
+        a.ext_ask = .Some(ExtAsk { look: look.clone(), shown, typed: move typed, active })
+        if !shown || !a.ask_open() { return }
+        let on = match look.at { .Some(k) => Option<u64>.Some(k), .None => a.ask_row() }
+        let (row, top) = match a.picker { .Some(p) => (p.at, p.top), .None => (0u64, 0u64) }
+        let held = std.mem.take(mut a.picker)
+        if move held is .Some(p) {
+            let q = move p
+            if look.put && q.field.buf.all() != look.value { q.field = field(look.value) }
+            q.hint = look.hint.clone()
+            a.picker = .Some(move q)
+        }
+        a.refill()
+        // The same row stays chosen when others come and go.
+        if on is .Some(k) && a.picker is .Some(p) {
+            let there: Option<u64> = .None
+            for n in 0..p.picks.len() { if p.picks[n].choice is .Asked { key } && key == k { there = .Some(n) } }
+            if there is .Some(n) { a.light_row(n, if n == row { top } else { 0 }) }
+        }
+        return
+    }
+    if a.ext_ask is .Some(x) { let (id, shown) = (x.look.id.clone(), x.shown); if shown && a.ask_open() { a.close_picker() }; a.tell_ask(id, "hide", [], "") }
+    a.ext_ask = .Some(ExtAsk { look: look.clone() })
+}
+
+pub fn App.take_unask(mut a: App, id: str) {
+    let .Some(x) = a.ext_ask else { return }
+    if x.look.id != id { return }
+    if a.ask_open() { a.close_picker() }
+    a.ext_ask = .None
+}
+
+/// Whether the box on the screen is an extension's.
+pub fn App.ask_open(a: App) -> bool { a.picker is .Some(p) && a.ext_ask is .Some(x) && p.ext == x.look.id }
+
+priv fn App.ask_row(a: App) -> Option<u64> {
+    if a.picker is .Some(p) && p.at < p.picks.len() && p.picks[p.at].choice is .Asked { key } && key != ALL_TICKED { .Some(key) } else { .None }
+}
+
+/// Once each turn: shows a box that waits, and says what was typed, lit or dismissed.
+pub fn App.mind_asks(mut a: App) {
+    let .Some(x) = a.ext_ask else { return }
+    let id = x.look.id.clone()
+    if !x.shown {
+        if a.picker is .Some(_) || a.question is .Some(_) { return }
+        let look = x.look.clone()
+        a.ext_ask = .Some(ExtAsk { look: look.clone(), shown: true, typed: look.value.clone() })
+        a.picker = .Some(Picker { field: field(look.value), fixed: true, asking: if look.secret { "task:password" } else { "" }, hint: look.hint.clone(), ext: id })
+        a.focus = .In { field: .Palette }
+        a.refill()
+        a.stale = true
+        return
+    }
+    if !a.ask_open() { a.ext_ask = .None; a.tell_ask(id, "hide", [], ""); return }
+    let typed = match a.picker { .Some(p) => p.field.buf.all(), .None => "" }
+    let active = a.ask_row()
+    let (was_typed, was_active, input) = (x.typed.clone(), x.active, x.look.input)
+    if typed == was_typed && active == was_active { return }
+    a.ext_ask = .Some(ExtAsk { look: x.look.clone(), shown: true, typed: typed.clone(), active })
+    if typed != was_typed { a.tell_ask(id, "value", [], typed) }
+    if !input && active != was_active { a.tell_ask(id, "active", match active { .Some(k) => [k], .None => [] }, "") }
+}
+
+/// Chooses row `n`, which has to show when the list starts at `top`.
+priv fn App.light_row(mut a: App, n: u64, top: u64) {
+    let held = std.mem.take(mut a.picker)
+    if move held is .Some(p) {
+        let q = move p
+        q.at = n
+        q.top = if n < top { n } else if n >= top + PICKS { n + 1 - PICKS } else { top }
+        a.picker = .Some(move q)
+    }
+}
+
+/// The rows for what's typed.
+pub fn App.refill_ask(mut a: App) {
+    let .Some(x) = a.ext_ask else { return }
+    let .Some(p) = a.picker else { return }
+    let out: Vec<Pick> = []
+    let b = x.look
+    if !b.title.is_empty() { out.push(Pick { label: b.title.clone(), detail: "", choice: .Heading }) }
+    if !b.note.is_empty() { out.push(Pick { label: b.note.clone(), detail: "", choice: .Heading }) }
+    if b.input { out.push(Pick { label: "Press Enter to confirm or Escape to cancel", detail: "", choice: .Heading }) } else {
+        if b.busy && b.rows.is_empty() { out.push(Pick { label: "Loading...", detail: "", choice: .Heading }) }
+        if b.many { let n: u64 = 0; for r in b.rows { if r.ticked { n += 1 } }; out.push(Pick { label: "OK", detail: "$n selected", choice: .Asked { key: ALL_TICKED } }) }
+        let want = p.field.buf.all().trim()
+        let keep: Vec<u64> = []
+        if want.is_empty() { keep = [n for n in 0..b.rows.len()] } else {
+            let names = [if r.head { "" } else { r.label.clone() } for r in b.rows]
+            let seeker = fuzzy.Matcher.new(.Smart)
+            for r in seeker.rank_lines(want, names, 200, .Fuzzy) { if !b.rows[r.index].head { keep.push(r.index) } }
+            for n in 0..b.rows.len() { if b.rows[n].always && !keep.contains(n) { keep.push(n) } }
+        }
+        for n in keep {
+            let r = b.rows[n]
+            if r.head { if !r.label.is_empty() { out.push(Pick { label: r.label.clone(), detail: "", choice: .Heading }) }; continue }
+            out.push(Pick { label: if !b.many { r.label.clone() } else if r.ticked { "\u{2611} ${r.label}" } else { "\u{2610} ${r.label}" }, detail: r.detail.clone(), choice: .Asked { key: r.key } })
+        }
+    }
+    a.set_picks(move out)
+    let first = a.past_heading(0, true)
+    a.light_row(first, 0)
+}
+
+/// Enter or a click in the box. It stays until the extension has the answer and says it's over.
+pub fn App.answer_ask(mut a: App, n: u64) {
+    let .Some(x) = a.ext_ask else { a.close_picker(); return }
+    let .Some(p) = a.picker else { return }
+    let id = x.look.id.clone()
+    a.stale = true
+    if x.look.input { let text = p.field.buf.all(); a.tell_ask(id, "accept", [], text); return }
+    if n < p.picks.len() && p.picks[n].choice is .Asked { key } {
+        if !x.look.many { a.tell_ask(id, "accept", [key], ""); return }
+        if key != ALL_TICKED {
+            let look = x.look.clone()
+            for k in 0..look.rows.len() { if look.rows[k].key == key && !look.rows[k].head { look.rows[k].ticked = !look.rows[k].ticked } }
+            let on = [r.key for r in look.rows if r.ticked && !r.head]
+            a.ext_ask = .Some(ExtAsk { look: move look, shown: true, typed: x.typed.clone(), active: x.active })
+            let top = p.top
+            a.refill_ask()
+            a.light_row(n, top)
+            a.tell_ask(id, "tick", on, "")
+            return
+        }
+        a.tell_ask(id, "accept", [r.key for r in x.look.rows if r.ticked && !r.head], "")
+        return
+    }
+    // Nothing fits what's typed, which some extensions take as the answer.
+    a.tell_ask(id, "accept", [], "")
+}
+
+/// The commands extensions have now. A name keeps its number for as long as the window is open.
+pub fn App.take_ext_commands(mut a: App, all: Vec<(str, str)>) {
+    a.commands.retain({ (c: Command) -> bool => !(c.cmd is .ExtRun { .. }) })
+    for (id, name) in all {
+        let n = a.ext_names.len()
+        for k in 0..a.ext_names.len() { if a.ext_names[k] == id { n = k } }
+        if n == a.ext_names.len() { a.ext_names.push(id.clone()) }
+        a.commands.push(Command { cmd: .ExtRun { n }, id: id.clone(), title: name.clone(), key: "" })
+    }
+    if a.picker is .Some(p) && !p.fixed && p.browse is .None && p.field.buf.all().starts_with(">") { a.refill() }
+}
+
+pub fn App.run_ext(mut a: App, n: u64) { if n < a.ext_names.len() && a.home_talk() is .Some(t) { a.talks[t].session.do_command(a.ext_names[n]) } }
+
+/// The extensions have stopped.
+pub fn App.asks_gone(mut a: App) {
+    if a.ask_open() { a.close_picker() }
+    a.ext_ask = .None
+    a.take_ext_commands([])
+}

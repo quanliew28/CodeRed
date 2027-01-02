@@ -100,7 +100,7 @@ pub struct Row { pub path: str, pub name: str, pub depth: u64, pub dir: bool, pu
     pub joined: u64 = 0 }
 
 @derive(Eq)
-pub enum Choice { Channel { at: u64 }, Snip { at: u64 }, Theme { name: str }, Icons { name: str }, ProductLook { name: str }, Leave { path: str }, File { path: str }, Into { path: str }, Chosen { path: str }, Do { cmd: Cmd }, Line { line: u64, col: u64 }, Symbol { path: str, line: u64, ch: u64 }, Branch { name: str, remote: bool }, NewBranch { name: str }, Refs { what: str, name: str }, RunTask { name: str }, Launch { name: str, plain: bool }, Fix { at: u64 }, Encoding { save: bool, to: str }, Profile { what: str, name: str }, TermProfile { what: str, name: str }, TermLook { icon: bool, id: u64, value: str }, Typed { what: str, text: str }, Heading, Kernel { path: str }, ProfileImportInto { name: str }, SyncAct { what: str }, Remote { host: str, path: str }, Past { path: str, id: str }, PasteAs { at: u64 }, Hit { path: str, line: u64, col: u64, text: str }, Trigger { id: u64 }, ConsoleFilter { query: str } }
+pub enum Choice { Asked { key: u64 }, Channel { at: u64 }, Snip { at: u64 }, Theme { name: str }, Icons { name: str }, ProductLook { name: str }, Leave { path: str }, File { path: str }, Into { path: str }, Chosen { path: str }, Do { cmd: Cmd }, Line { line: u64, col: u64 }, Symbol { path: str, line: u64, ch: u64 }, Branch { name: str, remote: bool }, NewBranch { name: str }, Refs { what: str, name: str }, RunTask { name: str }, Launch { name: str, plain: bool }, Fix { at: u64 }, Encoding { save: bool, to: str }, Profile { what: str, name: str }, TermProfile { what: str, name: str }, TermLook { icon: bool, id: u64, value: str }, Typed { what: str, text: str }, Heading, Kernel { path: str }, ProfileImportInto { name: str }, SyncAct { what: str }, Remote { host: str, path: str }, Past { path: str, id: str }, PasteAs { at: u64 }, Hit { path: str, line: u64, col: u64, text: str }, Trigger { id: u64 }, ConsoleFilter { query: str } }
 /// `lit` are the letters that fit what's typed, in bytes of the name and of what's behind it.
 pub struct Pick { pub label: str, pub detail: str, pub key: str = "", pub choice: Choice, pub lit: Vec<(u64, u64)> = [], pub lit_detail: Vec<(u64, u64)> = [] }
 pub struct Picker { pub field: codered.core.Doc, pub browse: Option<Browse> = .None, pub picks: Vec<Pick> = [], pub at: u64 = 0, pub top: u64 = 0
@@ -117,7 +117,9 @@ pub struct Picker { pub field: codered.core.Doc, pub browse: Option<Browse> = .N
     pub hint: str = ""
     /// Remote-SSH pickers: "host" or "path", and the host a path is for.
     pub remote: str = ""
-    pub remote_host: str = "" }
+    pub remote_host: str = ""
+    /// The box of an extension it is; see ext_asks.blood.
+    pub ext: str = "" }
 
 /// Things that wait until unsaved files are dealt with.
 @derive(Eq)
@@ -380,6 +382,9 @@ pub struct App {
     pub ware: WareView = WareView {}
     /// Side panels of extensions. See ext_homes.blood.
     pub homes: Homes = Homes {}
+    /// What an extension asks, and the ids of extensions' commands by number.
+    pub ext_ask: Option<ExtAsk> = .None
+    pub ext_names: Vec<str> = []
     /// Views that don't fit on the activity bar, as last painted.
     pub views_over: Vec<u64> = []
     /// Files an agent wrote, until they're committed.
@@ -1459,6 +1464,7 @@ pub fn App.close_picker(mut a: App) { a.picker = .None; a.stop_ranking(); a.focu
 pub fn App.refill(mut a: App) {
     let .Some(p) = a.picker else { return }
     if p.browse is .Some(_) { a.browse_due = true; return }
+    if !p.ext.is_empty() { a.refill_ask(); return }
     if p.fixed {
         let want = p.field.buf.all().trim()
         let picks: Vec<Pick> = []
@@ -1545,6 +1551,7 @@ pub fn App.file_pick(a: App, path: str) -> Pick {
 pub fn App.key_of(a: App, c: Command) -> str { a.keys.of(c.cmd) }
 
 pub fn App.take_pick(mut a: App, n: u64) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    if a.picker is .Some(p) && !p.ext.is_empty() { a.answer_ask(n); return }
     if a.picker is .Some(p) && n < p.picks.len() && p.picks[n].choice is .Heading { return }
     if a.picker is .Some(p) && n < p.picks.len() && p.picks[n].choice is .Into { path } { let to = path.clone(); a.browse_into(to); return }
     // Nothing to choose: the box stays, to be put right.
@@ -1587,7 +1594,7 @@ pub fn App.take_pick(mut a: App, n: u64) needs { std.sys.Fs, std.os.Libc, std.sy
         .RunTask { name } => { a.focus = .Editor; a.run_task(name) }
         .Kernel { path } => a.take_kernel(path)
         .Remote { host, path } => a.take_remote(host, path)
-        .Heading => ()
+        .Heading | .Asked { .. } => ()
         .Past { path, id } => a.take_past(path, id)
         .Hit { path, line, col, text } => a.show_hit(path, LookHit { line, col, text: text.clone(), shown: "", lead: 0, groups: [] })
     }
@@ -2050,7 +2057,8 @@ pub fn App.load_config(mut a: App) needs { std.sys.Fs, std.sys.Process } {
     a.settings.theme = a.settings.chrome.theme_for(a.settings.chosen_theme, a.look_watch.seen)
     let extras = contributions(a.home, a.settings.theme, a.settings.icon_theme, a.settings.product_theme)
     a.canvas.product = ProductIcons.load(extras.product, extras.product_root)
-    a.keys = bindings(a.commands, (try std.sys.Fs.read_text(a.config("keybindings.json"))).ok() ?? "", extras.shortcuts)
+    // Extensions' commands come and go, so they have no shortcuts yet.
+    a.keys = bindings([c.clone() for c in a.commands if !(c.cmd is .ExtRun { .. } | .Home { .. })], (try std.sys.Fs.read_text(a.config("keybindings.json"))).ok() ?? "", extras.shortcuts)
     let problem = if a.settings.problem.is_empty() { a.keys.problem.clone() } else { a.settings.problem.clone() }
     if !problem.is_empty() { a.say_error(problem) }
     let paints = a.settings.palette(a.home, extras)
@@ -2390,6 +2398,7 @@ priv fn App.run_command(mut a: App, cmd: Cmd) needs { std.sys.Fs, std.os.Libc, s
         .ShopAsk => a.ask_shop()
         .Ware { act } => a.ware_cmd(act)
         .Home { n } => a.show_home(n)
+        .ExtRun { n } => a.run_ext(n)
         .HomeDeed { n } => a.home_menu_do(n)
         .ShopUpdate => a.update_wares()
         .ShopRemove => a.ask_drop_ware()

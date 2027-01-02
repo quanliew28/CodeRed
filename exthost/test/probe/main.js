@@ -29,5 +29,11 @@ exports.activate = c => {
 	c.subscriptions.push(tree, tree.onDidChangeCheckboxState(e => v.window.showInformationMessage('checked ' + e.items[0][0] + ' ' + e.items[0][1])), v.window.registerTreeDataProvider('probe.empty', { getChildren: () => [], getTreeItem: e => e }), v.window.registerTreeDataProvider('probe.side', { getChildren: () => ['one'], getTreeItem: e => new v.TreeItem(e) }),
 		v.commands.registerCommand('probe.refresh', () => { fruit = [...fruit, 'fig']; tree.message = 'Three now'; turned.fire('Fruit'); }), v.commands.registerCommand('probe.drop', e => { fruit = fruit.filter(x => x !== e); turned.fire(); }), v.commands.registerCommand('probe.show', () => tree.reveal('late', { select: true })));
 	v.commands.executeCommand('setContext', 'probe.ready', true);
+	// Asked for in each of the ways there are.
+	const said = x => v.window.showInformationMessage('got ' + JSON.stringify(x)); const reg = (id, f) => c.subscriptions.push(v.commands.registerCommand(id, f));
+	reg('probe.pick', async () => said(await v.window.showQuickPick([{ label: '$(star) one', description: 'first' }, { label: 'More', kind: v.QuickPickItemKind.Separator }, { label: 'two', n: 2 }], { placeHolder: 'Which?', title: 'Pick' })));
+	reg('probe.many', async () => said(await v.window.showQuickPick(['a', 'b', 'c'], { canPickMany: true })));
+	reg('probe.type', async () => said(await v.window.showInputBox({ prompt: 'A name', value: 'x', validateInput: t => t.length < 3 ? 'Too short' : undefined })));
+	reg('probe.own', () => { const q = v.window.createQuickPick(); q.items = [{ label: 'red' }]; q.onDidChangeValue(t => { q.items = [{ label: 'red' }, { label: 'typed ' + t, alwaysShow: true }]; }); q.onDidAccept(() => { said(q.selectedItems.map(i => i.label)); q.hide(); }); q.onDidHide(() => { said('hidden'); q.dispose(); }); q.show(); });
 	const s = v.window.createStatusBarItem(); s.text = '$(check) probe'; s.command = 'probe.ask'; s.show();
 };

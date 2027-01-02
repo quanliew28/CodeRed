@@ -19,6 +19,7 @@ import { CancellationToken, CancellationTokenSource } from '../base/common/cance
 import { CompletionItemKind } from '../editor/common/languages.js';
 import { parse as parseGlob } from '../base/common/glob.js';
 import { score } from '../editor/common/languageSelector.js';
+import { answered, askServes, readyAsks } from './asks.js';
 import { press, readViews, setFact, treeServes, watch } from './views.js';
 import { addColors, addType, decorate, dropType, forget, hoverAt, hovers, newIcons } from './decorations.js';
 
@@ -165,6 +166,7 @@ async function runCommand(id: string, args: any[]) {
 
 const serves: Record<string, (...a: any[]) => any> = {
 	...treeServes,
+	...askServes,
 	'MainThreadTextEditors.$tryShowTextDocument': async (u, o) => {
 		openFor(u, o); const k = URI.revive(u).toString();
 		for (let n = 0; n < 100 && !shown.includes(k); n++) { await new Promise(y => setTimeout(y, 30)); } return shown.includes(k) ? editorId(k) : undefined;
@@ -351,7 +353,7 @@ async function start(params: any) {
 		}) as any);
 	}
 	const all = settings(extensions, given.settings); const inside = (o: any, key: string) => key.split('.').reduce((x, k) => x?.[k], o);
-	readViews(extensions, { fonts: path.join(home, 'fonts'), note, host, wake, log, run: runCommand, setting: k => inside(all.workspace.contents, k) ?? inside(all.userLocal.contents, k) ?? inside(all.defaults.contents, k) }, folders.length, trusted);
+	readyAsks(note, host); readViews(extensions, { fonts: path.join(home, 'fonts'), note, host, wake, log, run: runCommand, setting: k => inside(all.workspace.contents, k) ?? inside(all.userLocal.contents, k) ?? inside(all.defaults.contents, k) }, folders.length, trusted);
 	host('ExtHostConfiguration').$initializeConfiguration(all);
 	host('ExtHostWorkspace').$initializeWorkspace(folders.length ? { id: folderKey, name: folders[0].name, folders } : null, 'editor', trusted);
 	await host('ExtHostExtensionService').$startExtensionHost({ versionId: 1, toRemove: [], toAdd: [], addActivationEvents: {}, myToRemove: [], myToAdd: [] });
@@ -367,7 +369,12 @@ function show(k: string, there: boolean) {
 	} else if (!there && i >= 0) { shown.splice(i, 1); delta.removedEditors = [editorId(k)]; }
 	front = there ? k : front === k ? shown.at(-1) ?? '' : front; delta.newActiveEditor = front ? editorId(front) : null;
 	host('ExtHostEditorTabs').$acceptEditorTabModel([{ isActive: true, viewColumn: 0, groupId: 1, tabs: shown.map(u => ({ id: editorId(u), label: path.posix.basename(open.get(u)?.uri.path ?? u), input: { kind: 1, uri: URI.parse(u) }, editorId: 'default', isActive: u === front, isPinned: false, isPreview: false, isDirty: !!open.get(u)?.dirty })) }]);
-	host('ExtHostDocumentsAndEditors').$acceptDocumentsAndEditorsDelta(delta);
+	host('ExtHostDocumentsAndEditors').$acceptDocumentsAndEditorsDelta(delta); inFront();
+}
+/** What conditions ask about the file in front. */
+function inFront() {
+	const d = open.get(front); const at = d?.uri.path ?? '';
+	for (const [k, v] of Object.entries({ editorIsOpen: !!d, editorFocus: !!d, editorTextFocus: !!d, textInputFocus: !!d, editorReadonly: false, editorLangId: d?.lang, resourceLangId: d?.lang, resourceScheme: d?.uri.scheme, resourceFilename: d && path.posix.basename(at), resourceExtname: d && path.posix.extname(at), resourcePath: d && at, resource: d?.uri.toString(), resourceSet: !!d, isFileSystemResource: d?.uri.scheme === 'file', activeEditor: d && 'workbench.editors.files.textFileEditor' })) { setFact(k, v); }
 }
 
 /** Extensions that are starting. What's asked meanwhile waits for them, for five seconds at most. */
@@ -395,7 +402,10 @@ function noted(method: string, p: any) {
 		for (const e of tops) { if (e.startsWith('workspaceContains:')) { contains(e); } } return;
 	}
 	if (method === 'codered/watch') { watch(p.views); return; }
-	if (method === 'codered/press') { press(p).catch(e => { log(String(e?.stack ?? e)); note('window/showMessage', { type: 1, message: e?.message ?? String(e) }); }); return; }
+	const failed = (e: any) => { log(String(e?.stack ?? e)); note('window/showMessage', { type: 1, message: e?.message ?? String(e) }); };
+	if (method === 'codered/do') { runCommand(p.command, []).catch(failed); return; }
+	if (method === 'codered/answer') { answered(p).catch(failed); return; }
+	if (method === 'codered/press') { press(p).catch(failed); return; }
 	const k = p.textDocument && URI.parse(p.textDocument.uri).toString(); const d = k && open.get(k);
 	if (method === 'textDocument/didOpen') {
 		const t = p.textDocument; if (d) { show(k, false); forget(k); host('ExtHostDocumentsAndEditors').$acceptDocumentsAndEditorsDelta({ removedDocuments: [d.uri] }); }
@@ -421,6 +431,7 @@ function noted(method: string, p: any) {
 	else if (method === 'codered/cursors' && d && shown.includes(k)) {
 		const at = (x: any) => ({ line: Math.min(x.line, d.lines.length - 1), character: x.character });
 		const selections = p.selections.map((s: any) => { const a = pos(at(s.anchor)), h = pos(at(s.active)); return { selectionStartLineNumber: a.lineNumber, selectionStartColumn: a.column, positionLineNumber: h.lineNumber, positionColumn: h.column }; });
+		if (k === front) { setFact('editorHasSelection', p.selections.some((s: any) => s.anchor.line !== s.active.line || s.anchor.character !== s.active.character)); setFact('editorHasMultipleSelections', p.selections.length > 1); }
 		host('ExtHostEditors').$acceptEditorPropertiesChanged(editorId(k), { options: null, selections: { selections, source: undefined }, visibleRanges: null });
 	}
 	else if (method === 'textDocument/didClose' && d) { show(k, false); open.delete(k); forget(k); host('ExtHostDocumentsAndEditors').$acceptDocumentsAndEditorsDelta({ removedDocuments: [d.uri] }); }

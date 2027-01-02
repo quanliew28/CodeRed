@@ -2,7 +2,7 @@
 
 For 0.5, 424 of 495 settings work fully (`python3 scripts/check-settings-05.py --list` has the rest, `docs/SETTINGS.md` what each lacks). About 20 wait for something Blood 0.0.30 doesn't offer, such as font variations or the shape of a pointer. Built-in languages (other than Blood, Kotlin and TOML, which have no upstream grammar) now use VS Code's TextMate grammars, with extension overrides and injections.
 
-Extensions run on VS Code's own extension host (`extensions.*` in `docs/compat/features.json`), with a view to find them, drawing in the text, side panels and turning them off. Next: their commands in the command palette (the bridge already sends `codered/command`, which nothing reads), status bar items (`codered/status`, the same), then web pages, which most AI extensions need; disabling for one workspace; and a ripgrep for those that look for VS Code's.
+Extensions run on VS Code's own extension host (`extensions.*` in `docs/compat/features.json`), with a view to find them, drawing in the text, side panels, turning them off, their commands in the command palette, and their pick lists and input boxes. Next: status bar items (`codered/status`, which the bridge already sends), then web pages, which most AI extensions need; disabling for one workspace; and a ripgrep for those that look for VS Code's.
 
 The agents panel has process-group cleanup, saved and resumable conversations, modes, config options and slash commands, file and selection attachments, selecting, copying and inserting code blocks, and screen reader descriptions, all tried only with fake agents. Next: run real ones, on all three systems.
 
