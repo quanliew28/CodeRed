@@ -19,7 +19,7 @@ import { CancellationToken, CancellationTokenSource } from '../base/common/cance
 import { CompletionItemKind } from '../editor/common/languages.js';
 import { parse as parseGlob } from '../base/common/glob.js';
 import { score } from '../editor/common/languageSelector.js';
-import { addColors, addType, decorate, dropType, forget, hoverAt, hovers } from './decorations.js';
+import { addColors, addType, decorate, dropType, forget, hoverAt, hovers, newIcons } from './decorations.js';
 
 const [hostFile, home, extensionsDir] = process.argv.slice(2);
 
@@ -221,6 +221,7 @@ const serves: Record<string, (...a: any[]) => any> = {
 function draw(id: string, key: string, items: any[]) {
 	const uri = id.slice(editorId('').length); if (!open.has(uri)) { return; }
 	const had = hovers(uri); const d = decorate(uri, key, items); if (!d) { return; }
+	for (const i of newIcons()) { note('codered/icon', i); }
 	note('codered/decorations', d); if (had !== hovers(uri)) { offered(); }
 }
 const unknown = new Set<string>();

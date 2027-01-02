@@ -3,6 +3,9 @@
 
    A colour goes as names of theme colours, the first that the theme has winning, and then its value:
    "errorLens.errorForeground editorError.foreground #f14c4cff". */
+import * as fs from 'fs';
+import { createHash } from 'crypto';
+import { URI } from '../base/common/uri.js';
 import { Color } from '../base/common/color.js';
 import { getColorRegistry } from '../platform/theme/common/colorRegistry.js';
 import '../editor/common/core/editorColorRegistry.js';
@@ -10,7 +13,7 @@ import '../editor/common/core/editorColorRegistry.js';
 type Kind = 'dark' | 'light';
 type Css = Record<string, any>;
 interface Words { text: string; ink?: string; bg?: string; lead: number; trail: number; pad: number; radius: number; italic?: boolean; bold?: boolean; size?: number }
-interface Face { bg?: string; ink?: string; border?: string; sides?: number; radius?: number; line?: string; wavy?: boolean; strike?: string; fade?: number; italic?: boolean; bold?: boolean; ruler?: string; before?: Words; after?: Words }
+interface Face { bg?: string; ink?: string; border?: string; sides?: number; radius?: number; line?: string; wavy?: boolean; strike?: string; fade?: number; italic?: boolean; bold?: boolean; ruler?: string; before?: Words; after?: Words; icon?: string; iconSize?: string }
 
 const known = new Map<string, any>();
 const registry = getColorRegistry(); for (const c of registry.getColors()) { known.set(c.id, c.defaults); }
@@ -66,8 +69,29 @@ function attached(o: any, kind: Kind): Words | undefined {
 	return { text, ink, bg: color(c.backgroundColor ?? c.background, kind), lead: c.marginLeft !== undefined ? length(c.marginLeft) : ml, trail: c.marginRight !== undefined ? length(c.marginRight) : mr, pad: Math.max(pl, pr), radius: Math.round(parseFloat(c.borderRadius) || 0), italic: italic(c), bold: bold(c), size: size ? Math.round(Number(size[1]) * (size[2] === 'em' ? 1000 : size[2] === '%' ? 10 : 1000 / 14)) : undefined };
 }
 
+const MOST_ICON = 100_000; const held = new Map<string, string | undefined>(); let fresh: { id: string; data: string }[] = [];
+/** Icons that `decorate` named for the first time. */
+export const newIcons = () => { const out = fresh; fresh = []; return out; };
+/** The name of a picture for the gutter, which is a file or a `data:` address. Anything elsewhere isn't fetched. */
+function icon(v: any): string | undefined {
+	if (!v) { return undefined; }
+	try {
+		const u = typeof v === 'string' ? URI.file(v) : URI.revive(v); const from = u.toString(); if (held.has(from)) { return held.get(from); }
+		let b: Buffer | undefined;
+		if (u.scheme === 'file') { if (fs.statSync(u.fsPath).size <= MOST_ICON) { b = fs.readFileSync(u.fsPath); } }
+		else if (u.scheme === 'data') {
+			const all = u.path + (u.query ? '?' + u.query : '') + (u.fragment ? '#' + u.fragment : ''); const at = all.indexOf(','); const body = all.slice(at + 1);
+			if (at > 0 && /^image\//.test(all)) { let text = body; try { text = decodeURIComponent(body); } catch { } b = /;base64$/.test(all.slice(0, at)) ? Buffer.from(body, 'base64') : Buffer.from(text); }
+		}
+		const id = b?.length && b.length <= MOST_ICON ? createHash('sha256').update(b).digest('hex').slice(0, 24) : undefined;
+		if (id && ![...held.values()].includes(id)) { fresh.push({ id, data: b!.toString('base64') }); }
+		held.set(from, id); return id;
+	} catch { return undefined; }
+}
+
 function face(o: any, kind: Kind): Face {
-	const c = spread(o); const f: Face = { bg: color(c.backgroundColor ?? c.background, kind), ink: color(c.color, kind), italic: italic(c), bold: bold(c), ruler: color(c.overviewRulerColor, kind), before: attached(c.before ?? c.beforeInjectedText, kind), after: attached(c.after ?? c.afterInjectedText, kind) };
+	const c = spread(o); const f: Face = { bg: color(c.backgroundColor ?? c.background, kind), ink: color(c.color, kind), italic: italic(c), bold: bold(c), ruler: color(c.overviewRulerColor, kind), before: attached(c.before ?? c.beforeInjectedText, kind), after: attached(c.after ?? c.afterInjectedText, kind), icon: icon(c.gutterIconPath) };
+	if (f.icon && typeof c.gutterIconSize === 'string' && /^[\d.]+(px|%)$/.test(c.gutterIconSize.trim())) { f.iconSize = c.gutterIconSize.trim(); }
 	for (const k of ['border', 'outline']) {
 		const all = words(c[k]); const style = c[k + 'Style'] ?? all.find((w: string) => /^(solid|dashed|dotted|double|none|hidden|groove|ridge|inset|outset)$/.test(w)); if (!style || /^(none|hidden)/.test(style)) { continue; }
 		// Top, right, bottom, left, as bits.

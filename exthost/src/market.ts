@@ -135,13 +135,14 @@ async function icons(cache: string, urls: string[]) {
 async function details(cache: string, id: string) {
 	if (!ID.test(id)) { throw new Error(`"${id}" isn't the name of an extension.`); }
 	const dot = id.indexOf('.'); const e = await json(`/api/${encodeURIComponent(id.slice(0, dot))}/${encodeURIComponent(id.slice(dot + 1))}`);
-	const url = e.files?.readme; let readme = '', why = '';
-	if (url) { try {
+	let why = '';
+	const page = async (url: any): Promise<string> => { if (typeof url !== 'string') { return ''; } try {
 		const dir = path.join(cache, 'readmes'), file = path.join(dir, `${createHash('sha256').update(url).digest('hex')}.md`);
-		if (!fs.existsSync(file)) { put(file, await get(url, MOST_README, 20000)); trim(dir); } readme = file;
-	} catch (x: any) { why = tooLong(x); } }
+		if (!fs.existsSync(file)) { put(file, await get(url, MOST_README, 20000)); trim(dir); } return file;
+	} catch (x: any) { why = tooLong(x); return ''; } };
+	const [readme, changelog] = await Promise.all([page(e.files?.readme), page(e.files?.changelog)]);
 	const text = (v: any) => typeof v === 'string' ? v : '';
-	say({ page: { ...found(e), rating: typeof e.averageRating === 'number' ? e.averageRating.toFixed(1) : '', reviews: e.reviewCount ?? 0, licence: text(e.license), updated: text(e.timestamp).slice(0, 10), kinds: (e.categories ?? []).join(', '), repository: text(e.repository).replace(/^git\+/, ''), homepage: text(e.homepage), issues: text(e.bugs), readme, unread: why } });
+	say({ page: { ...found(e), rating: typeof e.averageRating === 'number' ? e.averageRating.toFixed(1) : '', reviews: e.reviewCount ?? 0, licence: text(e.license), updated: text(e.timestamp).slice(0, 10), kinds: (e.categories ?? []).join(', '), repository: text(e.repository).replace(/^git\+/, ''), homepage: text(e.homepage), issues: text(e.bugs), readme, changelog, unread: why } });
 }
 
 async function main([what, ...rest]: string[]) {

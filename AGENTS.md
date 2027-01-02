@@ -7,7 +7,7 @@ Blood 0.0.30, pinned in `workspace.blood`. `scripts/dev` lists every command; it
 | Type-check everything | `scripts/dev check` | 3 s |
 | Core and protocol tests | `scripts/dev unit` | 10 s |
 | Workbench tests on real files | `scripts/dev integration` | 15 s |
-| One test | `blood test app --release 'find and replace'` | |
+| One test | `blood test app --release -k 'find and replace'` | |
 | Every test on Linux, in Docker | `scripts/dev linux` | 1 min |
 | Measure | `scripts/dev bench`, with nothing else running | 40 s |
 | Loading, beside VS Code, on a Mac | `scripts/dev race`, hands off | 2 min |

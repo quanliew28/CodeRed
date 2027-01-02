@@ -20,8 +20,9 @@ let asked = 0, down = false;
 const s = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch(r) {
 	const u = new URL(r.url).pathname; asked++;
 	if (u === '/icon/good') { return new Response(Buffer.from('\x89PNG and the rest', 'latin1')); } if (u === '/icon/page') { return new Response('<html>'); }
+	if (u === '/log') { return new Response('# 1.0.0'); }
 	if (u === '/readme') { return new Response('# Hello'); }
-	if (down) { return new Response('', { status: 503 }); } if (/^\/api\/(esbenp|usernamehw)\//.test(u)) { const [, , namespace, name] = u.split('/'); return Response.json({ namespace, name, displayName: name.toUpperCase(), version: '1.0.0', averageRating: 4.833, license: 'MIT', timestamp: '2026-10-22T07:13:31Z', repository: 'git+https://x/y.git', files: { icon: `${s.url.origin}/icon/good`, readme: `${s.url.origin}/readme` } }); }
+	if (down) { return new Response('', { status: 503 }); } if (/^\/api\/(esbenp|usernamehw)\//.test(u)) { const [, , namespace, name] = u.split('/'); return Response.json({ namespace, name, displayName: name.toUpperCase(), version: '1.0.0', averageRating: 4.833, license: 'MIT', timestamp: '2026-10-22T07:13:31Z', repository: 'git+https://x/y.git', files: { icon: `${s.url.origin}/icon/good`, readme: `${s.url.origin}/readme`, changelog: `${s.url.origin}/log` } }); }
 	const m = /^\/(api|file|sum)\/(p\/\w+)$/.exec(u); const x = m && shop[m[2]]; if (!x) { return new Response('', { status: 404 }); }
 	if (m![1] === 'file') { return new Response(x.file); } if (m![1] === 'sum') { return new Response(x.sum ?? createHash('sha256').update(x.file).digest('hex')); }
 	return Response.json({ version: x.version, files: { download: `${s.url.origin}/file/${m![2]}`, sha256: `${s.url.origin}/sum/${m![2]}` }, ...x.more });
@@ -45,6 +46,6 @@ fs.writeFileSync(kept, JSON.stringify({ site: s.url.origin, at: Date.now(), ids:
 fs.writeFileSync(kept, JSON.stringify({ site: s.url.origin, at: 0, ids: every, found: [{ id: 'a.b' }] })); down = true; r = await run('featured', cache); check('an old list does when the shop is down', r.code === 0 && asked > 0 && r.said[0].found[0].id === 'a.b', r); down = false;
 const pic = `${s.url.origin}/icon/good`; r = await run('icons', cache, pic, `${s.url.origin}/icon/page`, `${s.url.origin}/icon/none`, 'https://example.com/x.png'); check('keeps only real pictures from the shop', r.code === 0 && r.said[0].icons.length === 1 && r.said[0].icons[0].url === pic && fs.existsSync(r.said[0].icons[0].file) && fs.readdirSync(path.join(cache, 'icons')).length === 1, r);
 asked = 0; r = await run('icons', cache, pic); check('fetches an icon once', asked === 0 && r.said[0].icons.length === 1, r);
-r = await run('details', cache, 'usernamehw.errorlens'); const pg = r.said[0].page; check('tells of one, with its README', r.code === 0 && pg.rating === '4.8' && pg.licence === 'MIT' && pg.updated === '2026-10-22' && pg.repository === 'https://x/y.git' && fs.readFileSync(pg.readme, 'utf8') === '# Hello', r);
+r = await run('details', cache, 'usernamehw.errorlens'); const pg = r.said[0].page; check('tells of one, with its README', r.code === 0 && pg.rating === '4.8' && pg.licence === 'MIT' && pg.updated === '2026-10-22' && pg.repository === 'https://x/y.git' && fs.readFileSync(pg.readme, 'utf8') === '# Hello' && fs.readFileSync(pg.changelog, 'utf8') === '# 1.0.0', r);
 r = await run('details', cache, '../x'); check('tells of nothing with a bad name', r.code === 1 && r.said[0].why.includes("isn't the name"), r);
 s.stop(true); fs.rmSync(home, { recursive: true, force: true }); console.log(bad ? `${bad} failed` : 'all passed'); process.exit(bad ? 1 : 0);
