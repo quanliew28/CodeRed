@@ -21,7 +21,10 @@ pub fn App.ahead(a: App, g: u64, i: u64) -> Option<Ahead> {
     let head = at - a.files[i].doc.buf.line_start(line)
     if head > text.len() { return .None }
     let exact = a.wraps_by_width(i)
-    let real = codered.core.cuts_by(text, shape, [], a.adv, exact, [])
+    // Inlay hints and colour squares take room, and go where their text goes.
+    let from = a.files[i].doc.buf.line_start(line)
+    let here: Vec<(u64, u64)> = [(at - from, cols) for (at, cols) in a.injected_cols(i, shape, a.cell_w(g)) if at >= from && at <= from + text.len()]
+    let real = codered.core.cuts_by(text, shape, here[..], a.adv, exact, [])
     let k: u64 = 0
     while k + 1 < real.rows.len() && real.rows[k + 1].at <= head { k += 1 }
     let base = real.rows[k].at
@@ -34,8 +37,13 @@ pub fn App.ahead(a: App, g: u64, i: u64) -> Option<Ahead> {
         let v = "$before${lines[j]}$after"
         // The first starts part way along the line, whose indent its row already has.
         let as_wide = if j == 0 && k > 0 && shape.wrap > inner { codered.core.Shape { wrap: shape.wrap - inner, indent: .None, ..shape } } else { shape }
-        let cut = codered.core.cuts_by(v, as_wide, [], a.adv, exact, [])
         let (words, tail) = (before.len(), before.len() + lines[j].len())
+        let stands: Vec<(u64, u64)> = []
+        for (p, cols) in here {
+            if j == 0 && p >= base && p < head { stands.push((p - base, cols)) }
+            if j + 1 == n && p >= head { stands.push((tail + (p - head), cols)) }
+        }
+        let cut = codered.core.cuts_by(v, as_wide, stands[..], a.adv, exact, [])
         for r in 0..cut.rows.len() {
             let lo = cut.rows[r].at
             let hi = if r + 1 < cut.rows.len() { cut.rows[r + 1].at } else { v.len() }
@@ -43,10 +51,14 @@ pub fn App.ahead(a: App, g: u64, i: u64) -> Option<Ahead> {
             let (gl, gh) = (std.num.max(lo, words), std.num.min(hi, tail))
             let moved = std.num.max(lo, tail)
             let has = hi > moved && !after.is_empty()
+            // With nothing after the cursor, what stands at the line's end follows the suggestion.
+            let ends = j + 1 == n && r + 1 == cut.rows.len() && after.is_empty()
+            let room: u64 = 0
+            for (p, cols) in stands { if p >= lo && p < gl { room += cols * a.adv.unit } }
             out.push(AheadRow {
-                ghost: if gh > gl { v[gl..gh].clone() } else { "" }, ghost_col: in_by + (if gh > gl { a.adv.len(v[lo..gl], shape.tab) } else { 0 })
-                from: if has { head + moved - tail } else { 0 }, to: if has { head + hi - tail } else { 0 }
-                tail_col: in_by + (if has { a.adv.len(v[lo..moved], shape.tab) } else { 0 })
+                ghost: if gh > gl { v[gl..gh].clone() } else { "" }, ghost_col: in_by + room + (if gh > gl { a.adv.len(v[lo..gl], shape.tab) } else { 0 })
+                from: if has { head + moved - tail } else if ends { head } else { 0 }, to: if has { head + hi - tail } else if ends { head } else { 0 }
+                tail_col: in_by + (if has { a.adv.len(v[lo..moved], shape.tab) } else if ends { a.adv.len(v[lo..hi], shape.tab) } else { 0 })
             })
         }
     }
@@ -73,16 +85,61 @@ pub fn App.paint_ahead(mut a: App, g: u64, i: u64) {
     let buf = a.files[i].doc.buf.clone()
     let spans = a.files[i].paint.spans(buf, x.line, x.line + 1)
     let start = a.files[i].doc.buf.line_start(x.line)
+    let tints = std.mem.take(mut a.files[i].paint.tints)
+    let scoped = std.mem.take(mut a.files[i].paint.scoped)
+    let fmt = a.format_of(i)
+    let marked = a.shown_marks(i)
+    let meant = a.means(i)
+    a.gather_ghosts(g, i, start, start + text.len())
+    let (sels, _) = a.sels_of(g, i)
+    let around = Around.of(a, g, i, fmt, sels, [(x.line, text.clone())])
+    let pair: Option<(u64, u64)> = if fmt.match_brackets == "never" { .None } else if fmt.match_brackets == "near" { a.files[i].doc.match_bracket(100_000) } else { a.files[i].doc.enclosing_brackets(100_000) }
     for n in 0..x.rows.len() {
         let y = f.text.y + (a.row_y(g, first + n) + a.pads(g).0 - tab.top).to_f32()
         if y < f.text.y || y + lh > f.text.y + f.text.h { continue }
         if !x.rows[n].ghost.is_empty() { a.canvas.text(left + x.rows[n].ghost_col.to_f32() * per, y + (lh - line_box(ty)) / 2.0, x.rows[n].ghost.clone(), ty, ink) }
         let (from, to) = (x.rows[n].from, x.rows[n].to)
-        if to <= from { continue }
-        // The line's own text, in its colours, moved to where it now stands.
+        let end = n + 1 == x.rows.len()
+        // The last row may have none of the line's text and still what stands at its end.
+        if to < from || (to == from && !(end && from == text.len())) { continue }
+        // The line's own text, moved to where it now stands, with all that belongs to it.
         let col = a.adv.len(text[..from], size)
-        let r = Strip { line: x.line, cell, y, start, lo: from, hi: to, col, indent: x.rows[n].tail_col, first: false, last: false, unit }
+        let r = Strip { line: x.line, cell, y, start, lo: from, hi: to, col, indent: x.rows[n].tail_col, first: false, last: to == text.len(), unit }
+        let x0 = left + (x.rows[n].tail_col.to_f32() - col.to_f32()) * per
+        let drop = (lh - line_box(ty)) / 2.0
+        let fades: Vec<(u64, u64)> = []
+        for m in marked { if m.idle && fmt.lang.fade_unused && x.line >= m.range.start.line && x.line <= m.range.end.line { fades.push((if x.line == m.range.start.line { codered.core.utf16_to_byte(text, m.range.start.ch) } else { 0 }, if x.line == m.range.end.line { codered.core.utf16_to_byte(text, m.range.end.ch) } else { text.len() })) } }
+        // Matches of the find box, the word's other places, the bracket's partner and the links.
+        if a.finder.open && g == a.group {
+            for h in a.finder.hits {
+                if h.to <= start + from || h.from >= start + to { continue }
+                let (hx, w) = a.stretch(text, r, h.from, h.to, size)
+                a.canvas.fill(rect(x0 + hx, y, w, lh), a.theme.match_bg, 2.0)
+            }
+        }
+        a.paint_same(around, text, r, x0, y, size)
+        if pair is .Some((p, q)) {
+            for at in [p, q] {
+                if at < start + from || at >= start + to { continue }
+                let (px, w) = a.stretch(text, r, at, at + a.files[i].doc.bracket_len(at), size)
+                a.canvas.outline(rect(x0 + px, y, w, lh), a.theme.active, a.theme.faint, 2.0)
+            }
+        }
+        if fmt.lang.links { a.paint_links(text, r, x0, y, size, a.theme.text); a.paint_doc_links(i, text, r, x0, y, size, a.theme.text) }
+        a.paint_ghosts(text, r, x0, y, drop, size)
         let colours = if spans.is_empty() { [] } else { spans[0].clone() }
-        a.paint_line(text, colours, [], r, left + (x.rows[n].tail_col.to_f32() - col.to_f32()) * per, y + (lh - line_box(ty)) / 2.0, col, col + (f.text.w / per).to_u64() + 2 * unit, size, ty)
+        let inks = a.dyed(i, start, from, to, if fmt.tints && !tints.is_empty() { a.inks(tints[0], fmt.apart) } else { [] }, meant)
+        a.paint_line(text, colours, inks, r, x0, y + drop, col, col + (f.text.w / per).to_u64() + 2 * unit, size, ty, fades, if scoped.is_empty() { [] } else { a.dress(i, scoped[0]) })
+        for m in marked {
+            if x.line < m.range.start.line || x.line > m.range.end.line { continue }
+            let lo = if x.line == m.range.start.line { codered.core.utf16_to_byte(text, m.range.start.ch) } else { 0 }
+            let hi = if x.line == m.range.end.line { codered.core.utf16_to_byte(text, m.range.end.ch) } else { text.len() }
+            if lo >= to || hi <= from { continue }
+            let (lo, hi) = (std.num.max(lo, from), std.num.min(hi, to))
+            let begin = a.row_x(text, lo, size, r) + a.ghosts_through(start, start + lo)
+            let wide = std.f32.max(a.row_x(text, hi, size, r) + a.ghosts_before(start, start + hi) - begin, cell)
+            if !(m.severity is .Hint && (m.idle || m.old)) { a.paint_wave(x0 + begin, y + lh - 4.0, wide, f.text, m.severity) }
+        }
     }
+    a.ghosts = []
 }

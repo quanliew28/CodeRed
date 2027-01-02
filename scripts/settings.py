@@ -178,15 +178,12 @@ PARTLY = {
     'editor.wrappingStrategy': '`advanced` counts a character by columns until it has been on screen and measured; notebook cells always wrap by columns.',
     'editor.selectionClipboard': "On Linux, as upstream, but what's selected is kept within CodeRed's window rather than in the system's primary selection.",
     'editor.scrollOnMiddleClick': "The pointer keeps its shape: Blood's ui.PointerCursor has no all-scroll.",
-    'editor.tabFocusMode': 'The panel\'s tabs and its buttons are one stop, and buttons inside a view or the Chat view, other than its box, are not reached by Tab.',
     'editor.accessibilityPageSize': 'A page of more than 20,000 bytes is cut round the cursor.',
-    'breadcrumbs.showEditorType': 'The picker covers built-in editors only, and a comparison of pictures has no breadcrumbs, so its Set Default (Diff Only) is under Reopen Editor With.',
+    'breadcrumbs.showEditorType': 'The picker covers built-in editors only.',
     'workbench.tree.indent': 'the explorer only; its folder marks take the room they always did',
     'window.title': '`${folderLocation}` is empty: upstream fills it from a label that a remote or an extension provides',
-    'editor.guides.bracketPairs': "The five million past which there are no pair guides counts bytes, not upstream's UTF-16 units, so some long non-ASCII files go without.",
-    'editor.suggest.preview': 'Inlay hints, colour squares and other decorations after the cursor are not shown on text a suggestion has taken down in a wrapped line.',
     'editor.codeLens': "A lens can run the server's commands, CodeRed's own and going to places it names; not a command only the server's VS Code extension has.",
-    'editor.peekWidgetDefaultFocus': "In a peek's code the keys that move, type, copy, undo and save work; suggestions, find and other editor commands don't.",
+    'editor.peekWidgetDefaultFocus': "In a peek's code the keys that move, type and edit lines, comment, trim, copy, undo and save work; suggestions, find, formatting, rename and other commands that ask a language server don't.",
     'git.blame.editorDecoration.enabled': "The hover has no avatar and no link to the commit on the web, which upstream's GitHub extension adds.",
     'git.blame.editorDecoration.template': 'Dates are written as upstream writes them for the locales in app/src/locale_dates.blood; others, Pashto, Dzongkha, Assamese and Central Kurdish among them, get year-month-day.',
     'git.blame.statusBarItem.template': 'Dates are written as upstream writes them for the locales in app/src/locale_dates.blood; others, Pashto, Dzongkha, Assamese and Central Kurdish among them, get year-month-day.',
@@ -215,7 +212,6 @@ PARTLY = {
     'terminal.integrated.enablePersistentSessions': "Only terminals in the editor area come back, as plain text with no colours and with no shell until Enter; the panel's do not.",
     'terminal.integrated.persistentSessionReviveProcess': '`onExit` and `onExitAndWindowClose` act alike, and the process is only started on Enter.',
     'terminal.integrated.persistentSessionScrollback': 'Only for terminals in the editor area.',
-    'workbench.diffEditorAssociations': 'Only Git changes of pictures have a second comparison editor (`imagePreview.previewEditor` or `default`); comparisons from the history and elsewhere are of text.',
 }
 # Where CodeRed has nothing for the setting to act on: a name or a prefix ending in a dot, and why.
 NA = [
