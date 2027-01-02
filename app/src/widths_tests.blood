@@ -1,0 +1,136 @@
+namespace codered
+
+/// A line of narrow, wide, joined and tabbed characters, the same for the same seed.
+priv fn wd_line(seed: u64) -> str {
+    let pieces = ["a", "b ", "word", "(.", " ", "\t", "é", "e\u{301}", "漢", "字字", "ａ", "😀", "—", "Ω"]
+    let out = ""
+    let x = (seed * 2_654_435_761 + 12_345) % 2_147_483_648
+    for _ in 0..(6 + x % 30) {
+        x = (x * 1_103_515_245 + 12_345) % 2_147_483_648
+        out.push(pieces[(x / 65_536) % pieces.len()])
+    }
+    out
+}
+
+/// As the window would measure them, in a code font with columns `a.cell` wide: none on the grid.
+priv fn App.wd_measure(mut a: App) {
+    let wanted = std.mem.take(mut a.unmeasured)
+    let px: Vec<f32> = []
+    for g in wanted { px.push(a.cell * match g { "漢" => 1.7, "字" => 1.7, "ｍ" => 1.7, "ａ" => 1.7, "😀" => 2.4, "é" => 1.1, "e\u{301}" => 1.0, "—" => 1.5, "Ω" => 0.8, _ => 1.0 }) }
+    a.take_widths(wanted, px)
+}
+
+priv fn wd_near(x: f32, y: f32) -> bool { std.f32.abs(x - y) < 0.05 }
+
+test "ascii and a font on the grid keep to columns, with nothing measured or looked up" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.txt", "plain ascii only\n")).is_ok()
+            assert a.open("$dir/a.txt")
+            a.paint()
+            assert a.unmeasured.is_empty() && a.adv.unit == 1 && a.unit_w(a.group) == a.cell_w(a.group)
+            assert (try write("$dir/b.txt", "漢é Ω\n")).is_ok()
+            assert a.open("$dir/b.txt")
+            a.paint()
+            assert a.unmeasured.contains("漢") && a.unmeasured.contains("é") && a.unmeasured.contains("Ω") && a.unmeasured.contains("ｍ")
+            // Each measuring as its columns say changes nothing.
+            let wanted = std.mem.take(mut a.unmeasured)
+            a.take_widths(wanted, [a.cell * std.text.grapheme_width(g).to_f32() for g in wanted])
+            a.paint()
+            assert a.adv.unit == 1 && a.unmeasured.is_empty()
+        }?
+    }
+}
+
+test "what is drawn, selected and clicked agrees over measured widths" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            let text = ""
+            for seed in 0..30u64 { text.push(wd_line(seed)); text.push("\n") }
+            assert (try write("$dir/a.txt", text)).is_ok()
+            assert a.open("$dir/a.txt")
+            a.paint()
+            a.wd_measure()
+            assert a.adv.unit == 64 && a.adv.full == 109
+            a.paint()
+            let .Some(i) = a.here() else { assert false; return }
+            let g = a.group
+            let f = a.frame().groups[g]
+            let .Some((_, k)) = a.lay(g) else { assert false; return }
+            let rows = a.groups[g].laid[k].rows
+            let lh = a.line_h()
+            let tab = a.files[i].doc.indent.size
+            let w = a.unit_w(g)
+            let past = 0u64
+            for line in 0..30u64 {
+                let from = a.files[i].doc.buf.line_start(line)
+                let end = a.files[i].doc.buf.line_end(line)
+                let at = from
+                while at <= end {
+                    let (row, col) = a.files[i].doc.place(rows, at)
+                    let x = f.text.x + col.to_f32() * w
+                    let y = f.text.y + a.row_y(g, row).to_f32() + lh / 2.0
+                    if y < f.text.y + f.text.h {
+                        // A click where a place is drawn, and a little to either side, goes to it.
+                        for off in [-w * 2.0, 0.0f32, w * 2.0] {
+                            let (r, c) = a.place_at(g, std.f32.max(x + off, f.text.x), y)
+                            let got = a.files[i].doc.at_place(rows, r, c)
+                            if got != at { assert "line $line byte ${at - from} off $off got ${got - from}" == "" }
+                        }
+                        // The selection from the start of the line ends there too.
+                        let lt = a.line_text(i, line)
+                        assert wd_near(a.text_x(lt, at - from, tab, a.cell_w(g), a.adv.unit), col.to_f32() * w)
+                        past += 1
+                    }
+                    if at == end { break }
+                    at = a.files[i].doc.next_pos(at)
+                }
+            }
+            assert past > 200
+            // Every character that isn't ASCII is drawn where its place is.
+            let drawn = 0u64
+            for line in 0..20u64 {
+                let from = a.files[i].doc.buf.line_start(line)
+                let lt = a.line_text(i, line)
+                let at: u64 = 0
+                while at < lt.len() {
+                    let next = std.text.next_grapheme(lt, at)
+                    if lt.byte(at) >= 128 {
+                        let (row, col) = a.files[i].doc.place(rows, from + at)
+                        let x = f.text.x + col.to_f32() * w
+                        let top = f.text.y + a.row_y(g, row).to_f32()
+                        let there = a.wd_texts().any({ (t: TextOp) -> bool => t.text == lt[at..next] && wd_near(t.x, x) && t.y >= top - 1.0 && t.y < top + lh })
+                        if !there { assert "line $line byte $at '${lt[at..next]}' not drawn at $x" == "" }
+                        drawn += 1
+                    }
+                    at = next
+                }
+            }
+            assert drawn > 30
+        }?
+    }
+}
+
+test "twoCells keeps a full-width character on two columns and centres its glyph" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/a.txt", "漢x\n")).is_ok()
+            assert a.open("$dir/a.txt")
+            a.settings.glyphs.two_cells = true
+            a.paint()
+            a.wd_measure()
+            a.paint()
+            assert a.adv.unit == 1
+            let f = a.frame().groups[a.group]
+            let cell = a.cell_w(a.group)
+            assert a.wd_texts().any({ (t: TextOp) -> bool => t.text == "漢" && wd_near(t.x, f.text.x + cell * 0.15) })
+            assert a.wd_texts().any({ (t: TextOp) -> bool => t.text == "x" && wd_near(t.x, f.text.x + cell * 2.0) })
+        }?
+    }
+}
+
+priv fn App.wd_texts(a: App) -> Vec<TextOp> {
+    let out: Vec<TextOp> = []
+    for l in a.canvas.layers { for t in l.texts { out.push(TextOp { text: t.text.clone(), x: t.x, y: t.y, ty: t.ty, color: t.color }) } }
+    out
+}
