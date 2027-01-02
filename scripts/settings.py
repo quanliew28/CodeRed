@@ -204,7 +204,7 @@ PARTLY = {
     'debug.autoExpandLazyVariables': 'A screen reader turned on or off is noticed within a second or two on a Mac and Linux (not tried with a real one), and within 30 seconds on Windows.',
     'workbench.editor.mouseBackForwardToNavigate': 'Mouse buttons 4 and 5 reach CodeRed on macOS only.',
     'workbench.editor.newTabButton': 'Its menu has the text file and Markdown entries; CodeRed has no chat editor or integrated browser.',
-    'workbench.editor.dragToOpenWindow': 'A dragged out editor opens in a new window, not where it is dropped or in a window under the pointer.',
+    'workbench.editor.dragToOpenWindow': 'A dragged out editor opens where it is dropped, but never moves into another window under the pointer, and where the system hides window places (Wayland) it opens wherever the system puts it.',
     'workbench.editor.newWindowDimensions': 'Maximized windows on macOS only, and a file with unsaved text copied into a new window is a second copy there, not one text shared with this window.',
     'workbench.editor.languageDetection': 'A hand-written guesser of sixteen languages stands in for the model upstream uses.',
     'workbench.editor.historyBasedLanguageDetection': "The guesser, which weighs that history, is not upstream's model.",
