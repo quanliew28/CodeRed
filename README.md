@@ -214,7 +214,7 @@ CodeRed is built with the help of several coding agents and models:
 
 ### Tokens and cost
 
-About 2.1 billion tokens went into CodeRed from 31 December 2026 to 2 January 2027. At the makers' list prices for their APIs that would be about **$525**, or **$129** for new input and output alone, leaving out what reading and writing the cache costs. It's an estimate of value, not a bill: a subscription costs something else.
+About 2.2 billion tokens went into CodeRed from 31 December 2026 to 2 January 2027. At the makers' list prices for their APIs that would be about **$555**, or **$147** for new input and output alone, leaving out what reading and writing the cache costs. It's an estimate of value, not a bill: a subscription costs something else.
 
 | Agent | Model | New input | Cache writes | Cache reads | Output | Without cache | With cache |
 |---|---|--:|--:|--:|--:|--:|--:|
@@ -223,10 +223,10 @@ About 2.1 billion tokens went into CodeRed from 31 December 2026 to 2 January 20
 | Claude Code | Claude Haiku 5.5 | under 0.1 M | 0.3 M | 0.8 M | under 0.1 M | $0.02 | $0.20 |
 | Codex | GPT-6.3 Astra | 0.6 M | none | 60.1 M | 0.1 M | $9 | $33 |
 | OpenCode | DeepSeek v4.1 Flash | 6.3 M | none | 468.8 M | 1.5 M | $2 | $3 |
-| Antigravity | Gemini Neon | not counted | | | | | |
-| **Total** | | **6.9 M** | **40.6 M** | **2,015 M** | **10.4 M** | **$129** | **$525** |
+| Antigravity | Gemini Neon | 4.2 M | none | 81.4 M | 0.3 M | $18 | $30 |
+| **Total** | | **11.1 M** | **40.6 M** | **2,096 M** | **10.7 M** | **$147** | **$555** |
 
-Counted from the logs these agents keep on the computer CodeRed is written on, so anything no longer there is missing. About 97% are cache reads: an agent reads its conversation again at every step, at a small part of the usual price. Prices are those of 2 January 2027 from [Anthropic](https://platform.claude.com/docs/en/about-claude/pricing), [OpenAI](https://developers.openai.com/api/docs/models/gpt-6.3-astra) and [DeepSeek](https://api-docs.deepseek.com/quick_start/pricing), the last outside its peak hours.
+Counted from the logs these agents keep on the computer CodeRed is written on, so anything no longer there is missing. About 97% are cache reads: an agent reads its conversation again at every step, at a small part of the usual price. Prices are those of 2 January 2027 from [Anthropic](https://platform.claude.com/docs/en/about-claude/pricing), [OpenAI](https://developers.openai.com/api/docs/models/gpt-6.3-astra), [Google](https://ai.google.dev/gemini-api/docs/pricing) and [DeepSeek](https://api-docs.deepseek.com/quick_start/pricing), the last outside its peak hours.
 
 Loading is about four times as fast as VS Code's: a small file is on screen 0.17 s after launch, against 0.62 s, on an Apple M5 with VS Code 1.147.0 and no extensions. [How that was measured](docs/BENCHMARKS.md#loading-beside-vs-code).
 
