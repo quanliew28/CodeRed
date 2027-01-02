@@ -18,7 +18,7 @@ Blood 0.0.30, pinned in `workspace.blood`. `scripts/dev` lists every command; it
 ## Where things are
 
 - `core/` text buffer, documents, cursors, undo, search. No files, no windows, no permissions.
-- `core/src/doc/rows.blood` which rows lines take once wrapped or folded; `app/src/view.blood` keeps them for each editor. Positions on screen go through `Doc.place` and `Doc.at_place`, never through line numbers.
+- `core/src/doc/rows.blood` which rows lines take once wrapped or folded; `app/src/view.blood` keeps them for each editor. Positions on screen go through `Doc.place` and `Doc.at_place`, never through line numbers. Rows needn't be a line high (`Rows.heights`): between rows and pixels go through `App.row_y` and `App.y_row`, never by multiplying by the line height.
 - `core/src/doc/order.blood` names in upstream's order, for the explorer.
 - `core/src/doc/habits.blood` what Enter and typing do to indentation, by language; `habits_table.blood` is made by `scripts/habits.py`, not by hand.
 - `lsp/` the language server protocol as plain data (`session.blood`) and the process (`server.blood`).
