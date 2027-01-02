@@ -64,6 +64,7 @@ test "a real extension finds problems and formats" {
             assert !a.files[i].problems.is_empty() && a.files[i].problems[0].message == "This is bad"
             a.format(false)
             a.await_ext(mut live, { (a: App) -> bool => a.work is .None })
+            if a.files[i].doc.buf.all().contains("{b:1}") { let _ = try std.sys.Stdio.write_out("not formatted: waiting ${a.work is .Some(_)}; ${std.text.join([n.text.clone() for n in a.notes], " | ")}\n") }
             assert a.files[i].doc.buf.all() == "const a = { b: 1 };\nbad(a);\n"
             a.run(.Undo)
             assert a.files[i].doc.buf.all() == "const a = {b:1}\nbad(a)\n"
@@ -165,6 +166,79 @@ test "ESLint's own quick fix, beside a server that offers none" {
             let _ = try std.sys.Fs.remove(file)
             assert a.files[i].doc.buf.all().starts_with("let a = 1;") || a.files[i].doc.buf.all().starts_with("const a = 1;")
             end_all(move live)
+        }?
+    }
+}
+
+priv fn word_choice(label: str) -> codered.lsp.Choice { codered.lsp.Choice { label: label.clone(), detail: "", insert: label.clone(), kind: 3 } }
+priv fn App.choice_names(a: App) -> str { match a.list { .Some(l) => std.text.join([l.all[k].label.clone() for k in l.shown], " "), .None => "none" } }
+
+test "beside a server, extensions add to its suggestions and its hover text" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert (try write("$dir/b.py", "apple\n\n")).is_ok()
+            a.settings.servers = [("python", ["py-server"])]
+            a.ext_due = false
+            a.use_extensions(["bridge"])
+            assert a.open("$dir/b.py")
+            a.talk()
+            let (own, ext) = if a.talks[0].language == EXTENSIONS { (1u64, 0u64) } else { (0u64, 1u64) }
+            a.talks[own].session.phase = .Ready
+            a.talks[own].session.can = ["hoverProvider"]
+            a.talks[own].session.triggers = ["."]
+            a.talks[ext].session.phase = .Ready
+            a.talks[ext].session.offers = [(a.files[0].path.clone(), ["completionProvider", "hoverProvider", "on:@"])]
+            a.keys("cmd+down")
+            // The server first, then the extensions; what was gone to stays lit.
+            a.suggest(true)
+            let (one, two) = (a.awaited.id, a.also_awaited.id)
+            assert one > 0 && two > 0 && a.awaited.language == "python"
+            assert a.take_choices("python", one, [word_choice("aa"), word_choice("cc")], false) && a.choice_names() == "aa cc"
+            a.keys("down")
+            assert a.take_choices(EXTENSIONS, two, [word_choice("bb")], false) && a.choice_names() == "aa bb cc"
+            assert a.list is .Some(l) && l.all[l.shown[l.at]].label == "cc" && l.all[2].beside && !l.all[0].beside
+            // The same number from the other one is another question.
+            assert !a.take_choices("python", two, [], false) && a.choice_names() == "aa bb cc"
+            a.keys("escape")
+            // The extensions first: they wait.
+            a.suggest(true)
+            let (one, two) = (a.awaited.id, a.also_awaited.id)
+            assert a.take_choices(EXTENSIONS, two, [word_choice("bb")], false) && a.choice_names() == "none"
+            assert a.take_choices("python", one, [word_choice("aa")], false) && a.choice_names() == "aa bb"
+            a.keys("escape")
+            // Words from around give way.
+            a.suggest(true)
+            let (one, two) = (a.awaited.id, a.also_awaited.id)
+            assert a.take_choices("python", one, [], false) && a.choice_names() == "apple"
+            assert a.take_choices(EXTENSIONS, two, [word_choice("bb")], false) && a.choice_names() == "bb"
+            a.keys("escape")
+            // A list that was closed stays closed.
+            a.suggest(true)
+            let (one, two) = (a.awaited.id, a.also_awaited.id)
+            assert a.take_choices("python", one, [word_choice("aa")], false)
+            a.keys("escape")
+            assert a.take_choices(EXTENSIONS, two, [word_choice("bb")], false) && a.choice_names() == "none"
+            // With nothing of the server's, and no words, the extensions' come by themselves.
+            a.settings.word_suggestions = false
+            a.suggest(true)
+            let (one, two) = (a.awaited.id, a.also_awaited.id)
+            assert a.take_choices("python", one, [], false) && a.choice_names() == "none"
+            assert a.take_choices(EXTENSIONS, two, [word_choice("bb")], false) && a.choice_names() == "bb"
+            a.keys("escape")
+            // A character only one of them waits for asks only that one.
+            a.types("@")
+            assert a.awaited.language == EXTENSIONS && a.also_awaited.id == 0
+            a.types(".")
+            assert a.awaited.language == "python" && a.also_awaited.id == 0
+            // Hover: what both say, the server's first.
+            a.keys("cmd+up")
+            a.hover_here()
+            let (one, two) = (a.over.asked, a.over.also)
+            assert one > 0 && two > 0
+            assert a.take_over(EXTENSIONS, two, "from an extension", true, .None) && !a.over.answered
+            assert a.take_over("python", one, "from the server", true, .None) && a.over.answered
+            assert a.tip.contains("from the server\nfrom an extension")
+            assert !a.take_over(EXTENSIONS, two, "late", true, .None)
         }?
     }
 }

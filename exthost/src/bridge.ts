@@ -332,6 +332,9 @@ function wake(event: string): Promise<any> {
 	const p: Promise<any> = host('ExtHostExtensionService').$activateByEvent(event, 0).catch((e: any) => log(String(e))).finally(() => waking.delete(p));
 	waking.add(p); return p;
 }
+const born = Date.now();
+/** Some extensions register only a while after they say they have started. */
+async function formatting(d: Open) { for (let n = 0; n < 30 && Date.now() - born < 20000 && !fitting('format', d).length && !fitting('formatRange', d).length; n++) { await new Promise(y => setTimeout(y, 100)); } }
 const awake = () => waking.size ? Promise.race([Promise.all([...waking]), new Promise(y => setTimeout(y, 5000))]) : undefined;
 function addDoc(uri: URI, lang: string, version: number, text: string, dirty: boolean) {
 	const eol = text.includes('\r\n') ? '\r\n' : '\n'; const d = { uri, lang, version, lines: text.split(/\r\n|\n|\r/), eol, dirty }; open.set(uri.toString(), d);
@@ -393,6 +396,7 @@ async function answer(method: string, p: any, token: CancellationToken): Promise
 	const at = p.position && pos(p.position); const o = p.options && { tabSize: p.options.tabSize, insertSpaces: p.options.insertSpaces };
 	switch (method) {
 		case 'textDocument/formatting': {
+			await formatting(d);
 			// As upstream: the one chosen in settings, or else the best fit.
 			const named = (x: Offer) => x.more[0]?.value.toLowerCase() === p.by?.toLowerCase(); const f = fitting('format', d), rs = fitting('formatRange', d); const r = f.some(named) ? undefined : rs.find(named) ?? (f.length ? undefined : rs[0]);
 			const whole = { startLineNumber: 1, startColumn: 1, endLineNumber: d.lines.length, endColumn: d.lines.at(-1)!.length + 1 };

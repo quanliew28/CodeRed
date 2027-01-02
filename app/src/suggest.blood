@@ -34,6 +34,8 @@ pub struct Suggest {
     pub source: SuggestFrom = .Manual
     /// How many of the first in `shown` fit equally well.
     pub ties: u64 = 0
+    /// Only words from around, which go when there's something better.
+    pub words: bool = false
     /// Completions the server was asked to say more about: the request, and which of `all`.
     pub asking: Vec<(u64, u64)> = []
     /// How far down the details pane is scrolled.
@@ -42,7 +44,11 @@ pub struct Suggest {
 
 /// A list the server still owes.
 @derive(Eq)
-pub struct Awaited { pub id: u64 = 0, pub file: u64 = 0, pub from: u64 = 0, pub place: codered.lsp.Pos = codered.lsp.Pos {}, pub asked: bool = false, pub source: SuggestFrom = .Manual, pub by: str = "" }
+pub struct Awaited { pub id: u64 = 0, pub file: u64 = 0, pub from: u64 = 0, pub place: codered.lsp.Pos = codered.lsp.Pos {}, pub asked: bool = false, pub source: SuggestFrom = .Manual, pub by: str = "", pub language: str = "" }
+
+/// What extensions beside the server still owe for the same list, or sent before it. `bare` once the
+/// server had nothing to show.
+pub struct AlsoAwaited { pub id: u64 = 0, pub list: Awaited = Awaited {}, pub items: Vec<codered.lsp.Choice> = [], pub partial: bool = false, pub bare: bool = false }
 
 priv fn wordy(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b >= 0x80 }
 
@@ -79,11 +85,23 @@ pub fn App.suggest_typed(mut a: App, text: str) {
         }
     } else {
         a.stop_quick()
-        if a.settings.suggest_on_trigger && a.talk_of(i) is .Some(t) && a.talks[t].session.triggers.contains(text) {
+        if a.settings.suggest_on_trigger && a.triggered(i, text) {
             let again = a.list is .Some(_)
             a.suggest(false, .Trigger, text, again)
         }
     }
+}
+
+/// Whether typing `ch` brings up a list: because the file's server says so, or extensions do.
+priv fn App.triggered(a: App, i: u64, ch: str) -> bool { a.own_triggers(i, ch) || (a.choices_beside(i) is .Some(t) && a.talks[t].session.offers_for(a.files[i].path, "on:$ch")) }
+
+priv fn App.own_triggers(a: App, i: u64, ch: str) -> bool {
+    let .Some(t) = a.talk_of(i) else { return false }
+    a.talks[t].session.triggers.contains(ch) || (a.talks[t].language == EXTENSIONS && a.talks[t].session.offers_for(a.files[i].path, "on:$ch"))
+}
+
+priv fn App.choices_beside(a: App, i: u64) -> Option<u64> {
+    if a.beside(i) is .Some(t) && a.talks[t].session.phase is .Ready && a.talks[t].session.offers_for(a.files[i].path, "completionProvider") { .Some(t) } else { .None }
 }
 
 /// Whether the place is inside a comment or a string, where suggestions only get in the way.
@@ -136,14 +154,22 @@ pub fn App.suggest(mut a: App, asked: bool, source: SuggestFrom = .Manual, by: s
     let head = a.files[i].doc.cursor().head
     let from = word_start(a.files[i].doc, head)
     let place = a.files[i].place()
-    if a.talk_of(i) is .Some(t) {
+    a.also_awaited = AlsoAwaited {}
+    let extra = if source is .Trigger && !(a.choices_beside(i) is .Some(t) && a.talks[t].session.offers_for(a.files[i].path, "on:$by")) { Option<u64>.None } else { a.choices_beside(i) }
+    // A character that only extensions wait for is none of the server's business.
+    let who = if extra is .Some(t) && source is .Trigger && !a.own_triggers(i, by) { Option<u64>.Some(t) } else { a.talk_of(i) }
+    if who is .Some(t) {
         a.send_now()
         let path = a.files[i].path.clone()
         let trigger = match source { .Trigger => 2u64, .Incomplete => 3u64, _ => 1u64 }
         let ch = if source is .Trigger { by.clone() } else { "" }
         let id = a.talks[t].session.completion(path, place, trigger, ch.clone())
-        a.awaited = Awaited { id, file: a.files[i].id, from, place, asked, source, by: ch }
+        a.awaited = Awaited { id, file: a.files[i].id, from, place, asked, source, by: ch.clone(), language: a.talks[t].language.clone() }
         a.asked_at = a.now
+        if extra is .Some(x) && x != t {
+            let more = a.talks[x].session.completion(path, place, trigger, ch)
+            a.also_awaited = AlsoAwaited { id: more, list: a.awaited.clone() }
+        }
         return
     }
     a.awaited = Awaited { file: a.files[i].id, from, place, asked, source, by: if source is .Trigger { by.clone() } else { "" } }
@@ -156,7 +182,12 @@ pub fn App.offer(mut a: App, move items: Vec<codered.lsp.Choice>, partial: bool)
     a.awaited = Awaited {}
     let .Some(i) = a.here() else { return }
     if a.files[i].id != w.file || !(a.focus is .Editor) { a.list = .None; return }
-    let all = if items.is_empty() && a.settings.word_suggestions { a.words_near(i, w.from) } else { move items }
+    // What extensions sent first waited for this.
+    let early = std.mem.take(mut a.also_awaited.items)
+    let only_words = items.is_empty() && early.is_empty() && a.settings.word_suggestions
+    let partial = partial || a.also_awaited.partial
+    let all = if only_words { a.words_near(i, w.from) } else { move items }
+    for x in early { all.push(x.clone()) }
     // The one being typed isn't news.
     let lang = language_id(a.files[i].paint.language)
     for s in a.snippets {
@@ -164,16 +195,73 @@ pub fn App.offer(mut a: App, move items: Vec<codered.lsp.Choice>, partial: bool)
         all.push(codered.lsp.Choice { label: s.prefix.clone(), detail: s.name.clone(), insert: s.body.clone(), kind: 15, snippet: true })
     }
     // `editor.suggest.show...` and `editor.snippetSuggestions` leave kinds out. 15 is a snippet.
+    a.keep_wanted(i, mut all)
+    a.list = .Some(Suggest { file: w.file, from: w.from, typed: "\0", all: move all, partial, words: only_words, place: w.place, col: w.from - a.files[i].doc.buf.line_start(a.files[i].doc.buf.line_of(w.from)), source: w.source })
+    a.follow_list()
+    a.resolve_focused()
+    if a.list is .Some(_) { a.suggest_shown = true }
+    a.also_awaited.bare = a.list is .None
+    if a.list is .None && w.asked && a.also_awaited.id == 0 { a.say("No suggestions.") }
+    a.tab_arrived()
+}
+
+/// Leaves out the kinds that `editor.suggest.show...` and the like don't want.
+priv fn App.keep_wanted(a: App, i: u64, mut all: Vec<codered.lsp.Choice>) {
     let f = a.format_of(i)
     let unlisted = if f.snippet_place == "none" { f.unlisted | (1u32 << 15u32) } else { f.unlisted }
     if unlisted != 0 { all.retain({ (c: codered.lsp.Choice) -> bool => c.kind == 0 || c.kind > 25 || (unlisted & (1u32 << c.kind.to_u32())) == 0 }) }
     if !f.suggest_deprecated { all.retain({ (c: codered.lsp.Choice) -> bool => !c.deprecated }) }
-    a.list = .Some(Suggest { file: w.file, from: w.from, typed: "\0", all: move all, partial, place: w.place, col: w.from - a.files[i].doc.buf.line_start(a.files[i].doc.buf.line_of(w.from)), source: w.source })
+}
+
+/// A list from server `language`, or none when it refused; false when nobody waits for it.
+pub fn App.take_choices(mut a: App, language: str, id: u64, items: Vec<codered.lsp.Choice>, partial: bool) -> bool {
+    if id == 0 { return false }
+    if id == a.awaited.id && language == a.awaited.language { a.offer(items.clone(), partial); return true }
+    if language != EXTENSIONS || id != a.also_awaited.id { return false }
+    a.also_awaited.id = 0
+    let more = [x.clone() for x in items]
+    for k in 0..more.len() { more[k].beside = true }
+    // The server comes first, so that nothing jumps about when it's the slower one.
+    if a.awaited.id != 0 && a.awaited == a.also_awaited.list { a.also_awaited.items = move more; a.also_awaited.partial = partial; return true }
+    let w = a.also_awaited.list.clone()
+    if a.also_awaited.bare {
+        a.also_awaited.bare = false
+        a.awaited = w
+        a.offer(move more, partial)
+        return true
+    }
+    let .Some(i) = a.here() else { return true }
+    if more.is_empty() || a.files[i].id != w.file || !(a.list is .Some(l) && l.file == w.file && l.from == w.from && !l.choosing) { return true }
+    a.keep_wanted(i, mut more)
+    let held = std.mem.take(mut a.list)
+    let .Some(had) = move held else { return true }
+    let l = move had
+    // What was gone to stays lit; an untouched list takes the best of all.
+    let lit: Option<u64> = if !l.words && l.at > 0 && l.at < l.shown.len() { .Some(l.shown[l.at]) } else { .None }
+    if l.words { l.all.clear(); l.asking.clear(); l.words = false }
+    for x in more { l.all.push(x.clone()) }
+    l.partial = l.partial || partial
+    l.typed = "\0"
+    a.list = .Some(move l)
     a.follow_list()
+    if lit is .Some(k) && a.list is .Some(now) {
+        let to: Option<u64> = .None
+        for n in 0..now.shown.len() { if now.shown[n] == k { to = .Some(n) } }
+        if to is .Some(n) { a.light_choice(n) }
+    }
     a.resolve_focused()
-    if a.list is .Some(_) { a.suggest_shown = true }
-    if a.list is .None && w.asked { a.say("No suggestions.") }
-    a.tab_arrived()
+    a.stale = true
+    true
+}
+
+priv fn App.light_choice(mut a: App, n: u64) {
+    let held = std.mem.take(mut a.list)
+    if move held is .Some(had) {
+        let l = move had
+        l.at = n
+        l.top = if n >= SUGGEST_ROWS { n + 1 - SUGGEST_ROWS } else { 0 }
+        a.list = .Some(move l)
+    }
 }
 
 priv fn App.words_near(a: App, i: u64, from: u64) -> Vec<codered.lsp.Choice> {
@@ -291,8 +379,7 @@ priv fn last_char_of(text: str) -> str {
 priv fn App.reopen_trigger(mut a: App, i: u64, text: str) -> bool {
     if !a.settings.suggest_on_trigger || text.is_empty() { return false }
     let ch = last_char_of(text)
-    let .Some(t) = a.talk_of(i) else { return false }
-    if !a.talks[t].session.triggers.contains(ch) { return false }
+    if !a.triggered(i, ch) { return false }
     a.list = .None
     a.suggest(false, .Trigger, ch, true)
     true
@@ -423,6 +510,7 @@ pub fn App.accept(mut a: App, n: u64, join_next: bool = false, other: bool = fal
     let held = std.mem.take(mut a.list)
     let .Some(l) = move held else { return }
     a.awaited = Awaited {}
+    a.also_awaited = AlsoAwaited {}
     a.suggest_closed = .None
     let .Some(i) = a.here() else { return }
     if n >= l.shown.len() || a.files[i].id != l.file { return }

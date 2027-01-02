@@ -1,0 +1,192 @@
+/// Settings Sync's merges put into a file as somebody wrote it: what isn't changed stays byte for
+/// byte, comments too. Whatever can't be done that way is written anew, as the merge has it.
+namespace codered
+
+/// A member or an entry: where it starts and ends, and where the comma after it is.
+priv struct SyncPiece { from: u64, to: u64, comma: Option<u64> = .None, name: str = "" }
+
+/// The pieces of the object or array `text` is, and where its bracket opens; nothing when it's neither.
+priv fn pieces(text: str) -> Option<(u64, Vec<SyncPiece>)> {
+    let d = std.bytes.of_str(text)
+    let open = past_blank(d, 0)
+    if open >= d.len() || !(d[open] == '{' || d[open] == '[') { return .None }
+    let object = d[open] == '{'
+    let out: Vec<SyncPiece> = []
+    let i = past_blank(d, open + 1)
+    while i < d.len() && d[i] != '}' && d[i] != ']' {
+        let from = i
+        let name = ""
+        if object {
+            if d[i] != '"' { return .None }
+            let end = past_word(d, i)
+            if end < i + 2 { return .None }
+            name = text[i + 1..end - 1].clone()
+            i = past_blank(d, end)
+            if i >= d.len() || d[i] != ':' { return .None }
+            i = past_blank(d, i + 1)
+        }
+        let to = past_value(d, i)
+        if to <= i || to > d.len() { return .None }
+        i = past_blank(d, to)
+        let comma: Option<u64> = .None
+        if i < d.len() && d[i] == ',' { comma = .Some(i); i = past_blank(d, i + 1) } else if i >= d.len() || !(d[i] == '}' || d[i] == ']') { return .None }
+        out.push(SyncPiece { from, to, comma, name })
+    }
+    if i < d.len() { .Some((open, out)) } else { .None }
+}
+
+priv fn line_of_text(text: str, at: u64) -> u64 { let d = std.bytes.of_str(text); let i = at; while i > 0 && d[i - 1] != '\n' { i -= 1 }; i }
+
+/// Where a piece begins with the comments right above it, and whether it has its lines to itself.
+priv fn with_notes(text: str, at: u64, open: u64) -> (u64, bool) {
+    let from = line_of_text(text, at)
+    if from <= open || !text[from..at].trim().is_empty() { return (at, false) }
+    while from > open + 1 {
+        let above = line_of_text(text, from - 1)
+        let line = text[above..from].trim()
+        if above <= open || !(line.starts_with("//") || (line.starts_with("/*") && line.ends_with("*/"))) { break }
+        from = above
+    }
+    (from, true)
+}
+
+/// Past the blanks and the comment that follow on the same line.
+priv fn past_note(text: str, at: u64) -> u64 {
+    let d = std.bytes.of_str(text)
+    let i = at
+    while i < d.len() && (d[i] == ' ' || d[i] == '\t') { i += 1 }
+    if i + 1 < d.len() && d[i] == '/' && d[i + 1] == '/' { while i < d.len() && d[i] != '\n' && d[i] != '\r' { i += 1 }; return i }
+    if i + 1 < d.len() && d[i] == '/' && d[i + 1] == '*' {
+        let k = i + 2
+        while k + 1 < d.len() && d[k] != '\n' && !(d[k] == '*' && d[k + 1] == '/') { k += 1 }
+        if k + 1 < d.len() && d[k] == '*' { return k + 2 }
+    }
+    at
+}
+
+/// Without piece `n`, and without the comments that are about it.
+priv fn cut_piece(text: str, n: u64) -> Option<str> {
+    let .Some((open, all)) = pieces(text) else { return .None }
+    if n >= all.len() { return .None }
+    let d = std.bytes.of_str(text)
+    let (from, whole) = with_notes(text, all[n].from, open)
+    let to = past_note(text, if all[n].comma is .Some(c) { c + 1 } else { all[n].to })
+    while to < d.len() && (d[to] == ' ' || d[to] == '\t') { to += 1 }
+    if whole {
+        if to < d.len() && d[to] == '\r' { to += 1 }
+        if to < d.len() && d[to] == '\n' { to += 1 }
+    }
+    // The one before is the last now.
+    if all[n].comma is .None && n > 0 && all[n - 1].comma is .Some(c) { return .Some("${text[..c]}${text[c + 1..from]}${text[to..]}") }
+    .Some("${text[..from]}${text[to..]}")
+}
+
+/// With `piece` after the last one, set as the others are.
+priv fn add_piece(text: str, piece: str) -> Option<str> {
+    let .Some((open, all)) = pieces(text) else { return .None }
+    let feed = if text.contains("\r\n") { "\r\n" } else { "\n" }
+    if all.is_empty() { return .Some("${text[..open + 1]}$feed    $piece${if text[open + 1..].starts_with("\n") || text[open + 1..].starts_with("\r") { "" } else { feed }}${text[open + 1..]}") }
+    let last = all[all.len() - 1]
+    let start = line_of_text(text, all[0].from)
+    let own_line = start > open && text[start..all[0].from].trim().is_empty()
+    let before = if own_line { "$feed${text[start..all[0].from]}" } else { " " }
+    let end = if last.comma is .Some(c) { c + 1 } else { last.to }
+    // A comment behind the last one stays behind it.
+    let to = if own_line { past_note(text, end) } else { end }
+    .Some("${text[..end]}${if last.comma is .None { "," } else { "" }}${text[end..to]}$before$piece${text[to..]}")
+}
+
+/// A piece of `text` as it's written there, with the comments above it.
+priv fn piece_text(text: str, n: u64) -> str {
+    let .Some((open, all)) = pieces(text) else { return "" }
+    if n >= all.len() { return "" }
+    let (from, _) = with_notes(text, all[n].from, open)
+    text[from..all[n].to].trim().clone()
+}
+
+/// The object in `text` changed into `want`. New members are taken from `other` as they're written
+/// there, when it has the same.
+pub fn sync_object_text(text: str, other: str, want: std.json.Value) -> str {
+    let anew = "${sync_json_pretty(want, 0)}\n"
+    let start = if text.trim().is_empty() { other.clone() } else { text.clone() }
+    let .Some(out) = object_edited(start, other, want, 0) else { return anew }
+    // Whatever went wrong, the settings come first.
+    if read(out) is .Some(v) && sync_canon(v) == sync_canon(want) { out } else { anew }
+}
+
+priv fn object_edited(text: str, other: str, want: std.json.Value, deep: u64) -> Option<str> {
+    let .Some(had) = read(text) else { return .None }
+    if !had.is_object() || !want.is_object() || deep > 8 { return .None }
+    let out = text.clone()
+    let .Some((_, first)) = pieces(out) else { return .None }
+    for n in 0..first.len() {
+        for k in 0..n { if first[k].name == first[n].name { return .None } }
+    }
+    for p in first {
+        if want.get_view(p.name) is .Some(_) { continue }
+        if had.get_view(p.name) is .None { return .None }
+        let .Some((_, now)) = pieces(out) else { return .None }
+        for n in 0..now.len() { if now[n].name == p.name { let .Some(less) = cut_piece(out, n) else { return .None }; out = less; break } }
+    }
+    for k in names(want) {
+        let .Some(x) = want.get_view(k) else { continue }
+        let value = x.to_owned()
+        if had.get_view(k) is .Some(y) {
+            if sync_canon(y.to_owned()) == sync_canon(value) { continue }
+            let .Some((_, now)) = pieces(out) else { return .None }
+            for p in now {
+                if p.name != k { continue }
+                let d = std.bytes.of_str(out)
+                let at = past_blank(d, past_blank(d, past_word(d, p.from)) + 1)
+                let inner = if value.is_object() && y.is_object() { object_edited(out[at..p.to].clone(), "", value, deep + 1) } else { Option<str>.None }
+                let said = match inner { .Some(s) => s, .None => sync_json_pretty(value, deep + 1) }
+                out = "${out[..at]}$said${out[p.to..]}"
+                break
+            }
+            continue
+        }
+        let piece = "${sync_quote(k)}: ${sync_json_pretty(value, deep + 1)}"
+        if pieces(other) is .Some((_, theirs)) && read(other) is .Some(o) && o.get_view(k) is .Some(z) && sync_canon(z.to_owned()) == sync_canon(value) {
+            for n in 0..theirs.len() { if theirs[n].name == k { piece = piece_text(other, n) } }
+        }
+        let .Some(more) = add_piece(out, piece) else { return .None }
+        out = more
+    }
+    .Some(out)
+}
+
+priv fn entries_of(text: str) -> Option<Vec<str>> {
+    let .Some(v) = read(text) else { return .None }
+    if !v.is_array() { return .None }
+    let out: Vec<str> = []
+    for i in 0..v.len() { if v.at_view(i) is .Some(x) { let c = sync_canon(x.to_owned()); if !out.contains(c) { out.push(c) } } }
+    .Some(out)
+}
+
+/// The array in `text` changed into `want`, whose order counts; nothing when only writing it anew
+/// gives that.
+pub fn sync_array_text(text: str, other: str, want: Vec<str>) -> Option<str> {
+    let out = if text.trim().is_empty() { other.clone() } else { text.clone() }
+    let .Some(had) = entries_of(out) else { return .None }
+    if had == want { return .Some(out) }
+    let n: u64 = 0
+    let seen: Vec<str> = []
+    loop {
+        let .Some(v) = read(out) else { return .None }
+        if n >= v.len() { break }
+        let c = match v.at_view(n) { .Some(x) => sync_canon(x.to_owned()), .None => return .None }
+        if want.contains(c) && !seen.contains(c) { seen.push(c); n += 1; continue }
+        let .Some(less) = cut_piece(out, n) else { return .None }
+        out = less
+    }
+    for w in want {
+        if seen.contains(w) { continue }
+        let piece = match read(w) { .Some(v) => sync_json_pretty(v, 1), .None => return .None }
+        if read(other) is .Some(o) && o.is_array() { for k in 0..o.len() { if o.at_view(k) is .Some(x) && sync_canon(x.to_owned()) == w { piece = piece_text(other, k); break } } }
+        let .Some(more) = add_piece(out, piece) else { return .None }
+        out = more
+    }
+    if entries_of(out) == Option<Vec<str>>.Some(want.clone()) { .Some(out) } else { .None }
+}
+
+fn sync_text_of(t: Option<str>) -> str { match t { .Some(x) => x.clone(), .None => "" } }

@@ -1,0 +1,76 @@
+/// Settings Sync keeps files as they were written.
+namespace codered
+
+priv fn st_want(json: str) -> std.json.Value { read(json) ?? std.json.ObjectBuilder.finish(move std.json.object()) }
+
+test "a merge changes only the settings that differ, and keeps comments and order" {
+    let mine = "// mine\n{\n  // about b\n  \"b\": 1, // one\n  \"a\": \"x\", /* why */\n\n  // old\n  // and gone\n  \"gone\": [1, 2],\n  \"[go]\": {\n    // tabs\n    \"editor.tabSize\": 8,\n    \"editor.insertSpaces\": false\n  } // last\n}\n"
+    // The same settings in another order: not a byte changes.
+    assert sync_object_text(mine, "", st_want("{\"a\":\"x\",\"gone\":[1,2],\"b\":1,\"[go]\":{\"editor.insertSpaces\":false,\"editor.tabSize\":8}}")) == mine
+    let other = "{\n    // theirs, new\n    \"new\": true\n}\n"
+    let now = sync_object_text(mine, other, st_want("{\"a\":\"y\",\"b\":1,\"new\":true,\"[go]\":{\"editor.tabSize\":4,\"editor.insertSpaces\":false}}"))
+    assert now == "// mine\n{\n  // about b\n  \"b\": 1, // one\n  \"a\": \"y\", /* why */\n\n  \"[go]\": {\n    // tabs\n    \"editor.tabSize\": 4,\n    \"editor.insertSpaces\": false\n  }, // last\n  // theirs, new\n    \"new\": true\n}\n"
+    // The last one goes, and no comma is left behind.
+    assert sync_object_text("{\n  \"a\": 1,\n  \"b\": 2 // two\n}\n", "", st_want("{\"a\":1}")) == "{\n  \"a\": 1\n}\n"
+    assert sync_object_text("{ \"a\": 1, \"b\": 2 }", "", st_want("{\"b\":2,\"c\":3}")) == "{ \"b\": 2, \"c\": 3 }"
+    assert sync_object_text("{\r\n  \"a\": 1\r\n}\r\n", "", st_want("{\"a\":1,\"b\":2}")) == "{\r\n  \"a\": 1,\r\n  \"b\": 2\r\n}\r\n"
+    // A file that isn't there yet takes the other's, comments and all.
+    assert sync_object_text("", other, st_want("{\"new\":true}")) == other
+    // What can't be changed in place is written anew.
+    assert sync_object_text("{\"a\":1,\"a\":2}", "", st_want("{\"b\":1}")) == "{\n    \"b\": 1\n}\n"
+}
+
+test "an ignored setting's comments don't leave with the rest" {
+    let mine = "{\n    \"a\": 1,\n    // my token is hunter2\n    \"secret.token\": \"hunter2\", // hunter2\n    \"b\": 2\n}\n"
+    let m = sync_merge_settings(.None, .Some(mine.clone()), .None, ["secret.token"], .Newest, 2, 1)
+    assert m.problem.is_empty() && m.local == mine && !m.remote.contains("hunter2") && !m.base.contains("hunter2")
+    assert m.remote == "{\n    \"a\": 1,\n    \"b\": 2\n}\n"
+}
+
+test "shortcuts keep their comments and their order" {
+    let mine = "// mine\n[\n    // save\n    { \"key\": \"cmd+s\", \"command\": \"a\" },\n    { \"key\": \"cmd+t\", \"command\": \"b\" } // two\n]\n"
+    let theirs = "[\n    { \"key\": \"cmd+s\", \"command\": \"a\" },\n    // three\n    { \"key\": \"cmd+u\", \"command\": \"c\" }\n]\n"
+    let base = "[{\"key\":\"cmd+s\",\"command\":\"a\"}]"
+    let m = sync_merge_keybindings(.Some(base), .Some(mine.clone()), .Some(theirs), .Newest, 1, 2)
+    assert m.local == "// mine\n[\n    // save\n    { \"key\": \"cmd+s\", \"command\": \"a\" },\n    { \"key\": \"cmd+t\", \"command\": \"b\" }, // two\n    // three\n    { \"key\": \"cmd+u\", \"command\": \"c\" }\n]\n"
+    assert entries_of(m.local) == entries_of(m.remote)
+    // The same shortcuts: each side keeps its own comments.
+    let again = sync_merge_keybindings(.Some(m.base.clone()), .Some(m.local.clone()), .Some(m.remote.clone()), .Newest, 1, 2)
+    assert again.local == m.local && again.remote == m.remote && again.conflicts == 0
+    // Removed there, removed here, and its comment with it.
+    let less = sync_merge_keybindings(.Some(mine.clone()), .Some(mine.clone()), .Some("[{ \"key\": \"cmd+t\", \"command\": \"b\" }]"), .Newest, 1, 2)
+    assert less.local == "// mine\n[\n    { \"key\": \"cmd+t\", \"command\": \"b\" } // two\n]\n"
+}
+
+test "sync text, random changes" {
+    let seed: u64 = 11
+    for round in 0..3000 {
+        let text = if round % 5 == 0 { "{" } else { "// top\n{\n" }
+        let flat = round % 5 == 0
+        let n = seed % 6
+        let kept: Vec<str> = []
+        let want = std.json.object()
+        for k in 0..n {
+            seed = (seed * 48271) % 2147483647
+            let value = match seed % 5 { 0 => "$seed", 1 => "\"a // b, ${seed % 9}\"", 2 => "[1, /* in */ {\"x\": []}]", 3 => "{ \"p\": 1, \"q\": \"}\" }", _ => "true" }
+            let comma = if k + 1 < n || seed % 7 == 0 { "," } else { "" }
+            let note = if flat { "" } else { " // n$k" }
+            if !flat { text.push("  // above $k\n  ") } else { text.push(" ") }
+            text.push("\"k$k\": $value$comma$note${if flat { "" } else { "\n" }}")
+            match (seed / 7) % 4 {
+                0 => ()
+                1 => want.push("k$k", read("\"new, // $seed\"") ?? st_want("{}"))
+                _ => { want.push("k$k", read(value) ?? st_want("{}")); if !flat { kept.push("  // above $k\n  \"k$k\": $value"); kept.push("// n$k\n") } }
+            }
+        }
+        text.push(if flat { " }" } else { "}\n" })
+        for k in 0..seed % 3 { want.push("z$k", read("{\"deep\": [$k]}") ?? st_want("{}")) }
+        let goal = std.json.ObjectBuilder.finish(move want)
+        if read(text) is .None { continue }
+        let out = sync_object_text(text, "", goal)
+        assert read(out) is .Some(v) && sync_canon(v) == sync_canon(goal)
+        for x in kept { assert out.contains(x) }
+        assert flat || out.starts_with("// top\n")
+        assert sync_object_text(out, "", goal) == out
+    }
+}
