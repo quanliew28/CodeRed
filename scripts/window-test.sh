@@ -27,6 +27,9 @@ open() {
     for _ in $(seq 150); do xdotool search --onlyvisible --name CodeRed >/dev/null 2>&1 && return; sleep 0.2; done
     stuck; fail "a window opens, time $1"
 }
+# With a display that isn't there it says so and ends.
+DISPLAY=:96 timeout 30 "$program" "$file" > "$work/out" 2>&1; [ $? = 1 ] && grep -q "can't open a window" "$work/out" || fail "it ends without a display"
+echo "ok: it ends without a display"
 # More than once, since one start in several is easily missed.
 for n in 1 2 3 4; do
     # An AppImage's launcher can go and leave the program.
