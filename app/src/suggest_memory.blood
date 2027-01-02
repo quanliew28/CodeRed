@@ -13,27 +13,29 @@ pub struct SuggestMemory { pub taken: Vec<Taken> = [], pub touch: u64 = 0, pub d
 
 priv fn App.memory_scope(a: App, f: Format) -> str { if f.lang.share_memory { "*" } else { a.root.clone() } }
 
-priv fn App.word_before(a: App, i: u64) -> str {
-    let head = a.files[i].doc.cursor().head
+priv fn App.word_before(a: App, i: u64, cell: u64) -> str {
+    let buf = a.target_buf(i, cell)
+    let head = a.target_cursor(i, cell).head
     let from = head
-    while from > 0 && head - from < 200 && name_byte(a.files[i].doc.buf.byte_at(from - 1)) { from -= 1 }
-    a.files[i].doc.buf.text(from, head)
+    while from > 0 && head - from < 200 && name_byte(buf.byte_at(from - 1)) { from -= 1 }
+    buf.text(from, head)
 }
 priv fn name_byte(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b >= 0x80 }
 
 /// Where in `q.shown` the list starts.
-pub fn App.remembered_pick(a: App, i: u64, q: Suggest) -> u64 {
+pub fn App.remembered_pick(a: App, i: u64, cell: u64, q: Suggest) -> u64 {
     if q.shown.is_empty() { return 0 }
-    let f = a.format_of(i)
+    let f = a.target_format(i, cell)
     let mode = f.lang.memory.clone()
     let scope = a.memory_scope(f)
-    let language = language_id(a.files[i].paint.language)
+    let language = a.target_language(i, cell)
+    let buf = a.target_buf(i, cell)
     // What the server would pick, among those that fit best.
     let first: u64 = 0
     for k in 0..std.num.min(q.ties, q.shown.len()) { if q.all[q.shown[k]].preselect { first = k; break } }
     if mode == "recentlyUsed" {
-        let head = a.files[i].doc.cursor().head
-        if head > 0 && (a.files[i].doc.buf.byte_at(head - 1) is 32 | 9) { return first }
+        let head = a.target_cursor(i, cell).head
+        if head > 0 && (buf.byte_at(head - 1) is 32 | 9) { return first }
         let best: Option<u64> = .None
         let newest: u64 = 0
         for k in 0..std.num.min(q.ties, q.shown.len()) {
@@ -45,7 +47,7 @@ pub fn App.remembered_pick(a: App, i: u64, q: Suggest) -> u64 {
         return best ?? first
     }
     if mode == "recentlyUsedByPrefix" {
-        let word = a.word_before(i)
+        let word = a.word_before(i, cell)
         if word.is_empty() { return first }
         let key = "$language/$word"
         // The same prefix, or else the longest remembered one that this begins with.
@@ -58,13 +60,13 @@ pub fn App.remembered_pick(a: App, i: u64, q: Suggest) -> u64 {
 }
 
 /// Notes what was taken, for next time.
-pub fn App.memorize(mut a: App, i: u64, c: codered.lsp.Choice) {
-    let f = a.format_of(i)
+pub fn App.memorize(mut a: App, i: u64, cell: u64, c: codered.lsp.Choice) {
+    let f = a.target_format(i, cell)
     let mode = f.lang.memory.clone()
     if mode == "first" { return }
     let scope = a.memory_scope(f)
-    let language = language_id(a.files[i].paint.language)
-    let key = "$language/${if mode == "recentlyUsed" { c.label.clone() } else { a.word_before(i) }}"
+    let language = a.target_language(i, cell)
+    let key = "$language/${if mode == "recentlyUsed" { c.label.clone() } else { a.word_before(i, cell) }}"
     a.memory.taken.retain({ (t: Taken) -> bool => !(t.mode == mode && t.scope == scope && t.key == key) })
     a.memory.touch += 1
     a.memory.taken.push(Taken { mode: mode.clone(), scope: scope.clone(), key, kind: c.kind, insert: c.insert.clone(), touch: a.memory.touch })
@@ -115,25 +117,39 @@ pub fn App.save_memory(mut a: App) needs { std.sys.Fs } {
     let _ = try std.sys.Fs.write_atomic(a.config("suggest_memory.json"), std.bytes.of_str("[${std.text.join(rows, ",")}]"))
 }
 
+priv fn App.target_is_quiet(mut a: App, i: u64, cell: u64, at: u64, mut q: Quiet) -> bool {
+    if cell > 0 && a.book_cell_of(a.files[i].id, cell) is .Some((k, c)) {
+        let buf = a.books[k].cells[c].doc.buf.clone()
+        return is_quiet_of(mut a.books[k].cells[c].paint, buf, at, mut q)
+    }
+    a.files[i].is_quiet(at, mut q)
+}
+
 /// `editor.suggest.localityBonus`: 0 for the words found between the brackets around the cursor, and
 /// far off for the rest, as wordDistance.ts comes out.
-pub fn App.distances(mut a: App, i: u64, all: Vec<codered.lsp.Choice>) -> Vec<u64> {
-    let head = a.files[i].doc.cursor().head
-    let len = a.files[i].doc.buf.len()
+pub fn App.distances(mut a: App, i: u64, cell: u64, all: Vec<codered.lsp.Choice>) -> Vec<u64> {
+    let buf = a.target_buf(i, cell)
+    let head = a.target_cursor(i, cell).head
+    let len = buf.len()
     let lo = if head > 100_000 { head - 100_000 } else { 0 }
-    let d = a.files[i].doc.buf.read(lo, std.num.min(head + 100_000, len))
+    let d = buf.read(lo, std.num.min(head + 100_000, len))
     let at = head - lo
     // The nearest bracket before the cursor that it isn't past the end of.
     let open: Option<u64> = .None
     let shut: Vec<u8> = []
     // Brackets in strings and comments are no part of the pairs.
-    a.files[i].settle_kinds(a.files[i].doc.buf.line_of(head))
+    let line = buf.line_of(head)
+    if cell > 0 && a.book_cell_of(a.files[i].id, cell) is .Some((k, c)) {
+        settle_kinds_of(mut a.books[k].cells[c].paint, buf, line)
+    } else {
+        a.files[i].settle_kinds(line)
+    }
     let quiet = Quiet {}
     let k = at
     while k > 0 {
         k -= 1
         let b = d[k]
-        if !(b == ')' || b == ']' || b == '}' || b == '(' || b == '[' || b == '{') || a.files[i].is_quiet(lo + k, mut quiet) { continue }
+        if !(b == ')' || b == ']' || b == '}' || b == '(' || b == '[' || b == '{') || a.target_is_quiet(i, cell, lo + k, mut quiet) { continue }
         if b == ')' { shut.push('(') } else if b == ']' { shut.push('[') } else if b == '}' { shut.push('{') }
         else if b == '(' || b == '[' || b == '{' {
             if !shut.is_empty() && shut[shut.len() - 1] == b { let _ = try shut.pop() } else if shut.is_empty() { open = .Some(k); break }
@@ -145,7 +161,7 @@ pub fn App.distances(mut a: App, i: u64, all: Vec<codered.lsp.Choice>) -> Vec<u6
     let depth: u64 = 0
     let to = at
     while to < d.len() {
-        if (d[to] != opener && d[to] != closer) || a.files[i].is_quiet(lo + to, mut quiet) { to += 1; continue }
+        if (d[to] != opener && d[to] != closer) || a.target_is_quiet(i, cell, lo + to, mut quiet) { to += 1; continue }
         if d[to] == opener { depth += 1 } else if d[to] == closer { if depth == 0 { break }; depth -= 1 }
         to += 1
     }
@@ -158,6 +174,6 @@ pub fn App.distances(mut a: App, i: u64, all: Vec<codered.lsp.Choice>) -> Vec<u6
         while n < to && name_byte(d[n]) { n += 1 }
         let _ = near.insert(std.text.from_utf8_lossy(d.view_of()[b..n]))
     }
-    let typed = a.word_before(i)
+    let typed = a.word_before(i, cell)
     [if c.kind != 14 && c.label != typed && near.contains(c.label) { 0u64 } else { 2_097_152 } for c in all]
 }

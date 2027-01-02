@@ -17,6 +17,11 @@ pub fn App.nb_find_close(mut a: App, k: u64) {
     a.books[k].find_ok = false
 }
 
+/// The Searcher for `k`'s current find query and flags.
+priv fn App.nb_query(a: App, k: u64, i: u64) -> codered.core.Searcher {
+    codered.core.Query { text: a.finder.committed.clone(), match_case: a.finder.case, whole_word: a.finder.word, regex: a.finder.regex, marks: a.format_of(i).marks.clone() }.compile()
+}
+
 /// Finds again in every cell when the text, the query or the flags have changed.
 pub fn App.nb_refind(mut a: App, k: u64) {
     if k >= a.books.len() { return }
@@ -31,7 +36,7 @@ pub fn App.nb_refind(mut a: App, k: u64) {
     a.books[k].find_query = query
     a.books[k].find_flags = flags
     a.books[k].find_ok = true
-    let s = codered.core.Query { text: a.finder.committed.clone(), match_case: a.finder.case, whole_word: a.finder.word, regex: a.finder.regex, marks: a.format_of(i).marks.clone() }.compile()
+    let s = a.nb_query(k, i)
     a.finder.problem = match s { .Bad { why } => why.clone(), _ => "" }
     let hits: Vec<NbMatch> = []
     let ranges: Vec<(u64, u64)> = []
@@ -58,6 +63,7 @@ pub fn App.nb_open_find(mut a: App, k: u64, replacing: bool) {
     let .Some(i) = a.index(a.books[k].file) else { return }
     let fmt = a.format_of(i)
     let c = a.books[k].at
+    let was_open = a.finder.open
     let text = if fmt.find_seed == "never" || (a.focus is .In { .. }) || c >= a.books[k].cells.len() { "" } else {
         let s = a.books[k].cells[c].doc.cursor()
         if s.is_empty() {
@@ -75,15 +81,109 @@ pub fn App.nb_open_find(mut a: App, k: u64, replacing: bool) {
         a.finder.what = field(if a.finder.regex { codered.core.escape(text) } else { text })
         a.commit_find()
     }
+    let has_sel = a.books[k].editing && c < a.books[k].cells.len() && !a.books[k].cells[c].doc.cursor().is_empty()
     a.finder.open = true
-    a.finder.replacing = false
-    a.focus = .In { field: .Find }
+    a.finder.replacing = replacing || a.finder.replacing
+    let settled = a.focus == (Focus.In { field: .Find }) || (!text.is_empty() && has_sel)
+    a.focus = .In { field: if replacing && settled { .Replace } else { .Find } }
     a.finder.scope.clear()
     a.finder.scoped += 1
     a.books[k].find_ok = false
-    a.books[k].find_at = .None
+    if !(was_open && text.is_empty() && replacing) {
+        a.books[k].find_at = .None
+        a.nb_refind(k)
+        a.nb_find_typed(k)
+    } else {
+        a.nb_refind(k)
+    }
+    a.stale = true
+}
+
+/// Replaces the currently selected match in the active cell, and moves to the next match.
+pub fn App.nb_replace_one(mut a: App, k: u64) {
+    if k >= a.books.len() || !a.may_change(k) { return }
+    let .Some(i) = a.index(a.books[k].file) else { return }
     a.nb_refind(k)
-    a.nb_find_typed(k)
+    let c = a.books[k].at
+    if a.books[k].editing && c < a.books[k].cells.len() && c < a.books[k].find_ranges.len() {
+        let s = a.books[k].cells[c].doc.cursor()
+        let (rs, re) = a.books[k].find_ranges[c]
+        let hit_idx: Option<u64> = .None
+        for idx in rs..re {
+            let m = a.books[k].find_hits[idx]
+            if m.from == s.from() && m.to == s.to() { hit_idx = .Some(idx); break }
+        }
+        if hit_idx is .Some(idx) {
+            let q = a.nb_query(k, i)
+            let source = a.books[k].cells[c].doc.buf.all()
+            let nth = idx - rs
+            let all = q.matches(std.bytes.of_str(source), nth + 1)
+            if all.len() == nth + 1 {
+                let one = all[nth].clone()
+                let swap = codered.core.Swap.of(a.finder.with.buf.all(), a.finder.regex, a.finder.keep)
+                let after = a.books[k].cells[c].doc.buf.len() - s.to()
+                a.books[k].cells[c].doc.read_only = false
+                if a.books[k].cells[c].doc.replace_found([one], swap) {
+                    let end = a.books[k].cells[c].doc.buf.len() - after
+                    let empty_put = end == s.from()
+                    a.books[k].cells[c].doc.set_cursor(end)
+                    a.books[k].typed = .None
+                    a.nb_sync_cell(k, c, .Other, false)
+                    a.books[k].reveal = true
+                    a.books[k].find_ok = false
+                    a.nb_refind(k)
+                    let n = a.books[k].find_hits.len()
+                    let next: Option<u64> = .None
+                    for j in 0..n {
+                        let m = a.books[k].find_hits[j]
+                        if m.cell > c || (m.cell == c && (m.from > end || (m.from == end && (!empty_put || m.to > end)))) {
+                            next = .Some(j)
+                            break
+                        }
+                    }
+                    if next is .None && n > 0 && a.format_of(i).find_loop { next = .Some(0) }
+                    a.books[k].find_at = next
+                    if next is .Some(j) && a.format_of(i).find_move_on_type { a.nb_show_match(k, j) }
+                    a.stale = true
+                    return
+                }
+            }
+        }
+    }
+    a.nb_find_step(k, false, false)
+}
+
+/// Replaces every match across all cells in one undo step.
+pub fn App.nb_replace_all(mut a: App, k: u64) {
+    if k >= a.books.len() || !a.may_change(k) { return }
+    let .Some(i) = a.index(a.books[k].file) else { return }
+    a.nb_refind(k)
+    let q = a.nb_query(k, i)
+    if q is .Empty | .Bad { .. } { return }
+    let swap = codered.core.Swap.of(a.finder.with.buf.all(), a.finder.regex, a.finder.keep)
+    let total: u64 = 0
+    let updates: Vec<(u64, str)> = []
+    for c in 0..a.books[k].cells.len() {
+        let source = a.books[k].cells[c].doc.buf.all()
+        let all = q.matches(std.bytes.of_str(source), std.u64.MAX)
+        if all.is_empty() { continue }
+        total += all.len()
+        a.books[k].cells[c].doc.read_only = false
+        if a.books[k].cells[c].doc.replace_found(all, swap) {
+            updates.push((c, a.books[k].cells[c].doc.buf.all().replace("\r\n", "\n")))
+        }
+    }
+    if updates.is_empty() { return }
+    let text = a.files[i].doc.buf.read(0, a.files[i].doc.buf.len())
+    let changes = a.books[k].nb.set_sources(text, updates)
+    if !changes.is_empty() {
+        let (at, editing) = (a.books[k].at, a.books[k].editing)
+        a.restructure(k, move changes, at, editing)
+    }
+    a.say("Replaced $total ${if total == 1 { "occurrence" } else { "occurrences" }}.")
+    a.books[k].find_at = .None
+    a.books[k].find_ok = false
+    a.nb_refind(k)
     a.stale = true
 }
 

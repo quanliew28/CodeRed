@@ -546,3 +546,215 @@ test "a typed cell that reads as the other kind is offered as it, unless the hin
     assert !Settings.parse("{\"workbench.editor.languageDetectionHints\": {\"notebookEditors\": false}}").parts.hint_notebooks
     assert Settings.parse("{\"workbench.editor.languageDetectionHints\": {\"notebookEditors\": \"no\"}}").parts.hint_notebooks
 }
+
+priv fn nb_list_labels(a: App) -> str {
+    match a.list { .Some(l) => std.text.join([l.all[l.shown[k]].label.clone() for k in 0..l.shown.len()], " "), .None => "" }
+}
+
+test "suggestions in notebook cells trigger, navigate, accept, dismiss, and position at the cell cursor" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        nb_at_work { mut a, dir =>
+            a.settings = Settings.parse("{ \"editor.quickSuggestionsDelay\": 0 }")
+            let text = "{\"cells\": [\n {\"cell_type\": \"markdown\", \"metadata\": {}, \"source\": [\"# proseword\"]},\n {\"cell_type\": \"code\", \"execution_count\": null, \"metadata\": {}, \"outputs\": [], \"source\": [\"def compute_total(val):\\n\", \"    return val + 1\"]},\n {\"cell_type\": \"code\", \"execution_count\": null, \"metadata\": {}, \"outputs\": [], \"source\": [\"compute_count = 0\\n\"]}\n],\n \"metadata\": {\"language_info\": {\"name\": \"python\"}},\n \"nbformat\": 4,\n \"nbformat_minor\": 5\n}"
+            let _ = a.with_book(dir, text)
+            // Focus cell 2 at the end of line 1 and type a prefix matching words in cells 1 and 2.
+            a.keys("down down enter cmd+down")
+            a.types("comp")
+            assert a.list is .Some(l) && l.cell == a.books[0].cells[2].serial
+            assert nb_list_labels(a) == "compute_count compute_total"
+            // Markdown words from cell 0 are not mixed into Python code completions.
+            a.keys("escape")
+            assert a.list is .None && a.books[0].editing
+            a.types(" ")
+            a.types("prose")
+            assert a.list is .None
+            // Clear back to a fresh line in cell 2 keeping compute_count in cell 2.
+            a.keys("cmd+a backspace")
+            a.types("compute_count = 0")
+            a.keys("enter")
+            a.types("comp")
+            assert a.list is .Some(_)
+            // Popup paints near the cell's cursor coordinates, not at (0, 0).
+            a.paint()
+            let caret = a.canvas.caret
+            assert caret.y > 40.0 && caret.x > 60.0
+            let popup: Option<ui.Rect> = .None
+            for layer in a.canvas.layers { if layer.floating { popup = .Some(layer.clip) } }
+            assert popup is .Some(_)
+            let pr = popup ?? rect(0.0, 0.0, 0.0, 0.0)
+            assert pr.y >= caret.y + caret.h
+            assert std.f32.abs(pr.x - (caret.x - 26.0 - 4.0 * a.nb_cell_w(0, 2))) < 2.0
+            // Navigate down to compute_total, then accept with Enter.
+            a.keys("down")
+            assert a.list is .Some(l) && l.at == 1
+            a.keys("enter")
+            assert a.list is .None && a.books[0].editing
+            assert a.sources()[2] == "compute_count = 0\ncompute_total"
+            assert a.files[0].doc.buf.all().contains("\"compute_total\"")
+            // Undo restores the cell to before accepting the suggestion, and the .ipynb document.
+            a.keys("cmd+z")
+            assert a.sources()[2] == "compute_count = 0\ncomp"
+            // Manual Ctrl+Space trigger and Tab accept.
+            a.books[0].at = 2
+            a.books[0].editing = true
+            a.books[0].cells[2].doc.set_cursor(a.books[0].cells[2].doc.buf.len())
+            assert a.list is .None && a.books[0].editing
+            a.keys("ctrl+space")
+            assert a.list is .Some(_)
+            a.keys("tab")
+            assert a.sources()[2] == "compute_count = 0\ncompute_count"
+            // First Escape dismisses quick suggestions; second Escape quits cell edit mode.
+            a.types(" comp")
+            assert a.list is .Some(_)
+            a.keys("escape")
+            assert a.list is .None && a.books[0].editing
+            a.keys("escape")
+            assert !a.books[0].editing
+            // Delayed quick suggestions fire on quick_tick only while still in the same cell.
+            a.settings = Settings.parse("{ \"editor.quickSuggestionsDelay\": 50 }")
+            a.keys("enter")
+            a.types(" c")
+            assert a.list is .None && a.quick_due > 0
+            a.tick(a.now + 60 * MS)
+            assert a.list is .Some(_)
+            a.keys("escape escape up")
+            assert a.books[0].at == 1 && a.list is .None
+        }?
+    }
+}
+
+test "snippets and tab completion work inside notebook cells" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        nb_at_work { mut a, dir =>
+            a.settings = Settings.parse("{ \"editor.tabCompletion\": \"on\", \"editor.quickSuggestions\": false }")
+            a.snippets = [Snippet { name: "For loop", prefix: "fori", body: "for $${1:i} in range($${2:n}):\n    $$0", languages: ["python"] }]
+            let _ = a.with_book(dir, BOOK)
+            a.keys("down enter cmd+down enter")
+            a.types("fori")
+            a.keys("tab")
+            assert a.sources()[1] == "a = 1\nb = 2\nfor i in range(n):\n    "
+            assert a.filling is .Some(_)
+            a.types("idx")
+            a.keys("tab")
+            a.types("10")
+            a.keys("tab")
+            assert a.filling is .None
+            a.types("pass")
+            assert a.sources()[1] == "a = 1\nb = 2\nfor idx in range(10):\n    pass"
+            assert a.files[0].doc.buf.all().contains("\"for idx in range(10):\\n\",")
+        }?
+    }
+}
+
+test "replace in notebooks works across cells with options, regex groups, and undo" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        nb_at_work { mut a, dir =>
+            let text = "{\"cells\": [\n {\"cell_type\": \"markdown\", \"metadata\": {}, \"source\": [\"# item_one item_ones\"]},\n {\"cell_type\": \"code\", \"execution_count\": null, \"metadata\": {\"kept\": true}, \"outputs\": [], \"source\": [\"item_one = 1\\n\", \"ITEM_ONE = 2\"]},\n {\"cell_type\": \"code\", \"execution_count\": null, \"metadata\": {}, \"outputs\": [], \"source\": [\"val = item_one\"]}\n],\n \"metadata\": {\"language_info\": {\"name\": \"python\"}},\n \"nbformat\": 4,\n \"nbformat_minor\": 5\n}"
+            let _ = a.with_book(dir, text)
+            // Cmd+Alt+F opens Find & Replace in the notebook.
+            a.keys("cmd+alt+f")
+            assert a.finder.open && a.finder.replacing && a.focus == (Focus.In { field: .Find })
+            a.types("item_one")
+            assert a.books[0].find_hits.len() == 5
+            // Tab moves to Replace; Replace One replaces current match and advances to the next.
+            a.keys("tab")
+            assert a.focus == (Focus.In { field: .Replace })
+            a.types("part_two")
+            a.keys("enter")
+            assert a.sources()[0] == "# part_two item_ones"
+            assert a.find_counts() == (4, 1)
+            // Step to cell 1 match and replace it too.
+            a.run(.FindNext)
+            assert a.books[0].at == 1
+            a.keys("enter")
+            assert a.sources()[1] == "part_two = 1\nITEM_ONE = 2"
+            // Each Replace One is undoable per step.
+            a.keys("escape cmd+z")
+            assert a.sources()[1] == "item_one = 1\nITEM_ONE = 2"
+            assert a.sources()[0] == "# part_two item_ones"
+            a.keys("cmd+z")
+            assert a.files[0].doc.buf.all() == text
+            // Whole-word + case-sensitive + keep-case Replace All across all cells in one undo step.
+            a.keys("cmd+f cmd+a")
+            a.types("item_one")
+            a.keys("cmd+alt+f")
+            assert a.finder.replacing && a.focus == (Focus.In { field: .Replace })
+            a.keys("cmd+alt+w cmd+alt+p cmd+a")
+            a.types("thing_x")
+            a.keys("cmd+alt+enter")
+            assert a.sources() == ["# thing_x item_ones", "thing_x = 1\nTHING_X = 2", "val = thing_x"]
+            assert a.files[0].doc.buf.all().contains("\"kept\": true")
+            // Single Cmd+Z undoes the entire Replace All across all cells; Cmd+Shift+Z redoes it.
+            a.keys("escape cmd+z")
+            assert a.files[0].doc.buf.all() == text
+            a.keys("cmd+shift+z")
+            assert a.sources() == ["# thing_x item_ones", "thing_x = 1\nTHING_X = 2", "val = thing_x"]
+            a.keys("cmd+z")
+            assert a.files[0].doc.buf.all() == text
+            // Regex Replace All with capture groups and case modifiers.
+            a.keys("cmd+alt+f")
+            a.focus = .In { field: .Find }
+            a.keys("cmd+alt+w cmd+alt+p cmd+alt+r cmd+a")
+            a.types("item_(\\w+)")
+            a.keys("tab cmd+a")
+            a.types("node_\\U$$1")
+            a.keys("cmd+alt+enter")
+            assert a.sources() == ["# node_ONE node_ONES", "node_ONE = 1\nnode_ONE = 2", "val = node_ONE"]
+            // Read-only notebook does not allow replace.
+            a.keys("escape cmd+z")
+            a.books[0].locked = true
+            a.keys("cmd+alt+f cmd+alt+enter")
+            assert a.files[0].doc.buf.all() == text
+        }?
+    }
+}
+
+test "go to line in notebooks jumps to active cell line, cell:line, and cell:line:col" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        nb_at_work { mut a, dir =>
+            // Make a tall notebook so scrolling is exercised too.
+            let lines = std.text.join(["line_${k} = ${k}" for k in 1..25], "\\n")
+            let text = "{\"cells\": [\n {\"cell_type\": \"markdown\", \"metadata\": {}, \"source\": [\"# Cell One\\n\", \"second line\"]},\n {\"cell_type\": \"code\", \"execution_count\": null, \"metadata\": {}, \"outputs\": [], \"source\": [\"${lines}\"]},\n {\"cell_type\": \"code\", \"execution_count\": null, \"metadata\": {}, \"outputs\": [], \"source\": [\"alpha\\n\", \"beta gamma\\n\", \"delta\"]}\n],\n \"metadata\": {\"language_info\": {\"name\": \"python\"}},\n \"nbformat\": 4,\n \"nbformat_minor\": 5\n}"
+            let _ = a.with_book(dir, text)
+            a.w = 900.0
+            a.h = 400.0
+            a.paint()
+            // Ctrl+G opens Quick Open with ":" and jumping to :2 focuses the active cell on line 2.
+            a.keys("ctrl+g")
+            assert a.picker is .Some(p) && p.field.buf.all() == ":"
+            a.types("2")
+            a.keys("enter")
+            assert a.picker is .None && a.focus is .Editor
+            assert a.books[0].at == 0 && a.books[0].editing
+            assert a.books[0].cells[0].doc.buf.line_of(a.books[0].cells[0].doc.cursor().head) == 1
+            // Jump to cell:line:col (cell 3, line 2, col 6 -> "gamma").
+            a.keys("ctrl+g")
+            a.types("3:2:6")
+            a.keys("enter")
+            assert a.books[0].at == 2 && a.books[0].editing
+            let d2 = a.books[0].cells[2].doc
+            assert d2.buf.line_of(d2.cursor().head) == 1
+            assert d2.buf.text(d2.cursor().head, d2.cursor().head + 5) == "gamma"
+            // Painting scrolls cell 3 and line 2 into view.
+            a.paint()
+            assert a.groups[0].tabs[0].top > 0.0
+            assert a.canvas.caret.y >= 30.0 && a.canvas.caret.y < a.h
+            // Jump to line,col within the active cell (cell 3, line 3, col 3).
+            a.keys("ctrl+g")
+            a.types("3,3")
+            a.keys("enter")
+            assert a.books[0].at == 2 && a.books[0].editing
+            let d2b = a.books[0].cells[2].doc
+            assert d2b.buf.line_of(d2b.cursor().head) == 2
+            assert d2b.buf.text(d2b.cursor().head, d2b.cursor().head + 3) == "lta"
+            // Jump to cell 2 line 20 via :2:20 and verify it scrolls back up to show it.
+            a.keys("ctrl+g")
+            a.types("2:20")
+            a.keys("enter")
+            assert a.books[0].at == 1 && a.books[0].editing
+            assert a.books[0].cells[1].doc.buf.line_of(a.books[0].cells[1].doc.cursor().head) == 19
+            a.paint()
+            assert a.canvas.caret.y >= 30.0 && a.canvas.caret.y < a.h
+        }?
+    }
+}

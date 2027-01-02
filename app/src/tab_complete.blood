@@ -4,27 +4,28 @@
 namespace codered
 
 /// A list asked for with Tab, and where the cursor stood.
-pub struct TabAsk { pub file: u64, pub version: u64, pub head: u64 }
+pub struct TabAsk { pub file: u64, pub cell: u64 = 0, pub version: u64, pub head: u64 }
 
 /// What went in with Tab, and the others that could have: `at` is which of the list's it was. Good
 /// while the text and cursor stay as it left them.
-pub struct TabRound { pub file: u64, pub version: u64, pub head: u64, pub list: Suggest, pub at: u64 }
+pub struct TabRound { pub file: u64, pub cell: u64 = 0, pub version: u64, pub head: u64, pub list: Suggest, pub at: u64 }
 
 /// Tab or Shift+Tab in the text. True when it did more than indent.
 pub fn App.tab_key(mut a: App, back: bool) -> bool {
-    let .Some(i) = a.here() else { return false }
-    if a.files[i].doc.read_only || a.filling is .Some(_) { return false }
-    let how = a.format_of(i).tab_completion.clone()
-    if how == "onlySnippets" { return !back && a.expand_prefix(i) }
+    let .Some((i, cell)) = a.edit_target() else { return false }
+    if a.target_read_only(i, cell) || a.filling is .Some(_) { return false }
+    let how = a.target_format(i, cell).tab_completion.clone()
+    if how == "onlySnippets" { return !back && a.expand_prefix(i, cell) }
     if how != "on" { return false }
-    if a.tab_again(i, back) { return true }
+    if a.tab_again(i, cell, back) { return true }
     if back { return false }
     // Only at the end of a word.
-    let c = a.files[i].doc.cursor()
+    let buf = a.target_buf(i, cell)
+    let c = a.target_cursor(i, cell)
     let head = c.from()
-    if head == 0 || !wordy(a.files[i].doc.buf.byte_at(head - 1)) || (head < a.files[i].doc.buf.len() && wordy(a.files[i].doc.buf.byte_at(head))) { return false }
-    if a.files[i].doc.buf.line_of(c.from()) != a.files[i].doc.buf.line_of(c.to()) || !c.is_empty() { return false }
-    a.tab_ask = .Some(TabAsk { file: a.files[i].id, version: a.files[i].doc.version, head })
+    if head == 0 || !wordy(buf.byte_at(head - 1)) || (head < buf.len() && wordy(buf.byte_at(head))) { return false }
+    if buf.line_of(c.from()) != buf.line_of(c.to()) || !c.is_empty() { return false }
+    a.tab_ask = .Some(TabAsk { file: a.files[i].id, cell, version: a.target_version(i, cell), head })
     // Without a server the words around answer at once.
     a.suggest(false)
     true
@@ -35,13 +36,14 @@ pub fn App.tab_key(mut a: App, back: bool) -> bool {
 pub fn App.tab_arrived(mut a: App) {
     let held = std.mem.take(mut a.tab_ask)
     let .Some(w) = move held else { return }
-    let .Some(i) = a.here() else { return }
+    let .Some((i, cell)) = a.edit_target() else { return }
+    let buf = a.target_buf(i, cell)
     // After more was typed, it's only a list.
-    if a.files[i].id != w.file || a.files[i].doc.version != w.version || a.files[i].doc.cursor().head != w.head { return }
+    if a.files[i].id != w.file || cell != w.cell || a.target_version(i, cell) != w.version || a.target_cursor(i, cell).head != w.head { return }
     let l = match a.list { .Some(l) => Option<Suggest>.Some(l.clone()), .None => Option<Suggest>.None }
     if l is .Some(l) && !l.shown.is_empty() {
         let best = l.all[l.shown[0]].clone()
-        let word = a.files[i].doc.buf.text(l.from, w.head)
+        let word = buf.text(l.from, w.head)
         if best.snippet || !best.also.is_empty() || best.insert != word { let best_of = l.clone(); a.tab_put(move best_of, 0); return }
     }
     a.list = .None
@@ -50,20 +52,20 @@ pub fn App.tab_arrived(mut a: App) {
 
 /// Puts in choice `n` of `l` as an undo step of its own, and remembers the others.
 priv fn App.tab_put(mut a: App, move l: Suggest, n: u64) {
-    let .Some(i) = a.here() else { return }
+    let .Some((i, cell)) = a.edit_target() else { return }
     let round = l.clone()
-    a.files[i].doc.seal()
+    a.target_seal(i, cell)
     a.list = .Some(move l)
     a.accept(n)
-    a.files[i].doc.seal()
-    if round.shown.len() > 1 { a.tab_round = .Some(TabRound { file: a.files[i].id, version: a.files[i].doc.version, head: a.files[i].doc.cursor().head, list: move round, at: n }) }
+    a.target_seal(i, cell)
+    if round.shown.len() > 1 { a.tab_round = .Some(TabRound { file: a.files[i].id, cell, version: a.target_version(i, cell), head: a.target_cursor(i, cell).head, list: move round, at: n }) }
 }
 
 /// The next suggestion in place of the one Tab put in, or the one before.
-priv fn App.tab_again(mut a: App, i: u64, back: bool) -> bool {
+priv fn App.tab_again(mut a: App, i: u64, cell: u64, back: bool) -> bool {
     let held = std.mem.take(mut a.tab_round)
     let .Some(r) = move held else { return false }
-    if r.file != a.files[i].id || r.version != a.files[i].doc.version || r.head != a.files[i].doc.cursor().head { return false }
+    if r.file != a.files[i].id || r.cell != cell || a.target_version(i, cell) != r.version || a.target_cursor(i, cell).head != r.head { return false }
     let n = r.list.shown.len()
     let at = r.at
     // Those that change other places too are passed over.
@@ -80,19 +82,20 @@ priv fn App.tab_again(mut a: App, i: u64, back: bool) -> bool {
 
 /// A snippet whose prefix ends the text before the cursor, or is what's selected; a list when
 /// there are several.
-priv fn App.expand_prefix(mut a: App, i: u64) -> bool {
-    let c = a.files[i].doc.cursor()
-    let line = a.files[i].doc.buf.line_of(c.head)
-    let start = a.files[i].doc.buf.line_start(line)
+priv fn App.expand_prefix(mut a: App, i: u64, cell: u64) -> bool {
+    let buf = a.target_buf(i, cell)
+    let c = a.target_cursor(i, cell)
+    let line = buf.line_of(c.head)
+    let start = buf.line_start(line)
     let text = ""
     if c.is_empty() {
         // What's left of the cursor up to a blank, and not too much of it.
         let from = c.head
-        while from > start && c.head - from < 100 && !(a.files[i].doc.buf.byte_at(from - 1) is ' ' | '\t') { from -= 1 }
-        text = a.files[i].doc.buf.text(from, c.head)
-    } else if a.files[i].doc.buf.line_of(c.from()) == a.files[i].doc.buf.line_of(c.to()) && c.to() - c.from() <= 100 { text = a.files[i].doc.buf.text(c.from(), c.to()) }
+        while from > start && c.head - from < 100 && !(buf.byte_at(from - 1) is ' ' | '\t') { from -= 1 }
+        text = buf.text(from, c.head)
+    } else if buf.line_of(c.from()) == buf.line_of(c.to()) && c.to() - c.from() <= 100 { text = buf.text(c.from(), c.to()) }
     if text.is_empty() { return false }
-    let lang = language_id(a.files[i].paint.language)
+    let lang = a.target_language(i, cell)
     let found: Vec<u64> = []
     for k in 0..a.snippets.len() {
         let s = a.snippets[k]
@@ -103,20 +106,20 @@ priv fn App.expand_prefix(mut a: App, i: u64) -> bool {
     if found.len() == 1 {
         let body = a.snippets[found[0]].body.clone()
         let len = a.snippets[found[0]].prefix.len()
-        let spots = [Slot { from: if s.is_empty() && s.head >= len && a.files[i].doc.buf.text(s.head - len, s.head) == a.snippets[found[0]].prefix { s.head - len } else { s.from() }, to: s.to(), chosen: "" } for s in a.files[i].doc.sels]
-        a.files[i].doc.seal()
-        a.insert_snippet(i, spots, a.files[i].doc.main, body, [])
+        let spots = [Slot { from: if s.is_empty() && s.head >= len && buf.text(s.head - len, s.head) == a.snippets[found[0]].prefix { s.head - len } else { s.from() }, to: s.to(), chosen: "" } for s in a.target_sels(i, cell)]
+        a.target_seal(i, cell)
+        a.insert_snippet_at(i, cell, spots, a.target_main(i, cell), body, [])
         return true
     }
-    let end = a.files[i].place_of(c.to())
+    let end = buf_place_of(buf, c.to())
     let all: Vec<codered.lsp.Choice> = []
     for k in found {
         let s = a.snippets[k]
-        let from = if c.is_empty() { a.files[i].place_of(c.head - s.prefix.len()) } else { a.files[i].place_of(c.from()) }
+        let from = if c.is_empty() { buf_place_of(buf, c.head - s.prefix.len()) } else { buf_place_of(buf, c.from()) }
         all.push(codered.lsp.Choice { label: s.prefix.clone(), detail: s.name.clone(), insert: s.body.clone(), kind: 15, snippet: true, range: .Some(codered.lsp.Range { start: from, end }) })
     }
     let shown = [k for k in 0..all.len()]
-    a.list = .Some(Suggest { file: a.files[i].id, from: c.head, typed: "", all: move all, shown: move shown, place: a.files[i].place(), col: c.head - start })
+    a.list = .Some(Suggest { file: a.files[i].id, cell, from: c.head, typed: "", all: move all, shown: move shown, place: buf_place_of(buf, c.head), col: c.head - start })
     a.stale = true
     true
 }

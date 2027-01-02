@@ -323,7 +323,7 @@ fn App.reread(mut a: App, k: u64) {
 }
 
 /// Whether the notebook may change, and a word about why not.
-priv fn App.may_change(mut a: App, k: u64) -> bool {
+pub fn App.may_change(mut a: App, k: u64) -> bool {
     if !a.books[k].locked { return true }
     if a.index(a.books[k].file) is .Some(i) { a.say("${a.files[i].name} is read-only.") }
     false
@@ -341,7 +341,7 @@ fn App.write_book(mut a: App, k: u64, move changes: Vec<codered.core.Change>, op
 }
 
 /// A change to the cells themselves: one step of undo, and the notebook is read again.
-priv fn App.restructure(mut a: App, k: u64, move changes: Vec<codered.core.Change>, at: u64, editing: bool) {
+pub fn App.restructure(mut a: App, k: u64, move changes: Vec<codered.core.Change>, at: u64, editing: bool) {
     if !a.write_book(k, move changes, .Other, false) { return }
     a.books[k].version = 0
     a.books[k].typed = .None
@@ -350,6 +350,24 @@ priv fn App.restructure(mut a: App, k: u64, move changes: Vec<codered.core.Chang
     a.books[k].at = std.num.min(at, std.num.max(n, 1) - 1)
     a.books[k].editing = editing && n > 0
     a.books[k].reveal = true
+}
+
+/// Syncs cell `c`'s text into the notebook's document and updates its highlighter.
+pub fn App.nb_sync_cell(mut a: App, k: u64, c: u64, op: codered.core.Op, joins: bool) {
+    let .Some(i) = a.index(a.books[k].file) else { return }
+    if c >= a.books[k].cells.len() { return }
+    let source = a.books[k].cells[c].doc.buf.all().replace("\r\n", "\n")
+    let text = a.files[i].doc.buf.read(0, a.files[i].doc.buf.len())
+    let changes = a.books[k].nb.set_source(text, c, source)
+    // A cell that had no "source" was written anew.
+    let whole = a.books[k].nb.cells[c].source != source
+    if a.write_book(k, move changes, op, joins) && whole { a.books[k].version = 0; a.reread(k) }
+    if c < a.books[k].cells.len() {
+        if a.books[k].cells[c].paint.behind() { let buf = a.books[k].cells[c].doc.buf.clone(); let _ = a.books[k].cells[c].paint.catch_up(buf) }
+        let from = a.books[k].cells[c].doc.changed_from
+        let line = a.books[k].cells[c].doc.buf.line_of(std.num.min(from, a.books[k].cells[c].doc.buf.len()))
+        a.books[k].cells[c].paint.edited(line)
+    }
 }
 
 /// What the keyboard does to text goes to the cell's editor, and then into the file.
@@ -369,18 +387,10 @@ pub fn App.nb_with_doc(mut a: App, k: u64, f: (mut codered.core.Doc) -> ()) {
     a.stale = true
     a.books[k].reveal = true
     if a.books[k].cells[c].doc.version == version { return }
-    let source = a.books[k].cells[c].doc.buf.all().replace("\r\n", "\n")
-    let text = a.files[i].doc.buf.read(0, a.files[i].doc.buf.len())
     let joins = a.books[k].typed == Option<u64>.Some(c) && a.books[k].cells[c].doc.steps() == steps
-    let changes = a.books[k].nb.set_source(text, c, source)
     a.books[k].typed = .Some(c)
-    // A cell that had no "source" was written anew.
-    let whole = a.books[k].nb.cells[c].source != source
-    if a.write_book(k, move changes, .Typing, joins) && whole { a.books[k].version = 0; a.reread(k) }
-    if a.books[k].cells[c].paint.behind() { let buf = a.books[k].cells[c].doc.buf.clone(); let _ = a.books[k].cells[c].paint.catch_up(buf) }
-    let from = a.books[k].cells[c].doc.changed_from
-    let line = a.books[k].cells[c].doc.buf.line_of(std.num.min(from, a.books[k].cells[c].doc.buf.len()))
-    a.books[k].cells[c].paint.edited(line)
+    a.nb_sync_cell(k, c, .Typing, joins)
+    a.shift_stops(i)
 }
 
 /// Moves the cursor in the cell; past its first or last line, into the neighbour.
@@ -423,8 +433,8 @@ pub fn App.nb_run(mut a: App, cmd: Cmd) -> bool needs { std.sys.Fs } {
         .Cut if !editing => { a.nb_do(k, .CutCell); true }
         .Paste if !editing => { a.nb_do(k, .PasteCell); true }
         .SelectAll if !editing => true
-        .Find => false
-        .Replace | .ReplaceNow | .ReplaceEvery | .FindAll | .GoToLine => { a.say("Only Find works in notebooks so far; Replace and Go to Line don't."); true }
+        .Find | .Replace | .ReplaceNow | .ReplaceEvery | .GoToLine => false
+        .FindAll => { a.say("Select All Occurrences isn't supported across notebook cells."); true }
         _ => false
     }
 }
@@ -724,7 +734,7 @@ pub fn App.nb_status(a: App, k: u64) -> Vec<(str, Option<Cmd>)> {
         let head = a.books[k].cells[c].doc.cursor().head
         let line = a.books[k].cells[c].doc.buf.line_of(head)
         let col = a.books[k].cells[c].doc.buf.measure_to(head).utf16 - a.books[k].cells[c].doc.buf.measure_to(a.books[k].cells[c].doc.buf.line_start(line)).utf16 + 1
-        out.push(("Ln ${line + 1}, Col $col", .None))
+        out.push(("Ln ${line + 1}, Col $col", .Some(Cmd.GoToLine)))
     }
     out.push(("Cell ${c + 1} of $n", .None))
     out
@@ -881,4 +891,96 @@ pub fn App.nb_drag(mut a: App, x: f32, y: f32) {
         a.books[k].cells[c].doc.set_sel(s.anchor, p)
         a.stale = true
     }
+}
+
+/// The open notebook cell `(k, c)` for `(file, serial)` when `serial > 0`.
+pub fn App.book_cell_of(a: App, file: u64, serial: u64) -> Option<(u64, u64)> {
+    if serial == 0 { return .None }
+    let .Some(k) = a.book_of(file) else { return .None }
+    for c in 0..a.books[k].cells.len() { if a.books[k].cells[c].serial == serial { return .Some((k, c)) } }
+    .None
+}
+
+/// The active `(file_index, cell_serial)` being edited (`cell_serial == 0` for a regular file,
+/// `.None` when in a notebook's cell list without editing a cell).
+pub fn App.edit_target(a: App) -> Option<(u64, u64)> {
+    let .Some(i) = a.here() else { return .None }
+    if a.book_here() is .Some(k) {
+        if !a.books[k].editing || a.books[k].at >= a.books[k].cells.len() { return .None }
+        return .Some((i, a.books[k].cells[a.books[k].at].serial))
+    }
+    .Some((i, 0))
+}
+
+/// Quick Open `:` picks for Go to Line (and `cell:line[:col]`) in notebook `k`.
+pub fn App.nb_line_picks(a: App, k: u64, typed: str) -> Vec<Pick> {
+    let picks: Vec<Pick> = []
+    let n_cells = a.books[k].cells.len()
+    if n_cells == 0 {
+        picks.push(Pick { label: "This notebook has no cells.", detail: "", choice: .Heading })
+        return picks
+    }
+    let cur = std.num.min(a.books[k].at, n_cells - 1)
+    let cell_lines = a.books[k].cells[cur].doc.buf.line_count()
+    let raw = typed[1..].clone()
+    let has_colon = raw.contains(":")
+    let flat = raw.replace(",", ":")
+    let parts = flat.split(":")
+    let p0 = parts[0].trim()
+    let p1 = if parts.len() > 1 { parts[1].trim() } else { "" }
+    let p2 = if parts.len() > 2 { parts[2].trim() } else { "" }
+    let a0 = (try std.num.parse_u64(p0)).ok() ?? 0
+    if a0 == 0 {
+        picks.push(Pick { label: "Type a line number (1 to $cell_lines) or cell:line (1 to $n_cells)", detail: "Cell ${cur + 1} of $n_cells", choice: .Heading })
+        return picks
+    }
+    if parts.len() == 1 {
+        let tl = std.num.min(a0, cell_lines)
+        picks.push(Pick { label: "Go to line $tl in Cell ${cur + 1}", detail: "", choice: .NbLine { cell: cur, line: tl, col: 1 } })
+        if n_cells > 1 && a0 <= n_cells {
+            picks.push(Pick { label: "Go to Cell $a0", detail: "", choice: .NbLine { cell: a0 - 1, line: 1, col: 1 } })
+        }
+    } else if parts.len() == 2 {
+        let a1 = (try std.num.parse_u64(p1)).ok() ?? 1
+        if has_colon && a0 <= n_cells {
+            let tc = a0 - 1
+            let cl = a.books[k].cells[tc].doc.buf.line_count()
+            let tl = std.num.min(std.num.max(a1, 1), cl)
+            picks.push(Pick { label: "Go to Cell $a0, line $tl", detail: "", choice: .NbLine { cell: tc, line: tl, col: 1 } })
+            if !p1.is_empty() && a0 <= cell_lines {
+                picks.push(Pick { label: "Go to line $a0, column ${std.num.max(a1, 1)} in Cell ${cur + 1}", detail: "", choice: .NbLine { cell: cur, line: a0, col: std.num.max(a1, 1) } })
+            }
+        } else {
+            let tl = std.num.min(a0, cell_lines)
+            let col = std.num.max(a1, 1)
+            picks.push(Pick { label: "Go to line $tl, column $col in Cell ${cur + 1}", detail: "", choice: .NbLine { cell: cur, line: tl, col } })
+        }
+    } else {
+        let a1 = (try std.num.parse_u64(p1)).ok() ?? 1
+        let a2 = (try std.num.parse_u64(p2)).ok() ?? 1
+        let tc = std.num.min(a0, n_cells) - 1
+        let cl = a.books[k].cells[tc].doc.buf.line_count()
+        let tl = std.num.min(std.num.max(a1, 1), cl)
+        let col = std.num.max(a2, 1)
+        picks.push(Pick { label: "Go to Cell ${tc + 1}, line $tl, column $col", detail: "", choice: .NbLine { cell: tc, line: tl, col } })
+    }
+    picks
+}
+
+/// Jumps to `cell` (from 0), `line` (from 0) and `col` (from 1, UTF-16) in the active notebook,
+/// scrolling it into view and focusing the cell editor.
+pub fn App.nb_go_to(mut a: App, cell: u64, line: u64, col: u64) {
+    let .Some(k) = a.book_here() else { return }
+    if a.books[k].cells.is_empty() { return }
+    let c = std.num.min(cell, a.books[k].cells.len() - 1)
+    a.nb_only(k, c)
+    a.books[k].editing = true
+    let l = std.num.min(line, a.books[k].cells[c].doc.buf.line_count() - 1)
+    let start = a.books[k].cells[c].doc.buf.line_start(l)
+    let text = a.books[k].cells[c].doc.buf.line(l)
+    a.books[k].cells[c].doc.set_cursor(start + codered.core.utf16_to_byte(text, if col > 0 { col - 1 } else { 0 }))
+    a.books[k].reveal = true
+    a.trail.jumped = true
+    a.focus = .Editor
+    a.stale = true
 }
