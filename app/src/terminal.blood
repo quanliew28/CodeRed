@@ -23,6 +23,10 @@ pub struct Term {
     /// How much of the group's room this pane takes, against the others.
     pub weight: f32 = 1.0
     started: bool = false
+    /// Its shell's process, once it runs.
+    pub pid: u32 = 0
+    /// A tab in the editor area shows it, and not the panel; see term_editor.blood.
+    pub in_editor: bool = false
     /// Set once a task's program has ended: whether it went well.
     pub over: Option<bool> = .None
     /// A program being debugged runs here: the terminal stays when it ends, for the next one.
@@ -121,7 +125,18 @@ pub fn App.term(a: App) -> Option<u64> { for i in 0..a.terms.len() { if a.terms[
 /// With `use`, that profile runs instead of the default one.
 pub fn App.new_term(mut a: App, beside: bool = false, use: Option<str> = .None) {
     if !a.trusted() { a.ask_trust(true); return }
-    let parent: Option<u64> = if beside { a.term() } else { .None }
+    let _ = a.start_term(beside, use)
+    a.dock_opens()
+    a.dock.tab = .Terminal
+    a.focus = .Term
+    a.typed_at = a.now
+    a.stale = true
+}
+
+/// Adds a terminal and makes it the active one; where it shows is the caller's to say. Its place
+/// in `terms`. The folder has been asked about.
+pub fn App.start_term(mut a: App, beside: bool, use: Option<str>) -> u64 {
+    let parent: Option<u64> = if beside { a.panel_term() } else { .None }
     a.next_term += 1
     let l = a.term_launch(false, use)
     let argv: Vec<str> = [l.program.clone()]
@@ -139,16 +154,13 @@ pub fn App.new_term(mut a: App, beside: bool = false, use: Option<str> = .None) 
         let _ = try a.terms.insert(i + 1, move t)
     } else { a.terms.push(move t) }
     a.term_at = a.next_term
-    a.dock_opens()
-    a.dock.tab = .Terminal
-    a.focus = .Term
-    a.typed_at = a.now
-    a.stale = true
+    a.term() ?? 0
 }
 
 /// Shows the terminals, with a first one if there is none.
 pub fn App.show_term(mut a: App) {
-    if a.terms.is_empty() { a.new_term(); return }
+    let .Some(i) = a.panel_term() else { a.new_term(); return }
+    a.term_at = a.terms[i].id
     a.dock_opens()
     a.dock.tab = .Terminal
     a.focus = .Term
@@ -160,8 +172,9 @@ pub fn App.drop_term(mut a: App, id: u64) {
     let at: Option<u64> = .None
     for i in 0..a.terms.len() { if a.terms[i].id == id { at = .Some(i) } }
     let .Some(i) = at else { return }
+    let was_editor = a.terms[i].in_editor
     a.lose_term(i)
-    if a.terms.is_empty() && a.dock.tab is .Terminal { a.close_dock() }
+    if !was_editor && a.panel_count() == 0 && a.dock.tab is .Terminal { a.close_dock() }
 }
 
 /// The same, with the panel left as it is.
@@ -175,6 +188,8 @@ priv fn App.lose_term(mut a: App, i: u64) {
     let _ = try a.terms.remove(i)
     if step > 0 { a.task_cut(step) }
     a.stale = true
+    // Its tab, if it has one.
+    a.term_gone(id)
     if a.term_at == id {
         // The keyboard stays with the ones that were beside it.
         let next = std.num.min(i, std.num.max(a.terms.len(), 1) - 1)
@@ -194,7 +209,7 @@ priv fn App.turn_pane(mut a: App, back: bool) {
 priv fn App.turn_group(mut a: App, back: bool) {
     let firsts: Vec<u64> = []
     let seen: Vec<u64> = []
-    for k in 0..a.terms.len() { if !seen.contains(a.terms[k].pane()) { seen.push(a.terms[k].pane()); firsts.push(k) } }
+    for k in 0..a.terms.len() { if !a.terms[k].in_editor && !seen.contains(a.terms[k].pane()) { seen.push(a.terms[k].pane()); firsts.push(k) } }
     let .Some(i) = a.term() else { return }
     let at: u64 = 0
     for k in 0..seen.len() { if seen[k] == a.terms[i].pane() { at = k } }
@@ -246,13 +261,17 @@ pub fn App.theme_terms(mut a: App) { let all = a.shades.clone(); for i in 0..a.t
 
 pub fn App.term_do(mut a: App, cmd: Cmd) {
     match cmd {
-        .Terminal => { if a.focus is .Term { a.close_dock() } else { a.show_term() }; return }
+        .Terminal => { if a.focus is .Term && !a.term_in_editor() { a.close_dock() } else { a.show_term() }; return }
         .TermNew => { a.new_term(); return }
         .TermNewProfile => { a.pick_term_profile(false); return }
         .TermDefaultProfile => { a.pick_term_profile(true); return }
         .TermFocus => { a.show_term(); return }
         .TermRun => { a.run_selected(); return }
-        .TermSplit => { if a.terms.is_empty() { a.show_term() } else { a.new_term(true); a.fit_term() }; return }
+        .TermSplit => { if a.focus is .Term && a.term_in_editor() { a.new_term_editor(true) } else if a.panel_count() == 0 { a.show_term() } else { a.new_term(true); a.fit_term() }; return }
+        .TermEditor => { a.new_term_editor(); return }
+        .TermEditorSide => { a.new_term_editor(true); return }
+        .TermToEditor => { a.term_to_editor(); return }
+        .TermToPanel => { a.term_to_panel(); return }
         _ => ()
     }
     match cmd {
@@ -269,7 +288,6 @@ pub fn App.term_do(mut a: App, cmd: Cmd) {
     a.stale = true
     match cmd {
         // The loop ends a shell once its terminal is gone.
-        .TermKill => { let id = a.terms[i].id; a.drop_term(id) }
         .TermClear => { a.terms[i].screen.clear_scrollback(); a.terms[i].send("\x0c") }
         .TermNext => a.turn_group(false)
         .TermPrev => a.turn_group(true)
@@ -323,7 +341,7 @@ pub fn App.term_type(mut a: App, text: str) {
 priv fn skips_shell(cmd: Cmd) -> bool {
     match cmd {
         .TaskRun | .TaskBuild | .TaskTest | .TaskAgain | .TaskEnd | .TaskRestart => true
-        .Terminal | .TermNew | .TermNewProfile | .TermDefaultProfile | .TermKill | .TermClear | .TermNext | .TermPrev | .TermUp | .TermDown | .TermTop | .TermBottom | .TermCopy | .TermPaste | .TermFocus | .TermRun | .TermSplit | .TermNextPane | .TermPrevPane | .TermUnsplit | .TermResizeLeft | .TermResizeRight | .TermFind | .TermFindNext | .TermFindPrev | .TermFindHide | .TermFindCase | .TermFindWord | .TermFindRegex => true
+        .Terminal | .TermNew | .TermNewProfile | .TermDefaultProfile | .TermKill | .TermClear | .TermNext | .TermPrev | .TermUp | .TermDown | .TermTop | .TermBottom | .TermCopy | .TermPaste | .TermFocus | .TermRun | .TermSplit | .TermNextPane | .TermPrevPane | .TermUnsplit | .TermResizeLeft | .TermResizeRight | .TermEditor | .TermEditorSide | .TermToEditor | .TermToPanel | .TermFind | .TermFindNext | .TermFindPrev | .TermFindHide | .TermFindCase | .TermFindWord | .TermFindRegex => true
         .QuickOpen | .Palette | .Panel | .FullScreen | .NextTab | .PrevTab | .ZoomIn | .ZoomOut | .ZoomReset | .TextIn | .TextOut | .TextReset => true
         _ => false
     }
@@ -414,7 +432,7 @@ pub fn App.run_shells(mut a: App, mut live: Vec<Shell>) needs { std.sys.Env, pty
         let program = a.shell.clone()
         if !a.terms[t].argv.is_empty() { program = a.terms[t].argv[0].clone(); args = a.terms[t].argv[1..].to_vec() }
         match try pty.Pty.spawn(program, args, pty.SpawnOptions { cwd: a.terms[t].dir.clone(), env: .Overlay { set: move more, unset: a.terms[t].unset.clone() }, size: pty.WinSize.new(size.rows.to_u16(), size.cols.to_u16()) }) {
-            .Ok(p) => { a.terms[t].started = true; live.push(Shell { id, pty: move p, rows: size.rows, cols: size.cols, born: a.now }) }
+            .Ok(p) => { a.terms[t].started = true; a.terms[t].pid = p.process_id().raw(); live.push(Shell { id, pty: move p, rows: size.rows, cols: size.cols, born: a.now }) }
             .Err(e) => {
                 // The next place the profile names, in the next turn.
                 if !a.terms[t].or.is_empty() { if let_next(mut a.terms[t]) { continue } }
@@ -476,7 +494,7 @@ priv fn App.serve_shell(mut a: App, mut s: Shell, t: u64) -> bool needs { pty.Pt
     // Asked before reading, so that nothing written before the end is missed.
     let ended = s.pty.try_wait() is .Some(_)
     let quiet = false
-    let shown = a.dock.open && a.dock.tab is .Terminal && a.term() is .Some(k) && a.terms[k].pane() == a.terms[t].pane()
+    let shown = a.terms[t].in_editor || (a.dock.open && a.dock.tab is .Terminal && a.panel_term() is .Some(k) && a.terms[k].pane() == a.terms[t].pane())
     // Bounded, so that no program can hold up a frame.
     for _ in 0..32 {
         let got = std.bytes.Bytes.new()
@@ -649,9 +667,9 @@ priv fn App.wheel_active(mut a: App, x: f32, y: f32, dy: f32) {
 
 /// Where the characters of all of them are.
 priv fn App.term_frame(a: App) -> ui.Rect {
-    let d = a.frame().dock
-    let list = if a.terms.len() > 1 { TERM_LIST } else { 0.0 }
-    rect(d.x + TERM_PAD, d.y + DOCK_HEAD + 4.0, d.w - TERM_PAD * 2.0 - list, d.h - DOCK_HEAD - 8.0)
+    let all = a.term_outer()
+    let list = if !a.term_in_editor() && a.panel_count() > 1 { TERM_LIST } else { 0.0 }
+    rect(all.x + TERM_PAD, all.y + 4.0, all.w - TERM_PAD * 2.0 - list, all.h - 8.0)
 }
 
 /// How much of the group pane `k` takes, out of all of them.
@@ -763,15 +781,26 @@ pub fn App.fit_term(mut a: App) {
 }
 
 pub fn App.paint_term(mut a: App) {
+    let .Some(mine) = a.panel_term() else { return }
+    let keep = a.term_at
+    a.term_panel = a.terms[mine].id
+    a.term_at = a.term_panel
+    let d = a.frame().dock
+    a.paint_term_in(rect(d.x, d.y + DOCK_HEAD, d.w, d.h - DOCK_HEAD))
+    if a.term_by_editor(keep) { a.term_at = keep }
+}
+
+priv fn App.term_by_editor(a: App, id: u64) -> bool { a.terms.any({ (t: Term) -> bool => t.id == id && t.in_editor }) }
+
+/// The active terminal and those beside it, over `all`.
+pub fn App.paint_term_in(mut a: App, all: ui.Rect) {
     let t = a.skin(.Term)
     a.fit_term()
     a.term_refind()
     let .Some(i) = a.term() else { return }
-    let d = a.frame().dock
-    let all = rect(d.x, d.y + DOCK_HEAD, d.w, d.h - DOCK_HEAD)
     a.canvas.sheet(all, .Some(t.bg))
     let f = a.term_frame()
-    let _ = a.canvas.spot(rect(all.x, all.y, f.x + f.w + TERM_PAD - all.x, all.h), .TermText, .Beam)
+    let _ = a.canvas.spot(rect(all.x, all.y, f.x + f.w + TERM_PAD - all.x, all.h), if a.terms[i].in_editor { .TermIn { id: a.terms[i].id } } else { .TermText }, .Beam)
     let panes = a.panes()
     for k in 0..panes.len() {
         let at = a.pane_area(k, panes.len())
@@ -786,15 +815,14 @@ pub fn App.paint_term(mut a: App) {
         }
         a.paint_pane(panes[k], at, panes[k] == i)
     }
-    a.paint_term_list(all)
+    if !a.terms[i].in_editor { a.paint_term_list(all) }
     let here = a.term_area()
     a.paint_term_find(here)
 }
 
 priv fn App.paint_pane(mut a: App, i: u64, f: ui.Rect, active: bool) {
     let t = a.skin(.Term)
-    let d = a.frame().dock
-    let all = rect(d.x, d.y + DOCK_HEAD, d.w, d.h - DOCK_HEAD)
+    let all = a.term_outer()
     // Drawing after a caret's own sheet has to get back onto one over the ground.
     a.canvas.sheet(all, .None)
     let lh = a.term_line()
@@ -888,13 +916,16 @@ priv fn App.paint_pane(mut a: App, i: u64, f: ui.Rect, active: bool) {
 
 priv fn App.paint_term_list(mut a: App, all: ui.Rect) {
     let t = a.skin(.Term)
-    if a.terms.len() < 2 { return }
+    if a.panel_count() < 2 { return }
     a.canvas.sheet(all, .None)
     let list = rect(all.x + all.w - TERM_LIST, all.y, TERM_LIST, all.h)
     a.canvas.sheet(list, .Some(t.side))
     a.canvas.fill(rect(list.x, list.y, 1.0, list.h), t.line)
+    let row: u64 = 0
     for k in 0..a.terms.len() {
-        let r = rect(list.x + 1.0, list.y + k.to_f32() * ROW_H, list.w - 1.0, ROW_H)
+        if a.terms[k].in_editor { continue }
+        let r = rect(list.x + 1.0, list.y + row.to_f32() * ROW_H, list.w - 1.0, ROW_H)
+        row += 1
         let hot = a.canvas.spot(r, .TermPick { at: k }, .Hand)
         if a.terms[k].id == a.term_at { a.canvas.fill(r, t.active) } else if hot { a.canvas.fill(r, t.hover) }
         // Those side by side are joined up, as upstream's list shows them.

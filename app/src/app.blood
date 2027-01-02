@@ -120,7 +120,7 @@ pub enum Then { Close, Quit, Folder { path: str }, Remote { host: str, path: str
 pub struct Leaving { pub files: Vec<u64>, pub dropped: Vec<u64> = [], pub then: Then, pub space_settled: bool = false, pub dropped_space: bool = false }
 
 @derive(Copy, Eq)
-pub enum Answer { Save, Discard, Cancel, Overwrite, Reload, Import, Trash, Replace, Trust, Distrust, GitDiscard, Git { pick: GitPick }, GitPublish, GitSync, GitSyncAlways, TermPaste, TermLine, TaskRestart, TaskEnd, TaskSave, TaskSkip, LookSwap, PasteFiles, MoveFiles, ReplaceFiles, MergeFiles, UndoFiles, SpaceSave, SpaceDrop, SpaceStay, LinkOpen, LinkCopy, LinkTrust, ProfileDrop, ChatWrite, ChatRefuse, ChatHalt, ChatClear, ChatUndo, ChatSwitch, ChatForget, AutoAllow, AutoDeny, AutoOpen, NbDeleteRunning, ProfileImport, RedoFiles, DebugAnyway, DebugShowErrors, DebugAbort, QuitDebugging, LeaveSure, DeleteForever, DeleteReadonly, Unlock, DropEnds, KeepEnds, PastRestore, PastDeleteAll, PastDelete, HaltRemove, HaltToggle, FileEdits, CompleteMerge, CloseMerge }
+pub enum Answer { Save, Discard, Cancel, Overwrite, Reload, Import, Trash, Replace, Trust, Distrust, GitDiscard, Git { pick: GitPick }, GitPublish, GitSync, GitSyncAlways, TermPaste, TermLine, KillTerm, KillPanelTerm, TaskRestart, TaskEnd, TaskSave, TaskSkip, LookSwap, PasteFiles, MoveFiles, ReplaceFiles, MergeFiles, UndoFiles, SpaceSave, SpaceDrop, SpaceStay, LinkOpen, LinkCopy, LinkTrust, ProfileDrop, ChatWrite, ChatRefuse, ChatHalt, ChatClear, ChatUndo, ChatSwitch, ChatForget, AutoAllow, AutoDeny, AutoOpen, NbDeleteRunning, ProfileImport, RedoFiles, DebugAnyway, DebugShowErrors, DebugAbort, QuitDebugging, LeaveSure, DeleteForever, DeleteReadonly, Unlock, DropEnds, KeepEnds, PastRestore, PastDeleteAll, PastDelete, HaltRemove, HaltToggle, FileEdits, CompleteMerge, CloseMerge }
 /// `check` is the words beside a box to tick, and `ticked` whether it is.
 pub struct Question { pub file: u64, pub title: str, pub detail: str, pub answers: Vec<(str, Answer)>, pub check: str = "", pub ticked: bool = false }
 
@@ -505,6 +505,10 @@ pub struct App {
     pub multis: Vec<MultiDiff> = []
     /// The Markdown and picture previews; see viewers.blood.
     pub viewers: Vec<Viewer> = []
+    /// The panel's active terminal while one in the editor area has the keyboard.
+    pub term_panel: u64 = 0
+    /// Stands in for asking the system whether a shell runs programs, in tests.
+    pub term_children: Option<bool> = .None
     /// The system's locale, such as "en_GB", and the errand that's asking for it.
     pub locale: str = ""
     pub locale_asked: u64 = 0
@@ -1043,6 +1047,11 @@ pub fn App.go_on(mut a: App) needs { std.sys.Fs, std.os.Libc, std.sys.Process } 
     for n in 0..l.files.len() {
         let .Some(i) = a.index(l.files[n]) else { continue }
         // An untitled file nobody typed in isn't worth a question.
+        if l.then is .Close | .CloseGroup { .. } && term_of_page(a.files[i].page) is .Some(term) && !l.dropped.contains(l.files[n]) && a.kill_asks(term) {
+            a.question = .Some(kill_question(l.files[n], .KillTerm))
+            a.leaving = .Some(move l)
+            return
+        }
         if !a.files[i].doc.dirty() || l.dropped.contains(l.files[n]) { continue }
         let name = a.file_title(i)
         // Upstream's merge editor says what saving keeps.
@@ -1107,6 +1116,12 @@ pub fn App.answer(mut a: App, n: u64) needs { std.sys.Fs, std.os.Libc, std.sys.P
     let .Some(q) = move held else { return }
     if n >= q.answers.len() { return }
     if q.answers[n].1 is .Import { a.import(); return }
+    if q.answers[n].1 is .KillPanelTerm { a.drop_term(q.file); return }
+    if q.answers[n].1 is .KillTerm {
+        let held = std.mem.take(mut a.leaving)
+        if move held is .Some(was) { let l = move was; l.dropped.push(q.file); a.leaving = .Some(move l); a.go_on() }
+        return
+    }
     if q.answers[n].1 is .Trash { a.trash_now(); return }
     if q.answers[n].1 is .PasteFiles | .MoveFiles { a.hand_over(q.answers[n].1 is .MoveFiles); return }
     match q.answers[n].1 {
@@ -1154,6 +1169,7 @@ pub fn App.answer(mut a: App, n: u64) needs { std.sys.Fs, std.os.Libc, std.sys.P
     }
     let .Some(i) = a.index(q.file) else { return }
     match q.answers[n].1 {
+        .KillTerm | .KillPanelTerm => ()
         .Replace => { let path = a.going.clone(); a.save_to(q.file, .Some(path)) }
         .DropEnds | .KeepEnds => ()
         .Cancel | .Import | .Trash | .Trust | .Distrust | .GitDiscard | .Git { .. } | .GitPublish | .GitSync | .GitSyncAlways | .TermPaste | .TermLine | .TaskRestart | .TaskEnd | .TaskSave | .TaskSkip | .LookSwap | .PasteFiles | .MoveFiles | .ReplaceFiles | .MergeFiles | .UndoFiles | .LinkOpen | .LinkCopy | .LinkTrust | .ProfileDrop | .ProfileImport | .SpaceSave | .SpaceDrop | .SpaceStay | .ChatWrite | .ChatRefuse | .ChatHalt | .ChatClear | .ChatUndo | .ChatSwitch | .ChatForget | .AutoAllow | .AutoDeny | .AutoOpen | .NbDeleteRunning | .RedoFiles | .DebugAnyway | .DebugShowErrors | .DebugAbort | .HaltRemove | .HaltToggle | .QuitDebugging | .LeaveSure | .DeleteForever | .DeleteReadonly | .PastRestore | .PastDeleteAll | .PastDelete | .FileEdits | .CompleteMerge | .CloseMerge => a.leaving = .None
@@ -2239,7 +2255,8 @@ priv fn App.run_command(mut a: App, cmd: Cmd) needs { std.sys.Fs, std.os.Libc, s
         .Panel => if a.dock.open { a.close_dock() } else { let tab = a.dock.tab; a.open_dock(tab) }
         .ClosePanel => a.close_dock()
         .TaskRun | .TaskBuild | .TaskTest | .TaskAgain | .TaskEnd | .TaskRestart | .TaskSetup | .TaskAuto => a.task_do(cmd)
-        .Terminal | .TermNew | .TermKill | .TermClear | .TermNext | .TermPrev | .TermUp | .TermDown | .TermTop | .TermBottom | .TermCopy | .TermPaste | .TermFocus | .TermRun | .TermSplit | .TermNextPane | .TermPrevPane | .TermUnsplit | .TermResizeLeft | .TermResizeRight | .TermNewProfile | .TermDefaultProfile | .TermFind | .TermFindNext | .TermFindPrev | .TermFindHide | .TermFindCase | .TermFindWord | .TermFindRegex => a.term_do(cmd)
+        .TermKill => a.kill_active_term()
+        .Terminal | .TermNew | .TermClear | .TermNext | .TermPrev | .TermUp | .TermDown | .TermTop | .TermBottom | .TermCopy | .TermPaste | .TermFocus | .TermRun | .TermSplit | .TermEditor | .TermEditorSide | .TermToEditor | .TermToPanel | .TermNextPane | .TermPrevPane | .TermUnsplit | .TermResizeLeft | .TermResizeRight | .TermNewProfile | .TermDefaultProfile | .TermFind | .TermFindNext | .TermFindPrev | .TermFindHide | .TermFindCase | .TermFindWord | .TermFindRegex => a.term_do(cmd)
         .RenameSymbol => a.rename_symbol()
         .LinkedEditing => a.start_linked()
         .Format => a.format(false)

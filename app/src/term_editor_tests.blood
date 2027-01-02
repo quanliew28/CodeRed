@@ -1,0 +1,149 @@
+namespace codered
+
+priv fn App.ted_paint(mut a: App) { a.w = 1200.0; a.h = 800.0; a.paint() }
+priv fn App.ted_front(a: App) -> Option<u64> { a.term_in_front(a.group) }
+priv fn App.ted_set(mut a: App, body: str) { a.settings = Settings.parse("{ $body }") }
+priv fn ted_write(path: str) needs { std.sys.Fs } { assert (try write(path, "a\n")).is_ok() }
+
+test "a terminal in the editor area is a tab, splits into another and ends with its tab" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.term_children = .Some(false)
+            a.run(.TermEditor)
+            a.ted_paint()
+            assert a.terms.len() == 1 && a.terms[0].in_editor && a.ted_front() is .Some(0) && a.focus is .Term && !a.dock.open
+            assert a.canvas.spots.any({ (s: Spot) -> bool => s.act is .TermIn { .. } })
+            // The shell hears what is typed.
+            a.keys("=ls")
+            assert a.terms[0].out.view_of() == std.bytes.of_str("ls")
+            a.run(.TermSplit)
+            a.ted_paint()
+            assert a.terms.len() == 2 && a.groups.len() == 2 && a.terms.all({ (t: Term) -> bool => t.in_editor && t.group == 0 })
+            a.run(.CloseThis)
+            assert a.terms.len() == 1 && a.question is .None
+            a.run(.CloseThis)
+            assert a.terms.is_empty() && a.files.is_empty()
+            // Killing it closes its tab, and so does its shell ending.
+            a.run(.TermEditor)
+            a.run(.TermKill)
+            assert a.terms.is_empty() && a.files.is_empty()
+            a.run(.TermEditor)
+            let id = a.terms[0].id
+            a.drop_term(id)
+            assert a.files.is_empty()
+        }?
+    }
+}
+
+test "a terminal moves between the panel and the editor area" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.run(.TermNew)
+            a.run(.TermNew)
+            let second = a.terms[1].id
+            a.run(.TermToEditor)
+            a.ted_paint()
+            assert a.terms.len() == 2 && a.panel_count() == 1 && a.terms[1].in_editor && a.ted_front() is .Some(1)
+            // The panel goes on showing its own, and the editor's isn't in its list.
+            a.dock.open = true
+            a.dock.tab = .Terminal
+            a.ted_paint()
+            assert a.canvas.spots.any({ (s: Spot) -> bool => s.act is .TermText }) && !a.canvas.spots.any({ (s: Spot) -> bool => s.act is .TermPick { .. } })
+            a.focus = .Editor
+            a.run(.TermToPanel)
+            assert a.files.is_empty() && a.terms.len() == 2 && a.panel_count() == 2 && a.term_at == second && a.focus is .Term
+        }?
+    }
+}
+
+test "terminal.integrated.confirmOnKill asks before a running program is ended" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.term_children = .Some(true)
+            for (json, editor, panel) in [("", true, false), ("\"terminal.integrated.confirmOnKill\": \"never\"", false, false), ("\"terminal.integrated.confirmOnKill\": \"panel\"", false, true), ("\"terminal.integrated.confirmOnKill\": \"always\"", true, true), ("\"terminal.integrated.confirmOnKill\": 7", true, false)] {
+                a.ted_set(json)
+                a.run(.TermEditor)
+                a.run(.CloseThis)
+                assert (a.question is .Some(_)) == editor
+                if editor {
+                    a.answer(1)
+                    assert a.terms.len() == 1 && a.files.len() == 1
+                    a.run(.CloseThis)
+                    a.answer(0)
+                }
+                assert a.terms.is_empty() && a.files.is_empty() && a.question is .None
+                a.run(.TermNew)
+                a.run(.TermKill)
+                assert (a.question is .Some(_)) == panel
+                if panel { a.answer(0) }
+                assert a.terms.is_empty()
+            }
+            assert unused_settings("{\"terminal.integrated.confirmOnKill\": \"always\"}", true).is_empty()
+        }?
+    }
+}
+
+test "startupEditor terminal opens one in the editor area, only in a trusted folder, and it isn't restored" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.ted_set("\"workbench.startupEditor\": \"terminal\"")
+            a.trust.all = false
+            a.open_startup()
+            assert a.terms.is_empty() && a.files.is_empty()
+            a.trust.all = true
+            a.open_startup()
+            assert a.terms.len() == 1 && a.terms[0].in_editor && !a.dock.open
+            ted_write("$dir/c.txt")
+            assert a.open("$dir/c.txt")
+            a.kept.owner = "me"
+            assert a.keep(true)
+            let b = App.new(a.home.clone())
+            b.trust.all = true
+            b.kept.owner = "me"
+            b.set_root(dir)
+            b.take_up(true)
+            assert b.terms.is_empty() && b.files.len() == 1 && b.files[0].name == "c.txt"
+        }?
+    }
+}
+
+test "autoLockGroups locks a terminal's group, as it does unless told not to" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            ted_write("$dir/a.txt")
+            ted_write("$dir/b.txt")
+            for (json, locked) in [("", true), ("\"workbench.editor.autoLockGroups\": { \"terminalEditor\": false }", false)] {
+                a.ted_set(json)
+                assert a.open("$dir/a.txt")
+                a.run(.TermEditorSide)
+                assert a.groups.len() == 2 && a.terms.len() == 1 && a.groups[1].locked == locked
+                // A file goes elsewhere than into a locked group.
+                assert a.open("$dir/b.txt") && (a.group == 0) == locked
+                let id = a.terms[0].id
+                a.drop_term(id)
+                while !a.files.is_empty() { let file = a.files[0].id; a.forget(file) }
+            }
+        }?
+    }
+}
+
+test "off the Mac Control+Shift+V pastes in a terminal and previews only Markdown in the editor" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.run(.TermNew)
+            a.keys("cmd+shift+v")
+            if !(std.os.target() is .MacOs) { assert a.wants.any({ (w: Want) -> bool => w is .ClipGet }) }
+            assert a.files.is_empty() && a.terms[0].out.is_empty()
+            let id = a.terms[0].id
+            a.drop_term(id)
+            ted_write("$dir/a.txt")
+            ted_write("$dir/a.md")
+            assert a.open("$dir/a.txt")
+            a.keys("cmd+shift+v")
+            assert a.files.len() == 1
+            assert a.open("$dir/a.md")
+            a.keys("cmd+shift+v")
+            assert a.viewer_here() is .Some(_)
+        }?
+    }
+}
