@@ -189,6 +189,7 @@ PARTLY = {
     'git.blame.statusBarItem.template': 'Dates are written as upstream writes them for the locales in app/src/locale_dates.blood; others, Pashto, Dzongkha, Assamese and Central Kurdish among them, get year-month-day.',
     'git.openRepositoryInParentFolders': 'A parent repository whose folder is not trusted is not offered; open and trust that folder instead.',
     'git.detectWorktrees': "A worktree outside the window's folders is listed only if its folder is trusted.",
+    'scm.repositories.selectionMode': "The keyboard reaches another repository's message box only by way of one of its rows, and a merge's ready message is filled in there once it is chosen.",
     'git.branchRandomName.enable': "The word lists are CodeRed's own, and shorter.",
     'git.branchRandomName.dictionary': "The word lists are CodeRed's own, and shorter.",
     'explorer.compactFolders': 'A screen reader turned on or off is noticed within a second or two on a Mac and Linux (not tried with a real one), and within 30 seconds on Windows.',
