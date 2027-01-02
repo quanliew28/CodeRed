@@ -159,6 +159,7 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # Read, but not all of it does what upstream does.
 PARTLY = {
+    'workbench.appearanceCustomization.enabled': "One list of eight colours and the icons CodeRed draws stands for upstream's popup (no swatches, custom colour, emoji or name field), and only the panel's terminal list shows them.",
     'workbench.productIconTheme': "Only CodeRed's icons with an upstream counterpart are replaced, where two of upstream's share one of ours only one is used, and woff2 fonts are not read.",
     'window.newWindowDimensions': 'Only the Mac tells where a window is, so elsewhere "inherit" and "offset" give the size alone, and "maximized" sizes the window to the free screen rather than maximizing it.',
     'window.clickThroughInactive': 'The click is told apart by coming within 100 ms of the window getting the keyboard; not tried on a real window.',
