@@ -35,7 +35,7 @@ PY
 |---|---|---|---|
 | core | 61 | 58 | 95% |
 | ui | 27 | 23 | 85% |
-| workbench | 113 | 103 | 91% |
+| workbench | 114 | 104 | 91% |
 | extensions | 6 | 0 | 0% |
 | platform | 12 | 3 | 25% |
 | performance | 11 | 11 | 100% |
@@ -43,6 +43,7 @@ PY
 | scm | 4 | 4 | 100% |
 | lsp | 1 | 1 | 100% |
 | debug | 2 | 2 | 100% |
+| accessibility | 1 | 1 | 100% |
 
 ## core
 
@@ -259,6 +260,7 @@ PY
 | `workbench.settings.toc` | P2 | TESTED | The settings editor table of contents, nested as upstream |  |
 | `workbench.activityBar.row` | P2 | TESTED | workbench.activityBar.location top and bottom | activityBar.autoHide does not apply: the five views cannot be hidden |
 | `workbench.scm.merge-editor` | P1 | PARTIAL | git.mergeEditor: both sides, a result begun from the base, a base view, checkboxes, layouts and the question before closing with conflicts | Only conflicts have checkboxes; The sides are not highlighted or scrolled together; A file with unsaved changes is not reset to the base |
+| `workbench.product-icon-theme` | P2 | TESTED | Product icon themes from extensions (workbench.productIconTheme) | Only icons with an upstream counterpart are replaced; woff2 fonts are not read; No picker command |
 
 ## extensions
 
@@ -347,3 +349,9 @@ PY
 |---|---|---|---|---|
 | `debug.child-sessions` | P1 | TESTED | startDebugging child sessions as a tree, and debug.showSubSessionsInToolBar | A child starts its own process of the parent adapter; adapters that share one server process are not served |
 | `debug.sources-disassembly` | P1 | TESTED | Adapter sources in read-only tabs and a disassembly view with instruction stepping and breakpoints | No opcode bytes or symbol names in the disassembly; No source breakpoints in adapter sources |
+
+## accessibility
+
+| id | P | Status | Description | Limitations |
+|---|---|---|---|---|
+| `accessibility.screen-reader-detection` | P2 | TESTED | A running screen reader turns on the 'auto' behaviour of autoExpandLazyVariables, selectInitialPath and compactFolders | Asked of the system's own programs; not tried with a real screen reader |

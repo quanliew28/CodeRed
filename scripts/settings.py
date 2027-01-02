@@ -266,6 +266,8 @@ NA = [
     ('editor.suggest.showCustomcolors', 'only extensions that run code use it'),
     ('editor.suggest.showIssues', 'only extensions that run code use it'),
     ('editor.suggest.showUsers', 'only extensions that run code use it'),
+    ('workbench.hover.reducedDelay', 'only the chat\'s list of sessions uses it'), ('workbench.welcomePage.experimentalOnboarding', 'needs an AI service'),
+    ('workbench.tree.autoCollapseCheckedFolders', 'only extensions that run code use it'),
     ('workbench.view.showQuietly', 'only extensions that run code use it'),
     ('workbench.panel.output', 'part of workbench.view.showQuietly'),
 ]
