@@ -29,7 +29,7 @@ No Electron, no browser engine, no JavaScript. For macOS and Linux, with Windows
 </div>
 
 > [!NOTE]
-> This is a developer preview (0.4.2). The goal is a drop-in replacement for VS Code on macOS, Linux and Windows. Today you can edit, search, build, debug and commit with it. Some declarative extension features work. Extension code stays disabled.
+> This is a developer preview (0.4.2). The goal is a drop-in replacement for VS Code on macOS, Linux and Windows. Today you can edit, search, build, debug and commit with it. Themes, snippets and grammars from extensions work, and formatters and linters such as Prettier and ESLint are beginning to, once you allow extension code to run.
 >
 > **[Download it](https://github.com/quanliew28/CodeRed/releases)** for macOS on Apple silicon or Linux. The page says what each system needs.
 
@@ -84,7 +84,11 @@ The first time you open a folder, CodeRed asks whether you trust it. Until you s
 }
 ```
 
-**Declarative extensions** can supply JSON themes, snippets and TextMate grammars. Put each unpacked extension in its own profile subdirectory, for example `extensions/publisher.name/package.json`. Restart CodeRed and select the theme by label or ID. Grammars colour files that CodeRed has no lexer of its own for, by the suffixes their extension declares. They have to be JSON. Extension scripts do not run.
+**Extensions that run code** need [Bun](https://bun.sh). "Extensions: Install Extensions" in the command palette searches Open VSX, checks the download against its checksum and installs it; there are commands to update and uninstall too. After the first one with code, CodeRed asks whether extension code may run (`codered.extensions.runCode`, off by default and only in your own settings). An extension can do anything you can on your computer, so its code runs only in folders you trust.
+
+It's VS Code's own extension host, so many extensions should work, but this is a first version. ESLint, Prettier, Ruff, Tailwind CSS, YAML, Even Better TOML, markdownlint and Code Spell Checker have each been tried on a sample file. Side panels, web pages, debuggers, text drawn into the editor and editor settings changed by an extension don't work yet. A file whose language has a server in `codered.languageServers` uses that server and not the extensions.
+
+**Declarative extensions** can supply JSON themes, snippets and TextMate grammars. Put each unpacked extension in its own profile subdirectory, for example `extensions/publisher.name/package.json`. Restart CodeRed and select the theme by label or ID. Grammars colour files that CodeRed has no lexer of its own for, by the suffixes their extension declares. They have to be JSON.
 
 To install from [Open VSX](https://open-vsx.org/), run the optional command below with Python 3.9 or newer. The installer checks the registry's SHA-256 digest and copies supported data into a new directory. It refuses to overwrite an installed package. Add `--profile Work` to target a named profile. For this example, set `workbench.colorTheme` to `Tokyo Night` and restart.
 
@@ -126,7 +130,7 @@ An agent starts only in a folder you trust, and ending it ends the processes it 
 |---|---|
 | More settings, full theme support, snippets, declarative extensions | In progress |
 | Notebooks, testing, remote work, settings sync | Before 1.0 |
-| Extensions that run code | Deferred |
+| Extensions that run code | First version |
 
 [The roadmap](docs/ROADMAP.md) has the order, and [the compatibility matrix](docs/COMPATIBILITY-MATRIX.md) has every feature with its state and tests.
 

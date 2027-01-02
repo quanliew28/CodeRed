@@ -1,4 +1,4 @@
-import { readFileSync, statSync } from 'fs'; import { join, resolve } from 'path';
+import { readFileSync, readdirSync, statSync, writeFileSync } from 'fs'; import { join, resolve } from 'path';
 // bun exthost/build.ts TREE OUT : TREE is VS Code's source with ours in src/vs/codered and its packages installed.
 // esbuild, as upstream: Bun's own bundler lets a namespace hide the class of the same name it uses.
 const [tree, out] = process.argv.slice(2).map(p => resolve(p)); const esbuild = (await import(Bun.resolveSync('esbuild', tree))).default;
@@ -36,9 +36,18 @@ const patches: [RegExp, (s: string) => string][] = [
 ];
 const names = { extensionHostProcess: join(tree, 'src/vs/workbench/api/node/extensionHostProcess.ts'), bridge: join(tree, 'src/vs/codered/bridge.ts'), market: join(tree, 'src/vs/codered/market.ts') };
 const used = new Set<RegExp>();
-const r = await esbuild.build({ entryPoints: names, outdir: out, bundle: true, platform: 'node', format: 'esm', target: 'esnext', legalComments: 'external', logLevel: 'warning', tsconfigRaw: { compilerOptions: { experimentalDecorators: true, useDefineForClassFields: false } },
+const r = await esbuild.build({ entryPoints: names, outdir: out, bundle: true, platform: 'node', format: 'esm', target: 'esnext', legalComments: 'none', metafile: true, logLevel: 'warning', tsconfigRaw: { compilerOptions: { experimentalDecorators: true, useDefineForClassFields: false } },
   banner: { js: "import { createRequire as __codered_require } from 'node:module'; const require = __codered_require(import.meta.url);" },
   external: ['@vscode/windows-ca-certs', '@vscode/macos-ca-certs', '@vscode/spdlog', '@vscode/native-watchdog', '@vscode/windows-process-tree', 'kerberos', '@vscode/ripgrep-universal', 'electron', 'vscode'],
   plugins: [{ name: 'patch', setup(b: any) { for (const [f, g] of patches) { b.onLoad({ filter: f }, (x: any) => { used.add(f); return { loader: 'ts', contents: g(readFileSync(x.path, 'utf8')) }; }); } } }] });
 if (r.errors.length || used.size !== patches.length) { throw new Error(`Only ${used.size} of ${patches.length} patches were used.`); }
 for (const n of Object.keys(names)) { console.log(n, (statSync(join(out, n + '.js')).size / 1e6).toFixed(1) + ' MB'); }
+// The licence of everything that went in, whole, since each asks to go along.
+const packages = [...new Set(Object.keys(r.metafile.inputs).map(f => /node_modules\/((?:@[^/]+\/)?[^/]+)\//.exec(f)?.[1]).filter(Boolean))].sort() as string[];
+const words = [`VS Code (https://github.com/microsoft/vscode)\n\n${readFileSync(join(tree, 'LICENSE.txt'), 'utf8').trim()}`];
+for (const n of packages) {
+  const dir = join(tree, 'node_modules', n), p = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')); const f = readdirSync(dir).filter(x => /^(licen[cs]e|notice|copying)/i.test(x)).sort();
+  const text = f.length ? f.map(x => readFileSync(join(dir, x), 'utf8').trim()).join('\n\n') : /##? *licen[cs]e[\s\S]*/i.exec(readFileSync(join(dir, readdirSync(dir).find(x => /^readme/i.test(x))!), 'utf8'))?.[0].trim();
+  if (!text) { throw new Error(`${n} has no licence text.`); } words.push(`${n} ${p.version} (${p.license})\n\n${text}`);
+}
+writeFileSync(join(out, 'LICENSES.txt'), words.join('\n\n' + '-'.repeat(78) + '\n\n') + '\n'); console.log('licences of', packages.length + 1);

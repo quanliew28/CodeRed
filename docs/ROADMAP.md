@@ -9,7 +9,7 @@ The end goal is a drop-in replacement for VS Code on macOS, Linux and Windows: y
 - **Agents panel, before 1.0. A first version works.** Talk to coding agents you already have, such as Claude Code or Codex, beside your code: read and approve what they want to run, and see their edits as diffs before they're kept. They run as programs of their own, only in folders you trust. CodeRed itself stays off the network.
 - **Notebooks. A first version works.** `.ipynb` files are shown and edited as cells, and Python cells run in trusted folders.
 - **Remote-SSH. A first version works.** Hosts come from `~/.ssh/config` including bounded `Include` files. A remote folder opens in the explorer, files edit locally and save back over the user's own `ssh` process by writing a temp file and moving it into place, and conflicts ask first. `Remote-SSH: Close Remote Connection` respects unsaved files, terminals spawn `ssh -t`, `${remoteName}` fills `window.title` and the accent status badge says `SSH: <host>`. Tried only against a local fake `ssh` helper, not a real host.
-- **0.6 to 1.0.** Testing, the rest of remote work and settings sync (accounts and VS Code's sync service are out of scope; CodeRed stays off the network). Extension support is limited to declarative contributions for now. CodeRed will not execute extension JavaScript.
+- **0.6 to 1.0.** Testing, the rest of remote work and settings sync (accounts and VS Code's sync service are out of scope; CodeRed stays off the network). Extensions that run code: VS Code's own extension host, on Bun, has a first version for formatters, linters and language features; side panels, web pages, debuggers and drawing in the editor come next.
 
 ## Platforms
 
