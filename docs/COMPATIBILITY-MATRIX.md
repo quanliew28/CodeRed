@@ -35,7 +35,7 @@ PY
 |---|---|---|---|
 | core | 61 | 58 | 95% |
 | ui | 27 | 23 | 85% |
-| workbench | 116 | 107 | 92% |
+| workbench | 117 | 108 | 92% |
 | extensions | 6 | 0 | 0% |
 | platform | 12 | 3 | 25% |
 | performance | 11 | 11 | 100% |
@@ -264,6 +264,7 @@ PY
 | `workbench.product-icon-theme` | P2 | TESTED | Product icon themes from extensions (workbench.productIconTheme) | Only icons with an upstream counterpart are replaced; woff2 fonts are not read; No picker command |
 | `workbench.editors.viewers` | P1 | TESTED | Markdown preview and picture preview as editors, with showPreview, editor associations and Reopen Editor With | Nothing is fetched; pictures a Markdown file names are shown only inside the open folders, or beside a file that is in none; No HTML, SVG pictures are not drawn, and table columns are not aligned as the dashes ask; A picture is not zoomed by the wheel, has no context menu or toolbar, and says its zoom, dimensions and size under the picture rather than in the status bar |
 | `workbench.editors.terminal` | P1 | TESTED | Terminals in the editor area: create, move to and from the panel, split, confirmOnKill | Terminal tabs come back after a restart as plain text with no shell until Enter; the panel's terminals don't come back; No dirty mark on a tab with a running program; On Windows a running shell is taken to have child processes |
+| `workbench.modern-ui` | P2 | TESTED | Upstream's Modern UI look behind workbench.experimental.modernUI (off by default here): floating cards, sash grips, connected and pill editor tabs, title-case view headers, translucent pop-ups, compact density and workbench.sizeCustomizations | Off by default, where upstream has it on; No blur behind translucent pop-ups: Blood 0.0.30 has none within a window; Connected panel tabs are drawn as pills; section header height, notification rows, title bar spacing and the inactive window shade are unchanged; Not tried in a real window, on Linux or on Windows |
 
 ## extensions
 

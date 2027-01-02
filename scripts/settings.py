@@ -159,6 +159,13 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # Read, but not all of it does what upstream does.
 PARTLY = {
+    'workbench.experimental.modernUI': "Off by default, by choice; upstream's is on. Connected panel tabs are drawn as pills, and 28 px section headers, notification row sizes, title bar spacing and the inactive window's shade are not there.",
+    'window.density.layout': 'The Layout Density menu and its commands are not there.',
+    'workbench.modernUIFrostedGlass': 'Nothing behind is blurred: Blood 0.0.30 has no blur within a window, so pop-ups are only see-through.',
+    'workbench.modernUIFrostedGlassOpacity': 'Nothing behind is blurred: Blood 0.0.30 has no blur within a window, so pop-ups are only see-through.',
+    'workbench.reduceTransparency': "Only Modern UI's pop-ups are ever see-through, and `auto` asks the Mac and Windows but not Linux; not tried with a real change.",
+    'workbench.editor.tabActionReserveSpace': 'With it off, a clean tab under the pointer shows its button over the end of its name rather than growing.',
+    'workbench.sash.autoHideGrippers': 'The grips go out at once rather than fading.',
     'workbench.appearanceCustomization.enabled': "One list of eight colours and the icons CodeRed draws stands for upstream's popup (no swatches, custom colour, emoji or name field), and only the panel's terminal list shows them.",
     'workbench.productIconTheme': "Only CodeRed's icons with an upstream counterpart are replaced, where two of upstream's share one of ours only one is used, and woff2 fonts are not read.",
     'window.newWindowDimensions': 'Only the Mac tells where a window is, so elsewhere "inherit" and "offset" give the size alone, and "maximized" sizes the window to the free screen rather than maximizing it.',
