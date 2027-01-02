@@ -1,0 +1,354 @@
+/// Profile parts (settings, shortcuts, snippets, tasks, UI state, extensions) shared across
+/// `.code-profile` export/import, profile duplication, Settings Sync, and the Profiles/Sync editors.
+namespace codered
+
+pub const PART_SETTINGS: u8 = 0
+pub const PART_KEYBINDINGS: u8 = 1
+pub const PART_SNIPPETS: u8 = 2
+pub const PART_TASKS: u8 = 3
+pub const PART_GLOBAL_STATE: u8 = 4
+pub const PART_EXTENSIONS: u8 = 5
+pub const PART_COUNT: u64 = 6
+
+/// Which parts a profile includes (for export/duplication) or Settings Sync synchronizes.
+@derive(Copy, Eq)
+pub struct ProfileParts {
+    pub settings: bool = true,
+    pub keybindings: bool = true,
+    pub snippets: bool = true,
+    pub tasks: bool = true,
+    pub global_state: bool = true,
+    pub extensions: bool = true,
+}
+
+pub fn part_label(part: u8) -> str {
+    match part {
+        0 => "Settings"
+        1 => "Keyboard Shortcuts"
+        2 => "User Snippets"
+        3 => "User Tasks"
+        4 => "UI State"
+        _ => "Extensions"
+    }
+}
+
+pub fn part_key(part: u8) -> str {
+    match part {
+        0 => "settings"
+        1 => "keybindings"
+        2 => "snippets"
+        3 => "tasks"
+        4 => "globalState"
+        _ => "extensions"
+    }
+}
+
+pub fn ProfileParts.get(p: ProfileParts, part: u8) -> bool {
+    match part {
+        0 => p.settings
+        1 => p.keybindings
+        2 => p.snippets
+        3 => p.tasks
+        4 => p.global_state
+        _ => p.extensions
+    }
+}
+
+pub fn ProfileParts.set(mut p: ProfileParts, part: u8, on: bool) {
+    match part {
+        0 => p.settings = on
+        1 => p.keybindings = on
+        2 => p.snippets = on
+        3 => p.tasks = on
+        4 => p.global_state = on
+        _ => p.extensions = on
+    }
+}
+
+pub fn ProfileParts.to_json(p: ProfileParts) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    for k in 0..PART_COUNT {
+        let part = k.to_u8()
+        w.key(part_key(part))
+        w.bool(p.get(part))
+    }
+    w.end_object()
+    "${std.json.Writer.finish(move w)}\n"
+}
+
+pub fn ProfileParts.from_json(text: str) -> ProfileParts {
+    let out = ProfileParts {}
+    let .Some(v) = read(text) else { return out }
+    if !v.is_object() { return out }
+    for k in 0..PART_COUNT {
+        let part = k.to_u8()
+        if v.get_view(part_key(part)) is .Some(x) && x.as_bool() is .Some(b) { out.set(part, b) }
+    }
+    out
+}
+
+priv fn profile_parts_path(base: str, name: str) -> str {
+    let clean = if name == PLAIN_PROFILE { "" } else { name.clone() }
+    let key = std.hash.fnv1a(std.bytes.of_str(clean))
+    join(base, "profiles/parts-f$key.json")
+}
+
+pub fn read_profile_parts(base: str, name: str) -> ProfileParts needs { std.sys.Fs } {
+    if base.is_empty() { return ProfileParts {} }
+    match sync_read(profile_parts_path(base, name)) {
+        .Some(t) => ProfileParts.from_json(t),
+        .None => ProfileParts {}
+    }
+}
+
+pub fn write_profile_parts(base: str, name: str, parts: ProfileParts) -> bool needs { std.sys.Fs } {
+    if base.is_empty() { return false }
+    if !private_dir(join(base, "profiles")) { return false }
+    sync_write(profile_parts_path(base, name), parts.to_json())
+}
+
+priv fn sync_parts_path(base: str) -> str { join(base, "settings-sync/parts.json") }
+
+pub fn App.sync_parts(a: App) -> ProfileParts needs { std.sys.Fs } {
+    let base = a.shared()
+    if base.is_empty() { return ProfileParts {} }
+    match sync_read(sync_parts_path(base)) {
+        .Some(t) => ProfileParts.from_json(t),
+        .None => ProfileParts {}
+    }
+}
+
+pub fn App.set_sync_part(mut a: App, part: u8, on: bool) -> bool needs { std.sys.Fs } {
+    let base = a.shared()
+    if base.is_empty() { return false }
+    if !private_dir(join(base, "settings-sync")) { return false }
+    let parts = a.sync_parts()
+    parts.set(part, on)
+    let ok = sync_write(sync_parts_path(base), parts.to_json())
+    if ok { a.stale = true }
+    ok
+}
+
+// --- UI state / globalState ----------------------------------------------------------------------------
+
+priv fn unwrap_storage(v: std.json.Value) -> std.json.Value {
+    if v.is_object() && v.get_view("storage") is .Some(s) && s.is_object() && names(v).len() == 1 {
+        return s.to_owned()
+    }
+    v.clone()
+}
+
+/// Collects profile-scoped UI state from `home` into a deterministic JSON object text, or `.None`
+/// when nothing is recorded yet.
+pub fn read_global_state_text(home: str) -> Option<str> needs { std.sys.Fs } {
+    if home.is_empty() { return .None }
+    let o = std.json.object()
+    let has_any = false
+    if sync_read(join(home, "hiddenViews")) is .Some(t) {
+        let items = [l.trim().clone() for l in t.split("\n") if !l.trim().is_empty()]
+        if !items.is_empty() {
+            let w = std.json.Writer.new()
+            w.begin_array()
+            for x in items { w.str(x) }
+            w.end_array()
+            if read(std.json.Writer.finish(move w)) is .Some(arr) { o.push("hiddenViews", arr); has_any = true }
+        }
+    }
+    if sync_read(join(home, "openEditorsView")) is .Some(t) {
+        let trimmed = t.trim().clone()
+        if !trimmed.is_empty() {
+            if read(sync_quote(trimmed)) is .Some(sv) { o.push("openEditorsView", sv); has_any = true }
+        }
+    }
+    if sync_read(join(home, "commandHistory")) is .Some(t) {
+        let items = [l.trim().clone() for l in t.split("\n") if !l.trim().is_empty()]
+        if !items.is_empty() {
+            let w = std.json.Writer.new()
+            w.begin_array()
+            for x in items { w.str(x) }
+            w.end_array()
+            if read(std.json.Writer.finish(move w)) is .Some(arr) { o.push("commandHistory", arr); has_any = true }
+        }
+    }
+    if sync_read(join(home, "suggest_memory.json")) is .Some(t) {
+        if read(t) is .Some(mv) && mv.is_array() && mv.len() > 0 { o.push("suggestMemory", mv); has_any = true }
+    }
+    if sync_read(join(home, "globalState.json")) is .Some(t) {
+        if read(t) is .Some(raw) && raw.is_object() {
+            let gv = unwrap_storage(raw)
+            for k in names(gv) {
+                if k == "hiddenViews" || k == "openEditorsView" || k == "commandHistory" || k == "suggestMemory" { continue }
+                if gv.get_view(k) is .Some(x) { o.push(k, x.to_owned()); has_any = true }
+            }
+        }
+    }
+    if !has_any { return .None }
+    let obj = std.json.ObjectBuilder.finish(move o)
+    .Some("${sync_json_pretty(obj, 0)}\n")
+}
+
+pub fn count_global_state_keys(home: str) -> u64 needs { std.sys.Fs } {
+    let .Some(text) = read_global_state_text(home) else { return 0 }
+    match read(text) { .Some(v) if v.is_object() => names(v).len(), _ => 0 }
+}
+
+/// Applies a `globalState` JSON object back into `home`'s profile-scoped UI state files.
+pub fn write_global_state_obj(home: str, raw: std.json.Value) -> bool needs { std.sys.Fs } {
+    if home.is_empty() || !raw.is_object() { return false }
+    if (try std.sys.Fs.make_dir_all(home.clone())).is_err() { return false }
+    let v = unwrap_storage(raw)
+    if v.get_view("hiddenViews") is .Some(hv) && hv.is_array() {
+        let lines: Vec<str> = []
+        for i in 0..hv.len() { if hv.at_view(i) is .Some(x) && x.as_str() is .Some(s) && !s.trim().is_empty() { lines.push(s.trim().clone()) } }
+        if !sync_write(join(home, "hiddenViews"), std.text.join(lines, "\n")) { return false }
+    }
+    if v.get_view("openEditorsView") is .Some(oe) && oe.as_str() is .Some(s) && !s.trim().is_empty() {
+        if !sync_write(join(home, "openEditorsView"), "${s.trim()}\n") { return false }
+    }
+    if v.get_view("commandHistory") is .Some(ch) && ch.is_array() {
+        let lines: Vec<str> = []
+        for i in 0..ch.len() { if ch.at_view(i) is .Some(x) && x.as_str() is .Some(s) && !s.trim().is_empty() { lines.push(s.trim().clone()) } }
+        if !sync_write(join(home, "commandHistory"), std.text.join(lines, "\n")) { return false }
+    }
+    if v.get_view("suggestMemory") is .Some(sm) && sm.is_array() {
+        if !sync_write(join(home, "suggest_memory.json"), "${sync_canon(sm.to_owned())}\n") { return false }
+    }
+    let extra = std.json.object()
+    let has_extra = false
+    for k in names(v) {
+        if k == "hiddenViews" || k == "openEditorsView" || k == "commandHistory" || k == "suggestMemory" { continue }
+        if v.get_view(k) is .Some(x) { extra.push(k, x.to_owned()); has_extra = true }
+    }
+    if has_extra {
+        let ex = std.json.ObjectBuilder.finish(move extra)
+        if !sync_write(join(home, "globalState.json"), "${sync_json_pretty(ex, 0)}\n") { return false }
+    }
+    true
+}
+
+pub fn App.reload_global_state(mut a: App) needs { std.sys.Fs } {
+    a.load_views_off()
+    a.read_open_view()
+    a.picked_input.read = false
+    a.picked_input.used.clear()
+    a.read_used()
+    a.memory.dirty = false
+    a.memory.taken.clear()
+    a.load_memory()
+    a.stale = true
+}
+
+// --- Extensions manifest (metadata & disabled state only; never installs or executes code) --------------
+
+/// Installed extensions in `home/extensions` as `(id, displayName, disabled)`.
+pub fn read_extensions_manifest_items(home: str) -> Vec<(str, str, bool)> needs { std.sys.Fs } {
+    let out: Vec<(str, str, bool)> = []
+    if home.is_empty() { return out }
+    let ext_dirs: Vec<str> = []
+    for e in (try std.sys.Fs.list(join(home, "extensions"))).ok() ?? Vec.new<std.sys.DirEntry>() {
+        if e.kind is .Dir && !e.name.starts_with(".") { ext_dirs.push(e.name.clone()) }
+    }
+    ext_dirs.sort()
+    let off = exts_off(home)
+    let seen: Vec<str> = []
+    for dir_name in ext_dirs {
+        let manifest_path = join(join(home, "extensions"), join(dir_name.clone(), "package.json"))
+        let manifest_text = if (try std.sys.Fs.stat(manifest_path.clone())) is .Ok(s) && s.kind is .File && s.len < 1_000_000 { (try std.sys.Fs.read_text(manifest_path)).ok() ?? "" } else { "" }
+        let manifest = read(manifest_text)
+        let id = if manifest is .Some(m) && !json_s(m, "publisher").is_empty() && !json_s(m, "name").is_empty() { "${json_s(m, "publisher")}.${json_s(m, "name")}" } else { dir_name.clone() }
+        if seen.contains(id) { continue }
+        seen.push(id.clone())
+        let label = if manifest is .Some(m) { json_s(m, "displayName") } else { "" }
+        if label.is_empty() || label.starts_with("%") { label = id.clone() }
+        out.push((id.clone(), label, off.contains(std.text.ascii_lower_str(id))))
+    }
+    out
+}
+
+/// Extension IDs recorded from a `.code-profile` import (`profile-extensions.json`), as `(id, disabled)`.
+pub fn read_imported_extensions(home: str) -> Vec<(str, bool)> needs { std.sys.Fs } {
+    let out: Vec<(str, bool)> = []
+    if home.is_empty() { return out }
+    let .Some(text) = sync_read(join(home, "profile-extensions.json")) else { return out }
+    let .Some(v) = read(text) else { return out }
+    if !v.is_array() { return out }
+    for i in 0..v.len() {
+        let .Some(it) = v.at_view(i) else { continue }
+        let id = json_s(it, "id")
+        if id.is_empty() { continue }
+        let disabled = it.get_view("disabled") is .Some(d) && (d.as_bool() ?? false)
+        out.push((id, disabled))
+    }
+    out
+}
+
+pub fn write_imported_extensions(home: str, ids: Vec<str>, disabled: Vec<str>) -> bool needs { std.sys.Fs } {
+    if home.is_empty() || ids.is_empty() { return true }
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for id in ids {
+        w.begin_object()
+        w.key("id"); w.str(id.clone())
+        w.key("disabled"); w.bool(disabled.contains(std.text.ascii_lower_str(id)))
+        w.end_object()
+    }
+    w.end_array()
+    sync_write(join(home, "profile-extensions.json"), "${std.json.Writer.finish(move w)}\n")
+}
+
+/// Keyed JSON object for Settings Sync (`extensions.json`), or `.None` when nothing is installed or disabled.
+pub fn read_extensions_sync_text(home: str) -> Option<str> needs { std.sys.Fs } {
+    let items = read_extensions_manifest_items(home)
+    let off = exts_off(home)
+    let has_disabled = sync_exists(join(home, "extensions/.disabled.json"))
+    if items.is_empty() && !has_disabled { return .None }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("extensions")
+    w.begin_object()
+    let seen: Vec<str> = []
+    for (id, label, dis) in items {
+        let low = std.text.ascii_lower_str(id)
+        seen.push(low.clone())
+        w.key(id.clone())
+        w.begin_object()
+        w.key("id"); w.str(id)
+        w.key("displayName"); w.str(label)
+        w.key("disabled"); w.bool(dis)
+        w.end_object()
+    }
+    for d in off {
+        if seen.contains(d) { continue }
+        w.key(d.clone())
+        w.begin_object()
+        w.key("id"); w.str(d.clone())
+        w.key("displayName"); w.str(d.clone())
+        w.key("disabled"); w.bool(true)
+        w.end_object()
+    }
+    w.end_object()
+    w.end_object()
+    let text = std.json.Writer.finish(move w)
+    match read(text) { .Some(v) => .Some("${sync_json_pretty(v, 0)}\n"), .None => .None }
+}
+
+/// Applies disabled flags from synced `extensions.json` to extensions already installed in `home/extensions`.
+/// Never installs or runs any extension code. Returns `true` when `.disabled.json` changed.
+pub fn apply_extensions_sync_obj(home: str, v: std.json.Value) -> bool needs { std.sys.Fs } {
+    if home.is_empty() || !sync_exists(join(home, "extensions")) { return false }
+    let .Some(exts) = v.get_view("extensions") else { return false }
+    if !exts.is_object() { return false }
+    let installed = [std.text.ascii_lower_str(x.0) for x in read_extensions_manifest_items(home)]
+    let was = exts_off(home)
+    let now: Vec<str> = []
+    for k in names(exts) {
+        let .Some(item) = exts.get_view(k) else { continue }
+        let id = std.text.ascii_lower_str(if json_s(item, "id").is_empty() { k.clone() } else { json_s(item, "id") })
+        if !installed.contains(id) { continue }
+        if item.get_view("disabled") is .Some(d) && (d.as_bool() ?? false) && !now.contains(id) { now.push(id) }
+    }
+    now.sort()
+    if now == was { return false }
+    keep_off(home, now)
+}

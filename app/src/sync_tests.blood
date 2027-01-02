@@ -380,12 +380,15 @@ test "settings sync: configure, turn off and show synced data work from the pick
             a.types("editor.fontSize, editor.tabSize")
             a.keys("enter")
             assert a.settings.sync_ignored == ["editor.fontSize", "editor.tabSize"]
-            // Turn on and show synced data; it's a report about the folder, not a file on disk.
+            // Turn on and show synced data; it opens the dedicated Synced Data editor page.
+            a.w = 1500.0
             a.run(.SyncTurnOn)
             assert a.sync_on() && a.sync.last.ok
             a.run(.SyncShow)
-            let opened = match a.here() { .Some(i) => a.files[i].name.clone(), .None => "" }
-            assert opened == "Synced Data.md" && a.text().contains(sync_dir.clone()) && a.text().contains("Settings Sync: On")
+            assert a.page_here() == PAGE_SYNC && a.sync_view.enabled && a.sync_view.sync_dir == sync_dir
+            a.paint()
+            let painted_sync = a.canvas.words()
+            assert painted_sync.contains("Synced Data") && painted_sync.contains(sync_dir.clone()) && painted_sync.contains("Enabled")
             a.run(.SyncTurnOff)
             assert !a.sync_on()
             a.sync_turn_on()
@@ -432,6 +435,276 @@ test "settings sync: a Git sync folder is only touched after sync is enabled" {
             let head = git_in(sync_dir.clone(), ["rev-parse", "HEAD"])
             let pushed = git_in(sync_dir.clone(), ["rev-parse", "origin/main"])
             assert head == pushed
+        }?
+    }
+}
+
+priv fn sync_canvas_has(mut a: App, needle: str) -> bool {
+    a.paint()
+    for l in a.canvas.layers { for t in l.texts { if t.text.contains(needle) { return true } } }
+    false
+}
+
+test "profiles: tasks, globalState, disabled extensions and per-part toggles round-trip in .code-profile" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.kept.owner = "me"
+            a.user_home = dir.clone()
+            let base = a.home.clone()
+            assert (try std.sys.Fs.make_dir_all("${a.home}/extensions/pub.one-1.0.0")).is_ok()
+            assert (try std.sys.Fs.make_dir_all("${a.home}/extensions/pub.two-1.0.0")).is_ok()
+            assert (try write("${a.home}/extensions/pub.one-1.0.0/package.json", "{\"publisher\":\"pub\",\"name\":\"one\",\"displayName\":\"One\"}")).is_ok()
+            assert (try write("${a.home}/extensions/pub.two-1.0.0/package.json", "{\"publisher\":\"pub\",\"name\":\"two\",\"displayName\":\"Two\"}")).is_ok()
+            assert (try write("${a.home}/extensions/.disabled.json", "[\"pub.two\"]\n")).is_ok()
+            assert (try write("${a.home}/settings.json", "{\"editor.tabSize\": 2}\n")).is_ok()
+            assert (try write("${a.home}/tasks.json", "{\"version\":\"2.0.0\",\"tasks\":[{\"label\":\"build\",\"type\":\"shell\",\"command\":\"make\"}]}\n")).is_ok()
+            assert (try write("${a.home}/hiddenViews", "scm\ndebug\n")).is_ok()
+            assert (try write("${a.home}/openEditorsView", "shown 3\n")).is_ok()
+            assert (try write("${a.home}/commandHistory", "workbench.action.files.save\n")).is_ok()
+            assert (try write("${a.home}/suggest_memory.json", "[[\"plain\",\"\",\"foo\",0,\"foo\"]]")).is_ok()
+            assert (try write("${a.home}/globalState.json", "{\"custom.flag\": true}\n")).is_ok()
+            a.load_config()
+            a.reload_global_state()
+            assert a.views_off == ["scm", "debug"] && a.open_view.shown && a.open_view.dragged == 3
+
+            let exported = profile_build(a)
+            let parsed = profile_parse(exported.clone(), "")
+            match parsed {
+                .Bad { why } => { assert why.is_empty() }
+                .Good { data } => {
+                    assert data.tasks is .Some(_) && data.global_state is .Some(_)
+                    assert data.extensions == ["pub.one", "pub.two"] && data.disabled_extensions == ["pub.two"]
+                }
+            }
+            // Malformed tasks or globalState are refused before touching any profile.
+            let bad_tasks = profile_parse("{\"name\":\"Bad\",\"tasks\":\"{oops}\"}", "")
+            assert bad_tasks is .Bad { .. }
+            let bad_gs = profile_parse("{\"name\":\"Bad\",\"globalState\":\"[1,2]\"}", "")
+            assert bad_gs is .Bad { .. }
+
+            // Import into a new profile and verify tasks, globalState, and extension manifest arrive.
+            let out = "$dir/full.code-profile"
+            assert (try write(out.clone(), exported)).is_ok()
+            a.read_profile_file(out.clone())
+            assert a.importing is .Some(_)
+            a.keys("enter")
+            a.keys("cmd+a")
+            a.types("Full")
+            a.keys("enter")
+            assert a.profile == "Full" && a.views_off == ["scm", "debug"] && a.open_view.shown && a.open_view.dragged == 3
+            assert ((try got("${a.home}/tasks.json")).ok() ?? "").contains("\"build\"")
+            assert ((try got("${a.home}/globalState.json")).ok() ?? "").contains("\"custom.flag\": true")
+            assert ((try got("${a.home}/profile-extensions.json")).ok() ?? "").contains("pub.two")
+            assert (try std.sys.Fs.stat("${a.home}/extensions")).is_err()
+
+            // Per-profile part toggles exclude unchecked parts from export and duplication.
+            let parts = read_profile_parts(base.clone(), "Full")
+            parts.tasks = false
+            parts.global_state = false
+            assert write_profile_parts(base.clone(), "Full", parts)
+            let filtered = profile_build(a)
+            match profile_parse(filtered, "") {
+                .Bad { why } => { assert why.is_empty() }
+                .Good { data } => { assert data.tasks is .None && data.global_state is .None && data.settings is .Some(_) }
+            }
+            a.name_profile_from("profile-copy", "Full", "Trimmed")
+            assert a.profile == "Trimmed"
+            assert (try std.sys.Fs.stat("${a.home}/tasks.json")).is_err()
+            assert (try std.sys.Fs.stat("${a.home}/hiddenViews")).is_err()
+            assert (try std.sys.Fs.stat("${a.home}/settings.json")).is_ok()
+        }?
+    }
+}
+
+test "settings sync: tasks, globalState, extensions manifest, machines and per-part toggles" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            let sync_dir = "$dir/sync"
+            assert (try std.sys.Fs.make_dir_all(sync_dir.clone())).is_ok()
+            assert (try std.sys.Fs.make_dir_all("${a.home}/extensions/pub.one-1.0.0")).is_ok()
+            assert (try write("${a.home}/extensions/pub.one-1.0.0/package.json", "{\"publisher\":\"pub\",\"name\":\"one\",\"displayName\":\"One\"}")).is_ok()
+            let _ = seed_sync_settings(a, sync_dir.clone(), true, [])
+            assert (try write("${a.home}/tasks.json", "{\n    \"version\": \"2.0.0\",\n    \"tasks\": [{\"label\": \"lint\", \"type\": \"shell\", \"command\": \"echo ok\"}]\n}\n")).is_ok()
+            assert (try write("${a.home}/hiddenViews", "debug\n")).is_ok()
+            assert (try write("${a.home}/openEditorsView", "shown 2\n")).is_ok()
+            a.load_config()
+            a.reload_global_state()
+            a.run(.SyncTurnOn)
+            assert a.sync.last.ok
+            assert (try std.sys.Fs.stat(join(sync_dir.clone(), "tasks.json"))).is_ok()
+            assert (try std.sys.Fs.stat(join(sync_dir.clone(), "globalState.json"))).is_ok()
+            assert (try std.sys.Fs.stat(join(sync_dir.clone(), "extensions.json"))).is_ok()
+            assert (try std.sys.Fs.stat(join(sync_dir.clone(), "machines.json"))).is_ok()
+
+            // Remote disables pub.one and updates hiddenViews and tasks.json; pull updates local without installing code.
+            assert (try write(join(sync_dir.clone(), "extensions.json"), "{\n    \"extensions\": {\n        \"pub.one\": {\"id\": \"pub.one\", \"displayName\": \"One\", \"disabled\": true},\n        \"pub.remote\": {\"id\": \"pub.remote\", \"displayName\": \"Remote\", \"disabled\": false}\n    }\n}\n")).is_ok()
+            assert (try write(join(sync_dir.clone(), "globalState.json"), "{\n    \"hiddenViews\": [\"debug\", \"testing\"],\n    \"openEditorsView\": \"shown 4\"\n}\n")).is_ok()
+            assert (try write(join(sync_dir.clone(), "tasks.json"), "{\n    \"version\": \"2.0.0\",\n    \"tasks\": [{\"label\": \"test\", \"type\": \"shell\", \"command\": \"echo t\"}]\n}\n")).is_ok()
+            a.sync_pull()
+            assert a.views_off == ["debug", "testing"] && a.open_view.dragged == 4
+            assert ((try got("${a.home}/tasks.json")).ok() ?? "").contains("\"test\"")
+            assert exts_off(a.home) == ["pub.one"]
+            assert (try std.sys.Fs.stat("${a.home}/extensions/pub.remote")).is_err()
+
+            // Disabling tasks sync leaves tasks.json untouched on subsequent syncs.
+            assert a.set_sync_part(PART_TASKS, false)
+            assert (try write("${a.home}/tasks.json", "{\n    \"version\": \"2.0.0\",\n    \"tasks\": [{\"label\": \"local-only\", \"type\": \"shell\", \"command\": \"true\"}]\n}\n")).is_ok()
+            a.sync_now()
+            assert !((try got(join(sync_dir.clone(), "tasks.json"))).ok() ?? "").contains("local-only")
+        }?
+    }
+}
+
+test "profiles editor: lists profiles, switches, duplicates, renames, toggles parts and inspects files" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.kept.owner = "me"
+            a.user_home = dir.clone()
+            let base = a.home.clone()
+            assert (try std.sys.Fs.make_dir_all("${a.home}/snippets")).is_ok()
+            assert (try write("${a.home}/settings.json", "{\"editor.tabSize\": 2}\n")).is_ok()
+            assert (try write("${a.home}/keybindings.json", "[{\"key\":\"cmd+k\",\"command\":\"undo\"}]\n")).is_ok()
+            assert (try write("${a.home}/snippets/rs.json", "{\"fn\":{\"prefix\":\"fn\",\"body\":\"fn $1()\"}}\n")).is_ok()
+            assert (try write("${a.home}/tasks.json", "{\"version\":\"2.0.0\",\"tasks\":[{\"label\":\"build\",\"type\":\"shell\",\"command\":\"cargo build\"}]}\n")).is_ok()
+            a.load_config()
+
+            a.run(.ProfileManage)
+            assert a.page_here() == PAGE_PROFILES
+            assert sync_canvas_has(mut a, "Default") && sync_canvas_has(mut a, "Active") && sync_canvas_has(mut a, "rs.json")
+            assert a.names().any({ (n: Named) -> bool => n.label.contains("Duplicate Default") })
+
+            // Toggle tasks off for Default via the checkbox, then inspect settings.json.
+            assert a.press_on(.Profiles { act: .TogglePart { at: 0, part: PART_TASKS } })
+            assert !read_profile_parts(base.clone(), "").tasks
+
+            // Duplicate Default into "Dev" from the editor button.
+            assert a.press_on(.Profiles { act: .Duplicate { at: 0 } })
+            a.keys("cmd+a")
+            a.types("Dev")
+            a.keys("enter")
+            assert a.profile == "Dev" && a.profiles_view.profiles.len() == 2
+            assert (try std.sys.Fs.stat("${a.home}/tasks.json")).is_err()
+
+            // Select Default in the editor and switch back via keyboard, then rename Dev from editor.
+            assert a.press_on(.Profiles { act: .Select { at: 0 } })
+            assert a.profiles_view.selected == ""
+            assert a.press_on(.Profiles { act: .Switch { at: 0 } })
+            assert a.profile.is_empty()
+            // Select Dev (index 1) and rename to "Work", then export and delete it from the editor.
+            assert a.press_on(.Profiles { act: .Select { at: 1 } })
+            assert a.press_on(.Profiles { act: .Rename { at: 1 } })
+            a.keys("cmd+a")
+            a.types("Work")
+            a.keys("enter")
+            assert profile_names(base.clone()) == ["Work"]
+            let exported_path = "$dir/from-editor.code-profile"
+            assert a.press_on(.Profiles { act: .Export { at: 1 } })
+            a.keys("cmd+a")
+            a.types(exported_path.clone())
+            a.keys("enter")
+            assert (try std.sys.Fs.stat(exported_path)).is_ok()
+
+            // Keyboard navigation (down + enter) switches to Work, then Delete removes it.
+            a.open_profiles_editor()
+            a.keys("down enter")
+            assert a.profile == "Work"
+            assert a.press_on(.Profiles { act: .Delete { at: 1 } })
+            assert a.question is .Some(_)
+            a.answer(0)
+            assert a.profile.is_empty() && a.wants.any({ (w: Want) -> bool => w is .Trash { path } && path.contains("profiles/") })
+
+            // Inspect tasks.json and snippet file open them in tabs; session restore brings Profiles tab back.
+            a.open_profiles_editor()
+            assert a.press_on(.Profiles { act: .InspectPart { at: 0, part: PART_TASKS } })
+            assert a.here() is .Some(ti) && a.files[ti].name == "tasks.json"
+            a.open_profiles_editor()
+            assert a.press_on(.Profiles { act: .Select { at: 0 } })
+            assert a.press_on(.Profiles { act: .InspectSnippet { at: 0, snippet: 0 } })
+            assert a.here() is .Some(si) && a.files[si].name == "rs.json"
+            a.open_profiles_editor()
+            assert a.keep(true)
+            let b = App.new(base.clone())
+            b.now = 1000 * MS
+            b.kept.owner = "me2"
+            b.set_root(dir.clone())
+            b.take_up(true)
+            assert b.files.any({ (f: File) -> bool => f.page == PAGE_PROFILES })
+        }?
+    }
+}
+
+test "synced data editor: status, toggles, machines, compare and restore conflict backup" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.kept.owner = "me"
+            a.user_home = dir.clone()
+            let base = a.home.clone()
+            let sync_dir = "$dir/sync"
+            assert (try std.sys.Fs.make_dir_all(sync_dir.clone())).is_ok()
+            let _ = seed_sync_settings(a, sync_dir.clone(), true, [])
+            a.load_config()
+            a.run(.SyncTurnOn)
+            // Create a conflict so a backup exists.
+            let remote_path = join(sync_dir.clone(), "settings.json")
+            let remote_changed = with_setting(got(remote_path.clone()) ?? "", "editor.fontSize", "24") ?? ""
+            assert (try write(remote_path.clone(), remote_changed)).is_ok()
+            let local_changed = with_setting(got("${a.home}/settings.json") ?? "", "editor.fontSize", "18") ?? ""
+            assert (try write("${a.home}/settings.json", local_changed)).is_ok()
+            a.load_config()
+            a.sync_pull()
+            assert sync_has_backup(a.home, "settings.json")
+
+            // Git remote in .git/config is shown without running git.
+            assert (try std.sys.Fs.make_dir_all(join(sync_dir.clone(), ".git"))).is_ok()
+            assert (try write(join(sync_dir.clone(), ".git/config"), "[remote \"origin\"]\n\turl = git@example.com:team/sync.git\n")).is_ok()
+            a.run(.SyncShow)
+            assert a.page_here() == PAGE_SYNC && a.sync_view.git_remote == "git@example.com:team/sync.git"
+            assert sync_canvas_has(mut a, "Synced Data") && sync_canvas_has(mut a, "Enabled")
+            assert sync_canvas_has(mut a, "git@example.com:team/sync.git")
+            assert sync_canvas_has(mut a, "Synced Machines (1)") && sync_canvas_has(mut a, "settings.json.before-sync-")
+            assert a.names().any({ (n: Named) -> bool => n.label.contains("Restore backup") })
+
+            // Toggle a sync part and per-platform keybindings directly in the editor.
+            assert a.press_on(.Sync { act: .TogglePart { part: PART_SNIPPETS } })
+            assert !a.sync_parts().snippets
+            assert a.press_on(.Sync { act: .TogglePerPlatform })
+            assert !a.settings.sync_per_platform
+
+            // Compare synced file with local opens a diff tab.
+            assert a.press_on(.Sync { act: .CompareFile { at: 0 } })
+            assert a.here() is .Some(ci) && a.files[ci].view.starts_with("sync ") && a.groups[a.group].tabs[a.groups[a.group].at].diff
+
+            // Compare and restore the local backup via the Synced Data editor, then delete backup.
+            a.open_sync_page()
+            a.run(.NotesClear)
+            assert !a.sync_view.backups.is_empty()
+            let local_idx: Option<u64> = .None
+            for k in 0..a.sync_view.backups.len() { if a.sync_view.backups[k].is_local { local_idx = .Some(k); break } }
+            let .Some(bi) = local_idx else { assert false; return }
+            assert a.press_on(.Sync { act: .CompareBackup { at: bi } })
+            assert a.here() is .Some(bci) && a.files[bci].view.starts_with("sync ") && a.groups[a.group].tabs[a.groups[a.group].at].diff
+            a.open_sync_page()
+            a.run(.NotesClear)
+            assert a.press_on(.Sync { act: .RestoreBackup { at: bi } })
+            assert a.question is .Some(_)
+            a.answer(0)
+            let .Some(restored) = read(got("${a.home}/settings.json") ?? "") else { assert false; return }
+            assert sync_num(restored, "editor.fontSize") == 18
+            a.run(.NotesClear)
+            let had_backups = a.sync_view.backups.len()
+            assert a.press_on(.Sync { act: .DeleteBackup { at: 0 } })
+            assert a.sync_view.backups.len() + 1 == had_backups
+
+            // Turn off from the editor and persist page across session restore.
+            assert a.press_on(.Sync { act: .TurnOff })
+            assert !a.sync_on()
+            assert a.keep(true)
+            let b = App.new(base.clone())
+            b.now = 1000 * MS
+            b.kept.owner = "me2"
+            b.set_root(dir.clone())
+            b.take_up(true)
+            assert b.files.any({ (f: File) -> bool => f.page == PAGE_SYNC })
         }?
     }
 }

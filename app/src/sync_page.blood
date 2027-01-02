@@ -1,0 +1,561 @@
+/// Settings Sync / Synced Data editor page (`File.page = "sync"`): shows sync status, Git remote,
+/// last sync time, per-part sync toggles, synced machines, synced files (open/compare), and
+/// conflict backups (open/compare/restore/delete), plus Turn On / Turn Off / Sync Now controls.
+namespace codered
+
+pub const PAGE_SYNC: str = "sync"
+
+@derive(Copy, Eq)
+pub enum SyncPageAct {
+    TurnOn
+    TurnOff
+    SyncNow
+    PickFolder
+    PickIgnored
+    TogglePerPlatform
+    Refresh
+    TogglePart { part: u8 }
+    OpenFile { at: u64 }
+    CompareFile { at: u64 }
+    OpenBackup { at: u64 }
+    CompareBackup { at: u64 }
+    RestoreBackup { at: u64 }
+    DeleteBackup { at: u64 }
+    Space
+}
+
+pub struct SyncMachine {
+    pub id: str = ""
+    pub name: str = ""
+    pub platform: str = ""
+    pub profile: str = ""
+    pub last_sync: u64 = 0
+    pub last_wall: u64 = 0
+    pub current: bool = false
+}
+
+pub struct SyncFileItem {
+    pub rel_path: str = ""
+    pub remote_path: str = ""
+    pub local_path: str = ""
+    pub size: u64 = 0
+    pub can_compare: bool = false
+}
+
+pub struct SyncBackupItem {
+    pub path: str = ""
+    pub original_path: str = ""
+    pub name: str = ""
+    pub original_name: str = ""
+    pub size: u64 = 0
+    pub is_local: bool = true
+}
+
+pub struct SyncView {
+    pub enabled: bool = false
+    pub sync_dir: str = ""
+    pub git_repo: bool = false
+    pub git_remote: str = ""
+    pub last_at: u64 = 0
+    pub last_wall: u64 = 0
+    pub last_profile: str = ""
+    pub last_changed: u64 = 0
+    pub last_conflicts: u64 = 0
+    pub parts: ProfileParts = ProfileParts {}
+    pub machines: Vec<SyncMachine> = []
+    pub files: Vec<SyncFileItem> = []
+    pub backups: Vec<SyncBackupItem> = []
+    pub restore_target: Option<SyncBackupItem> = .None
+    pub top: f32 = 0.0
+    pub high: f32 = 0.0
+}
+
+priv fn git_remote_url(dir: str) -> str needs { std.sys.Fs } {
+    let .Some(cfg) = sync_read(join(dir, ".git/config")) else { return "" }
+    let in_origin = false
+    let fallback = ""
+    let in_remote = false
+    for raw in cfg.lines() {
+        let line = raw.trim()
+        if line.starts_with("[") {
+            in_origin = line == "[remote \"origin\"]"
+            in_remote = line.starts_with("[remote ")
+            continue
+        }
+        if (in_origin || in_remote) && line.starts_with("url") {
+            let parts = line.split("=")
+            if parts.len() >= 2 && parts[0].trim() == "url" {
+                let url = std.text.join(parts[1..].to_vec(), "=").trim().clone()
+                if in_origin && !url.is_empty() { return url }
+                if fallback.is_empty() && !url.is_empty() { fallback = url }
+            }
+        }
+    }
+    fallback
+}
+
+priv fn backup_origin_name(name: str) -> str {
+    let parts = name.split(".before-sync-")
+    if parts.len() >= 2 { parts[0].clone() } else { name.clone() }
+}
+
+priv fn collect_backups_in(dir: str, orig_dir: str, is_local: bool, mut out: Vec<SyncBackupItem>) needs { std.sys.Fs } {
+    if dir.is_empty() { return }
+    let items = (try std.sys.Fs.list(dir.clone())).ok() ?? Vec.new<std.sys.DirEntry>()
+    for e in items {
+        if !(e.kind is .File) || !e.name.contains(".before-sync-") { continue }
+        let full = join(dir.clone(), e.name.clone())
+        let orig_name = backup_origin_name(e.name.clone())
+        let size = match (try std.sys.Fs.stat(full.clone())) { .Ok(s) => s.len, .Err(_) => 0 }
+        out.push(SyncBackupItem {
+            path: full,
+            original_path: join(orig_dir.clone(), orig_name.clone()),
+            name: e.name.clone(),
+            original_name: orig_name,
+            size,
+            is_local,
+        })
+    }
+}
+
+priv fn sync_local_counterpart(a: App, rel: str) -> (str, bool) {
+    if rel == "settings.json" { return (join(a.home, "settings.json"), true) }
+    if rel == "tasks.json" { return (join(a.home, "tasks.json"), true) }
+    if rel == "globalState.json" { return (join(a.home, "globalState.json"), true) }
+    if rel == "extensions.json" { return (join(a.home, "extensions/.disabled.json"), false) }
+    if rel == "keybindings.json" || (rel.starts_with("keybindings.") && rel.ends_with(".json")) {
+        return (join(a.home, "keybindings.json"), true)
+    }
+    if rel.starts_with("snippets/") {
+        return (join(a.home, rel.clone()), true)
+    }
+    ("", false)
+}
+
+pub fn App.refresh_sync_view(mut a: App) needs { std.sys.Fs } {
+    let dir = sync_here_path(a, a.settings.sync_path)
+    let v = SyncView {
+        enabled: a.sync_on(),
+        sync_dir: dir.clone(),
+        parts: a.sync_parts(),
+        top: a.sync_view.top,
+        high: a.sync_view.high,
+        restore_target: a.sync_view.restore_target.clone(),
+    }
+    let state = sync_state_dir(a)
+    if sync_read(join(state, "meta.json")) is .Some(mt) && read(mt) is .Some(mv) {
+        v.last_at = json_n(mv, "at") ?? 0
+        v.last_wall = json_n(mv, "wall") ?? 0
+        v.last_profile = json_s(mv, "profile")
+        v.last_changed = json_n(mv, "changed") ?? 0
+        v.last_conflicts = json_n(mv, "conflicts") ?? 0
+    }
+    let backups: Vec<SyncBackupItem> = []
+    collect_backups_in(a.home.clone(), a.home.clone(), true, mut backups)
+    collect_backups_in(join(a.home, "snippets"), join(a.home, "snippets"), true, mut backups)
+    if !dir.is_empty() {
+        v.git_repo = sync_exists(join(dir.clone(), ".git"))
+        if v.git_repo { v.git_remote = git_remote_url(dir.clone()) }
+        let mid = sync_machine_id(a)
+        if sync_read(join(dir.clone(), "machines.json")) is .Some(mtxt) && read(mtxt) is .Some(mval) && mval.get_view("machines") is .Some(arr) && arr.is_array() {
+            for k in 0..arr.len() {
+                let .Some(it) = arr.at_view(k) else { continue }
+                let id = json_s(it, "id")
+                v.machines.push(SyncMachine {
+                    id: id.clone(),
+                    name: json_s(it, "name"),
+                    platform: json_s(it, "platform"),
+                    profile: json_s(it, "profile"),
+                    last_sync: json_n(it, "lastSync") ?? 0,
+                    last_wall: json_n(it, "lastWall") ?? 0,
+                    current: id == mid,
+                })
+            }
+        }
+        let entries = (try std.sys.Fs.list(dir.clone())).ok() ?? Vec.new<std.sys.DirEntry>()
+        let file_names: Vec<str> = []
+        for e in entries {
+            if e.name.starts_with(".") || e.name.contains(".before-sync-") || e.name == "machines.json" { continue }
+            if e.kind is .File { file_names.push(e.name.clone()) }
+            else if e.kind is .Dir && e.name == "snippets" {
+                for sn in sync_snippet_names(join(dir.clone(), "snippets")) {
+                    file_names.push("snippets/$sn")
+                }
+            }
+        }
+        file_names.sort()
+        for rel in file_names {
+            let full = join(dir.clone(), rel.clone())
+            let size = match (try std.sys.Fs.stat(full.clone())) { .Ok(s) => s.len, .Err(_) => 0 }
+            let (local_path, cmp_ok) = sync_local_counterpart(a, rel.clone())
+            let can_cmp = cmp_ok && sync_exists(local_path.clone())
+            v.files.push(SyncFileItem { rel_path: rel.clone(), remote_path: full, local_path, size, can_compare: can_cmp })
+        }
+        collect_backups_in(dir.clone(), dir.clone(), false, mut backups)
+        collect_backups_in(join(dir.clone(), "snippets"), join(dir.clone(), "snippets"), false, mut backups)
+    }
+    backups.sort_by_key({ (b: SyncBackupItem) -> str => std.text.ascii_lower_str(b.path) })
+    v.backups = move backups
+    a.sync_view = move v
+    a.stale = true
+}
+
+pub fn App.refresh_sync_if_open(mut a: App) needs { std.sys.Fs } {
+    if a.files.any({ (f: File) -> bool => f.page == PAGE_SYNC }) {
+        a.refresh_sync_view()
+    }
+}
+
+pub fn App.open_sync_page(mut a: App) needs { std.sys.Fs } {
+    a.sync_view.top = 0.0
+    a.refresh_sync_view()
+    a.open_page(PAGE_SYNC, "Synced Data")
+    a.focus = .Editor
+    a.stale = true
+}
+
+priv fn App.compare_sync_paths(mut a: App, view_key: str, left_path: str, right_path: str) needs { std.sys.Fs } {
+    let left_bytes = (try std.sys.Fs.read(left_path)).ok() ?? Vec.new<u8>()
+    let right_bytes = (try std.sys.Fs.read(right_path.clone())).ok() ?? Vec.new<u8>()
+    if left_bytes.len() > MARKS_MAX || right_bytes.len() > MARKS_MAX {
+        a.say("${base_name(right_path)} is too large to compare.")
+        return
+    }
+    a.show_sides("sync $view_key", right_path, left_bytes, right_bytes)
+}
+
+pub fn App.finish_sync_restore(mut a: App) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let .Some(b) = std.mem.take(mut a.sync_view.restore_target) else { return }
+    for f in a.files {
+        if f.doc.dirty() && (f.path == b.original_path || real_path(f.path) == real_path(b.original_path)) {
+            a.say("Save or close ${f.name} first.")
+            return
+        }
+    }
+    let .Some(content) = sync_read(b.path.clone()) else {
+        a.say_error("Couldn't read backup ${b.name}.")
+        return
+    }
+    if sync_exists(b.original_path.clone()) {
+        let _ = sync_backup(b.original_path.clone())
+    }
+    if !sync_write(b.original_path.clone(), content) {
+        a.say_error("Couldn't restore ${b.original_name}.")
+        return
+    }
+    if b.is_local {
+        a.load_config()
+        a.reload_global_state()
+        a.restart_servers()
+        a.check_disk()
+    }
+    a.refresh_sync_view()
+    a.say("Restored ${b.original_name} from ${b.name}.")
+}
+
+pub fn App.sync_page_press(mut a: App, act: SyncPageAct) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    a.focus = .Editor
+    match act {
+        .Space => ()
+        .Refresh => a.refresh_sync_view()
+        .TurnOn => a.sync_turn_on()
+        .TurnOff => a.sync_turn_off()
+        .SyncNow => a.sync_now()
+        .PickFolder => a.take_sync_act("path")
+        .PickIgnored => a.take_sync_act("ignored")
+        .TogglePerPlatform => {
+            let to = if a.settings.sync_per_platform { "false" } else { "true" }
+            if a.set_setting("settingsSync.keybindingsPerPlatform", to) {
+                a.say("Keybindings are ${if a.settings.sync_per_platform { "synced" } else { "not synced" }} per platform.")
+                a.refresh_sync_view()
+            }
+        }
+        .TogglePart { part } => {
+            let next = !a.sync_view.parts.get(part)
+            if a.set_sync_part(part, next) {
+                a.refresh_sync_view()
+            }
+        }
+        .OpenFile { at } => {
+            if at < a.sync_view.files.len() {
+                let _ = a.open(a.sync_view.files[at].remote_path.clone())
+            }
+        }
+        .CompareFile { at } => {
+            if at < a.sync_view.files.len() {
+                let f = a.sync_view.files[at].clone()
+                if f.can_compare {
+                    a.compare_sync_paths(f.rel_path, f.remote_path, f.local_path)
+                }
+            }
+        }
+        .OpenBackup { at } => {
+            if at < a.sync_view.backups.len() {
+                let _ = a.open(a.sync_view.backups[at].path.clone())
+            }
+        }
+        .CompareBackup { at } => {
+            if at < a.sync_view.backups.len() {
+                let b = a.sync_view.backups[at].clone()
+                a.compare_sync_paths(b.name, b.path, b.original_path)
+            }
+        }
+        .RestoreBackup { at } => {
+            if at < a.sync_view.backups.len() {
+                let b = a.sync_view.backups[at].clone()
+                a.sync_view.restore_target = .Some(b.clone())
+                a.question = .Some(Question {
+                    file: 0,
+                    title: "Restore ${b.original_name} from ${b.name}?",
+                    detail: "The current contents of ${b.original_name} are backed up before restoring.",
+                    answers: [("Restore", .SyncRestoreBackup), ("Cancel", .Cancel)],
+                })
+            }
+        }
+        .DeleteBackup { at } => {
+            if at < a.sync_view.backups.len() {
+                let b = a.sync_view.backups[at].clone()
+                if (try std.sys.Fs.remove(b.path)).is_ok() {
+                    a.refresh_sync_view()
+                    a.say("Deleted backup ${b.name}.")
+                } else {
+                    a.say_error("Couldn't delete backup ${b.name}.")
+                }
+            }
+        }
+    }
+    a.stale = true
+}
+
+pub fn App.sync_page_key(mut a: App, c: str) -> bool needs { std.sys.Fs } {
+    if a.page_here() != PAGE_SYNC || !(a.focus is .Editor) { return false }
+    if c == "f5" { a.refresh_sync_view(); return true }
+    false
+}
+
+pub fn App.sync_page_wheel(mut a: App, file: u64, dy: f32) -> bool {
+    let .Some(i) = a.index(file) else { return false }
+    if a.files[i].page != PAGE_SYNC { return false }
+    a.sync_view.top = std.f32.max(a.sync_view.top - dy, 0.0)
+    a.stale = true
+    true
+}
+
+pub fn App.sync_page_act_name(a: App, act: SyncPageAct) -> str {
+    let v = a.sync_view.clone()
+    match act {
+        .TurnOn => "Turn On Settings Sync"
+        .TurnOff => "Turn Off Settings Sync"
+        .SyncNow => "Sync Now"
+        .PickFolder => "Change Sync Folder"
+        .PickIgnored => "Edit Ignored Settings"
+        .TogglePerPlatform => "Sync Keybindings Per Platform"
+        .Refresh => "Refresh Synced Data"
+        .TogglePart { part } => "Sync ${part_label(part)}"
+        .OpenFile { at } => if at < v.files.len() { "Open ${v.files[at].rel_path}" } else { "Open synced file" }
+        .CompareFile { at } => if at < v.files.len() { "Compare ${v.files[at].rel_path} with local" } else { "Compare synced file" }
+        .OpenBackup { at } => if at < v.backups.len() { "Open backup ${v.backups[at].name}" } else { "Open backup" }
+        .CompareBackup { at } => if at < v.backups.len() { "Compare backup ${v.backups[at].name} with current" } else { "Compare backup" }
+        .RestoreBackup { at } => if at < v.backups.len() { "Restore backup ${v.backups[at].name}" } else { "Restore backup" }
+        .DeleteBackup { at } => if at < v.backups.len() { "Delete backup ${v.backups[at].name}" } else { "Delete backup" }
+        .Space => ""
+    }
+}
+
+pub fn App.sync_part_on(a: App, act: SyncPageAct) -> bool {
+    match act {
+        .TogglePart { part } => a.sync_view.parts.get(part)
+        .TogglePerPlatform => a.settings.sync_per_platform
+        _ => false
+    }
+}
+
+// --- Painting -------------------------------------------------------------------------------------------
+
+priv fn App.format_sync_time(a: App, wall: u64, at: u64) -> str {
+    if wall > 0 { return a.history_date(wall) }
+    if at > 0 { return "Synced in this session" }
+    "Never"
+}
+
+priv fn App.paint_sync_btn(mut a: App, x: f32, y: f32, label: str, act: SyncPageAct, main: bool) -> f32 {
+    let bw = a.canvas.width(label, T_UI) + 20.0
+    a.button(rect(x, y, bw, 26.0), label, .Sync { act }, main)
+    bw + 8.0
+}
+
+pub fn App.paint_sync_page(mut a: App, i: u64, at: ui.Rect) -> bool {
+    if a.files[i].page != PAGE_SYNC { return false }
+    let t = a.theme
+    let v = a.sync_view.clone()
+    a.canvas.sheet(at, .Some(t.bg))
+    let _ = a.canvas.spot(at, .Sync { act: .Space }, .Arrow)
+
+    let max_scroll = std.f32.max(v.high - at.h + 24.0, 0.0)
+    if a.sync_view.top > max_scroll { a.sync_view.top = max_scroll }
+    let pad: f32 = 24.0
+    let x = at.x + pad
+    let w = std.f32.max(at.w - pad * 2.0, 200.0)
+    let y0 = at.y + 18.0 - a.sync_view.top
+    let y = y0
+
+    // Title & status badge.
+    let _ = a.canvas.label(rect(x, y, 220.0, 28.0), "Synced Data", T_BIG, t.text)
+    let badge = if v.enabled { "Enabled" } else { "Disabled" }
+    let bw = a.canvas.width(badge, T_SMALL) + 14.0
+    let bx = x + a.canvas.width("Synced Data", T_BIG) + 14.0
+    a.canvas.fill(rect(bx, y + 6.0, bw, 18.0), if v.enabled { t.accent } else { t.active }, 4.0)
+    let _ = a.canvas.label(rect(bx + 7.0, y + 6.0, bw, 18.0), badge, T_SMALL, if v.enabled { t.bg } else { t.dim })
+    y += 38.0
+
+    // Action buttons.
+    let abx = x
+    let aby = y
+    let btns: Vec<(str, SyncPageAct, bool)> = []
+    if v.enabled {
+        btns.push((if a.sync.busy { "Syncing..." } else { "Sync Now" }, .SyncNow, true))
+        btns.push(("Turn Off", .TurnOff, false))
+    } else {
+        btns.push(("Turn On...", .TurnOn, true))
+    }
+    btns.push(("Sync Folder...", .PickFolder, false))
+    btns.push(("Ignored Settings...", .PickIgnored, false))
+    btns.push(("Refresh", .Refresh, false))
+    for (lbl, act, main) in btns {
+        let btn_w = a.canvas.width(lbl, T_UI) + 20.0
+        if abx > x && abx + btn_w > x + w { abx = x; aby += 34.0 }
+        abx += a.paint_sync_btn(abx, aby, lbl, act, main)
+    }
+    y = aby + 38.0
+
+    // Status summary card.
+    let card_h: f32 = 122.0
+    a.canvas.outline(rect(x, y, w, card_h), t.panel, t.line, 4.0)
+    let folder_said = if v.sync_dir.is_empty() { "Not set" } else { v.sync_dir.clone() }
+    let git_said = if !v.git_repo { "No" } else if v.git_remote.is_empty() { "Yes (local repository)" } else { "Yes (${v.git_remote})" }
+    let last_said = if !a.sync.last.problem.is_empty() { "Failed: ${a.sync.last.problem}" } else if v.last_at == 0 && v.last_wall == 0 && a.sync.last.changed == 0 { "Never" } else {
+        let ch = if a.sync.last.changed > 0 || a.sync.last.conflicts > 0 { a.sync.last.changed } else { v.last_changed }
+        let cf = if a.sync.last.conflicts > 0 { a.sync.last.conflicts } else { v.last_conflicts }
+        "${a.format_sync_time(v.last_wall, v.last_at)} ($ch changes, $cf conflicts)"
+    }
+    let ignored_said = if a.settings.sync_ignored.is_empty() { "None".clone() } else { std.text.join(a.settings.sync_ignored.clone(), ", ") }
+    let info_rows: [(str, str)] = [
+        ("Profile", sync_profile_label(a)),
+        ("Sync Folder", folder_said),
+        ("Git Remote", git_said),
+        ("Last Sync", last_said),
+        ("Ignored Settings", ignored_said)
+    ]
+    let iy = y + 8.0
+    for (k, val) in info_rows {
+        let _ = a.canvas.label(rect(x + 12.0, iy, 130.0, 20.0), k, T_SMALL, t.dim)
+        let _ = a.canvas.label(rect(x + 148.0, iy, std.f32.max(w - 160.0, 40.0), 20.0), val, T_UI, t.text)
+        iy += 21.0
+    }
+    y += card_h + 14.0
+
+    // Per-platform keybindings toggle.
+    let pp_r = rect(x, y, std.f32.min(w, 340.0), 26.0)
+    if a.canvas.spot(pp_r, .Sync { act: .TogglePerPlatform }, .Hand) { a.canvas.fill(pp_r, t.hover, 4.0) }
+    let _ = a.canvas.label(rect(pp_r.x + 6.0, y, 22.0, 26.0), if a.settings.sync_per_platform { "☑" } else { "☐" }, T_UI, if a.settings.sync_per_platform { t.accent } else { t.dim })
+    let _ = a.canvas.label(rect(pp_r.x + 28.0, y, pp_r.w - 34.0, 26.0), "Sync keybindings per platform (${sync_keybindings_name(a.settings.sync_per_platform, sync_platform())})", T_UI, t.text)
+    y += 34.0
+
+    // Synced parts toggles.
+    let _ = a.canvas.label(rect(x, y, w, 22.0), "Synced Parts", T_BOLD, t.text)
+    y += 26.0
+    let col_w = if w > 520.0 { (w - 12.0) / 2.0 } else { w }
+    let px = x
+    let py = y
+    for k in 0..PART_COUNT {
+        let part = k.to_u8()
+        let on = v.parts.get(part)
+        let pr = rect(px, py, col_w, 28.0)
+        let phot = a.canvas.spot(pr, .Sync { act: .TogglePart { part } }, .Hand)
+        a.canvas.outline(pr, if phot { t.hover } else { t.panel }, t.line, 4.0)
+        let _ = a.canvas.label(rect(px + 8.0, py, 20.0, 28.0), if on { "☑" } else { "☐" }, T_UI, if on { t.accent } else { t.dim })
+        let _ = a.canvas.label(rect(px + 30.0, py, col_w - 38.0, 28.0), part_label(part), T_UI, if on { t.text } else { t.dim })
+        if w > 520.0 && k % 2 == 0 { px = x + col_w + 12.0 } else { px = x; py += 34.0 }
+    }
+    if w > 520.0 && PART_COUNT % 2 == 1 { py += 34.0 }
+    y = py + 12.0
+
+    // Synced machines.
+    let _ = a.canvas.label(rect(x, y, w, 22.0), "Synced Machines (${v.machines.len()})", T_BOLD, t.text)
+    y += 26.0
+    if v.machines.is_empty() {
+        let _ = a.canvas.label(rect(x + 8.0, y, w - 16.0, 20.0), "No machines have synced to this folder yet.", T_SMALL, t.dim)
+        y += 26.0
+    } else {
+        for m in v.machines {
+            let mr = rect(x, y, w, 34.0)
+            a.canvas.outline(mr, t.panel, t.line, 4.0)
+            let label = "${m.name}${if m.current { " (This machine)" } else { "" }}"
+            let detail = "${m.platform} · Profile: ${m.profile} · ${a.format_sync_time(m.last_wall, m.last_sync)}"
+            let _ = a.canvas.label(rect(x + 10.0, y + 6.0, w * 0.42, 22.0), label, T_BOLD, t.text)
+            let _ = a.canvas.label(rect(x + 10.0 + w * 0.42, y + 6.0, w * 0.54, 22.0), detail, T_SMALL, t.dim)
+            y += 40.0
+        }
+        y += 6.0
+    }
+
+    // Synced files.
+    let _ = a.canvas.label(rect(x, y, w, 22.0), "Synced Files (${v.files.len()})", T_BOLD, t.text)
+    y += 26.0
+    if v.files.is_empty() {
+        let _ = a.canvas.label(rect(x + 8.0, y, w - 16.0, 20.0), "No synced files in the sync folder yet.", T_SMALL, t.dim)
+        y += 26.0
+    } else {
+        for k in 0..v.files.len() {
+            let f = v.files[k].clone()
+            let fr = rect(x, y, w, 36.0)
+            a.canvas.outline(fr, t.panel, t.line, 4.0)
+            let open_w = a.canvas.width("Open", T_SMALL) + 16.0
+            let cmp_w = if f.can_compare { a.canvas.width("Compare", T_SMALL) + 16.0 } else { 0.0 }
+            let rx = x + w - 8.0 - open_w
+            a.button(rect(rx, y + 6.0, open_w, 24.0), "Open", .Sync { act: .OpenFile { at: k } }, false)
+            if f.can_compare {
+                rx -= cmp_w + 6.0
+                a.button(rect(rx, y + 6.0, cmp_w, 24.0), "Compare", .Sync { act: .CompareFile { at: k } }, false)
+            }
+            let text_w = std.f32.max(rx - x - 20.0, 40.0)
+            let _ = a.canvas.label(rect(x + 10.0, y + 7.0, text_w, 22.0), "${f.rel_path}  (${f.size} bytes)", T_UI, t.text)
+            y += 42.0
+        }
+        y += 6.0
+    }
+
+    // Conflict backups.
+    let _ = a.canvas.label(rect(x, y, w, 22.0), "Conflict & Pre-Sync Backups (${v.backups.len()})", T_BOLD, t.text)
+    y += 26.0
+    if v.backups.is_empty() {
+        let _ = a.canvas.label(rect(x + 8.0, y, w - 16.0, 20.0), "No conflict or pre-sync backups.", T_SMALL, t.dim)
+        y += 26.0
+    } else {
+        for k in 0..v.backups.len() {
+            let b = v.backups[k].clone()
+            let br = rect(x, y, w, 46.0)
+            a.canvas.outline(br, t.panel, t.line, 4.0)
+            let del_w = a.canvas.width("Delete", T_SMALL) + 14.0
+            let res_w = a.canvas.width("Restore", T_SMALL) + 14.0
+            let cmp_w = a.canvas.width("Compare", T_SMALL) + 14.0
+            let opn_w = a.canvas.width("Open", T_SMALL) + 14.0
+            let rx = x + w - 8.0 - del_w
+            a.button(rect(rx, y + 11.0, del_w, 24.0), "Delete", .Sync { act: .DeleteBackup { at: k } }, false)
+            rx -= res_w + 6.0
+            a.button(rect(rx, y + 11.0, res_w, 24.0), "Restore", .Sync { act: .RestoreBackup { at: k } }, false)
+            rx -= cmp_w + 6.0
+            a.button(rect(rx, y + 11.0, cmp_w, 24.0), "Compare", .Sync { act: .CompareBackup { at: k } }, false)
+            rx -= opn_w + 6.0
+            a.button(rect(rx, y + 11.0, opn_w, 24.0), "Open", .Sync { act: .OpenBackup { at: k } }, false)
+            let text_w = std.f32.max(rx - x - 18.0, 40.0)
+            let kind = if b.is_local { "Local backup" } else { "Sync folder backup" }
+            let _ = a.canvas.label(rect(x + 10.0, y + 4.0, text_w, 20.0), b.name, T_BOLD, t.text)
+            let _ = a.canvas.label(rect(x + 10.0, y + 23.0, text_w, 18.0), "$kind · ${b.original_name} · ${b.size} bytes", T_SMALL, t.dim)
+            y += 52.0
+        }
+    }
+
+    a.sync_view.high = y - y0
+    true
+}

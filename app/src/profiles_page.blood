@@ -1,0 +1,525 @@
+/// Profiles editor page (`File.page = "profiles"`): lists all profiles, part counts and details,
+/// per-part inclusion toggles, and interactive actions to switch, create, rename, duplicate,
+/// delete, export, import, and inspect/edit profile contents.
+namespace codered
+
+pub const PAGE_PROFILES: str = "profiles"
+
+@derive(Copy, Eq)
+pub enum ProfilesAct {
+    Select { at: u64 }
+    Switch { at: u64 }
+    New
+    Import
+    Duplicate { at: u64 }
+    Rename { at: u64 }
+    Delete { at: u64 }
+    Export { at: u64 }
+    NewWindow { at: u64 }
+    Refresh
+    TogglePart { at: u64, part: u8 }
+    InspectPart { at: u64, part: u8 }
+    InspectSnippet { at: u64, snippet: u64 }
+    Space
+}
+
+pub struct ProfileSummary {
+    pub name: str = ""
+    pub label: str = "Default"
+    pub home: str = ""
+    pub active: bool = false
+    pub parts: ProfileParts = ProfileParts {}
+    pub settings_count: u64 = 0
+    pub keybindings_count: u64 = 0
+    pub snippets: Vec<str> = []
+    pub tasks_count: u64 = 0
+    pub task_labels: Vec<str> = []
+    pub global_state_keys: Vec<str> = []
+    pub extensions: Vec<(str, bool)> = []
+}
+
+pub struct ProfilesView {
+    pub profiles: Vec<ProfileSummary> = []
+    pub selected: str = ""
+    pub top: f32 = 0.0
+    pub list_top: f32 = 0.0
+    pub high: f32 = 0.0
+    pub acting_on: str = ""
+    pub export_target: str = ""
+}
+
+priv fn count_settings_keys(home: str) -> u64 needs { std.sys.Fs } {
+    let .Some(text) = sync_read(join(home, "settings.json")) else { return 0 }
+    match read(text) { .Some(v) if v.is_object() => names(v).len(), _ => 0 }
+}
+
+priv fn count_keybindings_items(home: str) -> u64 needs { std.sys.Fs } {
+    let .Some(text) = sync_read(join(home, "keybindings.json")) else { return 0 }
+    match read(text) { .Some(v) if v.is_array() => v.len(), _ => 0 }
+}
+
+priv fn read_task_labels(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let .Some(text) = sync_read(join(home, "tasks.json")) else { return out }
+    let .Some(v) = read(text) else { return out }
+    let .Some(tasks) = v.get_view("tasks") else { return out }
+    if !tasks.is_array() { return out }
+    for i in 0..tasks.len() {
+        let .Some(t) = tasks.at_view(i) else { continue }
+        let label = json_s(t, "label")
+        out.push(if label.is_empty() { "Task ${i + 1}" } else { label })
+    }
+    out
+}
+
+priv fn read_global_state_key_names(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let .Some(text) = read_global_state_text(home) else { return [] }
+    match read(text) { .Some(v) if v.is_object() => names(v), _ => [] }
+}
+
+priv fn build_profile_summary(a: App, base: str, name: str) -> ProfileSummary needs { std.sys.Fs } {
+    let clean = if name == PLAIN_PROFILE { "" } else { name.clone() }
+    let label = if clean.is_empty() { PLAIN_PROFILE.clone() } else { clean.clone() }
+    let home = if base.is_empty() { a.home.clone() } else { profile_home(base.clone(), clean.clone()) ?? a.home.clone() }
+    let snippets = sync_snippet_names(join(home.clone(), "snippets"))
+    let task_labels = read_task_labels(home.clone())
+    let gs_keys = read_global_state_key_names(home.clone())
+    let exts: Vec<(str, bool)> = []
+    let seen: Vec<str> = []
+    for (id, _, dis) in read_extensions_manifest_items(home.clone()) {
+        let low = std.text.ascii_lower_str(id)
+        if !seen.contains(low) { seen.push(low); exts.push((id.clone(), dis)) }
+    }
+    for (id, dis) in read_imported_extensions(home.clone()) {
+        let low = std.text.ascii_lower_str(id)
+        if !seen.contains(low) { seen.push(low); exts.push((id.clone(), dis)) }
+    }
+    ProfileSummary {
+        name: clean.clone(),
+        label,
+        home: home.clone(),
+        active: clean == a.profile,
+        parts: read_profile_parts(base, clean),
+        settings_count: count_settings_keys(home.clone()),
+        keybindings_count: count_keybindings_items(home.clone()),
+        snippets,
+        tasks_count: task_labels.len(),
+        task_labels,
+        global_state_keys: gs_keys,
+        extensions: exts,
+    }
+}
+
+pub fn App.refresh_profiles_view(mut a: App) needs { std.sys.Fs } {
+    let base = a.shared()
+    let list: Vec<ProfileSummary> = [build_profile_summary(a, base.clone(), "")]
+    for n in profile_names(base.clone()) {
+        list.push(build_profile_summary(a, base.clone(), n))
+    }
+    let found = list.any({ (p: ProfileSummary) -> bool => p.name == a.profiles_view.selected })
+    if !found { a.profiles_view.selected = a.profile.clone() }
+    a.profiles_view.profiles = move list
+    a.stale = true
+}
+
+pub fn App.refresh_profiles_if_open(mut a: App) needs { std.sys.Fs } {
+    if a.files.any({ (f: File) -> bool => f.page == PAGE_PROFILES }) {
+        a.refresh_profiles_view()
+    }
+}
+
+pub fn App.open_profiles_editor(mut a: App) needs { std.sys.Fs } {
+    a.profiles_view.selected = a.profile.clone()
+    a.profiles_view.top = 0.0
+    a.refresh_profiles_view()
+    a.open_page(PAGE_PROFILES, "Profiles")
+    a.focus = .Editor
+    a.stale = true
+}
+
+priv fn App.selected_profile_index(a: App) -> u64 {
+    for k in 0..a.profiles_view.profiles.len() {
+        if a.profiles_view.profiles[k].name == a.profiles_view.selected { return k }
+    }
+    0
+}
+
+priv fn profile_part_detail(p: ProfileSummary, part: u8) -> str {
+    match part {
+        0 => "${p.settings_count} setting${if p.settings_count == 1 { "" } else { "s" }}"
+        1 => "${p.keybindings_count} shortcut${if p.keybindings_count == 1 { "" } else { "s" }}"
+        2 => if p.snippets.is_empty() { "No snippets".clone() } else { "${p.snippets.len()} file${if p.snippets.len() == 1 { "" } else { "s" }}: ${std.text.join(p.snippets.clone(), ", ")}" }
+        3 => if p.task_labels.is_empty() { "No user tasks".clone() } else { "${p.tasks_count} task${if p.tasks_count == 1 { "" } else { "s" }}: ${std.text.join(p.task_labels.clone(), ", ")}" }
+        4 => if p.global_state_keys.is_empty() { "No UI state recorded".clone() } else { "${p.global_state_keys.len()} key${if p.global_state_keys.len() == 1 { "" } else { "s" }}: ${std.text.join(p.global_state_keys.clone(), ", ")}" }
+        _ => if p.extensions.is_empty() { "No extensions".clone() } else {
+            let dis: u64 = 0
+            for (_, d) in p.extensions { if d { dis += 1 } }
+            "${p.extensions.len()} extension${if p.extensions.len() == 1 { "" } else { "s" }}${if dis > 0 { " ($dis disabled)" } else { "" }}"
+        }
+    }
+}
+
+priv fn App.inspect_profile_part(mut a: App, at: u64, part: u8) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    if at >= a.profiles_view.profiles.len() { return }
+    let p = a.profiles_view.profiles[at].clone()
+    if p.home.is_empty() { return }
+    match part {
+        0 => {
+            let path = join(p.home, "settings.json")
+            if !sync_exists(path.clone()) { let _ = sync_write(path.clone(), SETTINGS_START) }
+            let _ = a.open(path)
+        }
+        1 => {
+            let path = join(p.home, "keybindings.json")
+            if !sync_exists(path.clone()) { let _ = sync_write(path.clone(), KEYS_START) }
+            let _ = a.open(path)
+        }
+        2 => {
+            let path = if p.snippets.is_empty() {
+                let fallback = join(p.home, "snippets/global.code-snippets")
+                if !sync_exists(fallback.clone()) { let _ = sync_write(fallback.clone(), "{\n}\n") }
+                fallback
+            } else {
+                join(join(p.home, "snippets"), p.snippets[0].clone())
+            }
+            let _ = a.open(path)
+        }
+        3 => {
+            let path = join(p.home, "tasks.json")
+            if !sync_exists(path.clone()) { let _ = sync_write(path.clone(), "{\n    \"version\": \"2.0.0\",\n    \"tasks\": []\n}\n") }
+            let _ = a.open(path)
+        }
+        4 => {
+            let gs_path = join(p.home, "globalState.json")
+            if sync_exists(gs_path.clone()) { let _ = a.open(gs_path) }
+            else {
+                let body = read_global_state_text(p.home) ?? "{}\n"
+                a.show_text("${p.label} UI State.json", body)
+            }
+        }
+        _ => {
+            let pe_path = join(p.home, "profile-extensions.json")
+            if sync_exists(pe_path.clone()) && read_extensions_manifest_items(p.home.clone()).is_empty() {
+                let _ = a.open(pe_path)
+            } else {
+                let text = "# ${p.label} Extensions\n\n"
+                if p.extensions.is_empty() { text = "${text}No extensions in this profile.\n" }
+                else {
+                    for (id, dis) in p.extensions { text = "$text- $id${if dis { " (disabled)" } else { "" }}\n" }
+                }
+                a.show_text("${p.label} Extensions.md", text)
+            }
+        }
+    }
+}
+
+pub fn App.profiles_press(mut a: App, act: ProfilesAct, clicks: u64) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    a.focus = .Editor
+    match act {
+        .Space => ()
+        .Refresh => a.refresh_profiles_view()
+        .New => {
+            if a.shared().is_empty() { a.say("There's no settings folder to keep profiles in."); return }
+            a.ask_profile("profile", "", "Name of the new profile")
+        }
+        .Import => a.profile_import_ask()
+        .Select { at } => {
+            if at < a.profiles_view.profiles.len() {
+                a.profiles_view.selected = a.profiles_view.profiles[at].name.clone()
+                a.profiles_view.top = 0.0
+                if clicks > 1 && !a.profiles_view.profiles[at].active {
+                    let target = a.profiles_view.profiles[at].name.clone()
+                    a.switch_profile(target)
+                }
+            }
+        }
+        .Switch { at } => {
+            if at < a.profiles_view.profiles.len() {
+                let target = a.profiles_view.profiles[at].name.clone()
+                a.switch_profile(target)
+            }
+        }
+        .NewWindow { at } => {
+            if at < a.profiles_view.profiles.len() {
+                let target = a.profiles_view.profiles[at].name.clone()
+                a.wants.push(.Window { path: "", profile: .Some(target) })
+            }
+        }
+        .Duplicate { at } => {
+            if at < a.profiles_view.profiles.len() {
+                let p = a.profiles_view.profiles[at].clone()
+                a.profiles_view.acting_on = p.name.clone()
+                a.ask_profile("profile-copy-target", "", "Name for the copy of ${p.label}")
+            }
+        }
+        .Rename { at } => {
+            if at < a.profiles_view.profiles.len() {
+                let p = a.profiles_view.profiles[at].clone()
+                if p.name.is_empty() { a.say("The default profile can't be renamed."); return }
+                a.profiles_view.acting_on = p.name.clone()
+                a.ask_profile("profile-rename-target", p.name.clone(), "New name for ${p.name}")
+            }
+        }
+        .Delete { at } => {
+            if at < a.profiles_view.profiles.len() {
+                let p = a.profiles_view.profiles[at].clone()
+                if p.name.is_empty() { a.say("The default profile can't be deleted."); return }
+                a.take_profile("drop", p.name)
+            }
+        }
+        .Export { at } => {
+            if at < a.profiles_view.profiles.len() {
+                let p = a.profiles_view.profiles[at].clone()
+                a.profile_export_ask_for(p.label)
+            }
+        }
+        .TogglePart { at, part } => {
+            if at < a.profiles_view.profiles.len() {
+                let name = a.profiles_view.profiles[at].name.clone()
+                let next = !a.profiles_view.profiles[at].parts.get(part)
+                a.profiles_view.profiles[at].parts.set(part, next)
+                let _ = write_profile_parts(a.shared(), name, a.profiles_view.profiles[at].parts)
+            }
+        }
+        .InspectPart { at, part } => a.inspect_profile_part(at, part)
+        .InspectSnippet { at, snippet } => {
+            if at < a.profiles_view.profiles.len() && snippet < a.profiles_view.profiles[at].snippets.len() {
+                let path = join(join(a.profiles_view.profiles[at].home.clone(), "snippets"), a.profiles_view.profiles[at].snippets[snippet].clone())
+                let _ = a.open(path)
+            }
+        }
+    }
+    a.stale = true
+}
+
+pub fn App.profiles_key(mut a: App, c: str) -> bool needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    if a.page_here() != PAGE_PROFILES || !(a.focus is .Editor) { return false }
+    let list_len = a.profiles_view.profiles.len()
+    if list_len == 0 { return false }
+    let at = a.selected_profile_index()
+    match c {
+        "up" => {
+            let next = if at > 0 { at - 1 } else { 0 }
+            a.profiles_view.selected = a.profiles_view.profiles[next].name.clone()
+            a.profiles_view.top = 0.0
+            a.stale = true
+            true
+        }
+        "down" => {
+            let next = std.num.min(at + 1, list_len - 1)
+            a.profiles_view.selected = a.profiles_view.profiles[next].name.clone()
+            a.profiles_view.top = 0.0
+            a.stale = true
+            true
+        }
+        "enter" => {
+            if !a.profiles_view.profiles[at].active {
+                let target = a.profiles_view.profiles[at].name.clone()
+                a.switch_profile(target)
+            }
+            true
+        }
+        "f5" => { a.refresh_profiles_view(); true }
+        _ => false
+    }
+}
+
+pub fn App.profiles_wheel(mut a: App, file: u64, dy: f32) -> bool {
+    let .Some(i) = a.index(file) else { return false }
+    if a.files[i].page != PAGE_PROFILES { return false }
+    a.profiles_view.top = std.f32.max(a.profiles_view.top - dy, 0.0)
+    a.stale = true
+    true
+}
+
+pub fn App.profiles_act_name(a: App, act: ProfilesAct) -> str {
+    let list = a.profiles_view.profiles.clone()
+    match act {
+        .Select { at } => if at < list.len() { "${list[at].label} profile${if list[at].active { ", active" } else { "" }}" } else { "Profile" }
+        .Switch { at } => if at < list.len() { "Switch to ${list[at].label}" } else { "Switch Profile" }
+        .New => "New Profile"
+        .Import => "Import Profile"
+        .Duplicate { at } => if at < list.len() { "Duplicate ${list[at].label}" } else { "Duplicate Profile" }
+        .Rename { at } => if at < list.len() { "Rename ${list[at].label}" } else { "Rename Profile" }
+        .Delete { at } => if at < list.len() { "Delete ${list[at].label}" } else { "Delete Profile" }
+        .Export { at } => if at < list.len() { "Export ${list[at].label}" } else { "Export Profile" }
+        .NewWindow { at } => if at < list.len() { "New Window with ${list[at].label}" } else { "New Window with Profile" }
+        .Refresh => "Refresh Profiles"
+        .TogglePart { at, part } => if at < list.len() { "Include ${part_label(part)} in ${list[at].label}" } else { "Toggle ${part_label(part)}" }
+        .InspectPart { at, part } => if at < list.len() { "Open ${part_label(part)} of ${list[at].label}" } else { "Open ${part_label(part)}" }
+        .InspectSnippet { at, snippet } => if at < list.len() && snippet < list[at].snippets.len() { "Open snippet ${list[at].snippets[snippet]}" } else { "Open snippet" }
+        .Space => ""
+    }
+}
+
+pub fn App.profiles_part_on(a: App, act: ProfilesAct) -> bool {
+    match act {
+        .TogglePart { at, part } => at < a.profiles_view.profiles.len() && a.profiles_view.profiles[at].parts.get(part)
+        .Select { at } => at < a.profiles_view.profiles.len() && a.profiles_view.profiles[at].name == a.profiles_view.selected
+        _ => false
+    }
+}
+
+// --- Painting -------------------------------------------------------------------------------------------
+
+priv fn App.paint_inline_btn(mut a: App, x: f32, y: f32, label: str, act: Act, main: bool) -> f32 {
+    let bw = a.canvas.width(label, T_UI) + 20.0
+    a.button(rect(x, y, bw, 26.0), label, act, main)
+    bw + 8.0
+}
+
+pub fn App.paint_profiles_page(mut a: App, i: u64, at: ui.Rect) -> bool {
+    if a.files[i].page != PAGE_PROFILES { return false }
+    let t = a.theme
+    a.canvas.sheet(at, .Some(t.bg))
+    let _ = a.canvas.spot(at, .Profiles { act: .Space }, .Arrow)
+
+    // Header bar.
+    let head_h: f32 = 64.0
+    let pad: f32 = 24.0
+    let active_name = sync_profile_label(a)
+    let _ = a.canvas.label(rect(at.x + pad, at.y + 12.0, 220.0, 26.0), "Profiles", T_BIG, t.text)
+    let _ = a.canvas.label(rect(at.x + pad, at.y + 40.0, 320.0, 18.0), "Active profile: $active_name", T_SMALL, t.dim)
+
+    let bx = at.x + at.w - pad
+    let refresh_w = a.canvas.width("Refresh", T_UI) + 20.0
+    bx -= refresh_w
+    a.button(rect(bx, at.y + 18.0, refresh_w, 26.0), "Refresh", .Profiles { act: .Refresh }, false)
+    let import_w = a.canvas.width("Import...", T_UI) + 20.0
+    bx -= import_w + 8.0
+    a.button(rect(bx, at.y + 18.0, import_w, 26.0), "Import...", .Profiles { act: .Import }, false)
+    let new_w = a.canvas.width("New Profile...", T_UI) + 20.0
+    bx -= new_w + 8.0
+    a.button(rect(bx, at.y + 18.0, new_w, 26.0), "New Profile...", .Profiles { act: .New }, true)
+    a.canvas.fill(rect(at.x, at.y + head_h - 1.0, at.w, 1.0), t.line)
+
+    let body = rect(at.x, at.y + head_h, at.w, std.f32.max(at.h - head_h, 0.0))
+    let side_w: f32 = if body.w > 640.0 { 240.0 } else { std.f32.max(body.w * 0.34, 150.0) }
+    let list_r = rect(body.x, body.y, side_w, body.h)
+    let detail_r = rect(body.x + side_w, body.y, std.f32.max(body.w - side_w, 0.0), body.h)
+
+    // Left pane: profile list.
+    a.canvas.sheet(list_r, .Some(t.bg))
+    let list_rows = a.profiles_view.profiles.clone()
+    let ly = list_r.y + 10.0
+    for k in 0..list_rows.len() {
+        let p = list_rows[k].clone()
+        let selected = p.name == a.profiles_view.selected
+        let row_r = rect(list_r.x + 8.0, ly, list_r.w - 16.0, 46.0)
+        let hot = a.canvas.spot(row_r, .Profiles { act: .Select { at: k } }, .Hand)
+        if selected { a.canvas.fill(row_r, t.select, 4.0) } else if hot { a.canvas.fill(row_r, t.hover, 4.0) }
+        let badge_w: f32 = if p.active { a.canvas.width("Active", T_SMALL) + 12.0 } else { 0.0 }
+        let _ = a.canvas.label(rect(row_r.x + 10.0, row_r.y + 4.0, row_r.w - badge_w - 22.0, 20.0), p.label, T_BOLD, t.text)
+        if p.active {
+            let br = rect(row_r.x + row_r.w - badge_w - 8.0, row_r.y + 6.0, badge_w, 16.0)
+            a.canvas.fill(br, t.accent, 4.0)
+            let _ = a.canvas.label(rect(br.x + 6.0, br.y, badge_w - 8.0, 16.0), "Active", T_SMALL, t.bg)
+        }
+        let sub = "${p.settings_count} settings · ${p.keybindings_count} keys · ${p.snippets.len()} snippets"
+        let _ = a.canvas.label(rect(row_r.x + 10.0, row_r.y + 25.0, row_r.w - 20.0, 16.0), sub, T_SMALL, t.dim)
+        ly += 50.0
+    }
+    a.canvas.fill(rect(list_r.x + list_r.w - 1.0, list_r.y, 1.0, list_r.h), t.line)
+
+    // Right pane: selected profile details and actions.
+    a.canvas.sheet(detail_r, .Some(t.bg))
+    if list_rows.is_empty() { return true }
+    let sel_idx = a.selected_profile_index()
+    let p = list_rows[sel_idx].clone()
+    let max_scroll = std.f32.max(a.profiles_view.high - detail_r.h + 24.0, 0.0)
+    if a.profiles_view.top > max_scroll { a.profiles_view.top = max_scroll }
+    let dx = detail_r.x + 24.0
+    let dw = std.f32.max(detail_r.w - 48.0, 120.0)
+    let y0 = detail_r.y + 18.0 - a.profiles_view.top
+    let y = y0
+
+    let _ = a.canvas.label(rect(dx, y, dw, 28.0), p.label, T_BIG, t.text)
+    if p.active {
+        let bw = a.canvas.width("Active", T_SMALL) + 14.0
+        let tx = dx + std.f32.min(a.canvas.width(p.label, T_BIG) + 12.0, dw - bw)
+        a.canvas.fill(rect(tx, y + 6.0, bw, 18.0), t.accent, 4.0)
+        let _ = a.canvas.label(rect(tx + 7.0, y + 6.0, bw, 18.0), "Active", T_SMALL, t.bg)
+    }
+    y += 32.0
+    let _ = a.canvas.label(rect(dx, y, dw, 18.0), p.home, T_SMALL, t.dim)
+    y += 26.0
+
+    // Action buttons (wrap cleanly if narrow).
+    let abx = dx
+    let aby = y
+    let row_btns: Vec<(str, ProfilesAct, bool)> = []
+    if !p.active { row_btns.push(("Switch to Profile", .Switch { at: sel_idx }, true)) }
+    row_btns.push(("New Window", .NewWindow { at: sel_idx }, false))
+    row_btns.push(("Duplicate...", .Duplicate { at: sel_idx }, false))
+    if !p.name.is_empty() {
+        row_btns.push(("Rename...", .Rename { at: sel_idx }, false))
+        row_btns.push(("Delete", .Delete { at: sel_idx }, false))
+    }
+    row_btns.push(("Export (.code-profile)...", .Export { at: sel_idx }, false))
+    for (lbl, act, main) in row_btns {
+        let bw = a.canvas.width(lbl, T_UI) + 20.0
+        if abx > dx && abx + bw > dx + dw { abx = dx; aby += 34.0 }
+        abx += a.paint_inline_btn(abx, aby, lbl, .Profiles { act }, main)
+    }
+    y = aby + 42.0
+    a.canvas.fill(rect(dx, y, dw, 1.0), t.line)
+    y += 14.0
+
+    let _ = a.canvas.label(rect(dx, y, dw, 20.0), "Profile Contents & Export/Duplicate Parts", T_BOLD, t.text)
+    y += 22.0
+    let _ = a.canvas.label(rect(dx, y, dw, 18.0), "Toggle parts to include when exporting or duplicating this profile, or open a part to inspect and edit.", T_SMALL, t.dim)
+    y += 26.0
+
+    for k in 0..PART_COUNT {
+        let part = k.to_u8()
+        let on = p.parts.get(part)
+        let card = rect(dx, y, dw, 50.0)
+        a.canvas.outline(card, t.panel, t.line, 4.0)
+        let chk_r = rect(dx + 10.0, y + 13.0, 24.0, 24.0)
+        let chk_hot = a.canvas.spot(chk_r, .Profiles { act: .TogglePart { at: sel_idx, part } }, .Hand)
+        if chk_hot { a.canvas.fill(chk_r, t.hover, 4.0) }
+        let _ = a.canvas.label(rect(chk_r.x + 4.0, chk_r.y, 20.0, 24.0), if on { "☑" } else { "☐" }, T_UI, if on { t.accent } else { t.dim })
+
+        let open_lbl = if part >= 4 { "Inspect" } else { "Open" }
+        let open_w = a.canvas.width(open_lbl, T_UI) + 20.0
+        let open_r = rect(dx + dw - open_w - 10.0, y + 12.0, open_w, 26.0)
+        a.button(open_r, open_lbl, .Profiles { act: .InspectPart { at: sel_idx, part } }, false)
+
+        let info_w = std.f32.max(dw - open_w - 64.0, 40.0)
+        let _ = a.canvas.label(rect(dx + 40.0, y + 6.0, info_w, 20.0), part_label(part), T_BOLD, if on { t.text } else { t.dim })
+        let _ = a.canvas.label(rect(dx + 40.0, y + 26.0, info_w, 18.0), profile_part_detail(p, part), T_SMALL, t.dim)
+        y += 58.0
+    }
+
+    if !p.snippets.is_empty() {
+        y += 6.0
+        let _ = a.canvas.label(rect(dx, y, dw, 20.0), "Snippet Files", T_BOLD, t.text)
+        y += 24.0
+        let sx = dx
+        for si in 0..p.snippets.len() {
+            let sname = p.snippets[si].clone()
+            let sw = a.canvas.width(sname, T_SMALL) + 18.0
+            if sx > dx && sx + sw > dx + dw { sx = dx; y += 28.0 }
+            let sr = rect(sx, y, sw, 22.0)
+            let shot = a.canvas.spot(sr, .Profiles { act: .InspectSnippet { at: sel_idx, snippet: si } }, .Hand)
+            a.canvas.outline(sr, if shot { t.hover } else { t.panel }, t.line, 4.0)
+            let _ = a.canvas.label(rect(sx + 9.0, y, sw - 12.0, 22.0), sname, T_SMALL, t.accent)
+            sx += sw + 8.0
+        }
+        y += 30.0
+    }
+
+    if !p.extensions.is_empty() {
+        y += 6.0
+        let _ = a.canvas.label(rect(dx, y, dw, 20.0), "Extensions Manifest (${p.extensions.len()})", T_BOLD, t.text)
+        y += 22.0
+        for (eid, dis) in p.extensions {
+            let line = if dis { "$eid (disabled)" } else { eid.clone() }
+            let _ = a.canvas.label(rect(dx + 8.0, y, dw - 16.0, 18.0), line, T_SMALL, t.dim)
+            y += 18.0
+        }
+    }
+
+    a.profiles_view.high = y - y0
+    true
+}

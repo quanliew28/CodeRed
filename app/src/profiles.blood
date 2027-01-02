@@ -156,9 +156,11 @@ pub fn App.switch_profile(mut a: App, name: str) needs { std.sys.Fs, std.sys.Pro
     if !to.is_empty() && !profile_names(a.shared()).contains(to) { a.say("There's no profile $to any more."); return }
     if !a.wear_profile(to) { return }
     a.load_config()
+    a.reload_global_state()
     a.restart_servers()
     a.tie_profile()
     a.show_self()
+    a.refresh_profiles_if_open()
     a.stale = true
 }
 
@@ -191,7 +193,7 @@ pub fn App.profile_do(mut a: App, cmd: Cmd) needs { std.sys.Fs } {
     a.stale = true
 }
 
-priv fn App.ask_profile(mut a: App, what: str, was: str, hint: str) {
+pub fn App.ask_profile(mut a: App, what: str, was: str, hint: str) {
     a.picker = .Some(Picker { field: field(was), fixed: true, asking: what.clone(), hint: hint.clone() })
     a.focus = .In { field: .Palette }
     a.refill()
@@ -206,7 +208,7 @@ pub fn App.take_profile(mut a: App, what: str, name: str) needs { std.sys.Fs, st
         _ => {
             if a.profile_busy(name) { return }
             a.profile_going = name.clone()
-            a.question = .Some(Question { file: 0, title: "Delete the profile $name?", detail: "Its settings, shortcuts, snippets, themes and extensions go to the Trash. Files that are open stay open.", answers: [("Delete", .ProfileDrop), ("Cancel", .Cancel)] })
+            a.question = .Some(Question { file: 0, title: "Delete the profile $name?", detail: "Its settings, shortcuts, snippets, tasks, UI state, themes and extensions go to the Trash. Files that are open stay open.", answers: [("Delete", .ProfileDrop), ("Cancel", .Cancel)] })
             a.stale = true
         }
     }
@@ -228,39 +230,93 @@ pub fn App.drop_profile(mut a: App) needs { std.sys.Fs, std.sys.Process } {
     if a.profile == name { a.switch_profile("") }
     let left = [(p.clone(), n.clone()) for (p, n) in ties(a.shared()) if n != name]
     let _ = write_ties(a.shared(), left)
+    let parts_key = std.hash.fnv1a(std.bytes.of_str(name))
+    let _ = try std.sys.Fs.remove(join(a.shared(), "profiles/parts-f$parts_key.json"))
     a.wants.push(.Trash { path: home })
+    if a.profiles_view.selected == name { a.profiles_view.selected = a.profile.clone() }
+    a.refresh_profiles_if_open()
+}
+
+priv fn part_enabled_for(parts: ProfileParts, part: str) -> bool {
+    match part {
+        "settings.json" => parts.settings
+        "keybindings.json" => parts.keybindings
+        "tasks.json" => parts.tasks
+        "snippets" => parts.snippets
+        "extensions" | "profile-extensions.json" => parts.extensions
+        _ => true
+    }
 }
 
 /// What was typed for a new profile, a copy, or another name.
 pub fn App.name_profile(mut a: App, what: str, given: str) needs { std.sys.Fs, std.sys.Process } {
+    let source = a.profile.clone()
+    let kind = what.clone()
+    if what == "profile-copy-target" {
+        source = a.profiles_view.acting_on.clone()
+        kind = "profile-copy"
+    } else if what == "profile-rename-target" {
+        source = a.profiles_view.acting_on.clone()
+        kind = "profile-name"
+    }
+    a.name_profile_from(kind, source, given)
+}
+
+pub fn App.name_profile_from(mut a: App, what: str, source: str, given: str) needs { std.sys.Fs, std.sys.Process } {
     a.focus = .Editor
     let name = given.trim()
-    if name.is_empty() || (what == "profile-name" && name == a.profile) { return }
+    if name.is_empty() || (what == "profile-name" && name == source) { return }
     let base = a.shared()
     let home = profile_home(base, name) ?? ""
     if home.is_empty() { a.say("A profile's name can have up to 60 bytes, and doesn't start with \"--\"."); return }
     if home == base || (try std.sys.Fs.stat(home)).is_ok() { a.say("There's a profile $name already."); return }
     if what == "profile-name" {
-        if a.profile_busy(a.profile) { return }
-        let was = a.profile.clone()
-        let from = real_path(a.home)
-        if (try std.sys.Fs.rename(a.home, home)) is .Err(e) { a.say_error("Couldn't rename the profile. ${explain(e)}"); return }
-        let now = [(p.clone(), if n == was { name.clone() } else { n.clone() }) for (p, n) in ties(base)]
+        if source.is_empty() || source == PLAIN_PROFILE { a.say("The default profile can't be renamed."); return }
+        if a.profile_busy(source) { return }
+        let .Some(src_home) = profile_home(base, source) else { return }
+        let from = real_path(src_home)
+        if (try std.sys.Fs.rename(src_home, home)) is .Err(e) { a.say_error("Couldn't rename the profile. ${explain(e)}"); return }
+        let now = [(p.clone(), if n == source { name.clone() } else { n.clone() }) for (p, n) in ties(base)]
         let _ = write_ties(base, now)
-        let _ = a.wear_profile(name)
+        let old_parts = read_profile_parts(base, source)
+        let _ = write_profile_parts(base, name, old_parts)
+        let old_key = std.hash.fnv1a(std.bytes.of_str(source))
+        let _ = try std.sys.Fs.remove(join(base, "profiles/parts-f$old_key.json"))
         a.moved(from, real_path(home))
-        a.load_config()
-        a.tie_profile()
-        a.show_self()
+        if a.profile == source {
+            let _ = a.wear_profile(name)
+            a.load_config()
+            a.reload_global_state()
+            a.tie_profile()
+            a.show_self()
+        }
+        if a.profiles_view.selected == source { a.profiles_view.selected = name.clone() }
+        a.refresh_profiles_if_open()
         return
     }
-    if (try std.sys.Fs.make_dir_all(home)) is .Err(e) { a.say_error("Couldn't create the profile. ${explain(e)}"); return }
+    let _ = private_dir(join(base, "profiles"))
+    if (try std.sys.Fs.make_dir_all(home)).is_err() { a.say_error("Couldn't create the profile."); return }
     if what == "profile-copy" {
+        let src_plain = if source == PLAIN_PROFILE { "" } else { source.clone() }
+        let src_home = profile_home(base, src_plain) ?? a.home.clone()
+        let parts = read_profile_parts(base, src_plain)
+        let _ = write_profile_parts(base, name, parts)
         for part in PROFILE_PARTS {
-            let from = join(a.home, part)
+            if !part_enabled_for(parts, part) { continue }
+            let from = join(src_home, part)
             if (try std.sys.Fs.stat(from)).is_err() { continue }
             let problem = copy_whole(from, join(home, part))
             if !problem.is_empty() { a.say_error("Couldn't copy all of the profile: $part. $problem") }
+        }
+        if parts.extensions {
+            let pe = join(src_home, "profile-extensions.json")
+            if (try std.sys.Fs.stat(pe)).is_ok() { let _ = copy_whole(pe, join(home, "profile-extensions.json")) }
+        }
+        if parts.global_state {
+            for gs in ["hiddenViews", "openEditorsView", "commandHistory", "suggest_memory.json", "globalState.json"] {
+                let from = join(src_home, gs)
+                if (try std.sys.Fs.stat(from)).is_ok() { let _ = copy_whole(from, join(home, gs)) }
+            }
         }
     }
     a.switch_profile(name)
