@@ -175,7 +175,7 @@ PARTLY = {
     'editor.fullwidthCharacterWidth': '`font` still gives a full-width character two columns, and `twoCells` centres it as if its glyph were one em wide.',
     'editor.selectionClipboard': "On Linux, as upstream, but what's selected is kept within CodeRed's window rather than in the system's primary selection.",
     'editor.scrollOnMiddleClick': "The pointer keeps its shape: Blood's ui.PointerCursor has no all-scroll.",
-    'editor.tabFocusMode': 'Tab only goes to the side bar or the panel, not through every control.',
+    'editor.tabFocusMode': 'Tab stops once at each of the activity bar, side bar, tabs, editor, panel and status bar; not at editor actions, breadcrumbs, view titles, the title bar or the Chat view.',
     'editor.accessibilityPageSize': 'A page of more than 20,000 bytes is cut round the cursor.',
     'breadcrumbs.showEditorType': 'The picker covers built-in editors only, and a comparison has no Set Default (Diff Only).',
     'workbench.tree.indent': 'the explorer only; its folder marks take the room they always did',

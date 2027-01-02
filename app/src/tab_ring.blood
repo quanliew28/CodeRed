@@ -1,0 +1,148 @@
+/// Getting about the window with Tab: one stop for each part of it, in the order upstream's are in
+/// its page (layout.ts's grid, then the status bar), and the arrows among the controls of the activity
+/// bar, the tabs and the status bar, as upstream's action bars and tab list have them.
+namespace codered
+
+@derive(Copy, Eq, Show)
+pub enum RingPart { Activity, Side, Tabs, Editor, Dock, Status }
+
+/// The parts of the window that are showing, in the order Tab goes through them.
+priv fn App.ring_parts(a: App) -> Vec<RingPart> {
+    let all: Vec<RingPart> = if a.side_is_right() { [.Tabs, .Editor, .Dock, .Side, .Activity, .Status] } else { [.Activity, .Side, .Tabs, .Editor, .Dock, .Status] }
+    let out: Vec<RingPart> = []
+    for p in all {
+        let there = match p { .Side => a.side_open, .Editor => a.here() is .Some(_), .Dock => a.dock.open, .Activity | .Tabs | .Status => !a.ring_stops(p).is_empty() }
+        if there { out.push(p) }
+    }
+    out
+}
+
+/// The controls of a part that the arrows go between, left to right and top to bottom.
+priv fn App.ring_stops(a: App, p: RingPart) -> Vec<Spot> {
+    let f = a.frame()
+    let out: Vec<Spot> = []
+    for s in a.canvas.spots {
+        let x = s.at.x + s.at.w / 2.0
+        let y = s.at.y + s.at.h / 2.0
+        let mine = match p {
+            .Activity => inside(f.activity, x, y)
+            .Tabs => match s.act { .Tab { group, .. } => group == a.group, _ => false }
+            .Status => inside(f.status, x, y)
+            _ => false
+        }
+        if !mine || a.name_of(s) is .None { continue }
+        let at: u64 = out.len()
+        while at > 0 && (out[at - 1].at.y > s.at.y + 0.5 || (std.f32.abs(out[at - 1].at.y - s.at.y) <= 0.5 && out[at - 1].at.x > s.at.x)) { at -= 1 }
+        let _ = try out.insert(at, s)
+    }
+    out
+}
+
+/// The part that has the keyboard.
+priv fn App.ring_here(a: App) -> Option<RingPart> {
+    if a.ring is .Some(act) {
+        for p in [RingPart.Activity, RingPart.Tabs, RingPart.Status] { if a.ring_stops(p).any({ (s: Spot) -> bool => s.act == act }) { return .Some(p) } }
+    }
+    match a.focus {
+        .Tree | .Scm | .Debug | .Tests | .Results | .Timeline | .Graph => .Some(.Side)
+        .Editor => .Some(.Editor)
+        .Dock | .Term => .Some(.Dock)
+        _ => .None
+    }
+}
+
+/// Gives a part the keyboard, which came to it by Tab.
+priv fn App.ring_enter(mut a: App, p: RingPart) {
+    a.ring = .None
+    a.walked = true
+    match p {
+        .Side => { a.focus = match a.panel { .Files => .Tree, .Search => .Results, .Scm => .Scm, .Debug => .Debug, .Tests => .Tests } }
+        .Editor => { a.focus = .Editor }
+        .Dock => { a.focus = if a.dock.tab is .Terminal && a.term() is .Some(_) { .Term } else { .Dock } }
+        .Activity | .Tabs | .Status => {
+            let stops = a.ring_stops(p)
+            let at: u64 = 0
+            if p is .Tabs { for k in 0..stops.len() { if stops[k].act is .Tab { at: t, .. } && t == a.groups[a.group].at { at = k } } }
+            if at < stops.len() { a.ring = .Some(stops[at].act) }
+        }
+    }
+    a.stale = true
+}
+
+/// On to the next part, or back to the one before.
+pub fn App.ring_step(mut a: App, back: bool) {
+    let parts = a.ring_parts()
+    if parts.is_empty() { return }
+    let n = parts.len()
+    let next: u64 = if back { n - 1 } else { 0 }
+    if a.ring_here() is .Some(here) {
+        for k in 0..n { if parts[k] == here { next = if back { (k + n - 1) % n } else { (k + 1) % n } } }
+    }
+    a.ring_enter(parts[next])
+}
+
+/// Presses the control the ring is round, and gives the keyboard to what that showed.
+priv fn App.ring_press(mut a: App, act: Act) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let part = a.ring_here()
+    a.ring = .None
+    a.walked = false
+    if part == Option<RingPart>.Some(.Tabs) { a.focus = .Editor }
+    a.press_act(act)
+    a.grab = .None
+    if part == Option<RingPart>.Some(.Activity) && a.side_open { a.ring_enter(.Side) }
+    a.stale = true
+}
+
+/// The keys of walking. True when the key was one of them.
+pub fn App.ring_key(mut a: App, c: str) -> bool needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    if a.ring is .Some(act) {
+        let .Some(p) = a.ring_here() else { a.ring = .None; return false }
+        match c {
+            "tab" => a.ring_step(false)
+            "shift+tab" => a.ring_step(true)
+            "enter" | "space" => a.ring_press(act)
+            "escape" => { a.ring = .None; a.walked = false; a.focus = .Editor }
+            "left" | "up" | "right" | "down" => {
+                let stops = a.ring_stops(p)
+                let n = stops.len()
+                for k in 0..n {
+                    if stops[k].act != act { continue }
+                    let to = stops[if c == "left" || c == "up" { (k + n - 1) % n } else { (k + 1) % n }].act
+                    a.ring = .Some(to)
+                    // A tab is shown as it's reached, and the keyboard stays on the tabs.
+                    if p is .Tabs { let focus = a.focus; a.press_act(to); a.grab = .None; a.focus = focus }
+                    break
+                }
+            }
+            // Any other key is a shortcut's, and ends the walk.
+            _ => { a.ring = .None; a.walked = false; return false }
+        }
+        a.stale = true
+        return true
+    }
+    // A list or the panel has no use for Tab of its own, so it goes on.
+    if (c == "tab" || c == "shift+tab") && (a.focus is .Tree | .Scm | .Debug | .Tests | .Results | .Timeline | .Graph | .Dock) { a.ring_step(c.starts_with("shift")); return true }
+    false
+}
+
+/// The name of what the ring is round, for a screen reader.
+pub fn App.ring_name(a: App) -> Option<(ui.Rect, str)> {
+    let .Some(act) = a.ring else { return .None }
+    for s in a.canvas.spots { if s.act == act && a.name_of(s) is .Some(n) { return .Some((s.at, n.label.clone())) } }
+    .None
+}
+
+/// The ring itself, in the theme's `focusBorder`, over everything else.
+pub fn App.paint_ring(mut a: App) {
+    let f = a.frame()
+    let at: Option<ui.Rect> = .None
+    if a.ring is .Some(_) {
+        if a.ring_name() is .Some((r, _)) { at = .Some(r) }
+    } else if a.walked {
+        at = match a.ring_here() { .Some(p) => match p { .Side => .Some(f.side), .Dock => .Some(f.dock), .Editor => .Some(f.groups[a.group].text), _ => .None }, .None => .None }
+    }
+    let .Some(r) = at else { return }
+    a.canvas.sheet(rect(0.0, 0.0, a.w, a.h), .None)
+    let n = a.canvas.layers.len() - 1
+    a.canvas.layers[n].rects.push(ui.PaintRect { at: r, fill: a.theme.accent.with_alpha(0.0), radius: 2.0, border_w: 2.0, border_color: a.theme.accent })
+}
