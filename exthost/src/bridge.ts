@@ -325,7 +325,13 @@ function show(k: string, there: boolean) {
 	host('ExtHostDocumentsAndEditors').$acceptDocumentsAndEditorsDelta(delta);
 }
 
-const wake = (event: string) => host('ExtHostExtensionService').$activateByEvent(event, 0).catch((e: any) => log(String(e)));
+/** Extensions that are starting. What's asked meanwhile waits for them, for five seconds at most. */
+const waking = new Set<Promise<any>>();
+function wake(event: string): Promise<any> {
+	const p: Promise<any> = host('ExtHostExtensionService').$activateByEvent(event, 0).catch((e: any) => log(String(e))).finally(() => waking.delete(p));
+	waking.add(p); return p;
+}
+const awake = () => waking.size ? Promise.race([Promise.all([...waking]), new Promise(y => setTimeout(y, 5000))]) : undefined;
 function addDoc(uri: URI, lang: string, version: number, text: string, dirty: boolean) {
 	const eol = text.includes('\r\n') ? '\r\n' : '\n'; const d = { uri, lang, version, lines: text.split(/\r\n|\n|\r/), eol, dirty }; open.set(uri.toString(), d);
 	host('ExtHostDocumentsAndEditors').$acceptDocumentsAndEditorsDelta({ addedDocuments: [{ uri, versionId: version, lines: d.lines, EOL: eol, languageId: lang, isDirty: dirty, encoding: 'utf8' }] });
@@ -382,6 +388,7 @@ async function answer(method: string, p: any, token: CancellationToken): Promise
 	}
 	if (method === 'codeAction/resolve') { const r = p.data?.id && await F.$resolveCodeAction(p.data.h, p.data.id, token); return r ? { ...p, edit: r.edit ? workspaceEdit(r.edit) : p.edit, command: r.command ? command(r.command) : p.command } : p; }
 	const d = open.get(URI.parse(p.textDocument?.uri ?? 'file:///').toString()); if (!d) { return null; }
+	await awake();
 	const at = p.position && pos(p.position); const o = p.options && { tabSize: p.options.tabSize, insertSpaces: p.options.insertSpaces };
 	switch (method) {
 		case 'textDocument/formatting': {

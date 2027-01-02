@@ -1,0 +1,101 @@
+/// Installing extensions, with the installer's answers made up: nothing here goes to the network.
+namespace codered
+
+priv fn told(a: App, text: str) -> Done { Done { id: a.shop.job, code: 0, out: [b for b in std.bytes.of_str(text)], err: "" } }
+
+/// What the installer has been asked for, each time; and forgets it.
+priv fn App.asked_shop(mut a: App) -> Vec<Errand> { let all = [e.clone() for e in a.errands if e.lane == "extensions"]; a.errands.clear(); all }
+
+/// A Bun to find, which is never started.
+priv fn App.shop_ready(mut a: App, dir: str) needs { std.sys.Fs } {
+    a.user_home = "$dir/../person"
+    let _ = try std.sys.Fs.make_dir_all("$dir/../person/.bun/bin")
+    let _ = try write("$dir/../person/.bun/bin/${if std.os.target() is .Windows { "bun.exe" } else { "bun" }}", "")
+    a.shop.program = "/made/up/market.js"
+}
+
+test "an extension is searched for, chosen, installed, and asked about before its code runs" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.shop_ready(dir)
+            a.run(.ShopAsk)
+            a.play("=--tidy enter")
+            let first = a.asked_shop()
+            assert first.len() == 1 && first[0].argv[1..] == ["--no-install", "/made/up/market.js", "search", "--tidy"] && first[0].dir == a.home
+            // One thing at a time.
+            a.run(.ShopUpdate)
+            assert a.asked_shop().is_empty()
+            a.errand_done(told(a, "{\"found\":[{\"id\":\"p.tidy\",\"name\":\"Tidy\",\"about\":\"Tidies\",\"version\":\"1.0.0\"}]}\n"))
+            assert a.picker is .Some(p) && p.picks.len() == 1 && p.picks[0].label == "Tidy"
+            a.play("enter")
+            let second = a.asked_shop()
+            assert second.len() == 1 && second[0].argv[3..] == ["install", join(a.home, "extensions"), "p.tidy"]
+            assert (try std.sys.Fs.make_dir_all(join(a.home, "extensions/p.tidy"))).is_ok()
+            assert (try write(join(a.home, "extensions/p.tidy/package.json"), "{\"publisher\":\"p\",\"name\":\"tidy\",\"main\":\"./x.js\"}")).is_ok()
+            a.errand_done(told(a, "{\"doing\":\"download\",\"id\":\"p.tidy\"}\n{\"did\":\"installed\",\"id\":\"p.tidy\",\"version\":\"1.0.0\"}\n"))
+            assert a.toast.contains("Installed p.tidy 1.0.0") && !a.settings.run_code
+            assert a.question is .Some(q) && q.answers[0].1 is .RunExtensions
+            a.answer(1)
+            assert !a.settings.run_code && a.question is .None
+            a.run(.ShopUpdate)
+            a.errand_done(told(a, "{\"did\":\"updated\",\"id\":\"p.tidy\",\"version\":\"1.1.0\"}\n"))
+            assert a.question is .None
+            a.shop.wares = [Ware { id: "p.tidy", name: "Tidy", about: "", version: "1.1.0" }]
+            a.run(.ShopTake { at: 0 })
+            a.errand_done(told(a, "{\"did\":\"installed\",\"id\":\"p.tidy\",\"version\":\"1.1.0\"}\n"))
+            a.answer(0)
+            assert a.settings.run_code
+        }?
+    }
+}
+
+test "what can't be installed is said, and a late list doesn't push anything aside" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.shop_ready(dir)
+            a.search_shop("x")
+            a.errand_done(Done { id: a.shop.job, code: 1, out: [b for b in std.bytes.of_str("{\"failed\":\"p.x\",\"why\":\"Its checksum is wrong.\"}\n")], err: "" })
+            assert a.toast.contains("p.x: Its checksum is wrong.") && a.shop.job == 0
+            a.search_shop("x")
+            a.run(.Palette)
+            a.errand_done(told(a, "{\"found\":[{\"id\":\"p.x\",\"name\":\"X\"}]}\n"))
+            assert a.shop.wares.is_empty()
+        }?
+    }
+}
+
+/// The last one goes to Open VSX and runs what it gets, so only when `CODERED_TRY_SHOP` asks for it.
+test "the real installer puts Prettier in, and it formats" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        if (std.sys.Env.var("CODERED_TRY_SHOP") ?? "").is_empty() { let _ = try std.sys.Stdio.write_out("skipped: CODERED_TRY_SHOP isn't set\n"); return }
+        at_work { mut a, dir =>
+            a.user_home = clean(std.sys.Env.var("HOME") ?? "")
+            assert (try std.sys.Fs.make_dir_all(a.home)).is_ok()
+            assert (try write("$dir/a.js", "const a = {b:1}\n")).is_ok() && a.open("$dir/a.js")
+            a.mind_extensions()
+            let (errands, live) = (Vec.new<Running>(), Vec.new<Live>())
+            a.search_shop("prettier code formatter")
+            a.await_shop(mut errands, mut live, { (a: App) -> bool => a.shop.job == 0 && a.picker is .Some(_) })
+            let at = a.shop.wares.len()
+            for k in 0..a.shop.wares.len() { if a.shop.wares[k].id == "esbenp.prettier-vscode" { at = k } }
+            assert at < a.shop.wares.len()
+            a.picker = .None
+            a.take_ware(at)
+            a.await_shop(mut errands, mut live, { (a: App) -> bool => a.shop.job == 0 && a.question is .Some(_) })
+            assert a.question is .Some(q) && q.answers[0].1 is .RunExtensions
+            assert a.of_extensions() == 0
+            a.answer(0)
+            a.await_shop(mut errands, mut live, { (a: App) -> bool => a.here() is .Some(i) && a.talk_of(i) is .Some(t) && a.talks[t].language == EXTENSIONS && a.talks[t].session.can.contains("documentFormattingProvider") })
+            a.format(false)
+            a.await_shop(mut errands, mut live, { (a: App) -> bool => a.files[0].doc.buf.all() != "const a = {b:1}\n" })
+            assert a.files[0].doc.buf.all() == "const a = { b: 1 };\n"
+            end_all(move live)
+            end_errands(move errands)
+        }?
+    }
+}
+
+priv fn App.await_shop(mut a: App, mut errands: Vec<Running>, mut live: Vec<Live>, done: App -> bool) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.os.Libc } {
+    let end = std.sys.Clock.now() + 7_000 * MS
+    while !done(a) && std.sys.Clock.now() < end { a.mind_extensions(); a.tick(std.sys.Clock.now()); a.run_errands(mut errands); a.pump(mut live); std.sys.Clock.sleep(std.time.millis(3)) }
+}

@@ -34,7 +34,7 @@ const patches: [RegExp, (s: string) => string][] = [
      ; } });\n` + s.slice(j + 'this._store.add(toDisposable(() => hooks.deregister()));'.length);
   }],
 ];
-const names = { extensionHostProcess: join(tree, 'src/vs/workbench/api/node/extensionHostProcess.ts'), bridge: join(tree, 'src/vs/codered/bridge.ts') };
+const names = { extensionHostProcess: join(tree, 'src/vs/workbench/api/node/extensionHostProcess.ts'), bridge: join(tree, 'src/vs/codered/bridge.ts'), market: join(tree, 'src/vs/codered/market.ts') };
 const used = new Set<RegExp>();
 const r = await esbuild.build({ entryPoints: names, outdir: out, bundle: true, platform: 'node', format: 'esm', target: 'esnext', legalComments: 'external', logLevel: 'warning', tsconfigRaw: { compilerOptions: { experimentalDecorators: true, useDefineForClassFields: false } },
   banner: { js: "import { createRequire as __codered_require } from 'node:module'; const require = __codered_require(import.meta.url);" },

@@ -1,0 +1,113 @@
+/// Installing extensions from Open VSX, in the command palette. `exthost/src/market.ts` does it, run
+/// with Bun: this program has no way to the network itself. Installing runs nothing of an
+/// extension; whether its code may run is asked afterwards, and kept in the person's own settings.
+namespace codered
+
+priv const SHOP_BUSY: str = "Extensions are being changed already."
+
+/// One that was found, or one that's here.
+pub struct Ware { pub id: str, pub name: str, pub about: str, pub version: str }
+
+/// What runs now (`job` is its errand, 0 for none), the list that's being chosen from, and where the
+/// installer is.
+pub struct Shop { pub job: u64 = 0, pub doing: str = "", pub wares: Vec<Ware> = [], pub program: str = "" }
+
+/// Starts the installer with `args`. False, having said why, when it can't.
+priv fn App.run_shop(mut a: App, doing: str, args: Vec<str>) -> bool needs { std.sys.Fs } {
+    if a.shop.job > 0 { a.say(SHOP_BUSY); return false }
+    let bun = a.bun()
+    if bun.is_empty() { a.say_error("Installing extensions needs Bun, from bun.sh."); return false }
+    let market = a.shop.program.clone()
+    if market.is_empty() { a.say_error("This copy of CodeRed came without what installs extensions."); return false }
+    a.errand_ids += 1
+    a.shop.job = a.errand_ids
+    a.shop.doing = doing.clone()
+    let argv: Vec<str> = [bun, "--no-install", market]
+    for x in args { argv.push(x.clone()) }
+    // Never in the folder that's open, where a file could change how Bun behaves.
+    a.errands.push(Errand { id: a.errand_ids, lane: "extensions".clone(), argv, dir: a.home.clone(), env: [], input: [] })
+    true
+}
+
+priv fn App.ware_dir(a: App) -> str { join(a.home, "extensions") }
+
+/// Extensions: Install Extensions.
+pub fn App.ask_shop(mut a: App) {
+    a.picker = .Some(Picker { field: field(""), fixed: true, asking: "git:shop", hint: "Search Extensions on Open VSX" })
+    a.focus = .In { field: .Palette }
+    a.refill()
+}
+
+pub fn App.search_shop(mut a: App, words: str) needs { std.sys.Fs } {
+    if words.trim().is_empty() { return }
+    if a.run_shop("search", ["search", words.trim().clone()]) { a.say_brief("Searching Open VSX...") }
+}
+
+/// Extensions: Uninstall Extension.
+pub fn App.ask_drop_ware(mut a: App) needs { std.sys.Fs } { let _ = a.run_shop("list", ["list", a.ware_dir()]) }
+
+/// Extensions: Update All Extensions.
+pub fn App.update_wares(mut a: App) needs { std.sys.Fs } { if a.run_shop("update", ["update", a.ware_dir()]) { a.say_brief("Updating extensions...") } }
+
+pub fn App.take_ware(mut a: App, at: u64) needs { std.sys.Fs } {
+    if at >= a.shop.wares.len() { return }
+    let w = a.shop.wares[at].clone()
+    if a.run_shop("install", ["install", a.ware_dir(), w.id.clone()]) { a.say_brief("Installing ${w.name}...") }
+}
+
+pub fn App.drop_ware(mut a: App, at: u64) needs { std.sys.Fs } {
+    if at >= a.shop.wares.len() { return }
+    let _ = a.run_shop("remove", ["remove", a.ware_dir(), a.shop.wares[at].id.clone()])
+}
+
+priv fn wares(v: std.json.Value) -> Vec<Ware> {
+    let out: Vec<Ware> = []
+    for i in 0..v.len() { if v.at_view(i) is .Some(x) && !json_s(x, "id").is_empty() { out.push(Ware { id: json_s(x, "id"), name: json_s(x, "name"), about: json_s(x, "about"), version: json_s(x, "version") }) } }
+    out
+}
+
+priv fn App.show_wares(mut a: App, list: Vec<Ware>, hint: str, drop: bool) {
+    let picks: Vec<Pick> = []
+    for k in 0..list.len() {
+        let w = list[k]
+        picks.push(Pick { label: w.name.clone(), detail: "${w.id}  ${w.version}${if w.about.is_empty() { "" } else { "  ${w.about}" }}", choice: .Do { cmd: if drop { .ShopDrop { at: k } } else { .ShopTake { at: k } } } })
+    }
+    a.shop.wares = list.clone()
+    a.picker = .Some(Picker { field: field(""), given: move picks, fixed: true, hint: hint.clone() })
+    a.focus = .In { field: .Palette }
+    a.refill()
+}
+
+/// Takes in what the installer said. True when `d` was its errand.
+pub fn App.take_shop(mut a: App, d: Done) -> bool needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Env } {
+    if a.shop.job == 0 || d.id != a.shop.job { return false }
+    let doing = a.shop.doing.clone()
+    a.shop.job = 0
+    a.stale = true
+    let changed: Vec<str> = []
+    let failed: Vec<str> = []
+    for line in std.text.from_utf8_lossy(d.out).lines() {
+        let .Some(v) = read(line.clone()) else { continue }
+        let (did, id) = (json_s(v, "did"), json_s(v, "id"))
+        if did == "installed" || did == "updated" || did == "removed" { changed.push("${if did == "installed" { "Installed" } else if did == "updated" { "Updated" } else { "Uninstalled" }} $id ${json_s(v, "version")}.") }
+        if !json_s(v, "why").is_empty() { failed.push("${if json_s(v, "failed").is_empty() { "" } else { "${json_s(v, "failed")}: " }}${json_s(v, "why")}") }
+        // A list nobody waits for any more doesn't push aside what they do now.
+        if v.get_view("found") is .Some(f) { if a.picker is .None { let l = wares(f); if l.is_empty() { a.say("Open VSX has no extension like that.") } else { a.show_wares(l, "Select an extension to install", false) } } }
+        if v.get_view("here") is .Some(f) { if a.picker is .None { let l = wares(f); if l.is_empty() { a.say("No extensions are installed.") } else { a.show_wares(l, "Select an extension to uninstall", true) } } }
+    }
+    for x in changed { a.log("Extensions", "$x\n") }
+    for x in failed { a.log("Extensions", "$x\n") }
+    if !d.err.trim().is_empty() { a.log("Extensions", "${d.err.trim()}\n") }
+    if !changed.is_empty() {
+        // Themes, grammars and snippets count at once; code starts anew.
+        a.load_config()
+        a.end_extensions()
+        a.ext_due = true
+        a.say(std.text.join(changed, " "))
+    } else if doing == "update" && failed.is_empty() && d.code == 0 { a.say("All extensions are up to date.") }
+    if !failed.is_empty() { a.say_error(std.text.join(failed, " ")) } else if d.code != 0 { a.say_error(if d.err.trim().is_empty() { "The extensions couldn't be changed." } else { d.err.trim().clone() }) }
+    if doing == "install" && !changed.is_empty() && !a.settings.run_code && a.question is .None && any_code(a.home) {
+        a.question = .Some(Question { file: 0, title: "Run the code of installed extensions?", detail: "Extensions like formatters and linters need this; themes don't. Their code can do anything you can: read your files, run programs and use the network. It runs only in folders you trust. You can change this later with \"codered.extensions.runCode\".", answers: [("Run Extension Code", .RunExtensions), ("Not Now", .Cancel)] })
+    }
+    true
+}

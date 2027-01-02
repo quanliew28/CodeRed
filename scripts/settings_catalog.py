@@ -65,6 +65,11 @@ NAMED = {
     'DEFAULT_MAX_SEARCH_RESULTS': '20000', 'ThemeSettingDefaults.FILE_ICON_THEME': '"vs-seti"',
 }
 
+# Settings of our own, which upstream has no words for.
+OURS = {
+    'codered.extensions.runCode': ['boolean', 'false', '', 'user', 'Let installed extensions run their code, in folders you trust. It needs Bun. An extension can do anything you can on this computer.'],
+}
+
 def main(root):
     space = load()
     have = space['read_by_codered']()
@@ -90,6 +95,7 @@ def main(root):
         if re.search(r'ConfigurationScope\.(APPLICATION|MACHINE)\b', v.get('scope') or '') or v.get('restricted'): flags.append('user')
         about = words(v.get('markdownDescription')) or words(v.get('description'))
         row = [name, kind, default, ','.join(choices), ','.join(flags), about]
+        if name in OURS: row = [name] + OURS[name]
         assert not any('\t' in x or '\n' in x for x in row), row
         rows.append('\t'.join(row))
     out = ['/// Made by scripts/settings_catalog.py from upstream\'s own registrations; not by hand.',
