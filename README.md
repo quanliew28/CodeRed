@@ -29,7 +29,7 @@ No Electron, no browser engine, no JavaScript. For macOS and Linux, with Windows
 </div>
 
 > [!NOTE]
-> This is a developer preview (0.5.0). The goal is a drop-in replacement for VS Code on macOS, Linux and Windows. Today you can edit, search, build, debug and commit with it. Themes, snippets and grammars from extensions work, and formatters and linters such as Prettier and ESLint are beginning to, once you allow extension code to run.
+> This is a developer preview (0.5.1). The goal is a drop-in replacement for VS Code on macOS, Linux and Windows. Today you can edit, search, build, debug and commit with it. Themes, snippets and grammars from extensions work, and formatters and linters such as Prettier and ESLint are beginning to, once you allow extension code to run.
 >
 > **[Download it](https://github.com/quanliew28/CodeRed/releases)** for macOS on Apple silicon or Linux. The page says what each system needs.
 
