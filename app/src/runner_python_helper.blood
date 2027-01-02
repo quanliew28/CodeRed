@@ -198,20 +198,107 @@ def with_unittest(what, ids):
     say(e="done")
     return 0 if result.wasSuccessful() else 1
 
+def _collect_exec_lines(code_obj, out):
+    import dis
+    for _, line in dis.findlinestarts(code_obj):
+        if line is not None and line > 0:
+            out.add(int(line))
+    for c in getattr(code_obj, "co_consts", ()):
+        if hasattr(c, "co_code"):
+            _collect_exec_lines(c, out)
+
+def _write_trace_coverage(cov_path, tracer):
+    hits = {}
+    helper = os.path.abspath(__file__)
+    for (fname, lineno), count in tracer.results().counts.items():
+        if not fname or not lineno or count <= 0:
+            continue
+        af = os.path.abspath(str(fname))
+        if af == helper or not af.endswith(".py"):
+            continue
+        try:
+            rel = below(af)
+        except ValueError:
+            continue
+        if rel.startswith(".."):
+            continue
+        hits.setdefault(rel, set()).add(int(lineno))
+    skip = {".git", ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache", "node_modules", "build", "dist"}
+    files = {}
+    seen = 0
+    for dirpath, dirnames, filenames in os.walk(ROOT):
+        dirnames[:] = [d for d in dirnames if d not in skip]
+        for fn in filenames:
+            if not fn.endswith(".py"):
+                continue
+            seen += 1
+            if seen > 500:
+                break
+            full = os.path.join(dirpath, fn)
+            rel = below(full)
+            if rel not in hits and os.path.abspath(full) == helper:
+                continue
+            executed = hits.get(rel, set())
+            all_lines = set(executed)
+            try:
+                with open(full, "r", encoding="utf-8", errors="replace") as f:
+                    src = f.read()
+                code_obj = compile(src, full, "exec")
+                _collect_exec_lines(code_obj, all_lines)
+            except Exception:
+                pass
+            if executed or (rel in hits):
+                missing = sorted(all_lines - executed)
+                files[rel] = {"executed_lines": sorted(executed), "missing_lines": missing}
+    with open(cov_path, "w", encoding="utf-8") as f:
+        json.dump({"files": files}, f)
+
 def main():
-    what, ids = sys.argv[1], sys.argv[2:]
-    wants_pytest = ids[:1] == ["--pytest"]
-    if wants_pytest:
-        ids = ids[1:]
+    what, args = sys.argv[1], sys.argv[2:]
+    wants_pytest = False
+    cov_path = ""
+    ids = []
+    i = 0
+    while i < len(args):
+        if args[i] == "--pytest":
+            wants_pytest = True
+        elif args[i] == "--coverage" and i + 1 < len(args):
+            cov_path = args[i + 1]
+            i += 1
+        else:
+            ids.append(args[i])
+        i += 1
     sys.path[0] = ROOT
+
+    def run_once():
+        try:
+            import pytest
+        except ImportError:
+            if wants_pytest:
+                say(e="broken", file="", message="This folder is set up for pytest, which isn't installed for " + sys.executable + ".")
+                return 1
+            return with_unittest(what, ids)
+        return with_pytest(pytest, what, ids)
+
+    if not cov_path or what != "run":
+        return run_once()
     try:
-        import pytest
+        import coverage
+        cov = coverage.Coverage(source=[ROOT])
+        cov.start()
+        try:
+            rc = run_once()
+        finally:
+            cov.stop()
+            cov.save()
+            cov.json_report(outfile=cov_path)
+        return rc
     except ImportError:
-        if wants_pytest:
-            say(e="broken", file="", message="This folder is set up for pytest, which isn't installed for " + sys.executable + ".")
-            return 1
-        return with_unittest(what, ids)
-    return with_pytest(pytest, what, ids)
+        import trace
+        tracer = trace.Trace(count=1, trace=0)
+        rc = tracer.runfunc(run_once)
+        _write_trace_coverage(cov_path, tracer)
+        return rc
 
 sys.exit(main())
 """

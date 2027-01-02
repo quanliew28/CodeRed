@@ -6,6 +6,9 @@ namespace codered
 @derive(Copy, Eq, Show)
 pub enum TestDo {
     View, Results, RunAll, RunFile, RunCursor, RunFailed, RunLast, RunSelected
+    DebugAll, DebugFile, DebugCursor, DebugFailed, DebugLast, DebugSelected
+    RunAllCoverage, RunFileCoverage, RunCursorCoverage, RunSelectedCoverage, ToggleCoverage, ClearCoverage
+    WatchSelected, WatchAll, StopWatch
     Cancel, Refresh, Clear, Output, GoTo, NextFail, PrevFail, PeekFail
     Sort, ViewMode, CollapseAll
 }
@@ -15,6 +18,8 @@ pub enum TestDo {
 pub enum TestAct {
     Row { at: u64 }
     RunNode { at: u64 }
+    DebugNode { at: u64 }
+    WatchNode { at: u64 }
     GoNode { at: u64 }
     Gutter { group: u64, file: u64, found: u64 }
     NoteToggle { file: u64, found: u64 }
@@ -38,6 +43,21 @@ pub fn testing_commands() -> Vec<Command> {
         test_cmd(.RunFailed, "testing.reRunFailTests", "Test: Rerun Failed Tests", "cmd+; e")
         test_cmd(.RunLast, "testing.reRunLastRun", "Test: Rerun Last Run", "cmd+; l")
         test_cmd(.RunSelected, "testing.runSelected", "Test: Run Selected Test", "")
+        test_cmd(.DebugAll, "testing.debugAll", "Test: Debug All Tests", "cmd+; cmd+a")
+        test_cmd(.DebugFile, "testing.debugCurrentFile", "Test: Debug Tests in Current File", "cmd+; cmd+f")
+        test_cmd(.DebugCursor, "testing.debugAtCursor", "Test: Debug Test at Cursor", "cmd+; cmd+c")
+        test_cmd(.DebugFailed, "testing.debugFailTests", "Test: Debug Failed Tests", "cmd+; cmd+e")
+        test_cmd(.DebugLast, "testing.debugLastRun", "Test: Debug Last Run", "cmd+; cmd+l")
+        test_cmd(.DebugSelected, "testing.debugSelected", "Test: Debug Selected Test", "")
+        test_cmd(.RunAllCoverage, "testing.coverageAll", "Test: Run All Tests with Coverage", "")
+        test_cmd(.RunFileCoverage, "testing.coverageCurrentFile", "Test: Run Tests in Current File with Coverage", "")
+        test_cmd(.RunCursorCoverage, "testing.coverageAtCursor", "Test: Run Test at Cursor with Coverage", "")
+        test_cmd(.RunSelectedCoverage, "testing.coverageSelected", "Test: Run Selected Test with Coverage", "")
+        test_cmd(.ToggleCoverage, "testing.toggleInlineCoverage", "Test: Toggle Coverage Visibility", "")
+        test_cmd(.ClearCoverage, "testing.clearCoverage", "Test: Clear Coverage", "")
+        test_cmd(.WatchSelected, "testing.toggleContinuousRunForTest", "Test: Turn On/Off Continuous Run", "")
+        test_cmd(.WatchAll, "testing.startContinuousRun", "Test: Turn On/Off Continuous Run for All Tests", "")
+        test_cmd(.StopWatch, "testing.stopContinuousRun", "Test: Turn Off All Continuous Runs", "")
         test_cmd(.Cancel, "testing.cancelRun", "Test: Cancel Test Run", "cmd+; cmd+x")
         test_cmd(.Refresh, "testing.refreshTests", "Test: Refresh Tests", "cmd+; cmd+r")
         test_cmd(.Clear, "testing.clearTestResults", "Test: Clear All Results", "")
@@ -54,8 +74,10 @@ pub fn testing_commands() -> Vec<Command> {
 
 pub fn TestDo.when(act: TestDo) -> str {
     match act {
-        .RunFile | .RunCursor | .PeekFail => "editorTextFocus"
+        .RunFile | .RunCursor | .DebugFile | .DebugCursor | .RunFileCoverage | .RunCursorCoverage | .PeekFail => "editorTextFocus"
         .Cancel => "testing.isRunning"
+        .ToggleCoverage | .ClearCoverage => "testing.hasCoverage"
+        .StopWatch => "testing.isContinuousModeOn"
         _ => ""
     }
 }
@@ -67,6 +89,9 @@ pub fn App.test_facts(a: App, mut facts: Vec<(str, str)>) {
     on(mut facts, "testing.canRefresh", a.trusted() && !a.roots().is_empty())
     on(mut facts, "testing.hasAnyResults", !a.tests.results.is_empty() || !a.tests.runs.is_empty())
     on(mut facts, "testing.hasRunnableTests", !a.tests.nodes.is_empty())
+    on(mut facts, "testing.hasCoverage", !a.tests.coverage.is_empty())
+    on(mut facts, "testing.isCoverageVisible", a.tests.coverage_shown && !a.tests.coverage.is_empty())
+    on(mut facts, "testing.isContinuousModeOn", a.is_watching_any())
 }
 
 /// Opens the Testing sidebar view, triggering initial discovery if trusted and not yet discovered.
@@ -92,6 +117,21 @@ pub fn App.test_run_cmd(mut a: App, cmd: Cmd) -> bool needs { std.sys.Fs, std.os
         .RunFailed => a.run_failed_tests()
         .RunLast => a.run_last_tests()
         .RunSelected => a.run_selected_test()
+        .DebugAll => a.debug_all_tests()
+        .DebugFile => a.debug_tests_in_file()
+        .DebugCursor => a.debug_test_at_cursor()
+        .DebugFailed => a.debug_failed_tests()
+        .DebugLast => a.debug_last_tests()
+        .DebugSelected => a.debug_selected_test()
+        .RunAllCoverage => a.run_all_tests_coverage()
+        .RunFileCoverage => a.run_tests_in_file_coverage()
+        .RunCursorCoverage => a.run_test_at_cursor_coverage()
+        .RunSelectedCoverage => a.run_selected_test_coverage()
+        .ToggleCoverage => a.toggle_coverage()
+        .ClearCoverage => a.clear_coverage()
+        .WatchSelected => a.watch_selected_test()
+        .WatchAll => a.toggle_watch_all()
+        .StopWatch => a.stop_watching_all()
         .Cancel => a.cancel_tests()
         .Refresh => {
             if !a.trusted() { a.ask_trust(true); return true }
@@ -158,6 +198,33 @@ priv fn App.run_selected_test(mut a: App) needs { std.sys.Fs, std.os.Libc, std.s
     a.tests.menu_node = .None
     let .Some(k) = target else { a.run_all_tests(); return }
     a.run_chosen_tests(k)
+}
+
+priv fn App.chosen_ids_for(a: App, k: u64) -> Vec<str> {
+    let id = a.tests.nodes[k].id.clone()
+    if a.tests.picked.contains(id) { a.tests.picked.clone() } else { [id] }
+}
+
+priv fn App.debug_selected_test(mut a: App) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let target = a.selected_test_node()
+    a.tests.menu_node = .None
+    let .Some(k) = target else { a.debug_all_tests(); return }
+    let _ = a.debug_tests(a.chosen_ids_for(k), false)
+}
+
+priv fn App.run_selected_test_coverage(mut a: App) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let target = a.selected_test_node()
+    a.tests.menu_node = .None
+    let .Some(k) = target else { a.run_all_tests_coverage(); return }
+    a.start_test_run_with(a.chosen_ids_for(k), false, true)
+}
+
+priv fn App.watch_selected_test(mut a: App) {
+    let target = a.selected_test_node()
+    a.tests.menu_node = .None
+    let .Some(k) = target else { a.toggle_watch_all(); return }
+    let id = a.tests.nodes[k].id.clone()
+    a.toggle_watch_node(id)
 }
 
 priv fn App.goto_selected_test(mut a: App) needs { std.sys.Fs, std.sys.Process } {
@@ -292,6 +359,19 @@ pub fn App.test_press(mut a: App, act: TestAct, clicks: u64) needs { std.sys.Fs,
             a.tests.at = .Some(at)
             a.run_chosen_tests(vis[at])
         }
+        .DebugNode { at } => {
+            let vis = a.visible_test_nodes()
+            if at >= vis.len() { return }
+            a.tests.at = .Some(at)
+            let _ = a.debug_tests(a.chosen_ids_for(vis[at]), false)
+        }
+        .WatchNode { at } => {
+            let vis = a.visible_test_nodes()
+            if at >= vis.len() { return }
+            a.tests.at = .Some(at)
+            let id = a.tests.nodes[vis[at]].id.clone()
+            a.toggle_watch_node(id)
+        }
         .GoNode { at } => {
             let vis = a.visible_test_nodes()
             if at >= vis.len() { return }
@@ -309,7 +389,11 @@ pub fn App.test_press(mut a: App, act: TestAct, clicks: u64) needs { std.sys.Fs,
             for n in a.tests.nodes {
                 if n.file == Option<u64>.Some(file) && n.found == Option<u64>.Some(found) {
                     let id = n.id.clone()
-                    a.start_test_run([id], false)
+                    if a.settings.test_gutter_click == "debug" {
+                        let _ = a.debug_tests([id], false)
+                    } else {
+                        a.start_test_run([id], false)
+                    }
                     return
                 }
             }
@@ -343,13 +427,24 @@ pub fn App.test_press(mut a: App, act: TestAct, clicks: u64) needs { std.sys.Fs,
 /// Right-click context menu items for a Testing spot.
 pub fn App.test_menu_items(mut a: App, act: TestAct) -> Vec<(str, Cmd)> {
     match act {
-        .Row { at } | .RunNode { at } | .GoNode { at } => {
+        .Row { at } | .RunNode { at } | .DebugNode { at } | .WatchNode { at } | .GoNode { at } => {
             let vis = a.visible_test_nodes()
             if at < vis.len() {
                 a.tests.at = .Some(at)
-                a.tests.menu_node = .Some(a.tests.nodes[vis[at]].id.clone())
+                let id = a.tests.nodes[vis[at]].id.clone()
+                a.tests.menu_node = .Some(id.clone())
                 a.focus = .Tests
-                return [("Run Test", .Test { act: .RunSelected }), ("Go to Test", .Test { act: .GoTo }), ("Rerun Failed Tests", .Test { act: .RunFailed }), ("Refresh Tests", .Test { act: .Refresh }), ("Clear All Results", .Test { act: .Clear })]
+                let watch_label = if a.tests.watched.contains(id) { "Turn Off Continuous Run" } else { "Turn On Continuous Run" }
+                return [
+                    ("Run Test", .Test { act: .RunSelected })
+                    ("Debug Test", .Test { act: .DebugSelected })
+                    ("Run Test with Coverage", .Test { act: .RunSelectedCoverage })
+                    (watch_label, .Test { act: .WatchSelected })
+                    ("Go to Test", .Test { act: .GoTo })
+                    ("Rerun Failed Tests", .Test { act: .RunFailed })
+                    ("Refresh Tests", .Test { act: .Refresh })
+                    ("Clear All Results", .Test { act: .Clear })
+                ]
             }
             []
         }
@@ -357,14 +452,35 @@ pub fn App.test_menu_items(mut a: App, act: TestAct) -> Vec<(str, Cmd)> {
             if file < a.tests.files.len() && found < a.tests.files[file].found.len() {
                 for n in a.tests.nodes {
                     if n.file == Option<u64>.Some(file) && n.found == Option<u64>.Some(found) {
-                        a.tests.menu_node = .Some(n.id.clone())
-                        return [("Run Test", .Test { act: .RunSelected }), ("Go to Test", .Test { act: .GoTo }), ("Peek Output", .Test { act: .PeekFail }), ("Toggle Breakpoint", .Halt)]
+                        let id = n.id.clone()
+                        a.tests.menu_node = .Some(id.clone())
+                        let watch_label = if a.tests.watched.contains(id) { "Turn Off Continuous Run" } else { "Turn On Continuous Run" }
+                        return [
+                            ("Run Test", .Test { act: .RunSelected })
+                            ("Debug Test", .Test { act: .DebugSelected })
+                            ("Run Test with Coverage", .Test { act: .RunSelectedCoverage })
+                            (watch_label, .Test { act: .WatchSelected })
+                            ("Go to Test", .Test { act: .GoTo })
+                            ("Peek Output", .Test { act: .PeekFail })
+                            ("Toggle Breakpoint", .Halt)
+                        ]
                     }
                 }
             }
             []
         }
-        .Space => [("Run All Tests", .Test { act: .RunAll }), ("Rerun Failed Tests", .Test { act: .RunFailed }), ("Refresh Tests", .Test { act: .Refresh }), ("Clear All Results", .Test { act: .Clear })]
+        .Space => {
+            let watch_label = if a.tests.watch_all { "Turn Off Continuous Run" } else { "Turn On Continuous Run" }
+            [
+                ("Run All Tests", .Test { act: .RunAll })
+                ("Debug All Tests", .Test { act: .DebugAll })
+                ("Run All Tests with Coverage", .Test { act: .RunAllCoverage })
+                (watch_label, .Test { act: .WatchAll })
+                ("Rerun Failed Tests", .Test { act: .RunFailed })
+                ("Refresh Tests", .Test { act: .Refresh })
+                ("Clear All Results", .Test { act: .Clear })
+            ]
+        }
         _ => []
     }
 }
@@ -506,6 +622,17 @@ pub fn App.test_name(a: App, act: TestAct) -> str {
             let vis = a.visible_test_nodes()
             if at >= vis.len() { return "Run Test" }
             "Run ${a.tests.nodes[vis[at]].label}"
+        }
+        .DebugNode { at } => {
+            let vis = a.visible_test_nodes()
+            if at >= vis.len() { return "Debug Test" }
+            "Debug ${a.tests.nodes[vis[at]].label}"
+        }
+        .WatchNode { at } => {
+            let vis = a.visible_test_nodes()
+            if at >= vis.len() { return "Toggle Continuous Run" }
+            let id = a.tests.nodes[vis[at]].id.clone()
+            if a.tests.watched.contains(id) { "Turn Off Continuous Run for ${a.tests.nodes[vis[at]].label}" } else { "Turn On Continuous Run for ${a.tests.nodes[vis[at]].label}" }
         }
         .GoNode { at } => {
             let vis = a.visible_test_nodes()

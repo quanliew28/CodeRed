@@ -13,6 +13,7 @@ priv const TEST_ERR_MAX: u64 = 1_000_000
 priv const TEST_RUN_OUT_MAX: u64 = 200_000
 priv const TEST_RUNS_MAX: u64 = 20
 priv const TEST_DEBOUNCE_MS: u64 = 250
+priv const TEST_WATCH_DEBOUNCE_MS: u64 = 250
 
 priv const SKIP_DIRS: [str; 16] = [".git", "node_modules", "target", "build", "dist", ".venv", "venv", "__pycache__", ".mypy_cache", ".pytest_cache", ".tox", ".next", "vendor", ".claude", ".hg", ".svn"]
 
@@ -27,6 +28,8 @@ pub struct TestTask {
     pub job: TestJob
     /// Path written by `{report}` tools (vitest, jest), deleted once read.
     pub report: str = ""
+    /// Path or directory written by `{coverage}` tools, deleted once read.
+    pub coverage_file: str = ""
     pub active: bool = false
     pub reader: ToolRead
     pub buf: Vec<u8> = []
@@ -76,6 +79,15 @@ pub struct Tests {
     pub last_asked: Vec<str> = []
     pub last_all: bool = false
     pub prior: Map<str, TState>
+    pub coverage: Map<str, FileCoverage>
+    pub coverage_shown: bool = true
+    pub coverage_run: bool = false
+    pub watched: Set<str>
+    pub watch_all: bool = false
+    pub watch_due: u64 = 0
+    pub watch_pending: bool = false
+    pub watch_paths: Vec<str> = []
+    pub saving_for_run: bool = false
 }
 
 pub fn Tests.new() -> Tests {
@@ -86,6 +98,8 @@ pub fn Tests.new() -> Tests {
         expanded_notes: Set.new()
         dismissed_notes: Set.new()
         prior: Map.new()
+        coverage: Map.new()
+        watched: Set.new()
     }
 }
 
@@ -96,8 +110,12 @@ pub fn App.tests_busy(a: App) -> bool { !a.tests.jobs.is_empty() }
 /// How soon the window loop should wake for tests.
 pub fn App.test_nap(a: App) -> Option<u64> {
     if !a.tests.jobs.is_empty() { return .Some(8) }
-    if a.tests.dirty_at > 0 { return .Some((a.tests.dirty_at - std.num.min(a.tests.dirty_at, a.now)) / MS + 1) }
-    .None
+    let soon: Option<u64> = if a.tests.dirty_at > 0 { .Some((a.tests.dirty_at - std.num.min(a.tests.dirty_at, a.now)) / MS + 1) } else { .None }
+    if a.tests.watch_due > 0 {
+        let w = (a.tests.watch_due - std.num.min(a.tests.watch_due, a.now)) / MS + 1
+        soon = match soon { .Some(s) => .Some(std.num.min(s, w)), .None => .Some(w) }
+    }
+    soon
 }
 
 /// Drops everything when the workspace changes. Running processes are aborted on the next `pump_tests`.
@@ -126,6 +144,15 @@ pub fn App.drop_tests(mut a: App) {
     a.tests.prior = Map.new()
     a.tests.last_asked.clear()
     a.tests.last_all = false
+    a.tests.coverage = Map.new()
+    a.tests.coverage_shown = true
+    a.tests.coverage_run = false
+    a.tests.watched = Set.new()
+    a.tests.watch_all = false
+    a.tests.watch_due = 0
+    a.tests.watch_pending = false
+    a.tests.watch_paths.clear()
+    a.tests.saving_for_run = false
     a.stale = true
 }
 
@@ -136,6 +163,9 @@ pub fn App.stop_tests(mut a: App) {
     a.tests.dirty_files.clear()
     a.tests.dirty_all = false
     a.tests.dirty_at = 0
+    a.tests.watch_due = 0
+    a.tests.watch_pending = false
+    a.tests.watch_paths.clear()
     if had_run { a.finish_cancelled_run() }
     a.rebuild_tests()
     a.stale = true
@@ -412,15 +442,18 @@ pub fn App.test_edited(mut a: App, i: u64) {
 
 /// Called from `App.after_save(i)`. Refreshes a saved test file immediately if Testing is active.
 pub fn App.test_saved(mut a: App, i: u64) needs { std.sys.Fs } {
-    if !a.tests.discovered || !a.trusted() || i >= a.files.len() { return }
+    if !a.trusted() || i >= a.files.len() { return }
     let path = a.files[i].path.clone()
     if path.is_empty() { return }
-    if a.tests.files.any({ (f: TestFile) -> bool => f.path == path }) { a.rescan_test_file(path, false) }
+    if a.tests.discovered && a.tests.files.any({ (f: TestFile) -> bool => f.path == path }) { a.rescan_test_file(path.clone(), false) }
+    a.note_watch_change(path)
 }
 
 /// Called from `watching.blood` when a file changes on disk. Does nothing until Testing has been used.
 pub fn App.test_heard(mut a: App, path: str, changed: bool) {
-    if !a.tests.discovered || !a.trusted() { return }
+    if !a.trusted() { return }
+    if a.is_watching_any() { a.note_watch_change(path.clone()) }
+    if !a.tests.discovered { return }
     let name = base_name(path)
     let all_runners = runners()
     if !changed {
@@ -440,17 +473,34 @@ pub fn App.test_heard(mut a: App, path: str, changed: bool) {
     a.tests.dirty_at = a.now + 300 * MS
 }
 
-/// Called from `App.tick`. Acts on debounced test file changes.
-pub fn App.test_tick(mut a: App) needs { std.sys.Fs } {
-    if a.tests.dirty_at == 0 || a.now < a.tests.dirty_at { return }
-    a.tests.dirty_at = 0
-    if !a.trusted() { a.tests.dirty_files.clear(); a.tests.dirty_all = false; return }
-    if a.tests.dirty_all {
-        if !a.tests_running() { a.discover_tests(true) }
-        return
+/// Called from `App.tick`. Acts on debounced test file changes and continuous runs.
+pub fn App.test_tick(mut a: App) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    if a.tests.dirty_at > 0 && a.now >= a.tests.dirty_at {
+        a.tests.dirty_at = 0
+        if !a.trusted() {
+            a.tests.dirty_files.clear()
+            a.tests.dirty_all = false
+        } else if a.tests.dirty_all {
+            if !a.tests_running() { a.discover_tests(true) }
+        } else {
+            let todo = std.mem.take(mut a.tests.dirty_files)
+            for p in todo { a.rescan_test_file(p, false) }
+        }
     }
-    let todo = std.mem.take(mut a.tests.dirty_files)
-    for p in todo { a.rescan_test_file(p, false) }
+    if a.tests.watch_due > 0 && a.now >= a.tests.watch_due {
+        a.tests.watch_due = 0
+        if !a.trusted() || !a.is_watching_any() {
+            a.tests.watch_paths.clear()
+            a.tests.watch_pending = false
+            return
+        }
+        if a.tests_running() {
+            a.tests.watch_pending = true
+            return
+        }
+        let changed = std.mem.take(mut a.tests.watch_paths)
+        a.run_watched_tests(changed)
+    }
 }
 
 // --- building the tree -----------------------------------------------------------------------------------
@@ -510,11 +560,12 @@ pub fn App.test_node_depth(a: App, k: u64) -> u64 {
 
 // --- running tests ---------------------------------------------------------------------------------------
 
-/// Enqueues a single `TestJob`, substituting `{helper}` and `{report}` placeholders.
+/// Enqueues a single `TestJob`, substituting `{helper}`, `{report}`, and `{coverage}` placeholders.
 priv fn App.enqueue_test_job(mut a: App, run_id: u64, project: u64, runner: u64, discover: bool, job: TestJob) needs { std.sys.Fs } {
     a.tests.job_id += 1
     let id = a.tests.job_id
     let report = ""
+    let coverage_file = ""
     let helper = ""
     let argv: Vec<str> = []
     for arg in job.argv {
@@ -531,12 +582,16 @@ priv fn App.enqueue_test_job(mut a: App, run_id: u64, project: u64, runner: u64,
             if report.is_empty() { report = a.report_path(id) }
             s = s.replace("{report}", report)
         }
+        if s.contains("{coverage}") {
+            if coverage_file.is_empty() { coverage_file = a.coverage_path(id) }
+            s = s.replace("{coverage}", coverage_file)
+        }
         argv.push(s)
     }
     let j = TestJob { argv, dir: job.dir.clone(), env: job.env.clone(), group: job.group.clone() }
     let p = a.tests.projects[project]
     let reader = ToolRead.new(p.dir, p.about, j.group)
-    a.tests.jobs.push(TestTask { id, run_id, project, runner, discover, job: move j, report, reader: move reader })
+    a.tests.jobs.push(TestTask { id, run_id, project, runner, discover, job: move j, report, coverage_file, reader: move reader })
 }
 
 priv fn App.ensure_python_helper(a: App) -> str needs { std.sys.Fs } {
@@ -553,15 +608,23 @@ priv fn App.report_path(a: App, id: u64) -> str needs { std.sys.Fs } {
     join(base, "report_${std.os.current_pid()}_$id.json")
 }
 
+priv fn App.coverage_path(a: App, id: u64) -> str needs { std.sys.Fs } {
+    let base = if !a.shared().is_empty() { join(a.shared(), "test_reports") } else { "/tmp/codered-test-reports" }
+    let _ = try std.sys.Fs.make_dir_all(base)
+    join(base, "cov_${std.os.current_pid()}_$id.cov")
+}
+
 /// Saves dirty named editors when `testing.saveBeforeTest` is enabled. Never discards unsaved text.
 /// Returns false if saving failed or opened a conflict question.
 priv fn App.save_before_test(mut a: App) -> bool needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
     if !a.settings.test_save { return true }
+    a.tests.saving_for_run = true
     for i in 0..a.files.len() {
         if a.files[i].doc.dirty() && !a.files[i].path.is_empty() {
-            if !a.save(i, false) || a.question is .Some(_) { return false }
+            if !a.save(i, false) || a.question is .Some(_) { a.tests.saving_for_run = false; return false }
         }
     }
+    a.tests.saving_for_run = false
     a.question is .None
 }
 
@@ -636,6 +699,10 @@ priv fn collect_subtree(nodes: Vec<TestNode>, root: u64, mut out: Vec<u64>) {
 
 /// Starts a test run for the given node IDs (or all tests when `all` is true).
 pub fn App.start_test_run(mut a: App, asked: Vec<str>, all: bool) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    a.start_test_run_with(asked, all, false)
+}
+
+pub fn App.start_test_run_with(mut a: App, asked: Vec<str>, all: bool, with_coverage: bool) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
     if a.roots().is_empty() { a.say("Open a folder first."); return }
     if !a.trusted() { a.ask_trust(true); return }
     if !a.save_before_test() { return }
@@ -647,6 +714,12 @@ pub fn App.start_test_run(mut a: App, asked: Vec<str>, all: bool) needs { std.sy
 
     let (per_proj, waiting) = a.gather_picked(asked, all)
     if waiting.is_empty() && !all { a.say("No runnable tests were found for that selection."); return }
+
+    if with_coverage {
+        a.tests.coverage = Map.new()
+        a.tests.coverage_run = true
+        a.tests.coverage_shown = true
+    }
 
     a.tests.run_id += 1
     let run_id = a.tests.run_id
@@ -666,7 +739,7 @@ pub fn App.start_test_run(mut a: App, asked: Vec<str>, all: bool) needs { std.sy
         a.tests.results.insert(rk.clone(), move res)
     }
 
-    let info = TestRunInfo { number: run_id, asked: asked.clone(), all, waiting: waiting.clone(), started: a.now }
+    let info = TestRunInfo { number: run_id, asked: asked.clone(), all, with_coverage, waiting: waiting.clone(), started: a.now }
     if a.tests.runs.len() >= TEST_RUNS_MAX { let _ = try a.tests.runs.remove(0) }
     a.tests.runs.push(move info)
     a.tests.results_run = .Some(a.tests.runs.len() - 1)
@@ -680,7 +753,8 @@ pub fn App.start_test_run(mut a: App, asked: Vec<str>, all: bool) needs { std.sy
         if !picked.all && picked.tests.is_empty() && picked.files.is_empty() { continue }
         let p = a.tests.projects[pi]
         let r = all_runners[p.runner]
-        let jobs = (r.run)(p, picked).clone()
+        let jobs = if with_coverage { (r.run_cov)(p, picked.clone()).clone() } else { [] }
+        if jobs.is_empty() { jobs = (r.run)(p, picked).clone() }
         for j in jobs {
             a.enqueue_test_job(run_id, pi, p.runner, false, j.clone())
             queued_jobs += 1
@@ -708,6 +782,7 @@ pub fn App.start_test_run(mut a: App, asked: Vec<str>, all: bool) needs { std.sy
 
 /// Runs all tests in the workspace.
 pub fn App.run_all_tests(mut a: App) needs { std.sys.Fs, std.os.Libc, std.sys.Process } { a.start_test_run([], true) }
+pub fn App.run_all_tests_coverage(mut a: App) needs { std.sys.Fs, std.os.Libc, std.sys.Process } { a.start_test_run_with([], true, true) }
 
 /// Runs all tests that failed or errored on their last run.
 pub fn App.run_failed_tests(mut a: App) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
@@ -753,33 +828,279 @@ pub fn App.test_at_line(a: App, path: str, line: u64) -> Option<str> {
     .None
 }
 
+priv fn App.cursor_test_id(mut a: App) -> Option<str> needs { std.sys.Fs } {
+    if !a.trusted() { a.ask_trust(true); return .None }
+    let .Some(i) = a.here() else { a.say("Open a test file first."); return .None }
+    let path = a.files[i].path.clone()
+    if path.is_empty() { a.say("Save the file before running tests."); return .None }
+    if !a.tests.discovered { a.discover_tests(false) } else { a.rescan_test_file(path.clone(), false) }
+    let line = a.files[i].doc.buf.line_of(a.files[i].doc.cursor().head)
+    let id_opt = a.test_at_line(path, line)
+    if id_opt is .None { a.say("No test found at the cursor.") }
+    id_opt
+}
+
+priv fn App.file_test_id(mut a: App) -> Option<str> needs { std.sys.Fs } {
+    if !a.trusted() { a.ask_trust(true); return .None }
+    let .Some(i) = a.here() else { a.say("Open a test file first."); return .None }
+    let path = a.files[i].path.clone()
+    if path.is_empty() { a.say("Save the file before running tests."); return .None }
+    if !a.tests.discovered { a.discover_tests(false) } else { a.rescan_test_file(path.clone(), false) }
+    for n in a.tests.nodes {
+        if n.kind is .File && n.file is .Some(fi) && a.tests.files[fi].path == path { return .Some(n.id.clone()) }
+    }
+    a.say("No tests were found in ${base_name(path)}.")
+    .None
+}
+
 /// Runs the test at the active editor's cursor.
 pub fn App.run_test_at_cursor(mut a: App) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
-    if !a.trusted() { a.ask_trust(true); return }
-    let .Some(i) = a.here() else { a.say("Open a test file first."); return }
-    let path = a.files[i].path.clone()
-    if path.is_empty() { a.say("Save the file before running tests."); return }
-    if !a.tests.discovered { a.discover_tests(false) } else { a.rescan_test_file(path, false) }
-    let line = a.files[i].doc.buf.line_of(a.files[i].doc.cursor().head)
-    let .Some(id) = a.test_at_line(path, line) else { a.say("No test found at the cursor."); return }
-    a.start_test_run([id], false)
+    if a.cursor_test_id() is .Some(id) { a.start_test_run([id], false) }
+}
+
+pub fn App.run_test_at_cursor_coverage(mut a: App) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    if a.cursor_test_id() is .Some(id) { a.start_test_run_with([id], false, true) }
 }
 
 /// Runs all tests in the active editor's file.
 pub fn App.run_tests_in_file(mut a: App) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
-    if !a.trusted() { a.ask_trust(true); return }
-    let .Some(i) = a.here() else { a.say("Open a test file first."); return }
-    let path = a.files[i].path.clone()
-    if path.is_empty() { a.say("Save the file before running tests."); return }
-    if !a.tests.discovered { a.discover_tests(false) } else { a.rescan_test_file(path, false) }
-    for n in a.tests.nodes {
-        if n.kind is .File && n.file is .Some(fi) && a.tests.files[fi].path == path {
-            let id = n.id.clone()
-            a.start_test_run([id], false)
-            return
+    if a.file_test_id() is .Some(id) { a.start_test_run([id], false) }
+}
+
+pub fn App.run_tests_in_file_coverage(mut a: App) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    if a.file_test_id() is .Some(id) { a.start_test_run_with([id], false, true) }
+}
+
+// --- test debugging --------------------------------------------------------------------------------------
+
+priv fn has_debug_test_purpose(v: std.json.Value) -> bool {
+    let .Some(p) = v.get_view("purpose") else { return false }
+    if p.as_str() is .Some(s) { return s == "debug-test" }
+    for i in 0..p.len() {
+        if p.at_view(i) is .Some(x) && x.as_str() == Option<str>.Some("debug-test") { return true }
+    }
+    false
+}
+
+/// Starts a debug session for the given test node IDs (or all tests when `all` is true).
+pub fn App.debug_tests(mut a: App, asked: Vec<str>, all: bool) -> bool needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    if a.roots().is_empty() { a.say("Open a folder first."); return false }
+    if !a.trusted() { a.ask_trust(true); return false }
+    if !a.save_before_test() { return false }
+    if !a.tests.discovered { a.discover_tests(false) }
+    if a.tests.projects.is_empty() { a.say("No tests were found in this folder."); return false }
+
+    let (per_proj, waiting) = a.gather_picked(asked, all)
+    if waiting.is_empty() && !all { a.say("No debuggable tests were found for that selection."); return false }
+
+    a.tests.last_asked = asked.clone()
+    a.tests.last_all = all
+
+    // Prefer an explicit `"purpose": ["debug-test"]` configuration in launch.json if one exists.
+    for (name, v, root) in a.launches() {
+        if has_debug_test_purpose(v) {
+            return a.start_debug_config(name, v, root)
         }
     }
-    a.say("No tests were found in ${base_name(path)}.")
+
+    let all_runners = runners()
+    let started = false
+    let tried = false
+    for (pi, picked) in per_proj {
+        if !picked.all && picked.tests.is_empty() && picked.files.is_empty() { continue }
+        let p = a.tests.projects[pi]
+        let r = all_runners[p.runner]
+        let .Some((label, cfg_text)) = (r.debug_config)(p, picked) else { continue }
+        let .Ok(v) = (try std.json.Value.parse(cfg_text)) else { continue }
+        tried = true
+        if a.start_debug_config(label.clone(), v, p.dir) { started = true }
+    }
+    if !tried { a.say_error("No debug configuration could be built for the selected tests.") }
+    started
+}
+
+pub fn App.debug_all_tests(mut a: App) needs { std.sys.Fs, std.os.Libc, std.sys.Process } { let _ = a.debug_tests([], true) }
+
+pub fn App.debug_failed_tests(mut a: App) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    if !a.trusted() { a.ask_trust(true); return }
+    if !a.tests.discovered { a.discover_tests(false) }
+    let ids: Vec<str> = []
+    for n in a.tests.nodes {
+        if n.kind is .Test && n.state.failed() { ids.push(n.id.clone()) }
+    }
+    if ids.is_empty() { a.say("No failed tests to debug."); return }
+    let _ = a.debug_tests(ids, false)
+}
+
+pub fn App.debug_last_tests(mut a: App) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    if !a.trusted() { a.ask_trust(true); return }
+    if a.tests.last_all { a.debug_all_tests(); return }
+    if a.tests.last_asked.is_empty() { a.say("No previous test run to debug."); return }
+    let asked = a.tests.last_asked.clone()
+    let _ = a.debug_tests(asked, false)
+}
+
+pub fn App.debug_test_at_cursor(mut a: App) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    if a.cursor_test_id() is .Some(id) { let _ = a.debug_tests([id], false) }
+}
+
+pub fn App.debug_tests_in_file(mut a: App) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    if a.file_test_id() is .Some(id) { let _ = a.debug_tests([id], false) }
+}
+
+// --- coverage helpers ------------------------------------------------------------------------------------
+
+pub fn App.apply_coverage(mut a: App, project_dir: str, text: str, project_about: str = "") {
+    let parsed = parse_coverage(text, project_dir, project_about)
+    if parsed.is_empty() { return }
+    merge_coverage(mut a.tests.coverage, parsed)
+    a.tests.coverage_run = true
+    a.stale = true
+}
+
+pub fn App.toggle_coverage(mut a: App) {
+    a.tests.coverage_shown = !a.tests.coverage_shown
+    a.tests.news = if a.tests.coverage_shown { "Test coverage shown." } else { "Test coverage hidden." }
+    a.stale = true
+}
+
+pub fn App.clear_coverage(mut a: App) {
+    a.tests.coverage = Map.new()
+    a.tests.coverage_run = false
+    a.tests.news = "Test coverage cleared."
+    a.stale = true
+}
+
+// --- continuous test runs (watch mode) -------------------------------------------------------------------
+
+pub fn App.is_watching_any(a: App) -> bool { a.tests.watch_all || !a.tests.watched.is_empty() }
+
+/// True if `id` or any ancestor of `id` in `a.tests.nodes` is watched (or `watch_all` is on).
+pub fn App.is_node_watched(a: App, id: str) -> bool {
+    if a.tests.watch_all || a.tests.watched.contains(id) { return true }
+    let cur: Option<u64> = .None
+    for k in 0..a.tests.nodes.len() { if a.tests.nodes[k].id == id { cur = .Some(k); break } }
+    while cur is .Some(k) {
+        if a.tests.watched.contains(a.tests.nodes[k].id) { return true }
+        cur = a.tests.nodes[k].parent
+    }
+    false
+}
+
+pub fn App.toggle_watch_node(mut a: App, id: str) {
+    if !a.trusted() { a.ask_trust(true); return }
+    if a.tests.watched.contains(id) {
+        let _ = a.tests.watched.remove(id)
+        a.tests.news = "Continuous run turned off."
+    } else {
+        let _ = a.tests.watched.insert(id.clone())
+        a.tests.news = "Continuous run turned on."
+    }
+    a.stale = true
+}
+
+pub fn App.toggle_watch_all(mut a: App) {
+    if !a.trusted() { a.ask_trust(true); return }
+    a.tests.watch_all = !a.tests.watch_all
+    if !a.tests.watch_all {
+        a.tests.watched = Set.new()
+        a.tests.watch_due = 0
+        a.tests.watch_pending = false
+        a.tests.watch_paths.clear()
+        a.tests.news = "Continuous run turned off."
+    } else {
+        a.tests.news = "Continuous run turned on for all tests."
+    }
+    a.stale = true
+}
+
+pub fn App.stop_watching_all(mut a: App) {
+    a.tests.watch_all = false
+    a.tests.watched = Set.new()
+    a.tests.watch_due = 0
+    a.tests.watch_pending = false
+    a.tests.watch_paths.clear()
+    a.tests.news = "Continuous run turned off."
+    a.stale = true
+}
+
+priv fn App.is_relevant_watch_path(a: App, path: str) -> bool {
+    if path.is_empty() || !a.holds(path) { return false }
+    let rel = a.inside(path)
+    if rel.is_empty() { return false }
+    for part in rel.split("/") {
+        if skip_dir(part) || part == ".vscode" || part == "coverage" || part == "test_reports" { return false }
+    }
+    if hidden(a.settings.exclude, rel, []) || hidden(a.settings.unwatched, rel, []) { return false }
+    let name = base_name(path)
+    if name.ends_with(".pyc") || name.ends_with(".pyo") || name.ends_with(".tmp") || name.ends_with(".swp") || name.ends_with(".lock") || name.ends_with(".lcov") { return false }
+    if a.tests.projects.is_empty() { return true }
+    for p in a.tests.projects { if path == p.dir || within(path, p.dir) { return true } }
+    false
+}
+
+priv fn App.note_watch_change(mut a: App, path: str) {
+    if a.tests.saving_for_run || !a.trusted() || !a.is_watching_any() { return }
+    if !a.is_relevant_watch_path(path) { return }
+    if !a.tests.watch_all && a.tests.discovered {
+        let single: Vec<str> = [path.clone()]
+        let hits = false
+        for wid in a.tests.watched.items_view() {
+            if a.watched_node_affected(wid, single) { hits = true; break }
+        }
+        if !hits { return }
+    }
+    if !a.tests.watch_paths.contains(path) && a.tests.watch_paths.len() < 100 { a.tests.watch_paths.push(path.clone()) }
+    a.tests.watch_due = a.now + TEST_WATCH_DEBOUNCE_MS * MS
+    a.stale = true
+}
+
+priv fn App.watched_node_affected(a: App, node_id: str, changed: Vec<str>) -> bool {
+    if changed.is_empty() { return true }
+    let node_opt: Option<TestNode> = .None
+    for n in a.tests.nodes { if n.id == node_id { node_opt = .Some(n.clone()); break } }
+    let .Some(node) = node_opt else { return false }
+    if node.project >= a.tests.projects.len() { return false }
+    let proj_dir = a.tests.projects[node.project].dir.clone()
+    let own_files: Vec<str> = []
+    if node.file is .Some(fi) && fi < a.tests.files.len() {
+        own_files.push(a.tests.files[fi].path.clone())
+    } else {
+        // Project or Folder node: collect test files in its subtree.
+        let sub: Vec<u64> = []
+        for k in 0..a.tests.nodes.len() {
+            if a.tests.nodes[k].id == node_id { collect_subtree(a.tests.nodes, k, mut sub); break }
+        }
+        for s in sub {
+            if a.tests.nodes[s].file is .Some(fi) && fi < a.tests.files.len() {
+                let p = a.tests.files[fi].path.clone()
+                if !own_files.contains(p) { own_files.push(p) }
+            }
+        }
+    }
+    for cp in changed {
+        let is_test_file = a.tests.files.any({ (f: TestFile) -> bool => f.path == cp })
+        if is_test_file {
+            if own_files.contains(cp) { return true }
+        } else if cp == proj_dir || within(cp, proj_dir) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn App.run_watched_tests(mut a: App, changed: Vec<str>) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    if !a.trusted() || !a.is_watching_any() { return }
+    if !a.tests.discovered { a.discover_tests(false) }
+    if a.tests.watch_all {
+        a.start_test_run([], true)
+        return
+    }
+    let todo: Vec<str> = []
+    for wid in a.tests.watched.items_view() {
+        if a.watched_node_affected(wid, changed) { todo.push(wid.clone()) }
+    }
+    if !todo.is_empty() { a.start_test_run(todo, false) }
 }
 
 // --- applying tool events --------------------------------------------------------------------------------
@@ -1086,6 +1407,31 @@ priv fn App.finish_test_task(mut a: App, mut task: TestTask, code: u8, err: str)
         }
         let _ = try std.sys.Fs.remove(task.report)
     }
+    // Read coverage output file (or directory for vitest/jest) and clean it up.
+    if !task.coverage_file.is_empty() {
+        let proj = a.tests.projects[task.project]
+        match try std.sys.Fs.stat(task.coverage_file) {
+            .Ok(st) if st.kind is .File && st.len <= 32_000_000 => {
+                if (try std.sys.Fs.read_text(task.coverage_file)).ok() is .Some(txt) {
+                    a.apply_coverage(proj.dir, txt, proj.about)
+                }
+                let _ = try std.sys.Fs.remove(task.coverage_file)
+            }
+            .Ok(st) if st.kind is .Dir => {
+                for sub in ["coverage-final.json", "lcov.info"] {
+                    let cand = join(task.coverage_file, sub)
+                    if (try std.sys.Fs.stat(cand)) is .Ok(cst) && cst.kind is .File && cst.len <= 32_000_000 {
+                        if (try std.sys.Fs.read_text(cand)).ok() is .Some(txt) {
+                            a.apply_coverage(proj.dir, txt, proj.about)
+                        }
+                        let _ = try std.sys.Fs.remove(cand)
+                    }
+                }
+                let _ = try std.sys.Fs.remove_tree(task.coverage_file)
+            }
+            _ => ()
+        }
+    }
     for ev in (r.end)(mut task.reader, code, err) { events.push(ev.clone()) }
     if !events.is_empty() { a.apply_test_says(task.project, task.run_id, task.discover, events) }
 
@@ -1121,6 +1467,10 @@ priv fn App.complete_test_run(mut a: App, run_id: u64) {
         let was = a.focus
         a.open_dock(.TestResults)
         a.focus = was
+    }
+    if a.tests.watch_pending && a.trusted() && a.is_watching_any() {
+        a.tests.watch_pending = false
+        a.tests.watch_due = a.now + 150 * MS
     }
     a.stale = true
 }

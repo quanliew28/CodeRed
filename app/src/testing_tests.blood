@@ -779,3 +779,425 @@ test "testing: sidebar keyboard navigation, filter chips, sort, view mode and re
     }
 }
 
+// --- 5. Test debugging integration -----------------------------------------------------------------------
+
+priv const TEST_FAKE_DAP_SH: str = r#"#!/bin/sh
+LOG="$1"
+seqn=0
+while :; do
+  len=""
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=$(printf '%s' "$line" | tr -d '\r')
+    [ -z "$line" ] && break
+    case "$line" in
+      Content-Length:*) len=$(printf '%s' "$line" | tr -d ' ' | sed 's/Content-Length://') ;;
+    esac
+  done
+  [ -z "$len" ] && exit 0
+  body=$(dd bs=1 count="$len" 2>/dev/null)
+  [ -z "$body" ] && exit 0
+  rid=$(printf '%s' "$body" | sed -n 's/.*"seq":\([0-9]*\).*/\1/p')
+  cmd=$(printf '%s' "$body" | sed -n 's/.*"command":"\([^"]*\)".*/\1/p')
+  printf '%s:%s\n' "$cmd" "$body" >> "$LOG"
+  seqn=$((seqn + 1))
+  case "$cmd" in
+    initialize)
+      b='{"seq":'"$seqn"',"type":"response","request_seq":'"$rid"',"success":true,"body":{"supportsConfigurationDoneRequest":true,"supportsTerminateRequest":true}}'
+      printf 'Content-Length: %s\r\n\r\n%s' $(printf '%s' "$b" | wc -c | tr -d ' ') "$b"
+      ;;
+    launch)
+      b='{"seq":'"$seqn"',"type":"response","request_seq":'"$rid"',"success":true,"body":{}}'
+      printf 'Content-Length: %s\r\n\r\n%s' $(printf '%s' "$b" | wc -c | tr -d ' ') "$b"
+      seqn=$((seqn + 1))
+      ev='{"seq":'"$seqn"',"type":"event","event":"initialized","body":{}}'
+      printf 'Content-Length: %s\r\n\r\n%s' $(printf '%s' "$ev" | wc -c | tr -d ' ') "$ev"
+      ;;
+    setBreakpoints)
+      b='{"seq":'"$seqn"',"type":"response","request_seq":'"$rid"',"success":true,"body":{"breakpoints":[{"verified":true,"line":2}]}}'
+      printf 'Content-Length: %s\r\n\r\n%s' $(printf '%s' "$b" | wc -c | tr -d ' ') "$b"
+      ;;
+    configurationDone)
+      b='{"seq":'"$seqn"',"type":"response","request_seq":'"$rid"',"success":true,"body":{}}'
+      printf 'Content-Length: %s\r\n\r\n%s' $(printf '%s' "$b" | wc -c | tr -d ' ') "$b"
+      seqn=$((seqn + 1))
+      ev='{"seq":'"$seqn"',"type":"event","event":"stopped","body":{"reason":"breakpoint","threadId":1}}'
+      printf 'Content-Length: %s\r\n\r\n%s' $(printf '%s' "$ev" | wc -c | tr -d ' ') "$ev"
+      ;;
+    threads)
+      b='{"seq":'"$seqn"',"type":"response","request_seq":'"$rid"',"success":true,"body":{"threads":[{"id":1,"name":"main"}]}}'
+      printf 'Content-Length: %s\r\n\r\n%s' $(printf '%s' "$b" | wc -c | tr -d ' ') "$b"
+      ;;
+    stackTrace)
+      b='{"seq":'"$seqn"',"type":"response","request_seq":'"$rid"',"success":true,"body":{"stackFrames":[{"id":1,"name":"test_one","line":2,"column":1}]}}'
+      printf 'Content-Length: %s\r\n\r\n%s' $(printf '%s' "$b" | wc -c | tr -d ' ') "$b"
+      ;;
+    scopes)
+      b='{"seq":'"$seqn"',"type":"response","request_seq":'"$rid"',"success":true,"body":{"scopes":[]}}'
+      printf 'Content-Length: %s\r\n\r\n%s' $(printf '%s' "$b" | wc -c | tr -d ' ') "$b"
+      ;;
+    disconnect|terminate)
+      b='{"seq":'"$seqn"',"type":"response","request_seq":'"$rid"',"success":true,"body":{}}'
+      printf 'Content-Length: %s\r\n\r\n%s' $(printf '%s' "$b" | wc -c | tr -d ' ') "$b"
+      exit 0
+      ;;
+    *)
+      b='{"seq":'"$seqn"',"type":"response","request_seq":'"$rid"',"success":true,"body":{}}'
+      printf 'Content-Length: %s\r\n\r\n%s' $(printf '%s' "$b" | wc -c | tr -d ' ') "$b"
+      ;;
+  esac
+done
+"#
+
+priv const TEST_FAKE_DAP_PS: str = r#"param([string]$LogPath)
+$ErrorActionPreference = 'Stop'
+$inStream = [Console]::OpenStandardInput()
+$outStream = [Console]::OpenStandardOutput()
+$seqn = 0
+function Send-Msg([string]$body) {
+  $bytes = [System.Text.Encoding]::UTF8.GetBytes($body)
+  $head = [System.Text.Encoding]::ASCII.GetBytes("Content-Length: $($bytes.Length)`r`n`r`n")
+  $outStream.Write($head, 0, $head.Length)
+  $outStream.Write($bytes, 0, $bytes.Length)
+  $outStream.Flush()
+}
+while ($true) {
+  $len = -1
+  while ($true) {
+    $lineBytes = New-Object System.Collections.Generic.List[byte]
+    while ($true) {
+      $b = $inStream.ReadByte()
+      if ($b -lt 0) { exit 0 }
+      if ($b -eq 10) { break }
+      if ($b -ne 13) { $lineBytes.Add([byte]$b) }
+    }
+    $line = [System.Text.Encoding]::ASCII.GetString($lineBytes.ToArray())
+    if ($line -eq '') { break }
+    if ($line -match '^Content-Length:\s*(\d+)$') { $len = [int]$Matches[1] }
+  }
+  if ($len -le 0) { exit 0 }
+  $buf = New-Object byte[] $len
+  $off = 0
+  while ($off -lt $len) {
+    $n = $inStream.Read($buf, $off, $len - $off)
+    if ($n -le 0) { exit 0 }
+    $off += $n
+  }
+  $body = [System.Text.Encoding]::UTF8.GetString($buf)
+  $msg = $body | ConvertFrom-Json
+  Add-Content -Path $LogPath -Value "$($msg.command):$body"
+  $seqn++
+  $rid = $msg.seq
+  switch ($msg.command) {
+    'initialize' { Send-Msg ('{"seq":' + $seqn + ',"type":"response","request_seq":' + $rid + ',"success":true,"body":{"supportsConfigurationDoneRequest":true,"supportsTerminateRequest":true}}') }
+    'launch' {
+      Send-Msg ('{"seq":' + $seqn + ',"type":"response","request_seq":' + $rid + ',"success":true,"body":{}}')
+      $seqn++; Send-Msg ('{"seq":' + $seqn + ',"type":"event","event":"initialized","body":{}}')
+    }
+    'setBreakpoints' { Send-Msg ('{"seq":' + $seqn + ',"type":"response","request_seq":' + $rid + ',"success":true,"body":{"breakpoints":[{"verified":true,"line":2}]}}') }
+    'configurationDone' {
+      Send-Msg ('{"seq":' + $seqn + ',"type":"response","request_seq":' + $rid + ',"success":true,"body":{}}')
+      $seqn++; Send-Msg ('{"seq":' + $seqn + ',"type":"event","event":"stopped","body":{"reason":"breakpoint","threadId":1}}')
+    }
+    'threads' { Send-Msg ('{"seq":' + $seqn + ',"type":"response","request_seq":' + $rid + ',"success":true,"body":{"threads":[{"id":1,"name":"main"}]}}') }
+    'stackTrace' { Send-Msg ('{"seq":' + $seqn + ',"type":"response","request_seq":' + $rid + ',"success":true,"body":{"stackFrames":[{"id":1,"name":"test_one","line":2,"column":1}]}}') }
+    'scopes' { Send-Msg ('{"seq":' + $seqn + ',"type":"response","request_seq":' + $rid + ',"success":true,"body":{"scopes":[]}}') }
+    { $_ -in 'disconnect', 'terminate' } { Send-Msg ('{"seq":' + $seqn + ',"type":"response","request_seq":' + $rid + ',"success":true,"body":{}}'); exit 0 }
+    default { Send-Msg ('{"seq":' + $seqn + ',"type":"response","request_seq":' + $rid + ',"success":true,"body":{}}') }
+  }
+}
+"#
+
+priv fn App.setup_test_fake_dap(mut a: App, dir: str) -> str needs { std.sys.Fs } {
+    let root = parent_of(dir.clone())
+    let log = join(root.clone(), "test_dap.log")
+    if std.os.target() is .Windows {
+        let script = join(root, "test_fake_dap.ps1")
+        let _ = try t_write(script.clone(), TEST_FAKE_DAP_PS)
+        a.settings.debuggers = [("debugpy", ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script, "-LogPath", log.clone()])]
+    } else {
+        let script = join(root, "test_fake_dap.sh")
+        let _ = try t_write(script.clone(), TEST_FAKE_DAP_SH)
+        a.settings.debuggers = [("debugpy", ["/bin/sh", script, log.clone()])]
+    }
+    log
+}
+
+priv fn App.pump_debug_until(mut a: App, mut live: Vec<LiveBug>, goal: (App, Vec<LiveBug>) -> bool) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let end = std.sys.Clock.now() + 15_000 * MS
+    while std.sys.Clock.now() < end {
+        a.now = std.sys.Clock.now()
+        a.pump_debug(mut live)
+        if goal(a, live) { return true }
+        std.sys.Clock.sleep(std.time.millis(3))
+    }
+    false
+}
+
+test "testing: debug launch config synthesis for built-in runners" {
+    let py_unit = TestProject { runner: 0, dir: "/proj", tool: "python3", about: "" }
+    let py_test = TestProject { runner: 0, dir: "/proj", tool: "python3", about: "pytest" }
+    let go_p = TestProject { runner: 2, dir: "/goproj", tool: "go", about: "example.com/demo" }
+    let vt_p = TestProject { runner: 3, dir: "/jsproj", tool: "node" }
+    let rs_p = TestProject { runner: 1, dir: "/rsproj", tool: "cargo", about: "demo" }
+    let bl_p = TestProject { runner: 5, dir: "/blproj", tool: "blood" }
+
+    let pick_py = Picked { tests: [Chosen { file: "tests/test_math.py", names: ["TestMath", "test_add"], key: "tests/test_math.py::TestMath::test_add" }] }
+    let cfg_u = (python_runner().debug_config)(py_unit, pick_py.clone())
+    assert cfg_u is .Some((_, ju)) && ju.contains("\"type\":\"debugpy\"") && ju.contains("\"module\":\"unittest\"") && ju.contains("tests.test_math.TestMath.test_add")
+    let cfg_p = (python_runner().debug_config)(py_test, pick_py)
+    assert cfg_p is .Some((_, jp)) && jp.contains("\"module\":\"pytest\"") && jp.contains("tests/test_math.py::TestMath::test_add")
+
+    let cfg_g = (go_runner().debug_config)(go_p, Picked { tests: [Chosen { file: "pkg/a_test.go", names: ["TestAdd"], key: "pkg|TestAdd" }] })
+    assert cfg_g is .Some((_, jg)) && jg.contains("\"type\":\"go\"") && jg.contains("\"mode\":\"test\"") && jg.contains("^(TestAdd)$$")
+
+    let cfg_v = (vitest_runner().debug_config)(vt_p, Picked { tests: [Chosen { file: "a.test.ts", names: ["adds"], key: "a.test.ts::adds" }] })
+    assert cfg_v is .Some((_, jv)) && jv.contains("\"type\":\"pwa-node\"") && jv.contains("vitest.mjs")
+
+    let cfg_r = (cargo_runner().debug_config)(rs_p, Picked { tests: [Chosen { file: "src/lib.rs", names: ["adds"], key: "lib|tests::adds" }] })
+    assert cfg_r is .Some((_, jr)) && jr.contains("\"type\":\"lldb\"") && jr.contains("--exact")
+
+    let cfg_b = (blood_runner().debug_config)(bl_p, Picked { tests: [Chosen { file: "src/t.blood", names: ["adds"], key: "demo.adds" }] })
+    assert cfg_b is .Some((_, jb)) && jb.contains("\"type\":\"lldb\"") && jb.contains("demo.adds")
+}
+
+test "testing: debug test launches session with active breakpoints, respects trust and gutter click" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        test_at_work { mut a, dir =>
+            let p = "$dir/test_dbg.py"
+            let code = "import unittest\nclass TestDbg(unittest.TestCase):\n    def test_pass(self):\n        self.assertEqual(1, 1)\n    def test_fail(self):\n        self.assertEqual(1, 2)\n"
+            assert (try t_write(p, code)).is_ok()
+            assert a.open(p)
+
+            // Untrusted folder must refuse debugging and ask for trust.
+            a.trust.all = false
+            a.trust.said = [(dir.clone(), false)]
+            a.run(.Test { act: .DebugAll })
+            assert !a.debugging() && a.question is .Some(_)
+            a.question = .None
+            a.set_trust(true)
+
+            let log = a.setup_test_fake_dap(dir)
+            // Set a breakpoint on line 3 (0-based) before starting test debug.
+            a.go_to(3, 1)
+            a.debug_do(.Halt)
+            assert a.halt_at(p, 3) is .Some(_)
+
+            // Discover tests and inject a failure on test_fail.
+            a.discover_tests(false)
+            assert a.tests.files.len() == 1 && a.tests.files[0].found.len() == 2
+            a.apply_test_says(0, 1, false, [
+                .Ended { file: "test_dbg.py", names: ["TestDbg", "test_pass"], key: "test_dbg.py::TestDbg::test_pass", state: .Passed, ms: .Some(1.0), message: "", at_file: "", at_line: 0, output: "" }
+                .Ended { file: "test_dbg.py", names: ["TestDbg", "test_fail"], key: "test_dbg.py::TestDbg::test_fail", state: .Failed, ms: .Some(1.0), message: "fail", at_file: "test_dbg.py", at_line: 6, output: "" }
+            ])
+
+            // Context menu on test row includes Debug Test, Run Test with Coverage, Continuous Run.
+            let menu = a.test_menu_items(.Row { at: 1 })
+            assert menu.any({ (m: (str, Cmd)) -> bool => m.0 == "Debug Test" })
+            assert menu.any({ (m: (str, Cmd)) -> bool => m.0 == "Run Test with Coverage" })
+            assert menu.any({ (m: (str, Cmd)) -> bool => m.0 == "Turn On Continuous Run" })
+
+            // Debug Failed Tests launches DAP session for test_fail and sends the breakpoint!
+            let live: Vec<LiveBug> = []
+            a.run(.Test { act: .DebugFailed })
+            assert a.debugging()
+            assert a.pump_debug_until(mut live) { x, _ => x.debugging() && x.debug.sessions[0].stopped }
+            let logged = t_read(log)
+            assert logged.contains("launch:") && logged.contains("test_dbg.TestDbg.test_fail")
+            assert logged.contains("setBreakpoints:") && logged.contains("\"line\":4")
+            a.stop_debug_all()
+            assert a.pump_debug_until(mut live) { x, lv => !x.debugging() && lv.is_empty() }
+
+            // Gutter click with testing.defaultGutterClickAction = "debug" starts a debug session too.
+            a.settings = Settings.parse("{\"testing.defaultGutterClickAction\": \"debug\"}")
+            let log2 = a.setup_test_fake_dap(dir)
+            a.test_press(.Gutter { group: 0, file: 0, found: 0 }, 1)
+            assert a.debugging()
+            assert a.pump_debug_until(mut live) { x, _ => x.debugging() && x.debug.sessions[0].stopped }
+            assert t_read(log2).contains("test_dbg.TestDbg.test_pass")
+            a.stop_debug_all()
+            assert a.pump_debug_until(mut live) { x, lv => !x.debugging() && lv.is_empty() }
+            end_bugs(move live)
+        }?
+    }
+}
+
+// --- 6. Test coverage parsing, real Python run, painting, and toggling -----------------------------------
+
+test "testing: coverage parsers (LCOV, Go coverprofile, Python JSON, Istanbul JSON) and merge" {
+    let lcov = "SF:src/a.py\nDA:1,3\nDA:2,0\nDA:3,1\nend_of_record\n"
+    let c1 = parse_coverage(lcov, "/proj")
+    assert c1.len() == 1 && c1[0].path == "/proj/src/a.py" && c1[0].covered == 2 && c1[0].total == 3
+    assert c1[0].lines.lookup(0) == Option<u64>.Some(3) && c1[0].lines.lookup(1) == Option<u64>.Some(0)
+
+    let gcov = "mode: set\nexample.com/demo/calc.go:10.2,12.15 2 1\nexample.com/demo/calc.go:13.2,14.5 1 0\n"
+    let c2 = parse_coverage(gcov, "/goproj", "example.com/demo")
+    assert c2.len() == 1 && c2[0].path == "/goproj/calc.go" && c2[0].covered == 3 && c2[0].total == 5
+
+    let pyjson = "{\"files\":{\"src/a.py\":{\"executed_lines\":[2,4],\"missing_lines\":[5]}}}"
+    let c3 = parse_coverage(pyjson, "/proj")
+    assert c3.len() == 1 && c3[0].covered == 2 && c3[0].total == 3
+
+    let istanbul = "{\"/js/app.ts\":{\"path\":\"/js/app.ts\",\"l\":{\"1\":4,\"2\":0}}}"
+    let c4 = parse_coverage(istanbul, "/js")
+    assert c4.len() == 1 && c4[0].path == "/js/app.ts" && c4[0].covered == 1 && c4[0].total == 2
+
+    // Merging combines hit counts (line 2 goes from 0 -> 1).
+    let map: Map<str, FileCoverage> = Map.new()
+    merge_coverage(mut map, c1)
+    merge_coverage(mut map, c3)
+    let .Some(merged) = map.lookup("/proj/src/a.py") else { assert false; return }
+    assert merged.covered == 4 && merged.total == 5
+}
+
+priv fn count_colored_rects(a: App, target: ui.Color, w_exact: Option<f32>) -> u64 {
+    let n: u64 = 0
+    for layer in a.canvas.layers {
+        for r in layer.rects {
+            if w_exact is .Some(w) && std.f32.abs(r.at.w - w) > 0.1 { continue }
+            if r.fill.r == target.r && r.fill.g == target.g && r.fill.b == target.b && r.fill.a == target.a { n += 1 }
+        }
+    }
+    n
+}
+
+test "testing: real python3 coverage run, green/red editor painting, summary and toggle" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        test_at_work { mut a, dir =>
+            let py = a.python()
+            let tool = find_on_path(py, a.environ)
+            if tool == py && (try std.sys.Fs.stat("/usr/bin/python3")).is_err() { return }
+
+            let lib_p = "$dir/calc.py"
+            let lib_src = "def add(x, y):\n    if x < 0:\n        return 0\n    return x + y\n"
+            let test_p = "$dir/test_calc.py"
+            let test_src = "import unittest\nfrom calc import add\nclass TestCalc(unittest.TestCase):\n    def test_add(self):\n        self.assertEqual(add(2, 3), 5)\n"
+            assert (try t_write(lib_p, lib_src)).is_ok()
+            assert (try t_write(test_p, test_src)).is_ok()
+            assert a.open(lib_p)
+
+            let live: Vec<LiveTest> = []
+            defer end_tests(move live)
+
+            a.discover_tests(false)
+            a.run(.Test { act: .RunAllCoverage })
+            assert a.pump_tests_until_done(mut live, 15_000)
+
+            assert a.tests.coverage_run && a.tests.coverage_shown
+            let .Some(fc) = a.tests.coverage.lookup(lib_p) else { assert false; return }
+            // Line 2 (`return 0`, 0-based index 2) is missed (0); lines 0, 1, 3 are covered (>0).
+            assert fc.lines.lookup(2) == Option<u64>.Some(0)
+            assert (fc.lines.lookup(3) ?? 0) > 0
+            assert fc.covered > 0 && fc.total > fc.covered
+
+            // Editor paints green and red coverage gutter bars (width 3.0) + line backgrounds.
+            a.w = 1000.0
+            a.h = 700.0
+            a.paint()
+            let green_bars = count_colored_rects(a, a.theme.git_new, .Some(3.0))
+            let red_bars = count_colored_rects(a, a.theme.bad, .Some(3.0))
+            assert green_bars > 0 && red_bars > 0
+
+            // Test Explorer and Test Results dock show coverage summary.
+            a.run(.Test { act: .View })
+            a.run(.Test { act: .Results })
+            a.paint()
+            let words = a.canvas.words()
+            assert words.contains("Cov ") && words.contains("Coverage:")
+
+            // Toggling coverage visibility hides editor marks while preserving coverage data.
+            a.run(.Test { act: .ToggleCoverage })
+            assert !a.tests.coverage_shown && !a.tests.coverage.is_empty()
+            a.paint()
+            assert count_colored_rects(a, a.theme.git_new, .Some(3.0)) == 0
+            assert count_colored_rects(a, a.theme.bad, .Some(3.0)) == 0
+
+            // ClearCoverage removes all coverage state.
+            a.run(.Test { act: .ClearCoverage })
+            assert !a.tests.coverage_run && a.tests.coverage.is_empty()
+        }?
+    }
+}
+
+// --- 7. Continuous test runs (watch mode) ----------------------------------------------------------------
+
+test "testing: continuous run toggles, ignores untrusted/unrelated files, and reruns on save & watcher" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        test_at_work { mut a, dir =>
+            let py = a.python()
+            let tool = find_on_path(py, a.environ)
+            if tool == py && (try std.sys.Fs.stat("/usr/bin/python3")).is_err() { return }
+
+            let src_p = "$dir/mod_a.py"
+            let t1_p = "$dir/test_one.py"
+            let t2_p = "$dir/test_two.py"
+            assert (try t_write(src_p, "def val():\n    return 1\n")).is_ok()
+            assert (try t_write(t1_p, "import unittest\nfrom mod_a import val\nclass T1(unittest.TestCase):\n    def test_1(self):\n        self.assertEqual(val(), 1)\n")).is_ok()
+            assert (try t_write(t2_p, "import unittest\nclass T2(unittest.TestCase):\n    def test_2(self):\n        self.assertTrue(True)\n")).is_ok()
+
+            // Untrusted workspace refuses toggling continuous run.
+            a.trust.all = false
+            a.trust.said = [(dir.clone(), false)]
+            a.run(.Test { act: .WatchAll })
+            assert !a.is_watching_any() && a.question is .Some(_)
+            a.question = .None
+            a.set_trust(true)
+
+            a.discover_tests(false)
+            assert a.tests.files.len() == 2
+
+            // Watch only test_one.py's node.
+            let t1_id = a.test_at_line(t1_p, 3) ?? ""
+            assert !t1_id.is_empty()
+            a.toggle_watch_node(t1_id.clone())
+            assert a.is_node_watched(t1_id.clone())
+            let menu = a.test_menu_items(.Space)
+            assert menu.any({ (m: (str, Cmd)) -> bool => m.0 == "Turn On Continuous Run" })
+
+            // Ignored/unrelated paths (e.g. __pycache__ or unrelated test_two.py) do NOT trigger a watch run.
+            a.heard("$dir/__pycache__/mod_a.cpython-311.pyc", true)
+            a.heard(t2_p, true)
+            assert a.tests.watch_due == 0
+
+            // Editing and saving source file mod_a.py via editor save triggers watched test_one.py!
+            let live: Vec<LiveTest> = []
+            defer end_tests(move live)
+            assert a.open(src_p)
+            a.go_to(0, 1)
+            a.types("# saved\n")
+            a.run(.Save)
+            assert !a.files[0].doc.dirty()
+            assert a.tests.watch_due > 0
+            a.now = a.tests.watch_due + 10 * MS
+            a.test_tick()
+            assert a.tests_running()
+            assert a.pump_tests_until_done(mut live, 15_000)
+            assert a.tests.runs.len() == 1 && a.tests.runs[0].waiting.len() == 1
+            assert a.tests.runs[0].waiting[0].contains("test_1")
+
+            // Watcher change on disk for test_one.py also triggers a re-run after debounce.
+            assert (try t_write(t1_p, "import unittest\nfrom mod_a import val\nclass T1(unittest.TestCase):\n    def test_1(self):\n        self.assertEqual(val(), 2)\n")).is_ok()
+            a.heard(t1_p, true)
+            assert a.tests.watch_due > 0
+            a.now = a.tests.watch_due + 10 * MS
+            a.test_tick()
+            assert a.pump_tests_until_done(mut live, 15_000)
+            assert a.tests.runs.len() == 2 && a.tests.runs[1].saw_failure
+
+            // Turning off continuous run stops further triggers on save/watcher.
+            a.run(.Test { act: .WatchAll }) // turns on watch_all
+            assert a.tests.watch_all
+            a.run(.Test { act: .StopWatch })
+            assert !a.is_watching_any()
+            a.heard(src_p, true)
+            assert a.tests.watch_due == 0
+        }?
+    }
+}
+
+test "testing: defaultGutterClickAction debug setting is recognized" {
+    let raw = "{\"testing.defaultGutterClickAction\": \"debug\"}"
+    assert unused_settings(raw, false).is_empty()
+    let s = Settings.parse(raw)
+    assert s.test_gutter_click == "debug"
+}
+

@@ -91,6 +91,7 @@ pub struct TestRunInfo {
     /// The ids of the nodes that were asked for, and the results it set waiting.
     pub asked: Vec<str> = []
     pub all: bool = false
+    pub with_coverage: bool = false
     pub waiting: Vec<str> = []
     pub ran: Vec<str> = []
     pub started: u64 = 0
@@ -343,4 +344,234 @@ priv fn precise(x: f64) -> str {
     if x >= 10.0 { return tenths(x) }
     let n = std.f64.round(std.f64.max(x, 0.0) * 100.0).to_u64()
     "${n / 100}.${(n / 10) % 10}${n % 10}"
+}
+
+// --- coverage --------------------------------------------------------------------------------------------
+
+/// Line-hit coverage for one source file. `lines` keys are 0-based line numbers.
+pub struct FileCoverage {
+    pub path: str
+    pub lines: Map<u64, u64>
+    pub covered: u64 = 0
+    pub total: u64 = 0
+}
+
+pub fn FileCoverage.new(path: str) -> FileCoverage {
+    FileCoverage { path: path.clone(), lines: Map.new() }
+}
+
+pub fn FileCoverage.recount(mut c: FileCoverage) {
+    let cov: u64 = 0
+    let tot: u64 = 0
+    for l in c.lines.keys() {
+        tot += 1
+        if (c.lines.lookup(l) ?? 0) > 0 { cov += 1 }
+    }
+    c.covered = cov
+    c.total = tot
+}
+
+pub fn FileCoverage.percent(c: FileCoverage) -> f64 {
+    if c.total == 0 { 100.0 } else { c.covered.to_f64() / c.total.to_f64() * 100.0 }
+}
+
+pub fn format_coverage(covered: u64, total: u64) -> str {
+    if total == 0 { return "0% (0/0)" }
+    let pct = covered.to_f64() / total.to_f64() * 100.0
+    "${tenths(pct)}% ($covered/$total)"
+}
+
+pub fn coverage_totals(cov: Map<str, FileCoverage>) -> (u64, u64) {
+    let (covered, total) = (0u64, 0u64)
+    for k in cov.keys() {
+        if cov.lookup(k) is .Some(fc) { covered += fc.covered; total += fc.total }
+    }
+    (covered, total)
+}
+
+pub fn merge_coverage(mut dest: Map<str, FileCoverage>, items: Vec<FileCoverage>) {
+    for item in items {
+        let fc = match dest.lookup(item.path) {
+            .Some(prev) => prev.clone()
+            .None => FileCoverage.new(item.path.clone())
+        }
+        for line in item.lines.keys() {
+            let hits = item.lines.lookup(line) ?? 0
+            let cur = fc.lines.lookup(line) ?? 0
+            let next = if fc.lines.lookup(line) is .Some(_) { std.num.max(cur, hits) } else { hits }
+            fc.lines.insert(line, next)
+        }
+        fc.recount()
+        dest.insert(item.path.clone(), move fc)
+    }
+}
+
+priv fn resolve_cov_path(project_dir: str, p: str) -> str {
+    let s = clean(p.trim().clone())
+    if s.is_empty() { return "" }
+    while s.starts_with("./") { s = s[2..].clone() }
+    if s.starts_with("/") || (s.len() > 1 && s.byte(1) == ':') { return s }
+    if project_dir.is_empty() { s } else { join(clean(project_dir), s) }
+}
+
+priv fn record_cov_line(mut fc: FileCoverage, line_1: u64, hits: u64) {
+    if line_1 == 0 { return }
+    let l0 = line_1 - 1
+    let prev = fc.lines.lookup(l0) ?? 0
+    if fc.lines.lookup(l0) is .Some(_) { fc.lines.insert(l0, std.num.max(prev, hits)) } else { fc.lines.insert(l0, hits) }
+}
+
+/// Parses coverage reports in LCOV, Go coverprofile, Python/generic JSON, or Istanbul JSON format.
+pub fn parse_coverage(text: str, project_dir: str, project_about: str = "") -> Vec<FileCoverage> {
+    let trimmed = text.trim()
+    if trimmed.is_empty() { return [] }
+    if trimmed.starts_with("{") { return parse_coverage_json(trimmed, project_dir) }
+    if trimmed.starts_with("mode:") { return parse_go_coverprofile(trimmed, project_dir, project_about) }
+    parse_lcov(trimmed, project_dir)
+}
+
+priv fn parse_lcov(text: str, project_dir: str) -> Vec<FileCoverage> {
+    let out: Vec<FileCoverage> = []
+    let by_path: Map<str, u64> = Map.new()
+    let cur_idx: Option<u64> = .None
+    for raw in text.split("\n") {
+        let l = raw.trim()
+        if l.starts_with("SF:") {
+            let path = resolve_cov_path(project_dir, l[3..])
+            if path.is_empty() {
+                cur_idx = .None
+            } else if by_path.lookup(path) is .Some(idx) {
+                cur_idx = .Some(idx)
+            } else {
+                let idx = out.len()
+                by_path.insert(path.clone(), idx)
+                out.push(FileCoverage.new(path))
+                cur_idx = .Some(idx)
+            }
+        } else if l.starts_with("DA:") && cur_idx is .Some(idx) {
+            let rest = l[3..].clone()
+            let parts = [x.clone() for x in rest.split(",")]
+            if parts.len() >= 2 {
+                if (try std.num.parse_u64(parts[0].trim())).ok() is .Some(ln) && (try std.num.parse_u64(parts[1].trim())).ok() is .Some(hits) {
+                    record_cov_line(mut out[idx], ln, hits)
+                }
+            }
+        } else if l == "end_of_record" {
+            cur_idx = .None
+        }
+    }
+    for i in 0..out.len() { out[i].recount() }
+    [fc.clone() for fc in out if fc.total > 0]
+}
+
+priv fn parse_go_coverprofile(text: str, project_dir: str, project_about: str) -> Vec<FileCoverage> {
+    let out: Vec<FileCoverage> = []
+    let by_path: Map<str, u64> = Map.new()
+    for raw in text.split("\n") {
+        let l = raw.trim()
+        if l.is_empty() || l.starts_with("mode:") { continue }
+        // Format: `pkg/file.go:10.2,12.15 2 1`
+        let fields = [x.clone() for x in l.split(" ") if !x.is_empty()]
+        if fields.len() < 3 { continue }
+        let .Some(colon) = (try fields[0].rfind(":")).ok() else { continue }
+        let raw_file = fields[0][..colon].clone()
+        if !project_about.is_empty() && raw_file.starts_with("$project_about/") {
+            raw_file = raw_file[project_about.len() + 1..].clone()
+        }
+        let path = resolve_cov_path(project_dir, raw_file)
+        if path.is_empty() { continue }
+        let span = fields[0][colon + 1..].clone()
+        let span_parts = [x.clone() for x in span.split(",")]
+        if span_parts.len() != 2 { continue }
+        let s_line = (try std.num.parse_u64(span_parts[0].split(".")[0])).ok() ?? 0
+        let e_line = (try std.num.parse_u64(span_parts[1].split(".")[0])).ok() ?? 0
+        let hits = (try std.num.parse_u64(fields[2])).ok() ?? 0
+        if s_line == 0 || e_line < s_line { continue }
+        let idx = match by_path.lookup(path) {
+            .Some(k) => k
+            .None => {
+                let k = out.len()
+                by_path.insert(path.clone(), k)
+                out.push(FileCoverage.new(path))
+                k
+            }
+        }
+        let ln = s_line
+        while ln <= e_line {
+            record_cov_line(mut out[idx], ln, hits)
+            ln += 1
+        }
+    }
+    for i in 0..out.len() { out[i].recount() }
+    out
+}
+
+priv fn json_keys(v: std.json.Value) -> Vec<str> {
+    match v { .Object { keys, .. } => [keys[i].clone() for i in 0..keys.len()], _ => [] }
+}
+
+priv fn parse_coverage_json(text: str, project_dir: str) -> Vec<FileCoverage> {
+    let out: Vec<FileCoverage> = []
+    let .Ok(root) = (try std.json.Value.parse(text)) else { return out }
+    // Format A: `{"files": {"path": {"executed_lines": [...], "missing_lines": [...]}}}`
+    if root.get_view("files") is .Some(files_v) {
+        let files = files_v.to_owned()
+        for rel in json_keys(files) {
+            let .Some(entry_v) = files.get_view(rel) else { continue }
+            let entry = entry_v.to_owned()
+            let path = resolve_cov_path(project_dir, rel)
+            if path.is_empty() { continue }
+            let fc = FileCoverage.new(path)
+            if entry.get_view("executed_lines") is .Some(exec_v) {
+                for i in 0..exec_v.len() {
+                    if exec_v.at_view(i) is .Some(x) && x.as_u64() is .Some(ln) { record_cov_line(mut fc, ln, 1) }
+                }
+            }
+            if entry.get_view("missing_lines") is .Some(miss_v) {
+                for i in 0..miss_v.len() {
+                    if miss_v.at_view(i) is .Some(x) && x.as_u64() is .Some(ln) { record_cov_line(mut fc, ln, 0) }
+                }
+            }
+            if entry.get_view("lines") is .Some(lines_v) {
+                let lobj = lines_v.to_owned()
+                for lk in json_keys(lobj) {
+                    if (try std.num.parse_u64(lk)).ok() is .Some(ln) && lobj.get_view(lk) is .Some(hv) && hv.as_u64() is .Some(hits) {
+                        record_cov_line(mut fc, ln, hits)
+                    }
+                }
+            }
+            fc.recount()
+            if fc.total > 0 { out.push(move fc) }
+        }
+        return out
+    }
+    // Format B: Istanbul `coverage-final.json`: `{"/abs/path": {"l": {"1": 2, ...}, "statementMap": ..., "s": ...}}`
+    for k in json_keys(root) {
+        let .Some(entry_v) = root.get_view(k) else { continue }
+        let entry = entry_v.to_owned()
+        let path_raw = match entry.get_view("path") { .Some(pv) => pv.as_str() ?? k.clone(), .None => k.clone() }
+        let path = resolve_cov_path(project_dir, path_raw)
+        if path.is_empty() { continue }
+        let fc = FileCoverage.new(path)
+        if entry.get_view("l") is .Some(lv) {
+            let lobj = lv.to_owned()
+            for lk in json_keys(lobj) {
+                if (try std.num.parse_u64(lk)).ok() is .Some(ln) && lobj.get_view(lk) is .Some(hv) && hv.as_u64() is .Some(hits) {
+                    record_cov_line(mut fc, ln, hits)
+                }
+            }
+        } else if entry.get_view("statementMap") is .Some(sm_v) && entry.get_view("s") is .Some(sv) {
+            let sm = sm_v.to_owned()
+            let s_counts = sv.to_owned()
+            for sid in json_keys(sm) {
+                let hits = match s_counts.get_view(sid) { .Some(hv) => hv.as_u64() ?? 0, .None => 0 }
+                if sm.get_view(sid) is .Some(loc_v) && loc_v.get_view("start") is .Some(st_v) && st_v.get_view("line") is .Some(ln_v) {
+                    if ln_v.as_u64() is .Some(ln) { record_cov_line(mut fc, ln, hits) }
+                }
+            }
+        }
+        fc.recount()
+        if fc.total > 0 { out.push(move fc) }
+    }
+    out
 }
