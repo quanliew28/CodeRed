@@ -5,6 +5,8 @@ const [tree, out] = process.argv.slice(2).map(p => resolve(p)); const esbuild = 
 // What the host needs that Bun lacks, changed while bundling so upstream's files stay as they are.
 const patches: [RegExp, (s: string) => string][] = [
   [/base\/node\/nodeCompileCache\.ts$/, () => `export function markNodeCompileCacheReady() {}\nexport function enableNodeCompileCache() {}\n`],
+  // Only ends the host when its parent is gone, which the bridge sees to.
+  [/api\/node\/extensionHostProcess\.ts$/, s => { const a = "watchdog = require('@vscode/native-watchdog');"; if (!s.includes(a)) throw new Error('watchdog moved'); return s.replace(a, 'watchdog = { start() {} } as any;'); }],
   [/platform\/log\/node\/spdlogLog\.ts$/, s => { const a = "await import('@vscode/spdlog')"; if (!s.includes(a)) throw new Error('spdlog moved'); return s.replace(a, "await import('../../../codered/log.js') as any"); }],
   [/api\/node\/extHostExtensionService\.ts$/, s => {
     const a = 'const hooks = nodeModule.registerHooks({'; if (s.split(a).length !== 2) throw new Error('registerHooks moved');
@@ -25,7 +27,9 @@ const patches: [RegExp, (s: string) => string][] = [
       const before = node_module._resolveFilename;
       node_module._resolveFilename = function (r: string, parent: any, ...rest: any[]) {
         const name = applyAlternatives(r);
-        return that._factories.has(name) && parent?.filename ? 'vscode-for:' + name + '|' + parent.filename : before.call(this, name, parent, ...rest);
+        // createRequire in an ES module doesn't say which file it's for, so who called is looked up.
+        const from = parent?.filename || (that._factories.has(name) ? roots.find((r: string) => new Error().stack!.includes(r)) : undefined);
+        return that._factories.has(name) && from ? 'vscode-for:' + name + '|' + from : before.call(this, name, parent, ...rest);
       };
      ; } });\n` + s.slice(j + 'this._store.add(toDisposable(() => hooks.deregister()));'.length);
   }],

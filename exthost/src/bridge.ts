@@ -17,6 +17,7 @@ import { ExtensionIdentifier } from '../platform/extensions/common/extensions.js
 import { URI } from '../base/common/uri.js';
 import { CancellationToken, CancellationTokenSource } from '../base/common/cancellation.js';
 import { CompletionItemKind } from '../editor/common/languages.js';
+import { parse as parseGlob } from '../base/common/glob.js';
 import { score } from '../editor/common/languageSelector.js';
 
 const [hostFile, home, extensionsDir] = process.argv.slice(2);
@@ -126,9 +127,35 @@ const kindOf = (s: fs.Stats | fs.Dirent) => s.isDirectory() ? 2 : s.isSymbolicLi
 const fsError = (e: any) => { const x: any = new Error(e.message); x.name = ({ ENOENT: 'EntryNotFound (FileSystemError)', EEXIST: 'EntryExists (FileSystemError)', EACCES: 'NoPermissions (FileSystemError)', EISDIR: 'EntryIsADirectory (FileSystemError)', ENOTDIR: 'EntryNotADirectory (FileSystemError)' } as any)[e.code] ?? e.name; return x; };
 const disk = async <T>(f: () => Promise<T>) => { try { return await f(); } catch (e) { throw fsError(e); } };
 
+/** A pattern as the host sends it: text, or a folder and a pattern in it. */
+const globOf = (g: any, top: string) => { const at = typeof g === 'object' && g ? (g.baseUri ? URI.revive(g.baseUri).fsPath : g.base ?? top) : top; const f = parseGlob(typeof g === 'string' ? g : g.pattern); return (full: string) => { const in_ = path.relative(at, full); return !in_.startsWith('..') && !!f(in_.split(path.sep).join('/'), path.basename(full)); }; };
+/** Files under `tops`, never through links, and never into `.git`. */
+async function findFiles(tops: string[], wanted: any[], unwanted: any[], most: number, token?: CancellationToken) {
+	const out: string[] = []; let seen = 0;
+	for (const top of tops) {
+		const yes = wanted.map(g => globOf(g, top)), no = unwanted.map(g => globOf(g, top)); const due = [top];
+		while (due.length && out.length < most && !token?.isCancellationRequested) {
+			const dir = due.shift()!; let names: fs.Dirent[] = []; try { names = await fs.promises.readdir(dir, { withFileTypes: true }); } catch { }
+			for (const e of names) {
+				const full = path.join(dir, e.name); if (e.name === '.git' || no.some(f => f(full))) { continue; }
+				if (e.isDirectory()) { if (++seen < 50000) { due.push(full); } } else if (e.isFile() && (!yes.length || yes.some(f => f(full)))) { out.push(full); if (out.length >= most) { break; } }
+			}
+		}
+	}
+	return out;
+}
+let tops: string[] = [];
+const patterns = (p: any): any[] => !p ? [] : Array.isArray(p) ? p.flatMap(patterns) : typeof p === 'string' || p.pattern && (p.base || p.baseUri) ? [p] : p.pattern ? patterns(p.pattern) : Object.entries(p).filter(([, v]) => v === true).map(([k]) => k);
+
 const serves: Record<string, (...a: any[]) => any> = {
 	'MainThreadWindow.$getInitialState': () => ({ isFocused: true, isActive: true }),
 	'MainThreadWindow.$openUri': (_u, text) => ask('window/showDocument', { uri: text ?? URI.revive(_u).toString(), external: true }).then(r => !!r?.success),
+	'MainThreadWorkspace.$startFileSearch': async (folder, o, token) => {
+		const from = folder ? [URI.revive(folder).fsPath] : tops; const no = [...patterns(o?.excludePattern), ...(o?.disregardExcludeSettings ? [] : ['**/node_modules'])];
+		return (await findFiles(from, [...patterns(o?.includePattern), ...patterns(o?.filePattern)], no, o?.maxResults ?? 20000, token)).map(f => URI.file(f));
+	},
+	'MainThreadWorkspace.$checkExists': async (folders, includes, token) => (await findFiles(folders.map((f: any) => URI.revive(f).fsPath), includes, ['**/node_modules'], 1, token)).length > 0,
+	'MainThreadCommands.$fireCommandActivationEvent': id => wake(`onCommand:${id}`),
 	'MainThreadWindow.$asExternalUri': u => u,
 	'MainThreadLanguageModelTools.$getTools': () => [],
 	'MainThreadLanguages.$getLanguages': () => [...languages],
@@ -137,7 +164,7 @@ const serves: Record<string, (...a: any[]) => any> = {
 	'MainThreadCommands.$getCommands': () => [...commands],
 	'MainThreadCommands.$executeCommand': (id, args) => {
 		if (commands.has(id)) { return host('ExtHostCommands').$executeContributedCommand(id, ...(args?.value ?? args ?? [])); }
-		if (id === 'setContext') { return undefined; }
+		if (id === 'setContext' || id === '_setContext') { return undefined; }
 		return ask('codered/run', { id, arguments: args?.value ?? args ?? [] }).then(r => { if (r === null || r === undefined) { throw new Error(`command '${id}' not found`); } return undefined; });
 	},
 	'MainThreadMessageService.$showMessage': async (severity, message, _o, choices) => {
@@ -219,7 +246,7 @@ function put(m: any, key: string, value: any) { let o = m.contents; const ks = k
 function settings(all: any[], given: any) {
 	const defaults = model();
 	for (const p of all) {
-		for (const c of [p.contributes?.configuration ?? []].flat()) { for (const [k, v] of Object.entries<any>(c.properties ?? {})) { put(defaults, k, v.default ?? ({ string: '', boolean: false, number: 0, integer: 0, array: [], object: {} } as any)[[v.type].flat()[0]] ?? null); } }
+		for (const c of [p.contributes?.configuration ?? []].flat()) { for (const [k, v] of Object.entries<any>(c.properties ?? {})) { put(defaults, k, v.default !== undefined ? v.default : ({ string: '', boolean: false, number: 0, integer: 0, array: [], object: {} } as any)[[v.type].flat()[0]] ?? null); } }
 	}
 	const layer = (from: any) => {
 		const m = model();
@@ -238,7 +265,7 @@ let extensions: any[] = [];
 async function start(params: any) {
 	const given = params.initializationOptions ?? {}; trusted = given.trusted === true;
 	const folders = (params.workspaceFolders ?? []).map((f: any, index: number) => ({ uri: URI.parse(f.uri), name: f.name, index }));
-	folderKey = folders.length ? Buffer.from(folders[0].uri.toString()).toString('base64url').slice(-60) : 'none';
+	tops = folders.map((f: any) => f.uri.fsPath); folderKey = folders.length ? Buffer.from(folders[0].uri.toString()).toString('base64url').slice(-60) : 'none';
 	extensions = readExtensions();
 	await fs.promises.mkdir(home, { recursive: true });
 	const events: any = {}; for (const e of extensions) { events[ExtensionIdentifier.toKey(e.identifier)] = activation(e); }
@@ -285,6 +312,19 @@ async function start(params: any) {
 	await host('ExtHostExtensionService').$startExtensionHost({ versionId: 1, toRemove: [], toAdd: [], addActivationEvents: {}, myToRemove: [], myToAdd: [] });
 }
 
+/** Says which files have an editor, and which one is in front: linters look only at those. */
+const shown: string[] = []; let front = '';
+const editorId = (k: string) => `codered-${k}`;
+function show(k: string, there: boolean) {
+	const i = shown.indexOf(k); const delta: any = {};
+	if (there && i < 0) {
+		shown.push(k); delta.addedEditors = [{ id: editorId(k), documentUri: open.get(k)!.uri, options: { tabSize: 4, indentSize: 4, originalIndentSize: 'tabSize', insertSpaces: true, cursorStyle: 1, lineNumbers: 1 }, selections: [{ selectionStartLineNumber: 1, selectionStartColumn: 1, positionLineNumber: 1, positionColumn: 1 }], visibleRanges: [{ startLineNumber: 1, startColumn: 1, endLineNumber: open.get(k)!.lines.length, endColumn: 1 }], editorPosition: 0 }];
+	} else if (!there && i >= 0) { shown.splice(i, 1); delta.removedEditors = [editorId(k)]; }
+	front = there ? k : front === k ? shown.at(-1) ?? '' : front; delta.newActiveEditor = front ? editorId(front) : null;
+	host('ExtHostEditorTabs').$acceptEditorTabModel([{ isActive: true, viewColumn: 0, groupId: 1, tabs: shown.map(u => ({ id: editorId(u), label: path.posix.basename(open.get(u)?.uri.path ?? u), input: { kind: 1, uri: URI.parse(u) }, editorId: 'default', isActive: u === front, isPinned: false, isPreview: false, isDirty: !!open.get(u)?.dirty })) }]);
+	host('ExtHostDocumentsAndEditors').$acceptDocumentsAndEditorsDelta(delta);
+}
+
 const wake = (event: string) => host('ExtHostExtensionService').$activateByEvent(event, 0).catch((e: any) => log(String(e)));
 function addDoc(uri: URI, lang: string, version: number, text: string, dirty: boolean) {
 	const eol = text.includes('\r\n') ? '\r\n' : '\n'; const d = { uri, lang, version, lines: text.split(/\r\n|\n|\r/), eol, dirty }; open.set(uri.toString(), d);
@@ -302,8 +342,8 @@ function noted(method: string, p: any) {
 	}
 	const k = p.textDocument && URI.parse(p.textDocument.uri).toString(); const d = k && open.get(k);
 	if (method === 'textDocument/didOpen') {
-		const t = p.textDocument; if (d) { host('ExtHostDocumentsAndEditors').$acceptDocumentsAndEditorsDelta({ removedDocuments: [d.uri] }); }
-		addDoc(URI.parse(t.uri), t.languageId, t.version, t.text, false); wake(`onLanguage:${t.languageId}`); wake('onLanguage'); offered();
+		const t = p.textDocument; if (d) { show(k, false); host('ExtHostDocumentsAndEditors').$acceptDocumentsAndEditorsDelta({ removedDocuments: [d.uri] }); }
+		addDoc(URI.parse(t.uri), t.languageId, t.version, t.text, false); show(k, true); wake(`onLanguage:${t.languageId}`); wake('onLanguage'); offered();
 	} else if (method === 'textDocument/didChange' && d) {
 		const was = d.lines; const text = p.contentChanges.at(-1).text as string; const now = text.split(/\r\n|\n|\r/);
 		let a = 0; while (a < was.length && a < now.length && was[a] === now[a]) { a++; }
@@ -321,11 +361,11 @@ function noted(method: string, p: any) {
 		}
 		host('ExtHostDocuments').$acceptModelChanged(d.uri, { changes, eol: d.eol, versionId: d.version, isUndoing: false, isRedoing: false, isFlush: false, isEolChange: false }, true);
 	} else if (method === 'textDocument/didSave' && d) { d.dirty = false; host('ExtHostDocuments').$acceptModelSaved(d.uri); }
-	else if (method === 'textDocument/didClose' && d) { open.delete(k); host('ExtHostDocumentsAndEditors').$acceptDocumentsAndEditorsDelta({ removedDocuments: [d.uri] }); }
+	else if (method === 'codered/front' && d) { show(k, true); }
+	else if (method === 'textDocument/didClose' && d) { show(k, false); open.delete(k); host('ExtHostDocumentsAndEditors').$acceptDocumentsAndEditorsDelta({ removedDocuments: [d.uri] }); }
 }
 async function contains(event: string) {
-	const glob = event.slice('workspaceContains:'.length); if (/[*?{[]/.test(glob)) { wake(event); return; }
-	if (fs.existsSync(path.join(process.cwd(), glob))) { wake(event); }
+	const glob = event.slice('workspaceContains:'.length); if (/[*?{[]/.test(glob) ? (await findFiles(tops, [glob], ['**/node_modules'], 1)).length : tops.some(t => fs.existsSync(path.join(t, glob)))) { wake(event); }
 }
 
 // Answers are given back by these, since what CodeRed holds on to has to be plain data.
