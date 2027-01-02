@@ -18,9 +18,9 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `scm` | 29 | 1 | 0 | 2 |
 | `search` | 31 | 1 | 0 | 3 |
 | `window` | 18 | 6 | 5 | 4 |
-| `workbench` | 121 | 13 | 15 | 37 |
+| `workbench` | 121 | 14 | 14 | 37 |
 | `zenMode` | 9 | 0 | 0 | 0 |
-| All | 659 | 49 | 32 | 87 |
+| All | 659 | 50 | 31 | 87 |
 
 ## Partly
 
@@ -56,24 +56,25 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `git.openRepositoryInParentFolders` | prompt | A parent repository whose folder is not trusted is not offered; open and trust that folder instead. |
 | `scm.repositories.selectionMode` | multiple | The keyboard reaches another repository's message box only by way of one of its rows, and a merge's ready message is filled in there once it is chosen. |
 | `search.ripgrep.maxThreads` | 0 | How many files are read at once; the matching stays on one thread, and 0 means one, which is fastest here. |
-| `window.autoDetectColorScheme` | false | A change is noticed within a second or two on a Mac and Linux (by the system's settings file, not tried with a real change), and within 30 seconds on Windows. |
-| `window.autoDetectHighContrast` | true | A change is noticed within a second or two on a Mac and Linux but within 30 seconds on Windows, where light or dark goes by the apps' theme. |
+| `window.autoDetectColorScheme` | false | A change is noticed within a second or two on a Mac and Linux and within 3 seconds on Windows while the window has the keyboard, not tried with a real change. |
+| `window.autoDetectHighContrast` | true | A change is noticed within 3 seconds, not tried with a real one; on Windows light or dark goes by the apps' theme. |
 | `window.clickThroughInactive` | true | The click is told apart by coming within 100 ms of the window getting the keyboard; not tried on a real window. |
 | `window.newWindowDimensions` | default | Only the Mac tells where a window is, so elsewhere "inherit" and "offset" give the size alone, and "maximized" sizes the window to the free screen rather than maximizing it. |
-| `window.systemColorTheme` | default | What the system is set to is looked up within a second or two of a change on a Mac and Linux, and within 30 seconds on Windows. |
+| `window.systemColorTheme` | default | What the system is set to is looked up within 3 seconds of a change rather than at once. |
 | `window.title` | by platform | `${folderLocation}` is empty: upstream fills it from a label that a remote or an extension provides |
+| `workbench.appearanceCustomization.enabled` | false | One list of eight colours and the icons CodeRed draws stands for upstream's popup (no swatches, custom colour, emoji or name field), and only the panel's terminal list shows them. |
 | `workbench.diffEditorAssociations` |  | Only Git changes of pictures have a second comparison editor (`imagePreview.previewEditor` or `default`); comparisons from the history and elsewhere are of text. |
 | `workbench.editor.dragToOpenWindow` | true | A dragged out editor opens where it is dropped, but never moves into another window under the pointer, and where the system hides window places (Wayland) it opens wherever the system puts it. |
 | `workbench.editor.historyBasedLanguageDetection` | true | The guesser, which weighs that history, is not upstream's model. |
-| `workbench.editor.languageDetection` | true | A hand-written guesser of sixteen languages stands in for the model upstream uses. |
+| `workbench.editor.languageDetection` | true | A hand-written guesser of 36 languages stands in for the model upstream uses, and was measured only on short snippets written for it. |
 | `workbench.editor.mouseBackForwardToNavigate` | true | Mouse buttons 4 and 5 reach CodeRed on macOS only. |
 | `workbench.editor.newTabButton` | false | Its menu has the text file and Markdown entries; CodeRed has no chat editor or integrated browser. |
 | `workbench.editor.newWindowDimensions` | default | Maximized windows on macOS only, and a file with unsaved text copied into a new window is a second copy there, not one text shared with this window. |
 | `workbench.editor.preferHistoryBasedLanguageDetection` | false | The guesser, which weighs that history, is not upstream's model. |
 | `workbench.editorAssociations` |  | Only the text editor (`default`), the notebook editor, the Markdown preview and the picture preview can be named; upstream's Markdown Editor and its audio and video players are not there. |
 | `workbench.productIconTheme` | see source | Only CodeRed's icons with an upstream counterpart are replaced, where two of upstream's share one of ours only one is used, and woff2 fonts are not read. |
-| `workbench.reduceMotion` | auto | On Windows the system's choice is not read; elsewhere a change is noticed within a second or two. |
-| `workbench.secondarySideBar.defaultVisibility` | visibleInWorkspace | The secondary side bar holds the Chat view only; while the setting is not set and no agent is configured it stays closed, and a new installation does not show it in an empty window. |
+| `workbench.reduceMotion` | auto | A change is noticed within 3 seconds rather than at once, not tried with a real one. |
+| `workbench.secondarySideBar.defaultVisibility` | visibleInWorkspace | While no agent is configured and the setting is not set it stays closed: upstream's Chat view there is GitHub Copilot's, which CodeRed does not have. |
 | `workbench.tree.indent` | 8 | the explorer only; its folder marks take the room they always did |
 
 ## Doesn't apply
@@ -932,7 +933,6 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 
 | Setting | Default |
 |---|---|
-| `workbench.appearanceCustomization.enabled` | false |
 | `workbench.editor.experimental.emptyEditorHintOpenInMarkdownEditor` | false |
 | `workbench.editor.openLinksInModalOnMiddleClick` | false |
 | `workbench.editor.tabActionReserveSpace` | true |

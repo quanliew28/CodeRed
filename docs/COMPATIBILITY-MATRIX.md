@@ -44,6 +44,7 @@ PY
 | lsp | 1 | 1 | 100% |
 | debug | 2 | 2 | 100% |
 | accessibility | 1 | 1 | 100% |
+| terminal | 1 | 1 | 100% |
 
 ## core
 
@@ -360,3 +361,9 @@ PY
 | id | P | Status | Description | Limitations |
 |---|---|---|---|---|
 | `accessibility.screen-reader-detection` | P2 | TESTED | A running screen reader turns on the 'auto' behaviour of autoExpandLazyVariables, selectInitialPath and compactFolders | Asked of the system's own programs; not tried with a real screen reader |
+
+## terminal
+
+| id | P | Status | Description | Limitations |
+|---|---|---|---|---|
+| `terminal.color-and-icon` | P2 | TESTED | Change Color and Change Icon for terminals, and workbench.appearanceCustomization.enabled's one list of both | Shown only in the panel's terminal list; Not kept across a restart |
