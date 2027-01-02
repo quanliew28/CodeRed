@@ -193,7 +193,6 @@ PARTLY = {
     'git.detectWorktrees': "A worktree outside the window's folders is listed only if its folder is trusted.",
     'git.branchRandomName.enable': "The word lists are CodeRed's own, and shorter.",
     'git.branchRandomName.dictionary': "The word lists are CodeRed's own, and shorter.",
-    'problems.defaultViewMode': "The table's light bulb goes to the problem before listing its fixes, where upstream lists them beside the bulb.",
     'explorer.compactFolders': 'A screen reader turned on or off is noticed within a second or two on a Mac and Linux (not tried with a real one), and within 30 seconds on Windows.',
     'workbench.secondarySideBar.defaultVisibility': 'The secondary side bar holds the Chat view only; while the setting is not set and no agent is configured it stays closed, and a new installation does not show it in an empty window.',
     'workbench.settings.openDefaultSettings': "The defaults and the user's file are two editor groups, not one split editor, and list only the settings CodeRed reads; some defaults that are made by code are left out.",
