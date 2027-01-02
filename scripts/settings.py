@@ -183,7 +183,7 @@ PARTLY = {
     'editor.guides.bracketPairs': "The five million past which there are no pair guides counts bytes, not upstream's UTF-16 units, so some long non-ASCII files go without.",
     'editor.inlayHints.enabled': "A hint's menu opens the file a part names before looking for its declaration, type, implementations or references.",
     'editor.suggest.preview': 'With the line wrapped and the cursor before its last row, only the first line of a suggestion is shown ahead, and text taken down is not wrapped again.',
-    'editor.codeLens': 'Only server commands and showing references can be run from a lens.',
+    'editor.codeLens': 'A lens can run the server\'s commands, CodeRed\'s own and going to places it names; not a command only the server\'s VS Code extension has.',
     'editor.peekWidgetDefaultFocus': "In a peek's code the keys that move, type, copy, undo and save work; suggestions, find and other editor commands don't.",
     'git.blame.editorDecoration.enabled': "The hover has no avatar and no link to the commit on the web, which upstream's GitHub extension adds.",
     'git.blame.editorDecoration.template': 'Dates are written as upstream writes them for the locales in app/src/locale_dates.blood; others, Arabic and Persian with their own digits among them, get year-month-day.',
