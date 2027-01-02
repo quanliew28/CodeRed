@@ -36,6 +36,27 @@ priv enum Break { None, Before, After, Wide }
 priv const AFTER: str = "¢°′″‰℃、。｡､￠，．：；？！％・･〜々〻ｧｨｩｪｫｬｭｮｯｰ”〉》」』】〕）］｝｣"
 priv const BEFORE: str = "‘“〈《「『【〔（［｛｢£¥＄￡￥+＋"
 
+// `break_of` and `may_break` again, for `cuts_by`: with a second caller Blood stops putting them
+// inside `cuts_with`'s loop, which made wrapping a fifth slower.
+priv fn break_of_by(text: str, at: u64) -> Break {
+    let b = text.byte(at)
+    if b < 0x80 {
+        return match b {
+            ' ' | '\t' | '}' | ')' | ']' | '?' | '|' | '/' | '&' | '.' | ',' | ';' => .After
+            '(' | '[' | '{' | '+' => .Before
+            _ => .None
+        }
+    }
+    let c = std.text.decode_char(text, at).c
+    if (c >= 0x3040 && c <= 0x30FF) || (c >= 0x3400 && c <= 0x4DBF) || (c >= 0x4E00 && c <= 0x9FFF) { return .Wide }
+    let s = std.text.from_scalar(c)
+    if AFTER.contains(s) { .After } else if BEFORE.contains(s) { .Before } else { .None }
+}
+
+priv fn may_break_by(before: Break, b: u8, next: Break, keep_all: bool) -> bool {
+    b != ' ' && ((before == .After && next != .After) || (before != .Before && next == .Before) || (!keep_all && before == .Wide && next != .After) || (!keep_all && next == .Wide && before != .Before))
+}
+
 priv fn break_of(text: str, at: u64) -> Break {
     let b = text.byte(at)
     if b < 0x80 {
@@ -71,7 +92,57 @@ pub fn cuts(text: str, s: Shape) -> Cuts { cuts_with(text, s, []) }
 
 /// As `cuts`, with room taken among the text by what isn't in it: the byte of the line each stands
 /// before, in order, and how many columns it takes.
-pub fn cuts_with(text: str, s: Shape, extra: [(u64, u64)]) -> Cuts { cuts_by(text, s, extra, Advances.grid(), false, []) }
+/// Most text is all on the grid of columns, so this is kept apart from `cuts_by`, whose sums cost a
+/// fifth on a very long line.
+pub fn cuts_with(text: str, s: Shape, extra: [(u64, u64)]) -> Cuts {
+    let rows: Vec<Cut> = [Cut { at: 0, col: 0 }]
+    if s.wrap == 0 || text.len() <= 1 { return Cuts { rows: move rows, indent: 0 } }
+    let at: u64 = 0
+    let col: u64 = 0
+    while at < text.len() && (text.byte(at) == ' ' || text.byte(at) == '\t') { col += if text.byte(at) == '\t' { s.tab - col % s.tab } else { 1 }; at += 1 }
+    let indent: u64 = 0
+    if s.indent != .None && at < text.len() {
+        indent = col
+        let more: u64 = match s.indent { .Deep => 2, .Indent => 1, _ => 0 }
+        for _ in 0..more { indent += s.tab - indent % s.tab }
+        if indent + 2 > s.wrap { indent = 0 }
+    }
+    let room = s.wrap - indent
+    let limit = s.wrap
+    let good: Option<Cut> = .None
+    // Columns taken by what stands among the text: so far, before this row and before `good`.
+    let taken: u64 = 0
+    let held: u64 = 0
+    let good_held: u64 = 0
+    let n: u64 = 0
+    let before: Break = .None
+    let feeds = s.escaped && has_feeds(text)
+    at = 0
+    col = 0
+    while at < text.len() {
+        let b = text.byte(at)
+        let next = if b < 0x80 && (at + 1 == text.len() || text.byte(at + 1) < 0x80) { at + 1 } else { std.text.next_grapheme(text, at) }
+        let w = if b == '\t' { s.tab - col % s.tab } else if next == at + 1 { 1 } else { std.text.grapheme_width(text[at..next]) }
+        let kind = break_of(text, at)
+        let without = taken
+        while n < extra.len() && extra[n].0 <= at { taken += extra[n].1; n += 1 }
+        if feeds && after_feed(text, at) && at > rows[rows.len() - 1].at { rows.push(Cut { at, col }); limit = col + room; good = .None; held = without }
+        else if at > 0 && may_break(before, b, kind, s.keep_all) { good = .Some(Cut { at, col }); good_held = without }
+        if col + w + (taken - held) > limit && at > rows[rows.len() - 1].at {
+            let cut = good ?? Cut { at, col }
+            let cut_held = if good is .Some(_) { good_held } else { without }
+            if col + w + (taken - cut_held) - cut.col > room { cut = Cut { at, col }; cut_held = without }
+            held = cut_held
+            rows.push(cut)
+            limit = cut.col + room
+            good = .None
+        }
+        col += w
+        at = next
+        before = kind
+    }
+    Cuts { rows: move rows, indent }
+}
 
 /// As `cuts_with`, where characters are as wide as `m` says and the columns given are in its units.
 /// With `exact` it wraps by those widths; else by columns, as upstream's `wrappingStrategy`
@@ -117,11 +188,11 @@ pub fn cuts_by(text: str, s: Shape, extra: [(u64, u64)], m: Advances, exact: boo
         let w = if runs.len() == 0 || b == '\t' { full } else { scaled(full, scale_at(runs, at)) }
         // By columns, a tab goes to the next stop of those counted.
         let counted = if exact || unit == 1 { w } else if b == '\t' { stop - across % stop } else if one { unit } else { m.counted(text[at..next]) }
-        let kind = break_of(text, at)
+        let kind = break_of_by(text, at)
         let without = taken
         while n < extra.len() && extra[n].0 <= at { taken += extra[n].1 * m.unit; n += 1 }
         if feeds && after_feed(text, at) && at > rows[rows.len() - 1].at { rows.push(Cut { at, col }); limit = across + room; good = .None; held = without }
-        else if at > 0 && may_break(before, b, kind, s.keep_all) { good = .Some(Cut { at, col }); good_held = without; good_across = across }
+        else if at > 0 && may_break_by(before, b, kind, s.keep_all) { good = .Some(Cut { at, col }); good_held = without; good_across = across }
         if across + counted + (taken - held) > limit && at > rows[rows.len() - 1].at {
             let cut = good ?? Cut { at, col }
             let cut_held = if good is .Some(_) { good_held } else { without }
@@ -175,8 +246,8 @@ pub struct Rows {
     priv sum: Vec<f64> = []
 }
 
-priv fn Rows.cut(r: Rows, line: u64, text: str, shape: Shape, extra: Vec<(u64, u64)>) -> Cuts {
-    match r.widths { .Some(m) => cuts_by(text, shape, extra[..], m, r.exact, r.runs(line)[..]), .None => cuts_with(text, shape, extra[..]) }
+priv fn Rows.cut(r: Rows, line: u64, text: str, shape: Shape, extra: [(u64, u64)]) -> Cuts {
+    match r.widths { .Some(m) => cuts_by(text, shape, extra, m, r.exact, r.runs(line)[..]), .None => cuts_with(text, shape, extra) }
 }
 
 /// Takes the parts of lines that are in letters of other sizes. They only count where widths were
@@ -317,7 +388,7 @@ pub fn Rows.cuts_of(r: Rows, d: Doc, line: u64) -> Cuts { r.cuts_for(d, line, d.
 /// The same for one whose `row_text` is at hand, so that it isn't read twice.
 pub fn Rows.cuts_for(r: Rows, d: Doc, line: u64, text: str) -> Cuts {
     let extra = if r.extra.is_empty() || r.shape.wrap == 0 { [] } else { r.in_line(d.buf.line_start(line), text.len()) }
-    r.cut(line, text, r.shape, extra)
+    r.cut(line, text, r.shape, extra[..])
 }
 
 /// Whether nothing of the text is on a row.
@@ -430,7 +501,7 @@ priv fn Doc.measure(d: Doc, from: u64, to: u64, shape: Shape, r: Rows, mut out: 
                 // The same text as `row_text` gives, without looking it up again.
                 let stop = if end > at && bytes[end - 1] == '\r' { end - 1 } else { end }
                 if stop > at + LINE_MAX { stop = at + LINE_MAX; while stop > at && is_cont(bytes[stop]) { stop -= 1 } }
-                r.cut(line, std.text.from_utf8_lossy(bytes[at..stop]), shape, extra.clone()).rows.len().to_u32()
+                r.cut(line, std.text.from_utf8_lossy(bytes[at..stop]), shape, extra[..]).rows.len().to_u32()
             })
             at = std.num.min(end + 1, bytes.len())
             line += 1
