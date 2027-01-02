@@ -11,23 +11,23 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `breadcrumbs` | 33 | 1 | 0 | 0 |
 | `debug` | 33 | 2 | 0 | 0 |
 | `editor` | 239 | 15 | 3 | 40 |
-| `explorer` | 25 | 1 | 1 | 0 |
+| `explorer` | 25 | 2 | 0 | 0 |
 | `files` | 26 | 3 | 0 | 0 |
-| `git` | 93 | 10 | 1 | 1 |
+| `git` | 94 | 10 | 0 | 1 |
 | `problems` | 6 | 0 | 0 | 0 |
-| `scm` | 29 | 1 | 0 | 2 |
+| `scm` | 30 | 0 | 0 | 2 |
 | `search` | 31 | 1 | 0 | 3 |
 | `window` | 18 | 7 | 4 | 4 |
 | `workbench` | 126 | 19 | 4 | 37 |
 | `zenMode` | 9 | 0 | 0 | 0 |
-| All | 668 | 60 | 13 | 87 |
+| All | 670 | 60 | 11 | 87 |
 
 ## Partly
 
 | Setting | Default | What differs |
 |---|---|---|
 | `breadcrumbs.showEditorType` | true | The picker covers built-in editors only. |
-| `debug.allowBreakpointsEverywhere` | false | There are no debugger extensions to say which languages take breakpoints; a fixed list of programming languages does. |
+| `debug.allowBreakpointsEverywhere` | false | CodeRed reads `contributes.breakpoints` from installed extensions alongside a fixed list of built-in languages, because extension debug adapters do not run yet. |
 | `debug.autoExpandLazyVariables` | auto | A screen reader turned on or off is noticed within a second or two on a Mac and Linux (not tried with a real one), and within 30 seconds on Windows. |
 | `editor.accessibilityPageSize` | 500 | A page of more than 20,000 bytes is cut round the cursor. |
 | `editor.allowVariableFonts` | true | A line takes a token theme's sizes and families once it has been shown, and a family's italic is the face named `<family>-Italic`, not one slanted for it. |
@@ -44,6 +44,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.selectionClipboard` | true | On Linux, as upstream, but what's selected is kept within CodeRed's window rather than in the system's primary selection. |
 | `editor.tabFocusMode` | false | The buttons on a row of a list, such as staging a change, and those in the find box are not reached by Tab. |
 | `editor.wrappingStrategy` | simple | `advanced` counts a character by columns until it has been on screen and measured, in a file over 1 MB and in notebook cells. |
+| `explorer.autoOpenDroppedFile` | true | Only files dropped within the explorer are covered: Blood 0.0.30 reserves CAP_FILE_DROP and does not deliver drops from other programs. |
 | `explorer.compactFolders` | true | A screen reader turned on or off is noticed within a second or two on a Mac and Linux (not tried with a real one), and within 30 seconds on Windows. |
 | `files.autoGuessEncoding` | false | CodeRed guesses with its own detector, not upstream's jschardet, so the two can differ on short or unusual text. |
 | `files.candidateGuessEncodings` | [] | CodeRed guesses with its own detector, not upstream's jschardet, so the two can differ on short or unusual text. |
@@ -57,8 +58,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `git.detectWorktrees` | false | A worktree outside the window's folders is listed only if its folder is trusted. |
 | `git.openRepositoryInParentFolders` | prompt | A parent repository whose folder is not trusted is not offered; open and trust that folder instead. |
 | `git.terminalAuthentication` | true | Not on Windows, for the same reason as `git.useIntegratedAskPass`. |
-| `git.useIntegratedAskPass` | true | Not on Windows, where Git's own credential manager asks: Blood 0.0.30 has no private sockets there. Settings Sync never asks. |
-| `scm.repositories.selectionMode` | multiple | The keyboard reaches another repository's message box only by way of one of its rows, and a merge's ready message is filled in there once it is chosen. |
+| `git.useIntegratedAskPass` | true | Not on Windows, where Git's own credential manager asks: Blood 0.0.30 has no private sockets there. |
 | `search.ripgrep.maxThreads` | 0 | How many files are read at once; the matching stays on one thread, and 0 means one, which is fastest here. |
 | `window.autoDetectColorScheme` | false | A change is noticed within a second or two on a Mac and Linux and within 3 seconds on Windows while the window has the keyboard, not tried with a real change. |
 | `window.autoDetectHighContrast` | true | A change is noticed within 3 seconds, not tried with a real one; on Windows light or dark goes by the apps' theme. |
@@ -588,6 +588,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `git.closeDiffOnOperation` | false |
 | `git.commandsToLog` | [] |
 | `git.commitShortHashLength` | 7 |
+| `git.confirmCommittedDelete` | true |
 | `git.confirmEmptyCommits` | true |
 | `git.confirmForcePush` | true |
 | `git.confirmNoVerifyCommit` | true |
@@ -699,6 +700,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `scm.inputMinLineCount` | 1 |
 | `scm.providerCountBadge` | hidden |
 | `scm.repositories.explorer` | false |
+| `scm.repositories.selectionMode` | multiple |
 | `scm.repositories.sortOrder` | discovery time |
 | `scm.repositories.visible` | 10 |
 | `scm.showActionButton` | true |
@@ -918,18 +920,6 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.copyWithSyntaxHighlighting` | true |
 | `editor.fontVariations` | EditorFontVariations.OFF |
 | `editor.wordSegmenterLocales` | defaults |
-
-### explorer
-
-| Setting | Default |
-|---|---|
-| `explorer.autoOpenDroppedFile` | true |
-
-### git
-
-| Setting | Default |
-|---|---|
-| `git.confirmCommittedDelete` | true |
 
 ### window
 

@@ -159,7 +159,7 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # Read, but not all of it does what upstream does.
 PARTLY = {
-    'git.useIntegratedAskPass': 'Not on Windows, where Git\'s own credential manager asks: Blood 0.0.30 has no private sockets there. Settings Sync never asks.',
+    'git.useIntegratedAskPass': 'Not on Windows, where Git\'s own credential manager asks: Blood 0.0.30 has no private sockets there.',
     'git.terminalAuthentication': 'Not on Windows, for the same reason as `git.useIntegratedAskPass`.',
     'git.addAICoAuthor': 'Goes by file: a file the Chat view\'s agent wrote counts until it\'s committed or has no changes left, where upstream looks for text that\'s still there. The line names the agent, not Copilot. `all` is the same as `chatAndAgent`, and what an agent changes from a terminal can\'t be told.',
     'workbench.experimental.modernUI': "Off by default, by choice; upstream's is on. Connected panel tabs are drawn as pills, and 28 px section headers, notification row sizes, title bar spacing and the inactive window's shade are not there.",
@@ -199,7 +199,7 @@ PARTLY = {
     'git.blame.statusBarItem.template': 'Dates are written as upstream writes them for the locales in app/src/locale_dates.blood; others, Pashto, Dzongkha, Assamese and Central Kurdish among them, get year-month-day.',
     'git.openRepositoryInParentFolders': 'A parent repository whose folder is not trusted is not offered; open and trust that folder instead.',
     'git.detectWorktrees': "A worktree outside the window's folders is listed only if its folder is trusted.",
-    'scm.repositories.selectionMode': "The keyboard reaches another repository's message box only by way of one of its rows, and a merge's ready message is filled in there once it is chosen.",
+    'explorer.autoOpenDroppedFile': 'Only files dropped within the explorer are covered: Blood 0.0.30 reserves CAP_FILE_DROP and does not deliver drops from other programs.',
     'git.branchRandomName.enable': "The word lists are CodeRed's own, and shorter.",
     'git.branchRandomName.dictionary': "The word lists are CodeRed's own, and shorter.",
     'explorer.compactFolders': 'A screen reader turned on or off is noticed within a second or two on a Mac and Linux (not tried with a real one), and within 30 seconds on Windows.',
@@ -208,7 +208,7 @@ PARTLY = {
     'files.autoGuessEncoding': "CodeRed guesses with its own detector, not upstream's jschardet, so the two can differ on short or unusual text.",
     'files.candidateGuessEncodings': "CodeRed guesses with its own detector, not upstream's jschardet, so the two can differ on short or unusual text.",
     'files.simpleDialog.selectInitialPath': 'A screen reader turned on or off is noticed within a second or two on a Mac and Linux (not tried with a real one), and within 30 seconds on Windows.',
-    'debug.allowBreakpointsEverywhere': 'There are no debugger extensions to say which languages take breakpoints; a fixed list of programming languages does.',
+    'debug.allowBreakpointsEverywhere': 'CodeRed reads `contributes.breakpoints` from installed extensions alongside a fixed list of built-in languages, because extension debug adapters do not run yet.',
     'debug.autoExpandLazyVariables': 'A screen reader turned on or off is noticed within a second or two on a Mac and Linux (not tried with a real one), and within 30 seconds on Windows.',
     'workbench.editor.mouseBackForwardToNavigate': 'Mouse buttons 4 and 5 reach CodeRed on macOS only.',
     'workbench.editor.newTabButton': 'Its menu has the text file and Markdown entries; CodeRed has no chat editor or integrated browser.',
