@@ -105,7 +105,8 @@ function offered() {
 		for (const d of open.values()) {
 			const can = Object.keys(GIVES).filter(k => fitting(k, d).length || (k === 'formatRange' && false)).map(k => GIVES[k]);
 			const letters = [...new Set(fitting('completion', d).flatMap(o => o.more[0] ?? []))];
-			note('codered/offers', { uri: d.uri.toString(), can, letters });
+			const formatters = [...new Set([...fitting('format', d), ...fitting('formatRange', d)].map(o => (o.more[0]?.value ?? '').toLowerCase()).filter(Boolean))];
+			note('codered/offers', { uri: d.uri.toString(), can, letters, formatters });
 		}
 	}, 20);
 }
@@ -393,12 +394,12 @@ async function answer(method: string, p: any, token: CancellationToken): Promise
 	switch (method) {
 		case 'textDocument/formatting': {
 			// As upstream: the one chosen in settings, or else the best fit.
-			const f = fitting('format', d); const r = f.length ? undefined : fitting('formatRange', d)[0];
+			const named = (x: Offer) => x.more[0]?.value.toLowerCase() === p.by?.toLowerCase(); const f = fitting('format', d), rs = fitting('formatRange', d); const r = f.some(named) ? undefined : rs.find(named) ?? (f.length ? undefined : rs[0]);
 			const whole = { startLineNumber: 1, startColumn: 1, endLineNumber: d.lines.length, endColumn: d.lines.at(-1)!.length + 1 };
-			const e = f.length ? await F.$provideDocumentFormattingEdits((f.find(x => x.more[0]?.value === p.by) ?? f[0]).handle, d.uri, o, token) : r && await F.$provideDocumentRangeFormattingEdits(r.handle, d.uri, whole, o, token);
+			const e = !r && f.length ? await F.$provideDocumentFormattingEdits((f.find(named) ?? f[0]).handle, d.uri, o, token) : r && await F.$provideDocumentRangeFormattingEdits(r.handle, d.uri, whole, o, token);
 			return e?.map(edit) ?? null;
 		}
-		case 'textDocument/rangeFormatting': { const f = fitting('formatRange', d)[0]; return f && (await F.$provideDocumentRangeFormattingEdits(f.handle, d.uri, range(p.range), o, token))?.map(edit); }
+		case 'textDocument/rangeFormatting': { const fs_ = fitting('formatRange', d); const f = fs_.find(x => x.more[0]?.value.toLowerCase() === p.by?.toLowerCase()) ?? fs_[0]; return f && (await F.$provideDocumentRangeFormattingEdits(f.handle, d.uri, range(p.range), o, token))?.map(edit); }
 		case 'textDocument/hover': {
 			const got = await list('hover', d, h => F.$provideHover(h, d.uri, at, undefined, token)); for (const g of got) { F.$releaseHover(g.h, g.v.id); }
 			const text = got.flatMap(g => g.v.contents.map((c: any) => c.value)).filter((t: string) => t?.trim()); return text.length ? { contents: { kind: 'markdown', value: text.join('\n\n---\n\n') }, range: got[0].v.range && back(got[0].v.range) } : null;

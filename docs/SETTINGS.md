@@ -10,7 +10,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 |---|---|---|---|---|
 | `breadcrumbs` | 33 | 1 | 0 | 0 |
 | `debug` | 33 | 2 | 0 | 0 |
-| `editor` | 238 | 15 | 3 | 40 |
+| `editor` | 239 | 15 | 3 | 40 |
 | `explorer` | 25 | 1 | 1 | 0 |
 | `files` | 26 | 3 | 0 | 0 |
 | `git` | 93 | 7 | 4 | 1 |
@@ -20,7 +20,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `window` | 18 | 7 | 4 | 4 |
 | `workbench` | 126 | 19 | 4 | 37 |
 | `zenMode` | 9 | 0 | 0 | 0 |
-| All | 667 | 57 | 16 | 87 |
+| All | 668 | 57 | 16 | 87 |
 
 ## Partly
 
@@ -292,6 +292,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.cursorSurroundingLinesStyle` | default |
 | `editor.cursorWidth` | 0 |
 | `editor.defaultColorDecorators` | auto |
+| `editor.defaultFormatter` | ? |
 | `editor.definitionLinkOpensInPeek` | false |
 | `editor.detectIndentation` | true |
 | `editor.doubleClickSelectsBlock` | true |

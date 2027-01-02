@@ -14,7 +14,9 @@ pub enum Severity { Error, Warning, Info, Hint }
 /// `raw` is how the server put it, which it wants back when asked what to do about it.
 pub struct Problem { pub range: Range, pub severity: Severity, pub message: str, pub source: str, pub raw: str = ""
     /// Code that does nothing, and code that shouldn't be used any more.
-    pub idle: bool = false, pub old: bool = false }
+    pub idle: bool = false, pub old: bool = false
+    /// From an extension that works beside the language's own server.
+    pub beside: bool = false }
 @derive(Eq, Show)
 pub struct Place { pub path: str, pub range: Range }
 @derive(Eq, Show)
@@ -219,6 +221,8 @@ priv const MODS: str = "\"declaration\",\"definition\",\"readonly\",\"static\",\
 priv const MESSAGE_MAX: u64 = 64_000_000
 
 pub struct Session {
+    /// By file, what extensions offer; see `codered/offers` in exthost/src/bridge.ts.
+    pub offers: Vec<(str, Vec<str>)> = []
     pub phase: Phase = .Starting
     /// Bytes for the server, to be taken by whoever runs it.
     pub out: Vec<u8> = []
@@ -317,6 +321,8 @@ pub fn Session.changed(mut s: Session, path: str, version: u64, text: str) {
     s.note("textDocument/didChange", "{\"textDocument\":{\"uri\":${quote(to_uri(path))},\"version\":$version},\"contentChanges\":[{\"text\":${quote(text)}}]}")
 }
 pub fn Session.saved(mut s: Session, path: str) { s.note("textDocument/didSave", "{\"textDocument\":{\"uri\":${quote(to_uri(path))}}}") }
+/// Which file is in front, for extensions.
+pub fn Session.front(mut s: Session, path: str) { s.note("codered/front", "{\"textDocument\":{\"uri\":${quote(to_uri(path))}}}") }
 pub fn Session.closed(mut s: Session, path: str) { s.note("textDocument/didClose", "{\"textDocument\":{\"uri\":${quote(to_uri(path))}}}") }
 
 priv fn at(path: str, p: Pos) -> str { "{\"textDocument\":{\"uri\":${quote(to_uri(path))}},\"position\":{\"line\":${p.line},\"character\":${p.ch}}}" }
@@ -443,9 +449,9 @@ pub fn Session.on_type(mut s: Session, path: str, at: Pos, ch: str, tab: u64, sp
     s.ask(.Format, "textDocument/onTypeFormatting", "{\"textDocument\":{\"uri\":${quote(to_uri(path))}},\"position\":{\"line\":${at.line},\"character\":${at.ch}},\"ch\":${quote(ch)},\"options\":{\"tabSize\":$tab,\"insertSpaces\":$spaces}}")
 }
 /// Formats the file, or only `part` of it.
-pub fn Session.format(mut s: Session, path: str, part: Option<Range>, tab: u64, spaces: bool) -> u64 {
+pub fn Session.format(mut s: Session, path: str, part: Option<Range>, tab: u64, spaces: bool, by: str = "") -> u64 {
     let file = "{\"textDocument\":{\"uri\":${quote(to_uri(path))}}"
-    let how = "\"options\":{\"tabSize\":$tab,\"insertSpaces\":$spaces}}"
+    let how = "${if by.is_empty() { "" } else { "\"by\":${quote(by)}," }}\"options\":{\"tabSize\":$tab,\"insertSpaces\":$spaces}}"
     match part {
         .Some(r) => s.ask(.Format, "textDocument/rangeFormatting", "$file,\"range\":{\"start\":{\"line\":${r.start.line},\"character\":${r.start.ch}},\"end\":{\"line\":${r.end.line},\"character\":${r.end.ch}}},$how")
         .None => s.ask(.Format, "textDocument/formatting", "$file,$how")
@@ -496,7 +502,7 @@ priv fn Session.take(mut s: Session, body: str) {
     let v = try { std.json.Value.parse(body)? } catch { std.json.Bad { .. } => { s.fail("The language server sent broken JSON."); return } }
     let method: Option<str> = match v.get_view("method") { .Some(m) => m.as_str(), .None => .None }
     if method is .Some(m) {
-        if v.get_view("id") is .Some(id) { s.answer(m, id.encode(), v) } else if m == "textDocument/publishDiagnostics" && v.get_view("params") is .Some(p) { s.problems(p) } else if (m == "window/logMessage" || m == "window/showMessage") && v.get_view("params") is .Some(p) { s.said(p, m == "window/showMessage") }
+        if v.get_view("id") is .Some(id) { s.answer(m, id.encode(), v) } else if m == "textDocument/publishDiagnostics" && v.get_view("params") is .Some(p) { s.problems(p) } else if (m == "window/logMessage" || m == "window/showMessage") && v.get_view("params") is .Some(p) { s.said(p, m == "window/showMessage") } else if m == "codered/offers" && v.get_view("params") is .Some(p) { s.offered(p) }
         return
     }
     let id: Option<u64> = match v.get_view("id") { .Some(i) => i.as_u64(), .None => .None }
@@ -725,6 +731,18 @@ priv fn text_of(v: std.json.Value, key: str) -> str { match v.get_view(key) { .S
 priv fn num_of(v: std.json.Value, key: str) -> u64 { match v.get_view(key) { .Some(x) => x.as_u64() ?? 0, .None => 0 } }
 priv fn pos_of(v: std.json.Value, key: str) -> Pos { match v.get_view(key) { .Some(x) => Pos { line: num_of(x, "line"), ch: num_of(x, "character") }, .None => Pos {} } }
 priv fn range_of(v: std.json.Value, key: str) -> Range { match v.get_view(key) { .Some(x) => Range { start: pos_of(x, "start"), end: pos_of(x, "end") }, .None => Range {} } }
+
+/// What extensions can do with one file now.
+priv fn Session.offered(mut s: Session, p: std.json.Value) {
+    let .Some(path) = from_uri(text_of(p, "uri")) else { return }
+    let can: Vec<str> = []
+    for what in ["can", "formatters"] { if p.get_view(what) is .Some(l) && l.is_array() { for i in 0..l.len() { if l.at_view(i) is .Some(x) && x.as_str() is .Some(w) { can.push(w.clone()) } } } }
+    s.offers = [(f.clone(), c.clone()) for (f, c) in s.offers if f != path]
+    s.offers.push((path, can))
+}
+
+/// Whether extensions have offered to do `what`, or to format by the name of an extension, for a file.
+pub fn Session.offers_for(s: Session, path: str, what: str) -> bool { for (f, can) in s.offers { if f == path { return can.contains(what) } }; false }
 
 priv fn Session.said(mut s: Session, p: std.json.Value, show: bool) {
     let text = text_of(p, "message")
