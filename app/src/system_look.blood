@@ -5,6 +5,9 @@ namespace codered
 
 /// How often it's asked again while the window has the keyboard.
 priv const LOOK_EVERY: u64 = 30_000 * MS
+/// Windows has no file to watch, so the registry is read this often while the window has the
+/// keyboard. The list of running programs, which costs more, keeps to `LOOK_EVERY`.
+priv const LOOK_EVERY_REGISTRY: u64 = 3_000 * MS
 
 /// What the system is set to. Nothing is known until `known`.
 @derive(Copy, Eq)
@@ -18,7 +21,7 @@ pub struct SystemLook {
 }
 
 /// One question to the system, and what its answer is about.
-@derive(Eq)
+@derive(Copy, Eq)
 pub enum LookAsk { Scheme, Contrast, Invert, Motion, Reader }
 
 /// Where the asking stands.
@@ -29,6 +32,8 @@ pub struct LookWatch {
     pub next: SystemLook = SystemLook {}
     /// When the system is next asked; 0 is at once.
     pub due: u64 = 0
+    /// When Windows is next asked what programs run.
+    pub reader_due: u64 = 0
     /// How the files the system keeps its choices in were last, and when they're next looked at.
     pub stamps: Vec<Option<Stamp>> = []
     pub stat_at: u64 = 0
@@ -53,6 +58,8 @@ pub fn look_questions(os: std.os.Os) -> Vec<(LookAsk, Vec<str>)> {
             [
                 (.Scheme, [reg.clone(), "query", themes.clone(), "/v", "AppsUseLightTheme"])
                 (.Contrast, [reg.clone(), "query", "HKCU\\Control Panel\\Accessibility\\HighContrast", "/v", "Flags"])
+                // What "Show animations in Windows" sets.
+                (.Motion, [reg.clone(), "query", "HKCU\\Control Panel\\Desktop", "/v", "UserPreferencesMask"])
                 // Narrator, NVDA and JAWS say nothing in the registry, but they're running.
                 (.Reader, ["C:/Windows/System32/tasklist.exe", "/FO", "CSV", "/NH"])
             ]
@@ -67,6 +74,18 @@ pub fn look_questions(os: std.os.Os) -> Vec<(LookAsk, Vec<str>)> {
             ]
         }
     }
+}
+
+/// Whether `reg query`'s line for `UserPreferencesMask` has client area animation off, which is
+/// what Chromium's `prefers-reduced-motion` reads: the second bit of the fifth byte.
+priv fn animations_off(said: str) -> Option<bool> {
+    let parts = said.split("REG_BINARY")
+    if parts.len() != 2 { return .None }
+    let hex = std.bytes.of_str(parts[1].trim())
+    if hex.len() < 10 { return .None }
+    let d = hex[9]
+    let low: u8 = if d >= '0' && d <= '9' { d - '0' } else if d >= 'a' && d <= 'f' { d - 'a' + 10 } else if d >= 'A' && d <= 'F' { d - 'A' + 10 } else { return .None }
+    .Some(low & 2 == 0)
 }
 
 /// The number at the end of `reg query`'s line for a value.
@@ -108,6 +127,10 @@ pub fn SystemLook.answer(mut l: SystemLook, os: std.os.Os, ask: LookAsk, ok: boo
             if ask is .Reader {
                 let tasks = std.text.ascii_lower_str(word)
                 l.reader = ok && (tasks.contains("\"narrator.exe\"") || tasks.contains("\"nvda.exe\"") || tasks.contains("\"jfw.exe\""))
+                return
+            }
+            if ask is .Motion {
+                if ok && animations_off(word) is .Some(off) { l.still = off }
                 return
             }
             let .Some(n) = (if ok { reg_number(word) } else { Option<u64>.None }) else { return }
@@ -210,14 +233,21 @@ pub fn App.watch_look_files(mut a: App, files: Vec<str>) needs { std.sys.Fs } {
 }
 
 /// The window got the keyboard: whatever was changed elsewhere is looked at now.
-pub fn App.ask_look_soon(mut a: App) { a.look_watch.due = 0 }
+pub fn App.ask_look_soon(mut a: App) { a.look_watch.due = 0; a.look_watch.reader_due = 0 }
 
 /// Queues the questions when they're due. The window's loop calls it; tests give the answers.
-pub fn App.ask_system_look(mut a: App) {
+pub fn App.ask_system_look(mut a: App) { a.ask_system_look_on(std.os.target()) }
+
+/// As `ask_system_look`, for a system like `os`.
+pub fn App.ask_system_look_on(mut a: App, os: std.os.Os) {
     if !a.look_watch.asked.is_empty() || a.now < a.look_watch.due { return }
-    a.look_watch.due = a.now + LOOK_EVERY
-    a.look_watch.next = SystemLook {}
-    for (ask, argv) in look_questions(std.os.target()) {
+    let registry = os is .Windows
+    a.look_watch.due = a.now + if registry && a.focused { LOOK_EVERY_REGISTRY } else { LOOK_EVERY }
+    let programs = !registry || a.now >= a.look_watch.reader_due
+    if programs { a.look_watch.reader_due = a.now + LOOK_EVERY }
+    a.look_watch.next = SystemLook { reader: !programs && a.look_watch.seen.reader }
+    for (ask, argv) in look_questions(os) {
+        if !programs && ask is .Reader { continue }
         a.errand_ids += 1
         a.look_watch.asked.push((a.errand_ids, ask))
         let dir = parent_of(argv[0])
