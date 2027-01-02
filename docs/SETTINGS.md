@@ -10,7 +10,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 |---|---|---|---|---|
 | `breadcrumbs` | 33 | 1 | 0 | 0 |
 | `debug` | 33 | 2 | 0 | 0 |
-| `editor` | 235 | 18 | 3 | 40 |
+| `editor` | 238 | 15 | 3 | 40 |
 | `explorer` | 25 | 1 | 1 | 0 |
 | `files` | 26 | 3 | 0 | 0 |
 | `git` | 93 | 7 | 4 | 1 |
@@ -18,15 +18,15 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `scm` | 29 | 1 | 0 | 2 |
 | `search` | 31 | 1 | 0 | 3 |
 | `window` | 18 | 6 | 5 | 4 |
-| `workbench` | 121 | 14 | 14 | 37 |
+| `workbench` | 122 | 13 | 14 | 37 |
 | `zenMode` | 9 | 0 | 0 | 0 |
-| All | 659 | 54 | 27 | 87 |
+| All | 663 | 50 | 27 | 87 |
 
 ## Partly
 
 | Setting | Default | What differs |
 |---|---|---|
-| `breadcrumbs.showEditorType` | true | The picker covers built-in editors only, and a comparison of pictures has no breadcrumbs, so its Set Default (Diff Only) is under Reopen Editor With. |
+| `breadcrumbs.showEditorType` | true | The picker covers built-in editors only. |
 | `debug.allowBreakpointsEverywhere` | false | There are no debugger extensions to say which languages take breakpoints; a fixed list of programming languages does. |
 | `debug.autoExpandLazyVariables` | auto | A screen reader turned on or off is noticed within a second or two on a Mac and Linux (not tried with a real one), and within 30 seconds on Windows. |
 | `editor.accessibilityPageSize` | 500 | A page of more than 20,000 bytes is cut round the cursor. |
@@ -38,14 +38,11 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.fontLigatures` | EditorFontLigatures.OFF | Only macOS turns ligatures and other font features on or off, and one setting holds for every language. |
 | `editor.fontWeight` | normal | Only four weights (regular, medium, semibold and bold), so lighter ones are drawn regular, and one weight for every language. |
 | `editor.fullwidthCharacterWidth` | font | The peek, the comparison of two texts, notebook cells and the editor of several changes still give a full-width character two columns. |
-| `editor.guides.bracketPairs` | false | The five million past which there are no pair guides counts bytes, not upstream's UTF-16 units, so some long non-ASCII files go without. |
 | `editor.minimap.markSectionHeaderRegex` | see source | The expression is run by PCRE, which refuses a lookbehind of no fixed length. |
 | `editor.pasteAs.enabled` | true | Only text and copied files are read from the clipboard: "Insert HTML" needs ui.desktop to read HTML, and copied pictures aren't offered. |
-| `editor.peekWidgetDefaultFocus` | tree | In a peek's code the keys that move, type, copy, undo and save work; suggestions, find and other editor commands don't. |
+| `editor.peekWidgetDefaultFocus` | tree | In a peek's code the keys that move, type and edit lines, comment, trim, copy, undo and save work; suggestions, find, formatting, rename and other commands that ask a language server don't. |
 | `editor.scrollOnMiddleClick` | false | The pointer keeps its shape: Blood's ui.PointerCursor has no all-scroll. |
 | `editor.selectionClipboard` | true | On Linux, as upstream, but what's selected is kept within CodeRed's window rather than in the system's primary selection. |
-| `editor.suggest.preview` | false | Inlay hints, colour squares and other decorations after the cursor are not shown on text a suggestion has taken down in a wrapped line. |
-| `editor.tabFocusMode` | false | The panel's tabs and its buttons are one stop, and buttons inside a view or the Chat view, other than its box, are not reached by Tab. |
 | `editor.wrappingStrategy` | simple | `advanced` counts a character by columns until it has been on screen and measured; notebook cells always wrap by columns. |
 | `explorer.compactFolders` | true | A screen reader turned on or off is noticed within a second or two on a Mac and Linux (not tried with a real one), and within 30 seconds on Windows. |
 | `files.autoGuessEncoding` | false | CodeRed guesses with its own detector, not upstream's jschardet, so the two can differ on short or unusual text. |
@@ -67,7 +64,6 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `window.systemColorTheme` | default | What the system is set to is looked up within 3 seconds of a change rather than at once. |
 | `window.title` | by platform | `${folderLocation}` is empty: upstream fills it from a label that a remote or an extension provides |
 | `workbench.appearanceCustomization.enabled` | false | One list of eight colours and the icons CodeRed draws stands for upstream's popup (no swatches, custom colour, emoji or name field), and only the panel's terminal list shows them. |
-| `workbench.diffEditorAssociations` |  | Only Git changes of pictures have a second comparison editor (`imagePreview.previewEditor` or `default`); comparisons from the history and elsewhere are of text. |
 | `workbench.editor.dragToOpenWindow` | true | A dragged out editor opens where it is dropped, but never moves into another window under the pointer, and where the system hides window places (Wayland) it opens wherever the system puts it. |
 | `workbench.editor.historyBasedLanguageDetection` | true | The guesser, which weighs that history, is not upstream's model. |
 | `workbench.editor.languageDetection` | true | A hand-written guesser of 36 languages stands in for the model upstream uses, and was measured only on short snippets written for it. |
@@ -329,6 +325,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.gotoLocation.multipleImplementations` | peek |
 | `editor.gotoLocation.multipleReferences` | peek |
 | `editor.gotoLocation.multipleTypeDefinitions` | peek |
+| `editor.guides.bracketPairs` | false |
 | `editor.guides.bracketPairsHorizontal` | active |
 | `editor.guides.highlightActiveBracketPair` | true |
 | `editor.guides.highlightActiveIndentation` | true |
@@ -437,6 +434,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.suggest.insertMode` | insert |
 | `editor.suggest.localityBonus` | false |
 | `editor.suggest.matchOnWordStartOnly` | true |
+| `editor.suggest.preview` | false |
 | `editor.suggest.reopenOnDelete` | false |
 | `editor.suggest.selectionMode` | always |
 | `editor.suggest.shareSuggestSelections` | false |
@@ -475,6 +473,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.suggestOnTriggerCharacters` | true |
 | `editor.suggestSelection` | first |
 | `editor.tabCompletion` | off |
+| `editor.tabFocusMode` | false |
 | `editor.tabSize` | 4 |
 | `editor.tokenColorCustomizations` | {} |
 | `editor.trimAutoWhitespace` | true |
@@ -767,6 +766,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `workbench.commandPalette.history` | 50 |
 | `workbench.commandPalette.preserveInput` | false |
 | `workbench.commandPalette.showAskInChat` | true |
+| `workbench.diffEditorAssociations` |  |
 | `workbench.editor.alwaysShowEditorActions` | false |
 | `workbench.editor.autoExpandMinimizedGroups` | true |
 | `workbench.editor.autoLockGroups` | defaultAutoLockGroupConfiguration |
