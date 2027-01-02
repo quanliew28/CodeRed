@@ -15,13 +15,16 @@ known=$(gh release list --limit 200 --json tagName,isDraft -q '.[]|[.tagName,.is
 state=$(printf '%s\n' "$known" | awk -v t="$tag" '$1 == t { print $2; exit }')
 if [ "$state" = false ]; then echo "$tag is out already"; exit 0; fi
 if [ "$state" = true ]; then echo "$tag is a draft already; publish or delete it by hand"; exit 1; fi
-for f in CodeRed-macos-arm64.zip codered-linux-x64.tar.gz codered-linux-arm64.tar.gz; do
+files="CodeRed-macos-arm64.dmg CodeRed-macos-arm64.zip"
+for a in x64 arm64; do for e in deb rpm AppImage tar.gz; do files="$files codered-linux-$a.$e"; done; done
+for f in $files; do
     [ -s "$dist/$f" ] || { echo "$f is missing"; exit 1; }
 done
-(cd "$dist" && sha256sum CodeRed-macos-arm64.zip codered-linux-x64.tar.gz codered-linux-arm64.tar.gz > SHA256SUMS.txt && cat SHA256SUMS.txt)
+(cd "$dist" && sha256sum $files > SHA256SUMS.txt && cat SHA256SUMS.txt)
 set -- --target "$commit" --title "CodeRed $version"
 # Everything before 1.0.0 is a preview.
 case "$version" in 0.*) set -- "$@" --prerelease ;; esac
-if [ -f "docs/releases/$tag.md" ]; then set -- "$@" --notes-file "docs/releases/$tag.md"; else set -- "$@" --generate-notes; fi
+if [ -f "docs/releases/$tag.md" ]; then set -- "$@" --notes-file "$PWD/docs/releases/$tag.md"; else set -- "$@" --generate-notes; fi
 if [ -n "${DRY:-}" ]; then echo "would run: gh release create $tag $*"; exit 0; fi
-gh release create "$tag" "$@" "$dist/CodeRed-macos-arm64.zip" "$dist/codered-linux-x64.tar.gz" "$dist/codered-linux-arm64.tar.gz" "$dist/SHA256SUMS.txt"
+cd "$dist"
+gh release create "$tag" "$@" $files SHA256SUMS.txt

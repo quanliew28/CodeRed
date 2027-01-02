@@ -1,6 +1,6 @@
 # Progress
 
-1 January 2027. Phase: 0.4.0 developer preview.
+1 January 2027. Phase: 0.4.1 developer preview.
 
 | Phase | State |
 |---|---|
