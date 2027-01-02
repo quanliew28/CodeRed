@@ -1,0 +1,76 @@
+/// The desktop's file dialogs on Linux: what's run, and what its answers do.
+namespace codered
+
+test "a desktop's own dialog program is looked for first" {
+    assert dialog_programs("KDE")[0] == "kdialog" && dialog_programs("ubuntu:GNOME")[0] == "zenity" && dialog_programs("")[0] == "zenity"
+    let z = dialog_command("/usr/bin/zenity", .Save { file: 1 }, "/w/a b.txt")
+    assert z.contains("--save") && z.contains("--confirm-overwrite") && z[z.len() - 1] == "--filename=/w/a b.txt"
+    let f = dialog_command("/usr/bin/zenity", .Folder, "/w/")
+    assert f.contains("--directory") && !f.contains("--multiple") && f[f.len() - 1] == "--filename=/w/"
+    let k = dialog_command("/usr/bin/kdialog", .Open, "/w/")
+    assert k.contains("--getopenfilename") && k.contains("/w/") && k.contains("--multiple") && k.contains("--separate-output")
+}
+
+priv fn App.dialog_says(mut a: App, code: u8, out: str, err: str = "") needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Env } {
+    let id = match a.file_dialog { .Some(d) => d.id, .None => 0 }
+    a.errands = [e.clone() for e in a.errands if e.id != id]
+    a.errand_done(Done { id, code, out: std.bytes.of_str(out), err: err.clone() })
+}
+
+test "files chosen in the desktop's dialog are opened, and calling it off does nothing" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        if std.os.target() is .Windows { return }
+        at_work { mut a, dir =>
+            assert (try write("$dir/one.txt", "1")).is_ok() && (try write("$dir/two two.txt", "2")).is_ok()
+            a.ask_path_with("/usr/bin/zenity", .Open)
+            assert a.errands.any({ (e: Errand) -> bool => e.lane == "dialog" }) && a.picker is .None
+            // zenity begins inside a folder only when it's given something in it.
+            let asked = a.errands[a.errands.len() - 1].argv
+            assert asked[asked.len() - 1].starts_with("--filename=$dir/") && asked[asked.len() - 1].len() > "--filename=$dir/".len()
+            // Asking again while it's open opens no second one.
+            let n = a.errands.len()
+            a.ask_path_with("/usr/bin/zenity", .Open)
+            assert a.errands.len() == n
+            let had = a.files.len()
+            a.dialog_says(0, "$dir/one.txt\n$dir/two two.txt\n$dir/gone.txt\n")
+            assert a.files.len() == had + 2 && a.file_dialog is .None
+            a.ask_path_with("/usr/bin/zenity", .Open)
+            a.dialog_says(1, "", "Gtk-WARNING: something about a theme")
+            assert a.files.len() == had + 2 && a.picker is .None && a.file_dialog is .None
+            // One that can't open gives way to our own list.
+            a.ask_path_with("/usr/bin/zenity", .Open)
+            a.dialog_says(1, "", "Gtk-WARNING: cannot open display: :9")
+            assert a.picker is .Some(_)
+            a.close_picker()
+            a.ask_path_with("/usr/bin/kdialog", .Folder)
+            a.dialog_says(255, "", "Couldn't start it")
+            assert a.picker is .Some(_)
+            a.close_picker()
+            a.ask_path_with("", .Open)
+            assert a.picker is .Some(_) && a.file_dialog is .None
+        }?
+    }
+}
+
+test "saving through the desktop's dialog writes only what was named, and calling it off keeps the text" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        if std.os.target() is .Windows { return }
+        at_work { mut a, dir =>
+            a.run(.NewFile)
+            a.types("mine")
+            let i = a.here() ?? 0
+            let file = a.files[i].id
+            a.ask_path_with("/usr/bin/zenity", .Save { file })
+            a.dialog_says(1, "")
+            assert a.files[a.index(file) ?? 0].doc.dirty() && a.files[a.index(file) ?? 0].path.is_empty()
+            a.ask_path_with("/usr/bin/zenity", .Save { file })
+            a.dialog_says(0, "$dir/new name.txt\n")
+            assert ((try std.sys.Fs.read_text("$dir/new name.txt")).ok() ?? "").starts_with("mine") && !a.files[a.index(file) ?? 0].doc.dirty()
+            // A workspace gets its ending from us, so a file with the full name was never asked about.
+            assert (try write("$dir/w.code-workspace", "kept")).is_ok()
+            a.ask_path_with("/usr/bin/zenity", .SaveSpace)
+            a.dialog_says(0, "$dir/w\n")
+            assert ((try std.sys.Fs.read_text("$dir/w.code-workspace")).ok() ?? "") == "kept"
+        }?
+    }
+}

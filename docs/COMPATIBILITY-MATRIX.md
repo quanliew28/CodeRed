@@ -284,7 +284,7 @@ PY
 | `platform.macos.app` | P0 | PARTIAL | macOS app bundle and window | Bundle is signed for this Mac only: signing for others needs an Apple Developer ID certificate; Apple silicon only |
 | `platform.macos.menus-dialogs` | P1 | PARTIAL | Native menu bar and file dialogs | Open and save panels are written but weren't tried by hand |
 | `platform.macos.signing` | P2 | NOT STARTED | Signing and notarisation |  |
-| `platform.linux.app` | P1 | PARTIAL | Linux Wayland and X11 | Builds, passes the tests and renders headless on arm64; never used in a real window |
+| `platform.linux.app` | P1 | PARTIAL | Linux Wayland and X11 | One person has run it on a real desktop (KDE Plasma on Wayland); CI types, saves and copies in a window on a virtual display; File dialogs come from kdialog or zenity, tried in a window under X11; without either, our own list |
 | `platform.windows.app` | P2 | PARTIAL | Windows 11 | Uses pinned desktop fix; Native window unverified |
 | `platform.cli.open` | P1 | TESTED | Command line open files, folders, line:column | No --diff or --merge: they're refused with a message; Text piped in with - isn't read; A window comes to the front by itself only on the Mac; Files opened from Finder don't arrive |
 | `platform.url.protocol` | P3 | NOT STARTED | URL protocol and file associations |  |

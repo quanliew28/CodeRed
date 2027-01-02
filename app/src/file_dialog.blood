@@ -1,0 +1,118 @@
+/// The desktop's own file dialogs on Linux, where the window library has none: KDE's kdialog or
+/// GNOME's zenity, run beside the window so it goes on working. Without either, or when one can't
+/// open, our own list (`App.browse`) stands in.
+namespace codered
+
+/// What's open, and what it's for.
+pub struct FileDialog { pub id: u64, pub how: Browse }
+
+priv const DIALOG_DIRS: [str; 4] = ["/usr/bin", "/usr/local/bin", "/bin", "/run/current-system/sw/bin"]
+
+/// The dialog programs to look for, the desktop's own first.
+pub fn dialog_programs(desktop: str) -> Vec<str> {
+    let d = std.text.ascii_lower_str(desktop)
+    if d.contains("kde") || d.contains("lxqt") { ["kdialog", "zenity"] } else { ["zenity", "kdialog"] }
+}
+
+/// The first of them that's installed, by full path; "" without one.
+pub fn App.dialog_program(a: App) -> str needs { std.sys.Fs } {
+    let desktop = ""
+    for (k, v) in a.environ { if k == "XDG_CURRENT_DESKTOP" { desktop = v.clone() } }
+    for name in dialog_programs(desktop) {
+        for dir in DIALOG_DIRS {
+            let path = join(dir, name)
+            if (try std.sys.Fs.stat(path)) is .Ok(s) && !(s.kind is .Dir) { return path }
+        }
+    }
+    ""
+}
+
+priv fn dialog_title(how: Browse) -> str {
+    match how {
+        .Open => "Open File"
+        .Folder => "Open Folder"
+        .Space => "Open Workspace from File"
+        .Add => "Add Folder to Workspace"
+        .Clone => "Choose a Folder to Clone Into"
+        .SaveSpace => "Save Workspace"
+        .Save { .. } => "Save As"
+    }
+}
+
+/// What to run for `how`, beginning at `start`: a folder, or the whole path of a file to save. Every
+/// argument that isn't ours is an absolute path, so none is taken for an option.
+pub fn dialog_command(program: str, how: Browse, start: str) -> Vec<str> {
+    let saving = how is .Save { .. } | .SaveSpace
+    let folder = how is .Folder | .Add | .Clone
+    let out: Vec<str> = [program.clone()]
+    if program.ends_with("kdialog") {
+        out.push("--title"); out.push(dialog_title(how))
+        if saving { out.push("--getsavefilename") } else if folder { out.push("--getexistingdirectory") } else { out.push("--getopenfilename") }
+        out.push(start.clone())
+        if how is .Open { out.push("--multiple"); out.push("--separate-output") }
+        return out
+    }
+    out.push("--file-selection"); out.push("--title=${dialog_title(how)}")
+    // Upstream's system dialogs ask before a file is replaced, and so does this one.
+    if saving { out.push("--save"); out.push("--confirm-overwrite") }
+    if folder { out.push("--directory") }
+    if how is .Open | .Add { out.push("--multiple"); out.push("--separator=\n") }
+    out.push("--filename=$start")
+    out
+}
+
+/// A file in folder `dir` to begin at: the one in front, or the first. zenity shows the folder
+/// above one that it's given, with that folder chosen, and only goes in for something inside.
+priv fn App.file_within(a: App, dir: str) -> str needs { std.sys.Fs } {
+    if a.here() is .Some(i) && !a.files[i].path.is_empty() && parent_of(a.files[i].path) == parent_of(join(dir, "x")) { return a.files[i].path.clone() }
+    let first = ""
+    for e in (try std.sys.Fs.list(dir)).ok() ?? Vec.new<std.sys.DirEntry>() {
+        if e.kind is .File && !e.name.starts_with(".") && (first.is_empty() || e.name < first) { first = e.name.clone() }
+    }
+    if first.is_empty() { dir.clone() } else { join(dir, first) }
+}
+
+/// Opens the desktop's dialog for `how`, or our own list.
+pub fn App.ask_path(mut a: App, how: Browse) needs { std.sys.Fs } {
+    let program = if std.os.target() is .Linux { a.dialog_program() } else { "" }
+    a.ask_path_with(program, how)
+}
+
+pub fn App.ask_path_with(mut a: App, program: str, how: Browse) needs { std.sys.Fs } {
+    if program.is_empty() { a.browse(how); return }
+    if a.file_dialog is .Some(d) {
+        if d.how == how { return }
+        // Whatever waits for a place to save to would wait for the wrong answer.
+        if how is .Save { .. } | .SaveSpace { a.leaving = .None }
+        a.say("A file dialog is open already. Answer it first.")
+        return
+    }
+    let start = a.browse_start(how)
+    if program.ends_with("zenity") && how is .Open | .Space { start = a.file_within(start) }
+    a.errand_ids += 1
+    a.file_dialog = .Some(FileDialog { id: a.errand_ids, how: how.clone() })
+    a.errands.push(Errand { id: a.errand_ids, lane: "dialog".clone(), argv: dialog_command(program, how, start), dir: "/", env: [], input: [] })
+}
+
+/// The dialog has been answered, called off or couldn't open. Says whether `d` was it.
+pub fn App.take_file_dialog(mut a: App, d: Done) -> bool needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let .Some(open) = a.file_dialog else { return false }
+    if open.id != d.id { return false }
+    let how = open.how.clone()
+    a.file_dialog = .None
+    a.stale = true
+    let why = std.text.ascii_lower_str(d.err)
+    if d.code > 1 || (d.code == 1 && why.contains("display") && (why.contains("open") || why.contains("connect"))) { a.browse(how); return true }
+    let paths = [clean(l) for l in std.text.from_utf8_lossy(d.out).split("\n") if l.starts_with("/")]
+    if d.code != 0 || paths.is_empty() { if how is .Save { .. } | .SaveSpace { a.leaving = .None }; return true }
+    match how {
+        .Open => for p in paths { if (try std.sys.Fs.stat(p)) is .Ok(s) && !(s.kind is .Dir) { let _ = a.open(p) } }
+        .Add => a.add_folders(paths)
+        .Space => if is_space(paths[0]) { a.open_folder(paths[0]) } else { a.say("${base_name(paths[0])} isn't a workspace. Their names end in $SPACE_END.") }
+        // The dialog asked about replacing the very file it names, and no other.
+        .Save { file } => a.save_to(file, .Some(paths[0].clone()))
+        .SaveSpace => if is_space(paths[0]) { a.save_space(paths[0]) } else { a.browse_done(how, paths[0]) }
+        .Folder | .Clone => a.browse_done(how, paths[0])
+    }
+    true
+}

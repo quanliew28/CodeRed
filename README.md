@@ -40,7 +40,7 @@ One codebase, with VS Code's own default keys for each system.
 | | Now | Before 1.0 |
 |---|---|---|
 | **macOS** | Works on Apple silicon, with a native menu bar | Signed downloads, Intel Macs |
-| **Linux** | `.deb`, `.rpm` and AppImage; passes the same tests, and CI types, saves and copies in a real window. Nobody has worked on a real desktop yet | Tried on real desktops |
+| **Linux** | `.deb`, `.rpm` and AppImage; passes the same tests, and CI types, saves and copies in a real window. One person has run it on a real desktop (KDE Plasma on Wayland) | Tried on real desktops |
 | **Windows** | Builds and passes the same tests in CI; nobody has worked in a real window yet | Tried on real desktops, packages |
 
 ## What works
