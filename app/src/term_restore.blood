@@ -1,0 +1,81 @@
+/// Terminal tabs after a restart, as upstream's persistent sessions revive them: the tab comes back
+/// with the text it had. No shell runs in it until Enter is pressed there.
+namespace codered
+
+priv const RESTORE_HINT: str = "Press Enter to start a new terminal here."
+/// More than this of one terminal's text isn't written down or read back.
+priv const HISTORY_MOST: u64 = 200_000
+
+/// Whether terminal tabs are written down, and brought back.
+pub fn App.terms_persist(a: App) -> bool { a.settings.term.persist && a.settings.term.revive != "never" && a.settings.tabbing.restore_editors }
+
+/// The id, if `page` is a terminal's whose tab can come back: not a task's or a debugger's.
+pub fn App.lasting_term(a: App, page: str) -> Option<u64> {
+    if !a.terms_persist() { return .None }
+    let .Some(id) = term_of_page(page) else { return .None }
+    for i in 0..a.terms.len() { if a.terms[i].id == id && a.terms[i].step == 0 && !a.terms[i].debug { return .Some(i) } }
+    .None
+}
+
+/// The last `terminal.integrated.persistentSessionScrollback` lines above the screen, and the screen.
+priv fn Term.history(mut t: Term, above: u64) -> str {
+    // One that was never woken keeps what it came back with.
+    if t.asleep { return t.past.clone() }
+    let total = t.screen.total_rows()
+    let most = above + t.screen.rows()
+    let lines = [l.text.clone() for l in t.lines(total - std.num.min(total, most), total) if l.text.trim() != RESTORE_HINT]
+    let end = lines.len()
+    while end > 0 && lines[end - 1].trim().is_empty() { end -= 1 }
+    let out = std.text.join(lines[..end].to_vec(), "\n")
+    let from = out.len() - std.num.min(out.len(), HISTORY_MOST)
+    while !out.is_char_boundary(from) { from += 1 }
+    out[from..].clone()
+}
+
+/// Reads each terminal's text before the session is written.
+pub fn App.note_term_histories(mut a: App) {
+    a.term_histories.clear()
+    if !a.terms_persist() { return }
+    let above = a.settings.term.persist_lines
+    for i in 0..a.terms.len() {
+        if !a.terms[i].in_editor { continue }
+        let id = a.terms[i].id
+        let text = a.terms[i].history(above)
+        a.term_histories.push((id, text))
+    }
+}
+
+pub fn App.term_history_of(a: App, id: u64) -> str { for (i, t) in a.term_histories { if i == id { return t.clone() } }; "" }
+
+/// A terminal's tab from the last run. Nothing of it is run: what the file says is only shown.
+pub fn App.revive_term(mut a: App, name: str, dir: str, history: str) {
+    a.next_term += 1
+    let t = Term { id: a.next_term, name: name.clone(), screen: vt.Terminal.with_config(vt.Config { size: a.term_grid(), scrollback: .Lines(a.settings.term_lines) }), dir: dir.clone(), in_editor: true, asleep: true }
+    t.dress(a.theme.dark, a.shades)
+    // Plain text only, so that the file can't steer the screen.
+    let clean = std.text.join([std.text.join([p.clone() for p in l.split("\x1b")], "") for l in history.replace("\r", "").split("\n")], "\n")
+    t.past = clean.clone()
+    let said = "${if clean.is_empty() { "" } else { "${clean.replace("\n", "\r\n")}\r\n" }}\x1b[2m * History restored *\r\n$RESTORE_HINT\x1b[0m"
+    t.screen.feed(std.bytes.of_str(said))
+    a.terms.push(move t)
+    let id = a.next_term
+    a.open_page("terminal:$id", name)
+}
+
+/// Enter in a terminal that came back: starts its shell, in a folder that is trusted.
+pub fn App.wake_term(mut a: App, i: u64) needs { std.sys.Fs } {
+    if !a.trusted() { a.ask_trust(true); return }
+    let l = a.term_launch(false, .None)
+    let argv: Vec<str> = [l.program.clone()]
+    for x in l.args { argv.push(x.clone()) }
+    let there = !a.terms[i].dir.is_empty() && match try std.sys.Fs.stat(a.terms[i].dir) { .Ok(s) => s.kind is .Dir, .Err(_) => false }
+    if !there { a.terms[i].dir = l.cwd.clone() }
+    a.terms[i].argv = move argv
+    a.terms[i].env = l.set.clone()
+    a.terms[i].unset = l.unset.clone()
+    a.terms[i].or = l.or.clone()
+    a.terms[i].asleep = false
+    a.terms[i].screen.feed(std.bytes.of_str("\r\n"))
+    a.typed_at = a.now
+    a.stale = true
+}

@@ -159,6 +159,9 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # Read, but not all of it does what upstream does.
 PARTLY = {
+    'terminal.integrated.enablePersistentSessions': 'Only terminals in the editor area come back, as plain text with no colours and with no shell until Enter; the panel\'s do not.',
+    'terminal.integrated.persistentSessionReviveProcess': '`onExit` and `onExitAndWindowClose` act alike, and the process is only started on Enter.',
+    'terminal.integrated.persistentSessionScrollback': 'Only for terminals in the editor area.',
     'workbench.productIconTheme': "Only CodeRed's icons with an upstream counterpart are replaced, where two of upstream's share one of ours only one is used, and woff2 fonts are not read.",
     'window.newWindowDimensions': 'Only the Mac tells where a window is, so elsewhere "inherit" and "offset" give the size alone, and "maximized" sizes the window to the free screen rather than maximizing it.',
     'window.clickThroughInactive': 'The click is told apart by coming within 100 ms of the window getting the keyboard; not tried on a real window.',

@@ -57,6 +57,7 @@ Blood 0.0.30, pinned in `workspace.blood`. `scripts/dev` lists every command; it
 - `app/src/activity_views.blood` views taken off the activity bar and `activityBar.autoHide`.
 - `app/src/picture_compare.blood` two pictures side by side, for a changed picture.
 - `app/src/md_blocks.blood` the preview's headings, GitHub alerts and tables.
+- `app/src/term_restore.blood` terminal tabs after a restart: their text, and no shell until Enter.
 - `app/src/zoom.blood` the window's zoom: `App.w` and every place are in our own points, and only `main.blood` multiplies by `a.scale`. Also `App.set_setting`, which changes settings.json and keeps its comments.
 - `app/src/textmate.blood` grammars, matched as vscode-textmate does it, injections too; `scopes.blood` scope names, their stacks and selectors; `builtin.blood` and `grammars_table.blood` (made by `scripts/grammars.py`) built-in grammars from VS Code; `needed.blood` literal pre-filters for grammar patterns. `token_theme.blood` what `tokenColors` make of a stack: `App.dress` paints it, under meanings and brackets. `faces.blood` bold and italic; `main.blood` registers the faces.
 - `app/src/tint.blood` bracket colours, worked out with the text's own in `highlight.blood`.
