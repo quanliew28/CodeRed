@@ -17,6 +17,10 @@ pub struct Proposed {
     pub off: Vec<u64> = []
     pub deeds_off: Vec<u64> = []
     pub items: Vec<Renaming> = []
+    /// The `changeAnnotations` label of each change, and which files are folded, by file and category.
+    pub labels: Vec<str> = []
+    pub shut: Vec<(u64, u64)> = []
+    pub by_type: bool = false
     /// What the files that weren't open had in them, by their path as the server names it.
     pub prints: Vec<(str, u64)> = []
     pub at: u64 = 0
@@ -25,11 +29,16 @@ pub struct Proposed {
 
 /// A line of the panel.
 @derive(Copy, Eq, Show)
-pub enum PreviewLine { Apply, Discard, Deed { d: u64 }, File { f: u64, from: u64, to: u64 }, Change { n: u64 } }
+pub enum PreviewLine { Apply, Discard, Grouping, Category { c: u64 }, Deed { d: u64 }, File { f: u64, from: u64, to: u64, c: u64 }, Change { n: u64 } }
+
+/// `c` of a file's line when the changes are grouped by file.
+priv const ANY_TYPE: u64 = 18_446_744_073_709_551_615
 
 /// Holds back the answer to a rename that wanted a preview. False when it didn't.
-pub fn App.preview_rename(mut a: App, files: Vec<(str, Vec<(codered.lsp.Range, str)>)>, whole: bool, deeds: Vec<codered.lsp.FileDeed>) -> bool needs { std.sys.Fs } {
-    let wanted = match a.work { .Some(w) => w.id == a.preview_id && w.job is .Rename, .None => false }
+pub fn App.preview_rename(mut a: App, files: Vec<(str, Vec<(codered.lsp.Range, str)>)>, whole: bool, deeds: Vec<codered.lsp.FileDeed>, notes: Vec<(str, bool)>) -> bool needs { std.sys.Fs } {
+    // A change to be confirmed is shown first, asked for or not.
+    let confirm = notes.any({ (x: (str, bool)) -> bool => x.1 })
+    let wanted = match a.work { .Some(w) => (confirm || w.id == a.preview_id) && w.job is .Rename, .None => false }
     if !wanted || !whole || (files.is_empty() && deeds.is_empty()) { return false }
     let held = std.mem.take(mut a.work)
     let .Some(work) = move held else { return false }
@@ -64,7 +73,9 @@ pub fn App.preview_rename(mut a: App, files: Vec<(str, Vec<(codered.lsp.Range, s
         let known = a.files.any({ (f: File) -> bool => f.path == real_path(path) && work.versions.any({ (v: (u64, u64)) -> bool => v.0 == f.id }) })
         if !known { prints.push((path.clone(), disk_print(path))) }
     }
-    a.proposed = .Some(Proposed { work, files: files.clone(), deeds: deeds.clone(), items: move items, prints: move prints })
+    let labels = [x.0.clone() for x in notes]
+    let off = [n for n in 0..notes.len() if notes[n].1]
+    a.proposed = .Some(Proposed { work, files: files.clone(), deeds: deeds.clone(), items: move items, prints: move prints, labels: move labels, off: move off })
     a.close_picker()
     a.dock.open = false
     a.open_dock(.Refactor)
@@ -77,18 +88,43 @@ priv fn App.named_path(a: App, named: str, asked: u64) -> str {
     match a.index(asked) { .Some(i) => a.files[i].path.clone(), .None => "" }
 }
 
+/// The category of change `n`: the label of its annotation, and "Other" without one.
+priv fn Proposed.label(p: Proposed, n: u64) -> str { if n < p.labels.len() && !p.labels[n].is_empty() { p.labels[n].clone() } else { "Other" } }
+
+/// The categories there are, in the order their changes come. Empty with no annotations, when
+/// there's nothing to group by.
+priv fn Proposed.categories(p: Proposed) -> Vec<str> {
+    let out: Vec<str> = []
+    if !p.labels.any({ (x: str) -> bool => !x.is_empty() }) { return out }
+    let n: u64 = 0
+    for f in p.files { for _ in 0..f.1.len() { let l = p.label(n); if !out.contains(l) { out.push(l) }; n += 1 } }
+    out
+}
+
+/// Whether change `n` belongs under category `c`.
+priv fn Proposed.under(p: Proposed, n: u64, c: u64, names: Vec<str>) -> bool { c >= names.len() || p.label(n) == names[c] }
+
 /// What the panel lists.
 pub fn App.preview_lines(a: App) -> Vec<PreviewLine> {
     let .Some(p) = a.proposed else { return [] }
     let out: Vec<PreviewLine> = [.Apply, .Discard]
+    let names = p.categories()
+    if !names.is_empty() { out.push(.Grouping) }
     for d in 0..p.deeds.len() { out.push(.Deed { d }) }
-    let n: u64 = 0
-    for f in 0..p.files.len() {
-        let count = p.files[f].1.len()
-        if count == 0 { continue }
-        out.push(.File { f, from: n, to: n + count })
-        for k in 0..count { out.push(.Change { n: n + k }) }
-        n += count
+    let grouped = p.by_type && !names.is_empty()
+    for g in 0..if grouped { names.len() } else { 1 } {
+        let c = if grouped { g } else { ANY_TYPE }
+        if grouped { out.push(.Category { c }) }
+        let n: u64 = 0
+        for f in 0..p.files.len() {
+            let count = p.files[f].1.len()
+            let mine = [k for k in n..n + count if p.under(k, c, names)]
+            if !mine.is_empty() {
+                out.push(.File { f, from: n, to: n + count, c })
+                if !p.shut.contains((f, c)) { for k in mine { out.push(.Change { n: k }) } }
+            }
+            n += count
+        }
     }
     out
 }
@@ -96,18 +132,25 @@ pub fn App.preview_lines(a: App) -> Vec<PreviewLine> {
 /// A line's words, and whether it's ticked.
 pub fn App.preview_words(a: App, line: PreviewLine) -> (str, str, Option<bool>) {
     let .Some(p) = a.proposed else { return ("", "", .None) }
+    let names = p.categories()
     match line {
         .Apply => ("Apply Refactoring", "", .None)
         .Discard => ("Discard Refactoring", "", .None)
+        .Grouping => (if p.by_type { "Group Changes By File" } else { "Group Changes By Type" }, "", .None)
+        .Category { c } => {
+            let some = false
+            for n in 0..p.items.len() { if p.under(n, c, names) && !p.off.contains(n) { some = true } }
+            (if c < names.len() { names[c].clone() } else { "Other" }, "", .Some(some))
+        }
         .Deed { d } => {
             let x = p.deeds[d]
             let words = match x.kind { .Make => "Create ${base_name(x.path)}", .Move => "Rename ${base_name(x.path)} to ${base_name(x.to)}", .Drop => "Delete ${base_name(x.path)}" }
             (words, x.path.clone(), .Some(!p.deeds_off.contains(d)))
         }
-        .File { f, from, to } => {
+        .File { f, from, to, c } => {
             let path = a.named_path(p.files[f].0, p.work.file)
             let some = false
-            for n in from..to { if !p.off.contains(n) { some = true } }
+            for n in from..to { if p.under(n, c, names) && !p.off.contains(n) { some = true } }
             (base_name(path), path, .Some(some))
         }
         .Change { n } => {
@@ -118,24 +161,88 @@ pub fn App.preview_words(a: App, line: PreviewLine) -> (str, str, Option<bool>) 
     }
 }
 
+/// Ticks or unticks all of `which`: off when any of them is on.
+priv fn turn(mut off: Vec<u64>, which: Vec<u64>) {
+    let any = which.any({ (n: u64) -> bool => !off.contains(n) })
+    off.retain({ (n: u64) -> bool => !which.contains(n) })
+    if any { for n in which { off.push(n) } }
+}
+
 /// Ticks or unticks the line: a file's ticks all of its changes.
 priv fn App.preview_toggle(mut a: App, line: PreviewLine) {
     let held = std.mem.take(mut a.proposed)
     let .Some(x) = move held else { return }
     let p = move x
+    let names = p.categories()
     match line {
         .Deed { d } => { if p.deeds_off.contains(d) { p.deeds_off.retain({ (n: u64) -> bool => n != d }) } else { p.deeds_off.push(d) } }
-        .File { from, to, .. } => {
-            let all_off = true
-            for n in from..to { if !p.off.contains(n) { all_off = false } }
-            p.off.retain({ (n: u64) -> bool => n < from || n >= to })
-            if !all_off { for n in from..to { p.off.push(n) } }
-        }
+        .Category { c } => { let which = [n for n in 0..p.items.len() if p.under(n, c, names)]; turn(mut p.off, which) }
+        .File { from, to, c, .. } => { let which = [n for n in from..to if p.under(n, c, names)]; turn(mut p.off, which) }
         .Change { n } => { if p.off.contains(n) { p.off.retain({ (k: u64) -> bool => k != n }) } else { p.off.push(n) } }
         _ => ()
     }
     a.proposed = .Some(move p)
     a.stale = true
+}
+
+/// Folds or unfolds a file's changes; `to` says which, and neither turns it over.
+priv fn App.preview_fold(mut a: App, f: u64, c: u64, to: Option<bool>) {
+    let held = std.mem.take(mut a.proposed)
+    let .Some(x) = move held else { return }
+    let p = move x
+    let shut = p.shut.contains((f, c))
+    let want = to ?? !shut
+    if want && !shut { p.shut.push((f, c)) } else if !want && shut { p.shut.retain({ (s: (u64, u64)) -> bool => s.0 != f || s.1 != c }) }
+    a.proposed = .Some(move p)
+    a.stale = true
+}
+
+priv fn renamed_byte(d: codered.core.Doc, p: codered.lsp.Pos) -> u64 {
+    let l = std.num.min(p.line, d.buf.line_count() - 1)
+    d.buf.line_start(l) + codered.core.utf16_to_byte(d.row_text(l), p.ch)
+}
+
+/// The text of `was` with those of `edits` made.
+priv fn after_edits(was: str, edits: Vec<(codered.lsp.Range, str)>) -> str {
+    let d = codered.core.Doc.from_str(was)
+    let changes: Vec<(u64, u64, str)> = []
+    for (r, new) in edits { changes.push((renamed_byte(d, r.start), renamed_byte(d, r.end), new.clone())) }
+    changes.sort_by({ (x: (u64, u64, str), y: (u64, u64, str)) -> Ordering => x.0.cmp(y.0) })
+    let out = ""
+    let done: u64 = 0
+    for (from, to, new) in changes {
+        if from < done || to < from || to > was.len() { continue }
+        out.push(was[done..from])
+        out.push(new)
+        done = to
+    }
+    out.push(was[done..])
+    out
+}
+
+/// The difference the ticked changes would make, every file in one tab, with change `n` in view. As
+/// upstream's bulkEditPane.ts opens its multi diff editor.
+pub fn App.preview_diff(mut a: App, n: u64) needs { std.sys.Fs } {
+    let .Some(p) = a.proposed else { return }
+    let parts: Vec<MultiPart> = []
+    let texts: Vec<(Vec<u8>, Vec<u8>)> = []
+    let first: u64 = 0
+    let chosen: Option<(u64, u64)> = .None
+    for f in 0..p.files.len() {
+        let count = p.files[f].1.len()
+        if count == 0 { continue }
+        if n >= first && n < first + count { chosen = .Some((parts.len(), p.items[n].line)) }
+        let path = real_path(a.named_path(p.files[f].0, p.work.file))
+        let was: Option<str> = .None
+        for i in 0..a.files.len() { if a.files[i].path == path { was = .Some(a.files[i].doc.buf.all()) } }
+        let old = was ?? (if (try std.sys.Fs.stat(path)) is .Ok(st) && st.len <= 8_000_000 { (try std.sys.Fs.read_text(path)).ok() ?? "" } else { "" })
+        let kept = [(p.files[f].1[k].0, p.files[f].1[k].1.clone()) for k in 0..count if !p.off.contains(first + k)]
+        let new = after_edits(old, kept)
+        parts.push(MultiPart { letter: "M", path: path.clone(), from: path.clone(), wanted: true, asked_old: 1, asked_new: 1 })
+        texts.push((std.bytes.of_str(old), std.bytes.of_str(new)))
+        first += count
+    }
+    a.show_multi_preview(move parts, texts, chosen)
 }
 
 /// Takes line `at`: with `tick` its box is turned, else what it names is shown.
@@ -148,11 +255,12 @@ pub fn App.preview_take(mut a: App, at: u64, tick: bool) needs { std.sys.Fs, std
     match lines[at] {
         .Apply => a.apply_proposed()
         .Discard => a.discard_proposed()
-        .Change { n } => {
-            if tick { a.preview_toggle(lines[at]); return }
-            let (path, line, col) = match a.proposed { .Some(p) => (a.named_path(p.files[p.items[n].file].0, p.work.file), p.items[n].line, p.items[n].col), .None => ("", 0u64, 0u64) }
-            if !path.is_empty() && a.peek(path) { a.go_to(line, col + 1) }
+        .Grouping => {
+            let held = std.mem.take(mut a.proposed)
+            if move held is .Some(x) { let p = move x; p.by_type = !p.by_type; a.proposed = .Some(move p) }
         }
+        .Change { n } => { if tick { a.preview_toggle(lines[at]) } else { a.preview_diff(n) } }
+        .File { from, f, c, .. } => { if tick { a.preview_toggle(lines[at]) } else { a.preview_diff(from) } }
         _ => a.preview_toggle(lines[at])
     }
 }
@@ -162,7 +270,11 @@ pub fn App.preview_key(mut a: App, c: str) -> bool needs { std.sys.Fs, std.os.Li
     let at = match a.proposed { .Some(p) => p.at, .None => 0 }
     if n == 0 { return false }
     let page = std.num.max((std.f32.max(a.frame().dock.h - DOCK_HEAD, 0.0) / ROW_H).to_u64(), 2) - 1
+    let line = a.preview_lines()[std.num.min(at, n - 1)]
+    // Left and right fold a file's changes, and from a change left goes to its file.
+    if line is .File { f, c: kind, .. } && (c == "left" || c == "right") { a.preview_fold(f, kind, .Some(c == "left")); return true }
     let to = match c {
+        "left" if line is .Change { .. } => { let lines = a.preview_lines(); let k = at; while k > 0 && !(lines[k] is .File { .. }) { k -= 1 }; k }
         "down" => std.num.min(at + 1, n - 1)
         "up" => at - std.num.min(at, 1)
         "pagedown" => std.num.min(at + page, n - 1)
@@ -210,6 +322,12 @@ pub fn App.paint_preview(mut a: App, list: ui.Rect) {
         if at == i { a.canvas.fill(r, if a.focus is .Dock { t.select } else { t.active }) } else if hot { a.canvas.fill(r, t.hover) }
         let (words, said, ticked) = a.preview_words(lines[i])
         let x = r.x + match lines[i] { .Change { .. } => 30.0, _ => 12.0 }
+        if lines[i] is .File { f, c, .. } {
+            let shut = match a.proposed { .Some(p) => p.shut.contains((f, c)), .None => false }
+            let arrow = rect(r.x, r.y, 12.0, ROW_H)
+            let _ = a.canvas.spot(arrow, .PreviewFold { at: i }, .Hand)
+            a.canvas.icon(arrow, if shut { "chevron.right" } else { "chevron.down" }, 8.0, t.dim)
+        }
         if ticked is .Some(on) { let _ = a.canvas.label(rect(x, r.y, 18.0, ROW_H), if on { "\u{2611}" } else { "\u{2610}" }, T_UI, t.text) }
         let from = x + if ticked is .Some(_) { 22.0 } else { 0.0 }
         let used = a.canvas.label(rect(from, r.y, std.f32.max(r.x + r.w - from - 80.0, 40.0), ROW_H), words, T_UI, t.text)
@@ -267,4 +385,10 @@ pub fn App.apply_proposed(mut a: App) needs { std.sys.Fs, std.os.Libc, std.sys.P
     a.close_dock()
     if a.put_edits(p.work, files, deeds) is .Some(why) { a.say_error(why) }
     a.stale = true
+}
+
+/// A click on a file's arrow.
+pub fn App.preview_press_fold(mut a: App, at: u64) {
+    let lines = a.preview_lines()
+    if at < lines.len() && lines[at] is .File { f, c, .. } { a.preview_fold(f, c, .None) }
 }
