@@ -170,7 +170,6 @@ PARTLY = {
     'editor.minimap.markSectionHeaderRegex': 'The expression is run by PCRE, which refuses a lookbehind of no fixed length.',
     'editor.fontWeight': 'Only four weights (regular, medium, semibold and bold), so lighter ones are drawn regular, and one weight for every language.',
     'editor.fontLigatures': 'Only macOS turns ligatures and other font features on or off, and one setting holds for every language.',
-    'editor.letterSpacing': 'Notebook cells and the editor of several changes keep the spacing set for every language.',
     'editor.fullwidthCharacterWidth': '`font` still gives a full-width character two columns, and `twoCells` centres it as if its glyph were one em wide.',
     'editor.selectionClipboard': "On Linux, as upstream, but what's selected is kept within CodeRed's window rather than in the system's primary selection.",
     'editor.scrollOnMiddleClick': "The pointer keeps its shape: Blood's ui.PointerCursor has no all-scroll.",
