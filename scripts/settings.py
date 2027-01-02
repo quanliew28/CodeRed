@@ -193,7 +193,7 @@ PARTLY = {
     'git.detectWorktrees': "A worktree outside the window's folders is listed only if its folder is trusted.",
     'git.branchRandomName.enable': "The word lists are CodeRed's own, and shorter; another name is a row of the list, not a button, and a made-up name isn't checked against branches there are.",
     'git.branchRandomName.dictionary': "The word lists are CodeRed's own, and shorter.",
-    'problems.defaultViewMode': 'The table has no quick-fix light bulb, code links or column resizing, and does not interleave two servers problems for one file by place.',
+    'problems.defaultViewMode': 'The table's light bulb goes to the problem before listing its fixes, where upstream lists them beside the bulb.',
     'workbench.list.horizontalScrolling': 'The list beside a peek, the breadcrumbs lists and the debug console do not scroll sideways.',
     'explorer.compactFolders': 'Rows stay merged when a screen reader is in use.',
     'workbench.externalBrowser': "Outside macOS a browser that starts and then fails is not noticed, so the system's does not take over.",
