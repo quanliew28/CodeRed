@@ -12,6 +12,8 @@ pub struct Over {
     pub to: u64 = 0
     /// Where exactly; what servers are asked.
     pub at: u64 = 0
+    /// An inlay hint and its part, when that's what is pointed at.
+    pub hint: Option<(u64, u64)> = .None
     /// How the text was, as an answer about other text is worthless.
     pub version: u64 = 0
     /// By a key and not by pointing.
@@ -40,6 +42,12 @@ pub fn App.hush_tip(mut a: App) { if !a.tip.is_empty() { a.stale = true }; a.tip
 /// still counts, as upstream has it.
 pub fn App.pointed(mut a: App, x: f32, y: f32) -> Option<Over> {
     let .Some(s) = a.canvas.hit(x, y) else { return .None }
+    if s.act is .InlayPart { file, at: n, part } {
+        let .Some(i) = a.index(file) else { return .None }
+        let .Some(at) = a.hint_at(file, n) else { return .None }
+        for g in 0..a.groups.len() { if inside(a.frame().groups[g].text, x, y) { return .Some(Over { file, group: g, from: at, to: at, at, version: a.files[i].doc.version, hint: .Some((n, part)) }) } }
+        return .None
+    }
     let .Text { group } = s.act else { return .None }
     if a.in_diff(group) { return .None }
     let .Some((i, k)) = a.lay(group) else { return .None }
@@ -68,7 +76,7 @@ pub fn App.point_over(mut a: App, x: f32, y: f32, m: ui.Mods) {
     if fmt.hover == "off" || (fmt.hover == "onKeyboardModifier" && !(m.ctrl || m.cmd)) { if !open { a.over = Over {} } else if !a.on_tip(x, y) { a.hush_tip() }; return }
     if open && a.on_tip(x, y) { if fmt.hover_stays { a.over.leave = 0; return } }
     let new = a.pointed(x, y)
-    if new is .Some(n) && n.file == a.over.file && n.group == a.over.group && n.at >= a.over.from && n.at <= a.over.to && a.over.to > a.over.from { a.over.leave = 0; return }
+    if new is .Some(n) && n.file == a.over.file && n.group == a.over.group && ((n.hint is .None && n.at >= a.over.from && n.at <= a.over.to && a.over.to > a.over.from) || (n.hint is .Some(h) && a.over.hint is .Some(w) && h == w)) { a.over.leave = 0; return }
     if open && fmt.hover_stays && fmt.hover_hide > 0 {
         if a.over.leave == 0 { a.over.leave = a.now + fmt.hover_hide * MS }
         return
@@ -103,6 +111,12 @@ pub fn App.hover_here(mut a: App) {
 }
 
 priv fn App.ask_over(mut a: App, i: u64) {
+    // A hint is resolved first, and then what it names is hovered.
+    if a.over.hint is .Some((n, part)) {
+        if a.resolve_hint(i, n, part, 0, 0.0, 0.0) { if a.hint_wait is .Some(w) { a.over.asked = w.id; a.over.language = w.language.clone() }; return }
+        a.ask_place(i, n, part)
+        return
+    }
     let can = a.trusted() && a.talk_of(i) is .Some(t) && (a.over.keyed || (a.talks[t].session.phase is .Ready && a.talks[t].session.can.contains("hoverProvider")))
     if !can { a.over.answered = true; return }
     let .Some(t) = a.talk_of(i) else { return }
@@ -114,6 +128,28 @@ priv fn App.ask_over(mut a: App, i: u64) {
     a.asked_at = a.now
 }
 
+/// Asks what the server says of the symbol a hint's part names.
+priv fn App.ask_place(mut a: App, i: u64, n: u64, part: u64) {
+    let place = a.hint_place(a.files[i].id, n, part)
+    if place is .Some(p) && a.trusted() && a.talk_of(i) is .Some(t) && a.talks[t].session.phase is .Ready && a.talks[t].session.can.contains("hoverProvider") {
+        a.send_now()
+        a.over.language = a.talks[t].language.clone()
+        a.over.asked = a.talks[t].session.hover(p.path, p.range.start)
+        a.asked_at = a.now
+    } else {
+        a.over.asked = 0
+        a.over.answered = true
+        a.show_over(i)
+    }
+}
+
+/// The hint pointed at has been resolved.
+pub fn App.hint_resolved(mut a: App, file: u64, n: u64, part: u64) {
+    if a.over.file != file || !(a.over.hint is .Some(h) && h == (n, part)) { return }
+    let .Some(i) = a.index(file) else { return }
+    a.ask_place(i, n, part)
+}
+
 /// An answer from a server; false when it's to another question.
 pub fn App.take_over(mut a: App, language: str, id: u64, text: str, plain: bool, range: Option<codered.lsp.Range>) -> bool {
     if id == 0 || id != a.over.asked || language != a.over.language { return false }
@@ -123,7 +159,7 @@ pub fn App.take_over(mut a: App, language: str, id: u64, text: str, plain: bool,
     a.over.plain = plain
     let .Some(i) = a.index(a.over.file) else { a.hush_tip(); return true }
     if a.files[i].doc.version != a.over.version { a.hush_tip(); return true }
-    if range is .Some(r) {
+    if range is .Some(r) && a.over.hint is .None {
         let (from, to) = (a.files[i].offset(r.start), a.files[i].offset(r.end))
         if from <= a.over.at && to >= a.over.at && to > from { a.over.from = from; a.over.to = to }
     }
@@ -134,6 +170,7 @@ pub fn App.take_over(mut a: App, language: str, id: u64, text: str, plain: bool,
 /// The problems at the place, the worst first.
 priv fn App.over_problems(a: App, i: u64) -> Vec<codered.lsp.Problem> {
     let out: Vec<codered.lsp.Problem> = []
+    if a.over.hint is .Some(_) { return out }
     for kind in [codered.lsp.Severity.Error, codered.lsp.Severity.Warning, codered.lsp.Severity.Info, codered.lsp.Severity.Hint] {
         for p in a.shown_marks(i) {
             if p.severity != kind || p.message.is_empty() { continue }
@@ -151,8 +188,9 @@ priv fn App.show_over(mut a: App, i: u64) {
     let words = [p.message.clone() for p in a.over_problems(i)]
     let long = a.long_line_warning(i)
     if !long.is_empty() { words.push("$long Don't Show Again") }
-    let follow = a.link_words(i, a.over.at)
+    let follow = if a.over.hint is .None { a.link_words(i, a.over.at) } else { "" }
     if !follow.is_empty() { words.push(follow) }
+    if a.over.hint is .Some((n, part)) { let said = a.inlay_says(a.files[i].id, n, part); if !said.is_empty() { words.push(prose_words(prose_of(said))) } }
     if !a.over.text.is_empty() { words.push(if a.over.plain { a.over.text.clone() } else { prose_words(prose_of(a.over.text)) }) }
     if !a.over.answered && a.now >= a.over.since + a.over.wait * 3 * MS && !a.over.keyed { words.push("Loading...") }
     let text = std.text.join(words, "\n").trim()
@@ -274,6 +312,10 @@ priv fn App.over_page(a: App, i: u64, max: f32) -> Page {
         a.flow(mut p, said, 0.0, max, false)
     }
     if !all.is_empty() && a.talk_of(i) is .Some(t) && a.talks[t].session.can.contains("codeActionProvider") && !a.files[i].doc.read_only { p.h += 4.0; p.add(22.0, .Acts); p.w = std.f32.max(p.w, 90.0) }
+    if a.over.hint is .Some((n, part)) {
+        let said = a.inlay_says(a.files[i].id, n, part)
+        if !said.is_empty() { if p.h > 0.0 { p.h += 4.0 }; a.flow_all(mut p, prose_of(said), max) }
+    }
     let long = a.long_line_warning(i)
     if !long.is_empty() {
         if p.h > 0.0 { p.h += 4.0; p.add(1.0, .Rule); p.h += 4.0 }
