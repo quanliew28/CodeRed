@@ -84,7 +84,7 @@ The first time you open a folder, CodeRed asks whether you trust it. Until you s
 }
 ```
 
-**Extensions that run code** need [Bun](https://bun.sh). "Extensions: Install Extensions" in the command palette searches Open VSX, checks the download against its checksum and installs it; there are commands to update and uninstall too. After the first one with code, CodeRed asks whether extension code may run (`codered.extensions.runCode`, off by default and only in your own settings). An extension can do anything you can on your computer, so its code runs only in folders you trust.
+**Extensions that run code** need [Bun](https://bun.sh). The Extensions view (Cmd+Shift+X) searches Open VSX as you type, checks the download against its checksum and installs it. It lists what is installed, and updates and uninstalls it; the command palette can too. Updates are looked for only when you ask. After the first one with code, CodeRed asks whether extension code may run (`codered.extensions.runCode`, off by default and only in your own settings). An extension can do anything you can on your computer, so its code runs only in folders you trust.
 
 It's VS Code's own extension host, so many extensions should work, but this is a first version. ESLint, Prettier, Ruff, Tailwind CSS, YAML, Even Better TOML, markdownlint and Code Spell Checker have each been tried on a sample file. Side panels, web pages, debuggers, text drawn into the editor and editor settings changed by an extension don't work yet. Where a language has a server in `codered.languageServers`, extensions add their problems, quick fixes, suggestions and hover text beside it, and format when it can't or when `editor.defaultFormatter` names one; everything else comes from the server.
 

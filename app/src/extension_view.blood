@@ -1,0 +1,334 @@
+/// The Extensions view: what's installed, read from the disk, and what Open VSX has, looked for as
+/// it's typed. `extension_shop.blood` does the installing. Upstream's is extensionsViewlet.ts.
+namespace codered
+
+/// The height of a row: a name, what it's about, and who made it with its buttons.
+pub const WARE_H: f32 = 66.0
+/// How long after the last letter Open VSX is asked.
+priv const WARE_WAIT: u64 = 500_000_000
+
+@derive(Copy, Eq)
+pub enum WareAct { Row { at: u64 }, Take { at: u64 }, Drop { at: u64 }, Space }
+
+@derive(Copy, Eq, Show)
+pub enum WareDo { View, Here, Check, Take, Drop, CopyId, Page }
+
+pub struct WareView {
+    pub typed: codered.core.Doc = field("")
+    /// What's installed, and what Open VSX found for `asked`.
+    pub here: Vec<Ware> = [],
+    pub found: Vec<Ware> = [],
+    pub asked: str = "",
+    /// The rows as they were last painted. Clicks go by these, so a late answer moves nothing under the mouse.
+    pub shown: Vec<Ware> = [],
+    pub at: Option<u64> = .None,
+    pub top: f32 = 0.0,
+    /// The errand that searches or looks for updates, 0 for none, and when to start the next search.
+    pub job: u64 = 0,
+    pub due: u64 = 0,
+    pub trouble: str = "",
+    /// What the open menu is about.
+    pub menu: Option<Ware> = .None
+}
+
+priv fn ware_row(act: WareDo, id: str, title: str, key: str) -> Command { Command { cmd: .Ware { act }, id: id.clone(), title: title.clone(), key: key.clone() } }
+
+pub fn ware_commands() -> Vec<Command> {
+    [
+        ware_row(.View, "workbench.view.extensions", "View: Show Extensions", "cmd+shift+x")
+        ware_row(.Here, "workbench.extensions.action.showInstalledExtensions", "Extensions: Show Installed Extensions", "")
+        ware_row(.Check, "workbench.extensions.action.checkForUpdates", "Extensions: Check for Extension Updates", "")
+    ]
+}
+
+priv fn same_id(a: str, b: str) -> bool { std.text.ascii_lower_str(a) == std.text.ascii_lower_str(b) }
+
+/// A manifest's text, looked up in package.nls.json when it's a `%name%`.
+priv fn worded(text: str, names: Option<std.json.Value>) -> str {
+    if text.len() < 3 || !text.starts_with("%") || !text.ends_with("%") { return text.clone() }
+    let key = text[1..text.len() - 1].clone()
+    let .Some(v) = names else { return key }
+    let said = json_s(v, key)
+    if said.is_empty() { if v.get_view(key) is .Some(x) { said = json_s(x, "message") } }
+    if said.is_empty() { key } else { said }
+}
+
+/// Reads what's installed. Runs nothing, so it works without Bun.
+pub fn App.read_wares(mut a: App) needs { std.sys.Fs } {
+    let was = std.mem.take(mut a.ware.here)
+    if a.home.is_empty() { return }
+    let dir = join(a.home, "extensions")
+    for e in (try std.sys.Fs.list(dir)).ok() ?? Vec.new<std.sys.DirEntry>() {
+        if !(e.kind is .Dir) || e.name.starts_with(".") { continue }
+        let at = join(dir, e.name)
+        let .Some(v) = read(small_text(join(at, "package.json"))) else { continue }
+        let (by, short) = (json_s(v, "publisher"), json_s(v, "name"))
+        if by.is_empty() || short.is_empty() { continue }
+        let names = read(small_text(join(at, "package.nls.json")))
+        let name = worded(json_s(v, "displayName"), names)
+        let w = Ware { id: "$by.$short", name: if name.is_empty() { short.clone() } else { name }, about: worded(json_s(v, "description"), names), version: json_s(v, "version"), here: true, ours: (try std.sys.Fs.stat(join(at, ".codered-install.json"))).is_ok() }
+        // An update that was found stays known until it's there.
+        for x in was { if same_id(x.id, w.id) && x.version == w.version { w.update = x.update.clone() } }
+        a.ware.here.push(w)
+    }
+    a.ware.here.sort_by({ (x: Ware, y: Ware) -> std.Ordering => std.text.ascii_lower_str(x.name).cmp(std.text.ascii_lower_str(y.name)) })
+    a.stale = true
+}
+
+pub fn App.open_wares(mut a: App) needs { std.sys.Fs } {
+    a.side_open = true
+    a.panel = .Wares
+    a.focus = .In { field: .Wares }
+    a.ware.typed.select_all()
+    a.read_wares()
+}
+
+/// What's typed, and the part of it that's words: `@installed` and `@updates` keep to what's here.
+priv fn App.ware_words(a: App) -> (str, bool, bool) {
+    let text = a.ware.typed.buf.all().trim().clone()
+    let (mine, old) = (text.contains("@installed"), text.contains("@updates") || text.contains("@outdated"))
+    (text.replace("@installed", "").replace("@updates", "").replace("@outdated", "").trim().clone(), mine || old, old)
+}
+
+/// The rows there are now: what's installed and fits, then what was found.
+pub fn App.ware_rows(a: App) -> Vec<Ware> {
+    let (words, mine, old) = a.ware_words()
+    let low = std.text.ascii_lower_str(words)
+    let out: Vec<Ware> = []
+    for w in a.ware.here {
+        if old && w.update.is_empty() { continue }
+        let hit = low.is_empty() || std.text.ascii_lower_str("${w.name} ${w.id} ${w.about}").contains(low)
+        // One that Open VSX finds for these words is here too, whatever its manifest says.
+        if hit || (!mine && a.ware.asked == words && a.ware.found.any({ (f: Ware) -> bool => same_id(f.id, w.id) })) { out.push(w.clone()) }
+    }
+    if mine || words.is_empty() || a.ware.asked != words { return out }
+    for f in a.ware.found { if !a.ware.here.any({ (w: Ware) -> bool => same_id(f.id, w.id) }) { out.push(f.clone()) } }
+    out
+}
+
+/// The text changed: what's here is sifted at once, and Open VSX is asked after a pause.
+pub fn App.ware_typed(mut a: App) {
+    let (words, mine, _) = a.ware_words()
+    a.ware.at = .None
+    a.ware.top = 0.0
+    a.ware.trouble = ""
+    a.ware.due = if mine || words.is_empty() || words == a.ware.asked { 0 } else { a.now + WARE_WAIT }
+    a.stale = true
+}
+
+/// Starts the search that's due, once the one before has answered.
+pub fn App.ware_tick(mut a: App) needs { std.sys.Fs } {
+    if a.ware.due == 0 || a.now < a.ware.due || a.ware.job > 0 { return }
+    a.ware.due = 0
+    let (words, mine, _) = a.ware_words()
+    if mine || words.is_empty() { return }
+    a.ware.asked = words.clone()
+    a.ware.found.clear()
+    let _ = a.ask_market(["search", words])
+}
+
+/// Asks the installer something that changes nothing, beside whatever is being installed.
+priv fn App.ask_market(mut a: App, args: Vec<str>) -> bool needs { std.sys.Fs } {
+    a.stale = true
+    let bun = a.bun()
+    a.ware.trouble = if bun.is_empty() { "Searching needs Bun, from bun.sh." } else if a.shop.program.is_empty() { "This copy of CodeRed came without what searches Open VSX." } else { "" }
+    if !a.ware.trouble.is_empty() { return false }
+    a.errand_ids += 1
+    a.ware.job = a.errand_ids
+    let argv: Vec<str> = [bun, "--no-install", a.shop.program.clone()]
+    for x in args { argv.push(x.clone()) }
+    a.errands.push(Errand { id: a.errand_ids, lane: "extensions-look".clone(), argv, dir: a.home.clone(), env: [], input: [] })
+    true
+}
+
+/// Takes in what was found, or which have updates. True when `d` was that errand.
+pub fn App.take_wares(mut a: App, d: Done) -> bool {
+    if a.ware.job == 0 || d.id != a.ware.job { return false }
+    a.ware.job = 0
+    a.stale = true
+    for line in std.text.from_utf8_lossy(d.out).lines() {
+        let .Some(v) = read(line.clone()) else { continue }
+        if v.get_view("found") is .Some(f) { a.ware.found = wares(f) }
+        if v.get_view("updates") is .Some(f) {
+            let n: u64 = 0
+            for k in 0..a.ware.here.len() {
+                a.ware.here[k].update = ""
+                for i in 0..f.len() { if f.at_view(i) is .Some(x) && same_id(json_s(x, "id"), a.ware.here[k].id) { a.ware.here[k].update = json_s(x, "version"); n += 1 } }
+            }
+            a.say_brief(if n == 0 { "All extensions are up to date." } else if n == 1 { "1 extension has an update." } else { "$n extensions have updates." })
+        }
+        if !json_s(v, "why").is_empty() { a.ware.trouble = json_s(v, "why"); a.log("Extensions", "${json_s(v, "failed")} ${json_s(v, "why")}\n") }
+    }
+    if d.code != 0 && a.ware.trouble.is_empty() { a.ware.trouble = if d.err.trim().is_empty() { "Open VSX couldn't be asked." } else { d.err.trim().clone() } }
+    true
+}
+
+pub fn App.ware_cmd(mut a: App, act: WareDo) needs { std.sys.Fs } {
+    match act {
+        .View => a.open_wares()
+        .Here => { a.open_wares(); a.ware.typed = field("@installed"); a.ware_typed() }
+        .Check => {
+            a.read_wares()
+            if a.ware.job > 0 { a.say_brief("Open VSX is being asked already."); return }
+            if !a.ask_market(["check", join(a.home, "extensions")]) { a.say_error(a.ware.trouble.clone()) }
+        }
+        .Take => if a.ware.menu is .Some(w) { a.change_ware(w, true) }
+        .Drop => if a.ware.menu is .Some(w) { a.change_ware(w, false) }
+        .CopyId => if a.ware.menu is .Some(w) { a.wants.push(.ClipSet { text: w.id.clone() }) }
+        .Page => if a.ware.menu is .Some(w) { a.ware_page(w) }
+    }
+}
+
+priv fn App.ware_page(mut a: App, w: Ware) { a.wants.push(.Link { url: "https://open-vsx.org/extension/${w.id.replace(".", "/")}" }) }
+
+/// Installs, updates or uninstalls.
+priv fn App.change_ware(mut a: App, w: Ware, take: bool) needs { std.sys.Fs } {
+    if a.run_shop(if take { "install" } else { "remove" }, [if take { "install" } else { "remove" }, join(a.home, "extensions"), w.id.clone()]) { a.shop.on = w.id.clone() }
+    a.stale = true
+}
+
+pub fn App.ware_press(mut a: App, act: WareAct, clicks: u64) needs { std.sys.Fs } {
+    a.stale = true
+    match act {
+        .Space => a.focus = .Wares
+        .Row { at } => if at < a.ware.shown.len() {
+            a.ware.at = .Some(at)
+            a.focus = .Wares
+            if clicks > 1 { a.ware_page(a.ware.shown[at].clone()) }
+        }
+        .Take { at } => if at < a.ware.shown.len() { a.ware.at = .Some(at); a.change_ware(a.ware.shown[at].clone(), true) }
+        .Drop { at } => if at < a.ware.shown.len() { a.ware.at = .Some(at); a.change_ware(a.ware.shown[at].clone(), false) }
+    }
+}
+
+pub fn App.ware_menu_items(mut a: App, act: WareAct) -> Vec<(str, Cmd)> {
+    let at = match act { .Row { at } | .Take { at } | .Drop { at } => at, .Space => return [("Check for Extension Updates", .Ware { act: .Check }), ("Update All Extensions", .ShopUpdate)] }
+    if at >= a.ware.shown.len() { return [] }
+    let w = a.ware.shown[at].clone()
+    a.ware.at = .Some(at)
+    a.focus = .Wares
+    let out: Vec<(str, Cmd)> = []
+    if !w.here { out.push(("Install", .Ware { act: .Take })) } else if w.ours {
+        if !w.update.is_empty() { out.push(("Update to ${w.update}", .Ware { act: .Take })) }
+        out.push(("Uninstall", .Ware { act: .Drop }))
+    }
+    out.push(("Open on Open VSX", .Ware { act: .Page }))
+    out.push(("Copy Extension ID", .Ware { act: .CopyId }))
+    a.ware.menu = .Some(move w)
+    out
+}
+
+pub fn App.ware_key(mut a: App, c: str) -> bool needs { std.sys.Fs } {
+    let n = a.ware.shown.len()
+    if a.focus == (Focus.In { field: .Wares }) {
+        if c == "escape" { if a.ware.typed.buf.len() == 0 { a.focus = .Editor } else { a.ware.typed = field(""); a.ware_typed() }; a.stale = true; return true }
+        if c == "enter" { if a.ware.due > 0 { a.ware.due = a.now; a.ware_tick() }; return true }
+        if c == "down" { a.focus = .Wares; if n > 0 && a.ware.at is .None { a.ware.at = .Some(0) }; a.stale = true; return true }
+        return false
+    }
+    if c == "escape" { a.focus = .Editor; a.stale = true; return true }
+    if n == 0 { return false }
+    let at = std.num.min(a.ware.at ?? 0, n - 1)
+    let to = match c {
+        "down" => std.num.min(at + 1, n - 1)
+        "up" => { if at == 0 { a.focus = .In { field: .Wares }; a.stale = true; return true }; at - 1 }
+        "home" => 0
+        "end" => n - 1
+        "enter" => { a.ware_page(a.ware.shown[at].clone()); return true }
+        _ => return false
+    }
+    a.ware.at = .Some(to)
+    let y = to.to_f32() * WARE_H
+    let h = std.f32.max(a.frame().side.h - a.head_h() - 58.0, WARE_H)
+    if y < a.ware.top { a.ware.top = y } else if y + WARE_H > a.ware.top + h { a.ware.top = y + WARE_H - h }
+    a.stale = true
+    true
+}
+
+/// How many have updates, for the badge.
+pub fn App.ware_badge(a: App) -> u64 { let n: u64 = 0; for w in a.ware.here { if !w.update.is_empty() { n += 1 } }; n }
+
+/// What a row or one of its buttons is called, for screen readers.
+pub fn App.ware_name(a: App, act: WareAct) -> str {
+    let at = match act { .Row { at } | .Take { at } | .Drop { at } => at, .Space => return "" }
+    if at >= a.ware.shown.len() { return "" }
+    let w = a.ware.shown[at]
+    match act {
+        .Take { .. } => "${if w.here { "Update" } else { "Install" }} ${w.name}"
+        .Drop { .. } => "Uninstall ${w.name}"
+        _ => "${w.name}, ${w.version}, ${ware_maker(w)}${if w.here { ", installed" } else { "" }}${if w.update.is_empty() { "" } else { ", update ${w.update}" }}. ${w.about}"
+    }
+}
+
+priv fn ware_maker(w: Ware) -> str { w.id.split(".")[0].clone() }
+
+/// 1234567 as "1.2M", as upstream's InstallCountWidget.
+fn pulls_said(n: u64) -> str {
+    if n >= 1_000_000 { "${n / 1_000_000}.${n % 1_000_000 / 100_000}M" } else if n >= 1000 { "${n / 1000}K" } else { "$n" }
+}
+
+pub fn App.paint_wares(mut a: App, at: ui.Rect) {
+    let t = a.skin(.Side)
+    a.canvas.sheet(at, .Some(t.side))
+    let _ = a.canvas.label(rect(at.x + 14.0, at.y, at.w - 66.0, a.head_h()), a.head_words("EXTENSIONS"), T_HEAD, t.dim)
+    let heads: Vec<(str, Cmd)> = [("arrow.clockwise", .Ware { act: .Check }), ("arrow.down.to.line", .ShopUpdate)]
+    for k in 0..heads.len() {
+        let r = rect(at.x + at.w - 52.0 + k.to_f32() * 22.0, at.y + 6.0, 20.0, 22.0)
+        let hot = a.canvas.spot(r, .Run { cmd: heads[k].1 }, .Hand)
+        if hot { a.canvas.fill(r, t.active, 4.0) }
+        a.canvas.icon(r, heads[k].0, 11.0, if hot { t.text } else { t.dim })
+    }
+    let fy = at.y + a.head_h() + 2.0
+    a.paint_field(rect(at.x + 10.0, fy, std.f32.max(at.w - 20.0, 40.0), 26.0), .Wares, "Search Extensions on Open VSX")
+
+    let rows = a.ware_rows()
+    let (words, mine, _) = a.ware_words()
+    let looking = !mine && !words.is_empty() && (a.ware.due > 0 || a.ware.job > 0)
+    let said = if !a.ware.trouble.is_empty() { a.ware.trouble.clone() } else if looking { "Searching Open VSX..." } else if words.is_empty() && !mine { "${a.ware.here.len()} installed" } else if rows.len() == 1 { "1 extension" } else { "${rows.len()} extensions" }
+    let _ = a.canvas.label(rect(at.x + 12.0, fy + 30.0, at.w - 24.0, 20.0), said, T_SMALL, if a.ware.trouble.is_empty() { t.dim } else { a.theme.bad })
+
+    let head = a.head_h() + 56.0
+    let list = rect(at.x, at.y + head, at.w - 1.0, std.f32.max(at.h - head, 0.0))
+    a.ware.shown = move rows
+    let n = a.ware.shown.len()
+    if a.ware.at is .Some(k) && k >= n { a.ware.at = .None }
+    a.ware.top = std.f32.clamp(a.ware.top, 0.0, std.f32.max(n.to_f32() * WARE_H - list.h, 0.0))
+    a.canvas.sheet(list, .None)
+    let _ = a.canvas.spot(list, .Ware { act: .Space }, .Arrow)
+    if n == 0 && !looking {
+        let _ = a.canvas.label(rect(list.x + 14.0, list.y + 8.0, list.w - 24.0, ROW_H), if words.is_empty() && !mine { "Search above to find extensions." } else { "No extensions found." }, T_UI, t.dim)
+    }
+    let first = (a.ware.top / WARE_H).to_u64()
+    for i in first..n {
+        let y = list.y + i.to_f32() * WARE_H - a.ware.top
+        if y >= list.y + list.h { break }
+        let w = a.ware.shown[i].clone()
+        let r = rect(list.x, y, list.w, WARE_H)
+        let hot = a.canvas.spot(r, .Ware { act: .Row { at: i } }, .Hand)
+        let sel = a.ware.at == Option<u64>.Some(i)
+        if sel && a.focus is .Wares { a.canvas.outline(r, t.active, t.accent, 0.0) } else if sel { a.canvas.fill(r, t.active) } else if hot { a.canvas.fill(r, t.hover) }
+        let (x, wide) = (r.x + 14.0, std.f32.max(r.w - 30.0, 20.0))
+        let side = if w.here { w.version.clone() } else if w.pulls > 0 { pulls_said(w.pulls) } else { "" }
+        let sw = a.canvas.width(side, T_SMALL)
+        let _ = a.canvas.label(rect(x + wide - sw, y + 5.0, sw + 2.0, 18.0), side, T_SMALL, t.dim)
+        let _ = a.canvas.label(rect(x, y + 5.0, std.f32.max(wide - sw - 8.0, 20.0), 18.0), w.name, T_BOLD, t.text)
+        let _ = a.canvas.label(rect(x, y + 23.0, wide, 18.0), w.about, T_SMALL, t.text)
+        // The buttons, from the right.
+        let right = x + wide
+        let busy = a.shop.job > 0 && same_id(a.shop.on, w.id)
+        let buttons: Vec<(str, WareAct, bool)> = []
+        if !busy {
+            if w.here && w.ours { buttons.push(("Uninstall", .Drop { at: i }, false)) }
+            if !w.here { buttons.push(("Install", .Take { at: i }, true)) } else if w.ours && !w.update.is_empty() { buttons.push(("Update", .Take { at: i }, true)) }
+        }
+        for (label, act, main) in buttons {
+            let bw = a.canvas.width(label, T_UI) + 18.0
+            a.button(rect(right - bw, y + 41.0, bw, 20.0), label, .Ware { act }, main)
+            right -= bw + 6.0
+        }
+        let who = if busy { if a.shop.doing == "remove" { "Uninstalling..." } else { "Installing..." } } else if w.here && !w.ours { "${ware_maker(w)}, added by hand" } else { ware_maker(w) }
+        let _ = a.canvas.label(rect(x, y + 42.0, std.f32.max(right - x - 4.0, 10.0), 18.0), who, T_SMALL, t.dim)
+    }
+    a.list_bar(.Wares, list, a.list_high(.Wares))
+    a.side_edge(at)
+}

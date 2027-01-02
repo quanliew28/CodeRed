@@ -1,7 +1,7 @@
 /* Finds, installs, updates and removes extensions from Open VSX. CodeRed has no way to the network
    itself, so it runs this with Bun when the person asks. Says what it did as lines of JSON.
 
-   market.js search TEXT | install DIR ID... | update DIR | remove DIR ID | list DIR */
+   market.js search TEXT | install DIR ID... | update DIR | remove DIR ID | list DIR | check DIR */
 import * as fs from 'fs';
 import * as path from 'path';
 import { createHash } from 'crypto';
@@ -100,6 +100,16 @@ async function main([what, ...rest]: string[]) {
 	}
 	const dir = rest[0]; if (!dir || !path.isAbsolute(dir)) { throw new Error('Which folder?'); }
 	if (what === 'list') { say({ here: here(dir) }); return; }
+	if (what === 'check') {
+		// A few at a time; one that can't be asked about doesn't hide the others.
+		const todo = here(dir).filter(h => h.ours), updates: object[] = []; let bad = 0, why = '';
+		await Promise.all(Array.from({ length: 6 }, async () => { for (let h; h = todo.shift();) { try {
+			const dot = h.id.indexOf('.'), at = `/api/${encodeURIComponent(h.id.slice(0, dot))}/${encodeURIComponent(h.id.slice(dot + 1))}`; let info = await json(at); const mine = platform();
+			if (info.downloads?.[mine]) { info = await json(`${at}/${mine}`); }
+			if (newer(info.version, h.version) && runs(info.engines?.vscode)) { updates.push({ id: h.id, version: info.version }); }
+		} catch (e: any) { bad++; why = e.name === 'TimeoutError' ? 'Open VSX took too long.' : e.message; } } }));
+		say({ updates }); if (bad) { say({ failed: `${bad} not checked:`, why }); } return;
+	}
 	if (what === 'remove') {
 		const h = here(dir).filter(x => same(x.id, rest[1] ?? '')); if (!h.length) { throw new Error(`${rest[1]} isn't installed.`); }
 		if (h.some(x => !x.ours)) { throw new Error(`${rest[1]} was put in by hand, so CodeRed leaves it alone. It's in ${h.find(x => !x.ours)!.dir}.`); }
