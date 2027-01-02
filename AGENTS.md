@@ -18,7 +18,7 @@ Blood 0.0.30, pinned in `workspace.blood`. `scripts/dev` lists every command; it
 ## Where things are
 
 - `core/` text buffer, documents, cursors, undo, search. No files, no windows, no permissions.
-- `core/src/doc/rows.blood` which rows lines take once wrapped or folded; `app/src/view.blood` keeps them for each editor. Positions on screen go through `Doc.place` and `Doc.at_place`, never through line numbers.
+- `core/src/doc/rows.blood` which rows lines take once wrapped or folded; `app/src/view.blood` keeps them for each editor. Positions on screen go through `Doc.place` and `Doc.at_place`, never through line numbers. Rows needn't be a line high (`Rows.heights`): between rows and pixels go through `App.row_y` and `App.y_row`, never by multiplying by the line height.
 - `core/src/doc/order.blood` names in upstream's order, for the explorer.
 - `core/src/doc/habits.blood` what Enter and typing do to indentation, by language; `habits_table.blood` is made by `scripts/habits.py`, not by hand.
 - `lsp/` the language server protocol as plain data (`session.blood`) and the process (`server.blood`).
@@ -43,7 +43,7 @@ Blood 0.0.30, pinned in `workspace.blood`. `scripts/dev` lists every command; it
 - `app/src/paste_as.blood` the ways to paste and drop (`editor.pasteAs.*`, `editor.dropIntoEditor.*`): the offers, Paste As, and the button that changes what was put in.
 - `app/src/sticky.blood` the lines kept above the text, from a server's symbols or the folds; `App.show_at` keeps the cursor clear of them.
 - `app/src/grid.blood` editors beside and below each other: `App.grid` is the tree, `App.groups` its leaves in order. Each tab has its own cursors, which wait in `Doc.asides`: whatever brings another tab or group to the front calls `App.to_group` or `App.take_view`.
-- `app/src/peek.blood` references and definitions among the lines: empty rows (`Rows.pad`) under a line, painted over. Its line is an aside of the document under the number `PEEK`.
+- `app/src/peek.blood` references and definitions among the lines: empty rows (`Rows.pad`) under a line, painted over. Its line is an aside of the document under the number `PEEK`. `peek_code.blood` the cursor and editing in the code it shows, which is the open file itself.
 - `app/src/zen.blood` zen mode, the centred layout, which parts of the window show (`a.activity_w()`, `a.tabs_h()`), the marks for problems in the explorer, and control characters.
 - `app/src/meaning.blood` colours by what a server says names mean: `Meant` of each file moves along with edits, `App.meanings` is what the theme and settings say of them, and `App.dyed` puts them under the brackets' colours.
 - `app/src/skins.blood` the palette of each part of the window, from the theme's names for it: a painter starts with `a.skin(.Side)`, not `a.theme`. `palette.blood` reads themes and those they include.

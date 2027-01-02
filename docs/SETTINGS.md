@@ -10,7 +10,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 |---|---|---|---|---|
 | `breadcrumbs` | 33 | 1 | 0 | 0 |
 | `debug` | 33 | 2 | 0 | 0 |
-| `editor` | 232 | 17 | 7 | 40 |
+| `editor` | 233 | 16 | 7 | 40 |
 | `explorer` | 25 | 1 | 1 | 0 |
 | `files` | 26 | 3 | 0 | 0 |
 | `git` | 93 | 7 | 4 | 1 |
@@ -20,7 +20,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `window` | 18 | 6 | 5 | 4 |
 | `workbench` | 118 | 15 | 16 | 37 |
 | `zenMode` | 9 | 0 | 0 | 0 |
-| All | 652 | 54 | 34 | 87 |
+| All | 653 | 53 | 34 | 87 |
 
 ## Partly
 
@@ -30,18 +30,17 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `debug.allowBreakpointsEverywhere` | false | There are no debugger extensions to say which languages take breakpoints; a fixed list of programming languages does. |
 | `debug.autoExpandLazyVariables` | auto | A screen reader turned on or off is noticed within a second or two on a Mac and Linux (not tried with a real one), and within 30 seconds on Windows. |
 | `editor.accessibilityPageSize` | 500 | A page of more than 20,000 bytes is cut round the cursor. |
-| `editor.codeLens` | true | A lens takes a whole line of its own; only server commands and showing references can be run from one. |
-| `editor.codeLensFontSize` | 0 | The row stays a line high, so large letters overlap the text. |
+| `editor.codeLens` | true | Only server commands and showing references can be run from a lens. |
 | `editor.dropIntoEditor.enabled` | true | Only files dragged from the explorer can be dropped into text, not ones from other programs. |
 | `editor.fontLigatures` | EditorFontLigatures.OFF | Only macOS turns ligatures and other font features on or off, and one setting holds for every language. |
 | `editor.fontWeight` | normal | Only four weights (regular, medium, semibold and bold), so lighter ones are drawn regular, and one weight for every language. |
 | `editor.fullwidthCharacterWidth` | font | `font` still gives a full-width character two columns, and `twoCells` centres it as if its glyph were one em wide. |
-| `editor.guides.bracketPairs` | false | In files over 5 MB only pairs that open within 500 lines above the view are drawn. |
+| `editor.guides.bracketPairs` | false | The five million past which there are no pair guides counts bytes, not upstream's UTF-16 units, so some long non-ASCII files go without. |
 | `editor.inlayHints.enabled` | on | A hint's menu opens the file a part names before looking for its declaration, type, implementations or references. |
 | `editor.letterSpacing` | 0 on macOS, else 0 | One value for every language. |
 | `editor.minimap.markSectionHeaderRegex` | see source | The expression is run by PCRE, which refuses a lookbehind of no fixed length. |
 | `editor.pasteAs.enabled` | true | Only text is read from the clipboard, so "Insert HTML" and pasting copied files or pictures as paths or links are not offered. |
-| `editor.peekWidgetDefaultFocus` | tree | The code in a peek has no cursor of its own: with "editor" the arrows scroll it. |
+| `editor.peekWidgetDefaultFocus` | tree | In a peek's code the keys that move, type, copy, undo and save work; suggestions, find and other editor commands don't. |
 | `editor.scrollOnMiddleClick` | false | The pointer keeps its shape: Blood's ui.PointerCursor has no all-scroll. |
 | `editor.selectionClipboard` | true | On Linux, as upstream, but what's selected is kept within CodeRed's window rather than in the system's primary selection. |
 | `editor.suggest.preview` | false | With the line wrapped and the cursor before its last row, only the first line of a suggestion is shown ahead, and text taken down is not wrapped again. |
@@ -273,6 +272,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.codeActions.triggerOnFocusChange` | false |
 | `editor.codeActionsOnSave` | {} |
 | `editor.codeLensFontFamily` | "" |
+| `editor.codeLensFontSize` | 0 |
 | `editor.colorDecorators` | true |
 | `editor.colorDecoratorsActivatedOn` | clickAndHover |
 | `editor.colorDecoratorsLimit` | 500 |
