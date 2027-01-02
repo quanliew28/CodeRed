@@ -159,7 +159,7 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # Read, but not all of it does what upstream does.
 PARTLY = {
-    'workbench.experimental.modernUI': "Off by default, by choice; upstream's is on. Connected panel tabs are drawn as pills, and smaller scroll bars, rounded status items, overlay corners, 28 px section headers, notification row sizes, title bar spacing and the inactive window's shade are not there.",
+    'workbench.experimental.modernUI': "Off by default, by choice; upstream's is on. Connected panel tabs are drawn as pills, and 28 px section headers, notification row sizes, title bar spacing and the inactive window's shade are not there.",
     'window.density.layout': 'The Layout Density menu and its commands are not there.',
     'workbench.modernUIFrostedGlass': 'Nothing behind is blurred: Blood 0.0.30 has no blur within a window, so pop-ups are only see-through.',
     'workbench.modernUIFrostedGlassOpacity': 'Nothing behind is blurred: Blood 0.0.30 has no blur within a window, so pop-ups are only see-through.',

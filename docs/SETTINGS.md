@@ -78,7 +78,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `workbench.editor.preferHistoryBasedLanguageDetection` | false | The guesser, which weighs that history, is not upstream's model. |
 | `workbench.editor.tabActionReserveSpace` | true | With it off, a clean tab under the pointer shows its button over the end of its name rather than growing. |
 | `workbench.editorAssociations` |  | Only the text editor (`default`), the notebook editor, the Markdown preview and the picture preview can be named; upstream's Markdown Editor and its audio and video players are not there. |
-| `workbench.experimental.modernUI` | true | Off by default, by choice; upstream's is on. Connected panel tabs are drawn as pills, and smaller scroll bars, rounded status items, overlay corners, 28 px section headers, notification row sizes, title bar spacing and the inactive window's shade are not there. |
+| `workbench.experimental.modernUI` | true | Off by default, by choice; upstream's is on. Connected panel tabs are drawn as pills, and 28 px section headers, notification row sizes, title bar spacing and the inactive window's shade are not there. |
 | `workbench.modernUIFrostedGlass` | true | Nothing behind is blurred: Blood 0.0.30 has no blur within a window, so pop-ups are only see-through. |
 | `workbench.modernUIFrostedGlassOpacity` | see source | Nothing behind is blurred: Blood 0.0.30 has no blur within a window, so pop-ups are only see-through. |
 | `workbench.productIconTheme` | see source | Only CodeRed's icons with an upstream counterpart are replaced, where two of upstream's share one of ours only one is used, and woff2 fonts are not read. |
