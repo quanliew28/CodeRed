@@ -13,14 +13,14 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor` | 239 | 15 | 3 | 40 |
 | `explorer` | 25 | 1 | 1 | 0 |
 | `files` | 26 | 3 | 0 | 0 |
-| `git` | 93 | 7 | 4 | 1 |
+| `git` | 93 | 10 | 1 | 1 |
 | `problems` | 6 | 0 | 0 | 0 |
 | `scm` | 29 | 1 | 0 | 2 |
 | `search` | 31 | 1 | 0 | 3 |
 | `window` | 18 | 7 | 4 | 4 |
 | `workbench` | 126 | 19 | 4 | 37 |
 | `zenMode` | 9 | 0 | 0 | 0 |
-| All | 668 | 57 | 16 | 87 |
+| All | 668 | 60 | 13 | 87 |
 
 ## Partly
 
@@ -48,6 +48,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `files.autoGuessEncoding` | false | CodeRed guesses with its own detector, not upstream's jschardet, so the two can differ on short or unusual text. |
 | `files.candidateGuessEncodings` | [] | CodeRed guesses with its own detector, not upstream's jschardet, so the two can differ on short or unusual text. |
 | `files.simpleDialog.selectInitialPath` | auto | A screen reader turned on or off is noticed within a second or two on a Mac and Linux (not tried with a real one), and within 30 seconds on Windows. |
+| `git.addAICoAuthor` | off | Goes by file: a file the Chat view's agent wrote counts until it's committed or has no changes left, where upstream looks for text that's still there. The line names the agent, not Copilot. `all` is the same as `chatAndAgent`, and what an agent changes from a terminal can't be told. |
 | `git.blame.editorDecoration.enabled` | false | The hover has no avatar and no link to the commit on the web, which upstream's GitHub extension adds. |
 | `git.blame.editorDecoration.template` | see source | Dates are written as upstream writes them for the locales in app/src/locale_dates.blood; others, Pashto, Dzongkha, Assamese and Central Kurdish among them, get year-month-day. |
 | `git.blame.statusBarItem.template` | ${authorName} (${authorDateAgo}) | Dates are written as upstream writes them for the locales in app/src/locale_dates.blood; others, Pashto, Dzongkha, Assamese and Central Kurdish among them, get year-month-day. |
@@ -55,6 +56,8 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `git.branchRandomName.enable` | false | The word lists are CodeRed's own, and shorter. |
 | `git.detectWorktrees` | false | A worktree outside the window's folders is listed only if its folder is trusted. |
 | `git.openRepositoryInParentFolders` | prompt | A parent repository whose folder is not trusted is not offered; open and trust that folder instead. |
+| `git.terminalAuthentication` | true | Not on Windows, for the same reason as `git.useIntegratedAskPass`. |
+| `git.useIntegratedAskPass` | true | Not on Windows, where Git's own credential manager asks: Blood 0.0.30 has no private sockets there. Settings Sync never asks. |
 | `scm.repositories.selectionMode` | multiple | The keyboard reaches another repository's message box only by way of one of its rows, and a merge's ready message is filled in there once it is chosen. |
 | `search.ripgrep.maxThreads` | 0 | How many files are read at once; the matching stays on one thread, and 0 means one, which is fastest here. |
 | `window.autoDetectColorScheme` | false | A change is noticed within a second or two on a Mac and Linux and within 3 seconds on Windows while the window has the keyboard, not tried with a real change. |
@@ -292,7 +295,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.cursorSurroundingLinesStyle` | default |
 | `editor.cursorWidth` | 0 |
 | `editor.defaultColorDecorators` | auto |
-| `editor.defaultFormatter` | ? |
+| `editor.defaultFormatter` | null |
 | `editor.definitionLinkOpensInPeek` | false |
 | `editor.detectIndentation` | true |
 | `editor.doubleClickSelectsBlock` | true |
@@ -926,10 +929,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 
 | Setting | Default |
 |---|---|
-| `git.addAICoAuthor` | off |
 | `git.confirmCommittedDelete` | true |
-| `git.terminalAuthentication` | true |
-| `git.useIntegratedAskPass` | true |
 
 ### window
 

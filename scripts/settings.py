@@ -159,6 +159,9 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # Read, but not all of it does what upstream does.
 PARTLY = {
+    'git.useIntegratedAskPass': 'Not on Windows, where Git\'s own credential manager asks: Blood 0.0.30 has no private sockets there. Settings Sync never asks.',
+    'git.terminalAuthentication': 'Not on Windows, for the same reason as `git.useIntegratedAskPass`.',
+    'git.addAICoAuthor': 'Goes by file: a file the Chat view\'s agent wrote counts until it\'s committed or has no changes left, where upstream looks for text that\'s still there. The line names the agent, not Copilot. `all` is the same as `chatAndAgent`, and what an agent changes from a terminal can\'t be told.',
     'workbench.experimental.modernUI': "Off by default, by choice; upstream's is on. Connected panel tabs are drawn as pills, and 28 px section headers, notification row sizes, title bar spacing and the inactive window's shade are not there.",
     'window.density.layout': 'The Layout Density menu and its commands are not there.',
     'workbench.modernUIFrostedGlass': 'Nothing behind is blurred: Blood 0.0.30 has no blur within a window, so pop-ups are only see-through.',
@@ -291,7 +294,7 @@ def read_by_codered():
     return names
 
 # Registered by code the extractor doesn't follow; read from it by hand.
-BY_HAND = {'files.hotExit': 'onExit', **{'editor.gotoLocation.multiple' + k: 'peek' for k in ('Declarations', 'Definitions', 'Implementations', 'References', 'TypeDefinitions')}}
+BY_HAND = {'editor.defaultFormatter': 'null', 'files.hotExit': 'onExit', **{'editor.gotoLocation.multiple' + k: 'peek' for k in ('Declarations', 'Definitions', 'Implementations', 'References', 'TypeDefinitions')}}
 
 def shown(d):
     if d is None: return ''

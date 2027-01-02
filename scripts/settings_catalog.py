@@ -68,6 +68,7 @@ NAMED = {
 # Settings of our own, which upstream has no words for.
 OURS = {
     'codered.extensions.runCode': ['boolean', 'false', '', 'user', 'Let installed extensions run their code, in folders you trust. It needs Bun. An extension can do anything you can on this computer.'],
+    'editor.defaultFormatter': ['string', 'null', '', '', 'Defines a default formatter which takes precedence over all other formatter settings. Must be the identifier of an extension contributing a formatter.'],
 }
 
 def main(root):

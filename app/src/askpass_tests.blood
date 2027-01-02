@@ -1,0 +1,174 @@
+/// Signing in to Git. Every password here is made up, and nothing reaches a server.
+namespace codered
+
+/// What Git's helper writes to the window.
+priv fn ask_at(a: App, line: str) -> Option<std.os.Fd> needs { std.os.Libc } {
+    match try std.os.unix_connect(a.pass.socket) { .Ok(fd) => { let _ = try std.os.write_all(fd, std.bytes.of_str(line)); .Some(move fd) }, .Err(_) => .None }
+}
+priv fn heard(fd: std.os.Fd) -> str needs { std.os.Libc } {
+    let buf: [u8; 256] = [0; 256]
+    match try std.os.read(fd, mut buf[..]) { .Ok(n) => std.text.from_utf8_lossy(buf[0..n]), .Err(_) => "error" }
+}
+priv fn App.pass_turns(mut a: App, desk: std.os.Fd, mut callers: Vec<PassCaller>) needs { std.os.Libc } { for _ in 0..6 { a.run_desk(desk, mut callers) } }
+priv fn App.pass_asking(a: App) -> str { match a.picker { .Some(p) => "${p.asking} ${p.hint}", .None => "" } }
+
+test "git.useIntegratedAskPass asks in a box that hides passwords and hands the answer to Git" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            if std.os.target() is .Windows { return }
+            a.program = "/nowhere/codered"
+            let room = "/tmp/codered-test-${std.os.current_pid()}-${std.sys.Clock.now()}"
+            let desk = a.open_desk(room)
+            let callers: Vec<PassCaller> = []
+            assert desk is .Some(_)
+            if desk is .Some(d) {
+                    // A name is shown, a password isn't, and it's said nowhere else.
+                    match move ask_at(a, "https Username for 'https://example.invalid': \n") { .None => assert false, .Some(fd) => {
+                        a.pass_turns(d, mut callers)
+                        assert a.pass_asking() == "pass:name Git: Username for 'https://example.invalid':"
+                        a.types("sam"); a.keys("enter")
+                        a.pass_turns(d, mut callers)
+                        assert heard(fd) == "+sam\n"
+                        let _ = try std.os.close(move fd)
+                    } }
+                    match move ask_at(a, "https Password for 'https://sam@example.invalid': \n") { .None => assert false, .Some(fd) => {
+                        a.pass_turns(d, mut callers)
+                        assert a.pass_asking().starts_with("pass:secret")
+                        a.types(" made up ")
+                        a.paint()
+                        assert a.picker is .Some(p) && p.picks[0].label == "*********" && !a.shows("made up") && !a.shows(" made up ")
+                        a.keys("enter")
+                        a.pass_turns(d, mut callers)
+                        assert heard(fd) == "+ made up \n" && a.picker is .None
+                        assert !a.logs.any({ (l: Log) -> bool => std.text.join(l.lines.clone(), "\n").contains("made up") })
+                        let _ = try std.os.close(move fd)
+                    } }
+                    // Closed without an answer: Git is told nothing.
+                    match move ask_at(a, "ssh Enter passphrase for key '/k': \n") { .None => assert false, .Some(fd) => {
+                        a.pass_turns(d, mut callers)
+                        assert a.pass_asking().starts_with("pass:secret")
+                        a.keys("escape")
+                        a.pass_turns(d, mut callers)
+                        assert heard(fd) == "" && a.pass.asks.is_empty()
+                        let _ = try std.os.close(move fd)
+                    } }
+                    // A new server: its fingerprint, and yes or no.
+                    match move ask_at(a, "ssh The authenticity of host 'h' can't be established.\rED25519 key fingerprint is SHA256:abc.\rAre you sure you want to continue connecting (yes/no/[fingerprint])? \n") { .None => assert false, .Some(fd) => {
+                        a.pass_turns(d, mut callers)
+                        assert a.question is .Some(q) && q.detail.contains("SHA256:abc") && q.answers.len() == 2
+                        a.answer(1)
+                        a.pass_turns(d, mut callers)
+                        assert heard(fd) == "+no\n" && a.question is .None
+                        let _ = try std.os.close(move fd)
+                    } }
+                    // Git went away: so does the box.
+                    match move ask_at(a, "https Password for 'https://x': \n") { .None => assert false, .Some(fd) => {
+                        a.pass_turns(d, mut callers)
+                        assert a.pass_asking().starts_with("pass:secret")
+                        let _ = try std.os.close(move fd)
+                        a.pass_turns(d, mut callers)
+                        assert a.picker is .None && a.pass.asks.is_empty() && callers.is_empty()
+                    } }
+                    // Nonsense isn't shown.
+                    match move ask_at(a, "what is this\n") { .None => assert false, .Some(fd) => {
+                        a.pass_turns(d, mut callers)
+                        assert a.picker is .None && heard(fd) == ""
+                        let _ = try std.os.close(move fd)
+                    } }
+            }
+            end_desk(move desk, move callers, a.pass.socket.clone())
+            assert (try std.sys.Fs.stat(room)).is_err()
+        }?
+    }
+}
+
+priv fn env_names(v: Vec<(str, str)>) -> str { std.text.join([x.0.clone() for x in v], " ") }
+
+test "git.terminalAuthentication, git.useIntegratedAskPass and git.enabled say who may ask" {
+    let a = App.new("")
+    assert a.askpass_env(false).is_empty()
+    a.pass.socket = "/s"; a.pass.scripts = "/p"
+    assert env_names(a.askpass_env(false)) == "GIT_ASKPASS CODERED_ASKPASS_SOCKET CODERED_ASKPASS_PROGRAM SSH_ASKPASS SSH_ASKPASS_REQUIRE"
+    assert env_names(a.askpass_env(true)) == "GIT_ASKPASS CODERED_ASKPASS_SOCKET CODERED_ASKPASS_PROGRAM"
+    a.settings = Settings.parse("{ \"git.terminalAuthentication\": false }")
+    assert a.askpass_env(true).is_empty() && !a.askpass_env(false).is_empty()
+    a.settings = Settings.parse("{ \"git.useIntegratedAskPass\": false }")
+    assert a.askpass_env(true).is_empty() && a.askpass_env(false).is_empty()
+    a.settings = Settings.parse("{ \"git.enabled\": false }")
+    assert a.askpass_env(true).is_empty() && a.askpass_env(false).is_empty()
+    // A fetch nobody asked for never opens the box.
+    a.settings = Settings.parse("{}")
+    let _ = a.git(.AutoFetch, ["fetch"], [], "fetch")
+    let _ = a.git(.Command, ["fetch"])
+    assert !a.errands[0].env.any({ (e: (str, str)) -> bool => e.0 == "GIT_ASKPASS" }) && a.errands[1].env.any({ (e: (str, str)) -> bool => e.0 == "GIT_ASKPASS" })
+}
+
+test "a question from Git can't dress up, and only a user name is shown while typed" {
+    assert plain_question("a\u{202E}b\u{1b}[31mc\n d ") == "ab[31mc\n d"
+    assert !asks_secret("https", "Username for 'https://h': ") && asks_secret("https", "Password for 'https://h': ") && asks_secret("ssh", "username?") && asks_secret("https", "Token: ")
+    assert is_yes_no("ssh", "sure (yes/no/[fingerprint])?") && !is_yes_no("https", "sure (yes/no)?")
+}
+
+/// With `CODERED_TRY_PROGRAM` naming a built CodeRed, all of it: Git, the script, the program and the box.
+test "Git itself signs in through the box" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        let program = std.sys.Env.var("CODERED_TRY_PROGRAM") ?? ""
+        if program.is_empty() || std.os.target() is .Windows { return }
+        at_work { mut a, dir =>
+            a.gt_repo(dir)
+            a.program = program.clone()
+            let desk = a.open_desk("/tmp/codered-test-${std.os.current_pid()}-${std.sys.Clock.now()}")
+            let callers: Vec<PassCaller> = []
+            let live: Vec<Running> = []
+            let _ = a.git(.Was, ["-c", "credential.helper=", "credential", "fill"], std.bytes.of_str("protocol=https\nhost=example.invalid\n\n"), "try")
+            a.errands[a.errands.len() - 1].argv = ["sh", "-c", "git -c credential.helper= credential fill > '$dir/said'"]
+            let end = std.sys.Clock.now() + 15_000 * MS
+            let told: u64 = 0
+            while told < 2 && std.sys.Clock.now() < end {
+                a.run_errands(mut live)
+                if desk is .Some(d) { a.run_desk(d, mut callers) }
+                if a.pass_asking().starts_with("pass:name") { a.types("sam"); a.keys("enter"); told += 1 }
+                if a.pass_asking().starts_with("pass:secret") { a.types("made up"); a.keys("enter"); told += 1 }
+                std.sys.Clock.sleep(std.time.millis(5))
+            }
+            while !live.is_empty() && std.sys.Clock.now() < end { a.run_errands(mut live); if desk is .Some(d) { a.run_desk(d, mut callers) }; std.sys.Clock.sleep(std.time.millis(5)) }
+            end_errands(move live)
+            end_desk(move desk, move callers, a.pass.socket.clone())
+            let said = (try got("$dir/said")).ok() ?? ""
+            assert said.contains("username=sam\n") && said.contains("password=made up\n")
+        }?
+    }
+}
+
+test "git.addAICoAuthor credits the agent for what it wrote, once" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            a.gt_repo(dir)
+            a.chat.agent = "Claude Code"
+            // Off unless it's asked for.
+            a.ai_wrote("$dir/a.txt")
+            a.gt_commit(dir, "one"); a.gt_calm()
+            assert sh(dir, ["log", "-1", "--format=%B"]) == "one" && a.ai_files.is_empty()
+            a.gt_with("{ \"git.enableSmartCommit\": true, \"git.addAICoAuthor\": \"chatAndAgent\" }")
+            a.ai_wrote("$dir/a.txt")
+            a.gt_commit(dir, "two"); a.gt_calm()
+            assert sh(dir, ["log", "-1", "--format=%B"]) == "two\n\nCo-authored-by: Claude Code <noreply@anthropic.com>"
+            // The next one is the person's own.
+            a.gt_commit(dir, "three"); a.gt_calm()
+            assert sh(dir, ["log", "-1", "--format=%B"]) == "three"
+            // Taken back, nothing of it is left.
+            a.ai_wrote("$dir/a.txt")
+            assert (try write("$dir/a.txt", "x\n")).is_ok()
+            a.gt_refresh()
+            let _ = sh(dir, ["checkout", "--", "a.txt"])
+            a.gt_refresh()
+            assert a.ai_files.is_empty()
+            // A file that isn't in the commit credits nobody.
+            a.ai_wrote("$dir/b.txt")
+            a.gt_commit(dir, "four"); a.gt_calm()
+            assert sh(dir, ["log", "-1", "--format=%B"]) == "four" && a.ai_files.len() == 1
+        }?
+    }
+    assert co_author("My <Agent>\n2") == "Co-authored-by: My Agent2 <my-agent2@agent.invalid>"
+    assert co_author("") == "Co-authored-by: AI <ai@agent.invalid>"
+}

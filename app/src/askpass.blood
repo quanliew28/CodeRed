@@ -1,0 +1,200 @@
+/// Signing in to Git: `git.useIntegratedAskPass` and `git.terminalAuthentication`, as upstream's
+/// askpass.ts. Git runs a small script when it needs a name, a password or a key's passphrase; the
+/// script runs this program again (`--askpass`), which asks the window over a private socket and
+/// prints what was typed.
+///
+/// What's typed is handed straight on. It's never saved, logged or written to a file, which
+/// upstream's own script does for a moment. Only its owner can reach the socket. Windows has no
+/// such sockets here, so there Git keeps to its credential manager.
+namespace codered
+
+priv const ASK_MAX: u64 = 8_000
+
+/// A question of Git's. `kind` is "https" or "ssh"; `shown` once it's on screen.
+pub struct PassAsk { pub id: u64, pub kind: str, pub words: str, pub shown: bool = false }
+
+/// Questions that wait, answers on their way, and what Git is told so that it asks here.
+pub struct PassDesk { pub asks: Vec<PassAsk> = [], pub said: Vec<(u64, Option<str>)> = [], pub socket: str = "", pub scripts: str = "" }
+
+/// Somebody at the socket.
+pub struct PassCaller { id: u64, fd: std.os.Fd, got: Vec<u8> = [], asked: bool = false }
+
+/// What's typed for these is never shown.
+pub fn is_hushed(asking: str) -> bool { asking == "task:password" || asking == "pass:secret" }
+
+/// Git's question without what could fool a reader: control characters, and more than a screenful.
+pub fn plain_question(words: str) -> str {
+    let out = ""
+    for c in words.chars() { if c == '\n' || (c >= 32 && c != 127 && !(c >= 0x80 && c < 0xA0) && !(c >= 0x202A && c <= 0x202E) && !(c >= 0x2066 && c <= 0x2069)) { out.push(std.text.from_scalar(c)) }; if out.len() > 2000 { break } }
+    out.trim().clone()
+}
+
+pub fn is_yes_no(kind: str, words: str) -> bool { kind == "ssh" && words.contains("(yes/no") }
+/// Everything is taken for a secret except what Git calls a user name.
+pub fn asks_secret(kind: str, words: str) -> bool { !(kind == "https" && std.text.ascii_lower_str(words.trim()).starts_with("username")) }
+
+// --- the helper --------------------------------------------------------------------------------------
+
+/// The part Git runs: 0 with the answer printed, 1 when there was none.
+pub fn askpass(kind: str, words: str, socket: str) -> u8 needs { std.os.Libc, std.sys.Stdio } {
+    if socket.is_empty() || !(kind == "https" || kind == "ssh") { return 1 }
+    match try ask_window(kind, words, socket) { .Ok(.Some(said)) => { if (try std.sys.Stdio.write_out("$said\n")).is_ok() { 0 } else { 1 } }, _ => 1 }
+}
+
+priv fn ask_window(kind: str, words: str, socket: str) -> Option<str> needs { std.os.Libc } fails { std.os.Errno } {
+    let fd = std.os.unix_connect(socket)?
+    defer { let _ = try std.os.close(move fd) }
+    std.os.write_all(fd, std.bytes.of_str("$kind ${words.replace("\n", "\r")}\n"))?
+    let got: Vec<u8> = []
+    let buf: [u8; 1024] = [0; 1024]
+    loop {
+        let n = std.os.read(fd, mut buf[..])?
+        if n == 0 { break }
+        for k in 0..n { got.push(buf[k]) }
+        if got.len() > ASK_MAX { return .None }
+    }
+    // "+" and the answer, or nothing at all.
+    if got.len() < 2 || got[0] != '+' || got[got.len() - 1] != '\n' { return .None }
+    .Some(std.text.from_utf8_lossy(got.view_of()[1..got.len() - 1]))
+}
+
+// --- the window's side -------------------------------------------------------------------------------
+
+priv fn script(kind: str) -> str { "#!/bin/sh\n# Git runs this to ask CodeRed for a password.\nexec \"$$CODERED_ASKPASS_PROGRAM\" --askpass $kind \"$$1\"\n" }
+
+/// Puts the two scripts in `dir`, only for their owner.
+priv fn put_scripts(dir: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    if (try std.sys.Fs.make_dir_all(dir)).is_err() { return false }
+    for (name, kind) in [("askpass.sh", "https"), ("ssh-askpass.sh", "ssh")] {
+        let path = join(dir, name)
+        if (try std.sys.Fs.write_atomic(path, std.bytes.of_str(script(kind)))).is_err() || (try make_runnable(path)).is_err() { return false }
+    }
+    true
+}
+
+priv fn make_runnable(path: str) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer { let _ = try std.os.close(move fd) }
+    std.sys.set_file_mode(fd, 0o700)?
+}
+
+/// Begins to listen in `room`, a new folder that only its owner can enter.
+pub fn App.open_desk(mut a: App, room: str) -> Option<std.os.Fd> needs { std.sys.Fs, std.os.Libc } {
+    let scripts = join(a.shared(), "askpass")
+    if a.home.is_empty() || a.program.is_empty() || !put_scripts(scripts) { return .None }
+    if (try std.sys.Fs.create_dir_mode(room, 0o700)).is_err() { return .None }
+    let at = join(room, "s")
+    match try std.os.unix_listen_with_mode(at, 8, 0o600) {
+        .Ok(fd) => {
+            let _ = try std.os.set_nonblocking(fd)
+            a.pass.socket = at
+            a.pass.scripts = scripts
+            .Some(move fd)
+        }
+        .Err(_) => { let _ = try std.sys.Fs.remove_tree(room); .None }
+    }
+}
+
+/// What a program is told so that its Git asks here; nothing when the settings say not.
+pub fn App.askpass_env(a: App, terminal: bool) -> Vec<(str, str)> {
+    let g = a.settings.git_opts.more
+    if a.pass.socket.is_empty() || !a.settings.git || !g.ask_pass || (terminal && !g.terminal_sign_in) { return [] }
+    let out: Vec<(str, str)> = [("GIT_ASKPASS", join(a.pass.scripts, "askpass.sh")), ("CODERED_ASKPASS_SOCKET", a.pass.socket.clone()), ("CODERED_ASKPASS_PROGRAM", a.program.clone())]
+    // In a terminal SSH can ask for itself, and upstream leaves it to.
+    if !terminal { out.push(("SSH_ASKPASS", join(a.pass.scripts, "ssh-askpass.sh"))); out.push(("SSH_ASKPASS_REQUIRE", "force")) }
+    out
+}
+
+/// Each turn: takes in who asks, and hands over what was answered.
+pub fn App.run_desk(mut a: App, listener: std.os.Fd, mut callers: Vec<PassCaller>) needs { std.os.Libc } {
+    if callers.len() < 8 && (try std.os.unix_accept(listener)) is .Ok(fd) {
+        let _ = try std.os.set_nonblocking(fd)
+        a.errand_ids += 1
+        callers.push(PassCaller { id: a.errand_ids, fd: move fd })
+    }
+    let over: Vec<u64> = []
+    for i in 0..callers.len() {
+        let id = callers[i].id
+        let buf: [u8; 1024] = [0; 1024]
+        match try std.os.read(callers[i].fd, mut buf[..]) {
+            .Ok(n) => if n == 0 { over.push(id) } else if !callers[i].asked { for k in 0..n { callers[i].got.push(buf[k]) } }
+            .Err(e) => if e.code != std.os.EAGAIN { over.push(id) }
+        }
+        if callers[i].got.len() > ASK_MAX { over.push(id) }
+        if !callers[i].asked && callers[i].got.contains('\n') {
+            callers[i].asked = true
+            let line = std.text.from_utf8_lossy(callers[i].got).split("\n")[0].clone()
+            let kind = line.split(" ")[0].clone()
+            let rest = line[std.num.min(kind.len() + 1, line.len())..].clone()
+            if kind != "https" && kind != "ssh" { over.push(id); continue }
+            a.pass.asks.push(PassAsk { id, kind: kind.clone(), words: plain_question(rest.replace("\r", "\n")) })
+        }
+    }
+    for (id, said) in std.mem.take(mut a.pass.said) {
+        for i in 0..callers.len() { if callers[i].id == id && said is .Some(t) { let _ = try std.os.write_all(callers[i].fd, std.bytes.of_str("+$t\n")) } }
+        over.push(id)
+    }
+    let i: u64 = 0
+    while i < callers.len() {
+        if !over.contains(callers[i].id) { i += 1; continue }
+        // Git went away, so its question goes too.
+        let id = callers[i].id
+        if a.pass.asks.any({ (x: PassAsk) -> bool => x.id == id }) { a.forget_pass(id) }
+        if (try callers.remove(i)) is .Ok(c) { let PassCaller { fd, .. } = move c; let _ = try std.os.close(move fd) }
+    }
+    a.show_pass()
+}
+
+/// At the end: nobody gets an answer any more.
+pub fn end_desk(move listener: Option<std.os.Fd>, move callers: Vec<PassCaller>, socket: str) needs { std.os.Libc, std.sys.Fs } {
+    end_callers(move callers)
+    match move listener { .Some(fd) => { let _ = try std.os.close(move fd); let _ = try std.sys.Fs.remove(socket); let _ = try std.sys.Fs.remove_tree(parent_of(socket)) }, .None => () }
+}
+
+priv fn end_callers(move live: Vec<PassCaller>) needs { std.os.Libc } {
+    match std.Vec.into_empty(move live) {
+        .Ok(_) => ()
+        .Err(some) => {
+            let rest = move some
+            let got = try rest.pop()
+            match move got { .Ok(c) => { let PassCaller { fd, .. } = move c; let _ = try std.os.close(move fd) }, .Err(_) => () }
+            end_callers(move rest)
+        }
+    }
+}
+
+// --- asking ------------------------------------------------------------------------------------------
+
+priv fn App.pass_on_show(a: App) -> bool { (a.picker is .Some(p) && p.asking.starts_with("pass:")) || (a.question is .Some(q) && q.answers.len() == 2 && q.answers[0].1 is .PassYes) }
+
+/// Shows the question that's first, once nothing else is being asked. One that was closed without an
+/// answer has none.
+pub fn App.show_pass(mut a: App) {
+    if a.pass.asks.is_empty() { return }
+    if a.pass.asks[0].shown { if !a.pass_on_show() { a.answer_pass(move .None) }; return }
+    if a.picker is .Some(_) || a.question is .Some(_) { return }
+    a.pass.asks[0].shown = true
+    let ask = a.pass.asks[0].clone()
+    a.stale = true
+    if is_yes_no(ask.kind, ask.words) {
+        a.question = .Some(Question { file: 0, title: "Are you sure you want to continue connecting?", detail: ask.words, answers: [("Yes", .PassYes), ("No", .PassNo)] })
+        return
+    }
+    let secret = asks_secret(ask.kind, ask.words)
+    a.picker = .Some(Picker { field: field(""), fixed: true, asking: if secret { "pass:secret" } else { "pass:name" }, hint: "Git: ${ask.words.split("\n")[0].trim()}" })
+    a.focus = .In { field: .Palette }
+    a.refill()
+}
+
+pub fn App.answer_pass(mut a: App, move said: Option<str>) {
+    if a.pass.asks.is_empty() { return }
+    if (try a.pass.asks.remove(0)) is .Ok(x) { a.pass.said.push((x.id, said)) }
+    a.stale = true
+}
+
+/// Takes question `id` off the screen and out of the list.
+priv fn App.forget_pass(mut a: App, id: u64) {
+    if a.pass.asks[0].id == id && a.pass.asks[0].shown && a.pass_on_show() { if a.picker is .Some(_) { a.close_picker() } else { a.question = .None } }
+    a.pass.asks = [x.clone() for x in a.pass.asks if x.id != id]
+    a.stale = true
+}
