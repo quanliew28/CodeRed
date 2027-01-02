@@ -18,9 +18,9 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `scm` | 28 | 2 | 0 | 2 |
 | `search` | 30 | 0 | 2 | 3 |
 | `window` | 18 | 6 | 5 | 4 |
-| `workbench` | 112 | 19 | 21 | 34 |
+| `workbench` | 113 | 20 | 16 | 37 |
 | `zenMode` | 9 | 0 | 0 | 0 |
-| All | 636 | 63 | 44 | 84 |
+| All | 637 | 64 | 39 | 87 |
 
 ## Partly
 
@@ -28,7 +28,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 |---|---|---|
 | `breadcrumbs.showEditorType` | true | The picker covers built-in editors only, and a comparison has no Set Default (Diff Only). |
 | `debug.allowBreakpointsEverywhere` | false | There are no debugger extensions to say which languages take breakpoints; a fixed list of programming languages does. |
-| `debug.autoExpandLazyVariables` | auto | `auto` never expands: CodeRed is not told whether a screen reader is on. |
+| `debug.autoExpandLazyVariables` | auto | A screen reader turned on or off is noticed within a second or two on a Mac and Linux (not tried with a real one), and within 30 seconds on Windows. |
 | `debug.console.fontFamily` | default | Rows with characters outside ASCII in a font of your own are wrapped by an estimate. |
 | `editor.accessibilityPageSize` | 500 | A page of more than 20,000 bytes is cut round the cursor. |
 | `editor.codeLens` | true | A lens takes a whole line of its own; only server commands and showing references can be run from one. |
@@ -43,14 +43,14 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.minimap.markSectionHeaderRegex` | see source | The expression is run by PCRE, which refuses a lookbehind of no fixed length. |
 | `editor.peekWidgetDefaultFocus` | tree | The code in a peek has no cursor of its own: with "editor" the arrows scroll it. |
 | `editor.rename.enablePreview` | true | The Refactor Preview opens the file at a change instead of showing the difference, and has no folding or grouping of its list. |
-| `editor.scrollOnMiddleClick` | false | The pointer doesn't change shape to show the direction. |
+| `editor.scrollOnMiddleClick` | false | The pointer keeps its shape: Blood's ui.PointerCursor has no all-scroll. |
 | `editor.selectionClipboard` | true | On Linux, as upstream, but what's selected is kept within CodeRed's window rather than in the system's primary selection. |
 | `editor.suggest.preview` | false | Where text follows the cursor on its line, only the first line of a suggestion is shown ahead; upstream takes the text down with the rest. |
 | `editor.tabFocusMode` | false | Tab only goes to the side bar or the panel, not through every control. |
-| `explorer.compactFolders` | true | Rows stay merged when a screen reader is in use. |
+| `explorer.compactFolders` | true | A screen reader turned on or off is noticed within a second or two on a Mac and Linux (not tried with a real one), and within 30 seconds on Windows. |
 | `files.autoGuessEncoding` | false | CodeRed guesses with its own detector, not upstream's jschardet, so the two can differ on short or unusual text. |
 | `files.candidateGuessEncodings` | [] | CodeRed guesses with its own detector, not upstream's jschardet, so the two can differ on short or unusual text. |
-| `files.simpleDialog.selectInitialPath` | auto | `auto` never selects: CodeRed is not told whether a screen reader is on. |
+| `files.simpleDialog.selectInitialPath` | auto | A screen reader turned on or off is noticed within a second or two on a Mac and Linux (not tried with a real one), and within 30 seconds on Windows. |
 | `git.blame.editorDecoration.enabled` | false | The hover has no avatar and no link to the commit on the web, which upstream's GitHub extension adds. |
 | `git.blame.editorDecoration.template` | see source | Dates are written as the system's locale does for about a dozen languages, and year-month-day for others. |
 | `git.blame.statusBarItem.template` | ${authorName} (${authorDateAgo}) | Dates are written as the system's locale does for about a dozen languages, and year-month-day for others. |
@@ -64,12 +64,13 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `problems.defaultViewMode` | tree | The table has no quick-fix light bulb, code links or column resizing, and does not interleave two servers problems for one file by place. |
 | `scm.repositories.explorer` | false | Which groups and folders under a repository are open is not remembered between runs. |
 | `scm.repositories.selectionMode` | multiple | There is one message box and commit button, for the chosen repository; a line of another one switches to it. |
-| `window.autoDetectColorScheme` | false | A change of the system's colours is noticed when the window gets the keyboard or within 30 seconds, not at once. |
-| `window.autoDetectHighContrast` | true | A change is noticed when the window gets the keyboard or within 30 seconds; on Windows, light or dark goes by the apps' theme. |
+| `window.autoDetectColorScheme` | false | A change is noticed within a second or two on a Mac and Linux (by the system's settings file, not tried with a real change), and within 30 seconds on Windows. |
+| `window.autoDetectHighContrast` | true | A change is noticed within a second or two on a Mac and Linux but within 30 seconds on Windows, where light or dark goes by the apps' theme. |
 | `window.clickThroughInactive` | true | The click is told apart by coming within 100 ms of the window getting the keyboard; not tried on a real window. |
 | `window.newWindowDimensions` | default | Only the Mac tells where a window is, so elsewhere "inherit" and "offset" give the size alone, and "maximized" sizes the window to the free screen rather than maximizing it. |
-| `window.systemColorTheme` | default | What the system is set to is looked up when the window gets the keyboard or within 30 seconds of a change. |
+| `window.systemColorTheme` | default | What the system is set to is looked up within a second or two of a change on a Mac and Linux, and within 30 seconds on Windows. |
 | `window.title` | by platform | `${folderLocation}` is empty: upstream fills it from a label that a remote or an extension provides |
+| `workbench.activityBar.autoHide` | false | The primary side bar's views can't be unpinned, so only the secondary side bar, which holds Chat alone, ever has just one. |
 | `workbench.editor.autoLockGroups` | defaultAutoLockGroupConfiguration | Only the text editor (`default`) and the notebook editor exist to be listed. |
 | `workbench.editor.defaultBinaryEditor` | "" | Only `default` and `jupyter-notebook` can open a binary file without asking. |
 | `workbench.editor.dragToOpenWindow` | true | A dragged out editor opens in a new window, not where it is dropped or in a window under the pointer. |
@@ -80,9 +81,9 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `workbench.editor.newWindowDimensions` | default | Maximized windows on macOS only, and a file with unsaved text can be moved into a new window but not copied. |
 | `workbench.editor.preferHistoryBasedLanguageDetection` | false | The guesser is not upstream's model, and history is one list for all folders. |
 | `workbench.editorAssociations` |  | Only the text editor (`default`) and the notebook editor can be named. |
-| `workbench.externalBrowser` |  | Outside macOS a browser that starts and then fails is not noticed, so the system's does not take over. |
 | `workbench.list.horizontalScrolling` | false | The list beside a peek, the breadcrumbs lists and the debug console do not scroll sideways. |
-| `workbench.reduceMotion` | auto | On Windows the system's choice is not read, and a change elsewhere takes up to 30 seconds to be noticed. |
+| `workbench.productIconTheme` | see source | Only CodeRed's icons with an upstream counterpart are replaced, where two of upstream's share one of ours only one is used, and woff2 fonts are not read. |
+| `workbench.reduceMotion` | auto | On Windows the system's choice is not read; elsewhere a change is noticed within a second or two. |
 | `workbench.secondarySideBar.defaultVisibility` | visibleInWorkspace | The secondary side bar holds the Chat view only; while the setting is not set and no agent is configured it stays closed, and a new installation does not show it in an empty window. |
 | `workbench.settings.openDefaultKeybindings` | false | The default shortcuts file lists CodeRed's own commands and keys, without `when` conditions. |
 | `workbench.settings.openDefaultSettings` | false | The defaults and the user's file are two editor groups, not one split editor, and list only the settings CodeRed reads; defaults that differ between systems or are made by code are mostly left out. |
@@ -172,11 +173,14 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `workbench.experimental.cloudChanges.partialMatches.enabled` | cloud changes need an online service |
 | `workbench.experimental.share.enabled` | only extensions that run code use it |
 | `workbench.externalUriOpeners` | only extensions that run code use it |
+| `workbench.hover.reducedDelay` | only the chat's list of sessions uses it |
 | `workbench.panel.output` | part of workbench.view.showQuietly |
 | `workbench.remoteIndicator.showExtensionRecommendations` | only extensions that run code use it |
 | `workbench.settings.enableNaturalLanguageSearch` | needs an AI service |
 | `workbench.settings.showAISearchToggle` | needs an AI service |
+| `workbench.tree.autoCollapseCheckedFolders` | only extensions that run code use it |
 | `workbench.view.showQuietly` | only extensions that run code use it |
+| `workbench.welcomePage.experimentalOnboarding` | needs an AI service |
 | `workbench.welcomePage.walkthroughs.openOnInstall` | only extensions that run code use it |
 
 ## Supported
@@ -812,6 +816,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `workbench.editor.useModal` | some |
 | `workbench.editor.wrapTabs` | false |
 | `workbench.editorLargeFileConfirmation` | see source |
+| `workbench.externalBrowser` |  |
 | `workbench.hover.delay` | isMacintosh ? 1500: 500 |
 | `workbench.iconTheme` | Seti |
 | `workbench.layoutControl.enabled` | true |
@@ -931,7 +936,6 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 
 | Setting | Default |
 |---|---|
-| `workbench.activityBar.autoHide` | false |
 | `workbench.appearanceCustomization.enabled` | false |
 | `workbench.diffEditorAssociations` |  |
 | `workbench.editor.experimental.emptyEditorHintOpenInMarkdownEditor` | false |
@@ -941,14 +945,10 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `workbench.experimental.modernUIEditorTabStyle` | ModernUIEditorTabStyle.Connected |
 | `workbench.experimental.modernUIUppercaseViewHeaders` | false |
 | `workbench.fontAliasing` | default |
-| `workbench.hover.reducedDelay` | 500 |
 | `workbench.modernUIFrostedGlass` | true |
 | `workbench.modernUIFrostedGlassOpacity` | see source |
-| `workbench.productIconTheme` | see source |
 | `workbench.reduceTransparency` | off |
 | `workbench.sash.autoHideGrippers` | true |
 | `workbench.sash.autoHideGrippersDelay` | 2000 |
 | `workbench.sizeCustomizations` | {} |
-| `workbench.tree.autoCollapseCheckedFolders` | false |
-| `workbench.welcomePage.experimentalOnboarding` | true |
 | `workbench.welcomePage.preferReducedMotion` | false |

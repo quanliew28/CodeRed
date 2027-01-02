@@ -13,11 +13,13 @@ pub struct SystemLook {
     pub dark: bool = true
     pub contrast: bool = false
     pub still: bool = false
+    /// A screen reader is on.
+    pub reader: bool = false
 }
 
 /// One question to the system, and what its answer is about.
 @derive(Eq)
-pub enum LookAsk { Scheme, Contrast, Invert, Motion }
+pub enum LookAsk { Scheme, Contrast, Invert, Motion, Reader }
 
 /// Where the asking stands.
 pub struct LookWatch {
@@ -27,6 +29,9 @@ pub struct LookWatch {
     pub next: SystemLook = SystemLook {}
     /// When the system is next asked; 0 is at once.
     pub due: u64 = 0
+    /// How the files the system keeps its choices in were last, and when they're next looked at.
+    pub stamps: Vec<Option<Stamp>> = []
+    pub stat_at: u64 = 0
 }
 
 /// The programs that answer, on each system.
@@ -39,6 +44,7 @@ pub fn look_questions(os: std.os.Os) -> Vec<(LookAsk, Vec<str>)> {
                 (.Contrast, ["/usr/bin/defaults", "read", "com.apple.universalaccess", "increaseContrast"])
                 (.Invert, ["/usr/bin/defaults", "read", "com.apple.universalaccess", "whiteOnBlack"])
                 (.Motion, ["/usr/bin/defaults", "read", "com.apple.universalaccess", "reduceMotion"])
+                (.Reader, ["/usr/bin/defaults", "read", "com.apple.universalaccess", "voiceOverOnOffKey"])
             ]
         }
         .Windows => {
@@ -47,6 +53,8 @@ pub fn look_questions(os: std.os.Os) -> Vec<(LookAsk, Vec<str>)> {
             [
                 (.Scheme, [reg.clone(), "query", themes.clone(), "/v", "AppsUseLightTheme"])
                 (.Contrast, [reg.clone(), "query", "HKCU\\Control Panel\\Accessibility\\HighContrast", "/v", "Flags"])
+                // Narrator, NVDA and JAWS say nothing in the registry, but they're running.
+                (.Reader, ["C:/Windows/System32/tasklist.exe", "/FO", "CSV", "/NH"])
             ]
         }
         _ => {
@@ -55,6 +63,7 @@ pub fn look_questions(os: std.os.Os) -> Vec<(LookAsk, Vec<str>)> {
                 (.Scheme, [gsettings.clone(), "get", "org.gnome.desktop.interface", "color-scheme"])
                 (.Contrast, [gsettings.clone(), "get", "org.gnome.desktop.a11y.interface", "high-contrast"])
                 (.Motion, [gsettings.clone(), "get", "org.gnome.desktop.interface", "enable-animations"])
+                (.Reader, [gsettings.clone(), "get", "org.gnome.desktop.a11y.applications", "screen-reader-enabled"])
             ]
         }
     }
@@ -92,14 +101,20 @@ pub fn SystemLook.answer(mut l: SystemLook, os: std.os.Os, ask: LookAsk, ok: boo
                 .Scheme => { l.known = true; l.dark = ok && word == "Dark" }
                 .Contrast | .Invert => l.contrast = l.contrast || on
                 .Motion => l.still = on
+                .Reader => l.reader = on
             }
         }
         .Windows => {
+            if ask is .Reader {
+                let tasks = std.text.ascii_lower_str(word)
+                l.reader = ok && (tasks.contains("\"narrator.exe\"") || tasks.contains("\"nvda.exe\"") || tasks.contains("\"jfw.exe\""))
+                return
+            }
             let .Some(n) = (if ok { reg_number(word) } else { Option<u64>.None }) else { return }
             match ask {
                 .Scheme => { l.known = true; l.dark = n == 0 }
                 .Contrast | .Invert => l.contrast = n % 2 == 1
-                .Motion => ()
+                .Motion | .Reader => ()
             }
         }
         _ => {
@@ -108,6 +123,7 @@ pub fn SystemLook.answer(mut l: SystemLook, os: std.os.Os, ask: LookAsk, ok: boo
                 .Scheme => { l.known = true; l.dark = word.contains("dark") }
                 .Contrast | .Invert => l.contrast = word == "true"
                 .Motion => l.still = word == "false"
+                .Reader => l.reader = word == "true"
             }
         }
     }
@@ -144,6 +160,8 @@ pub fn App.motion_reduced(a: App) -> bool { a.settings.chrome.reduce_motion == "
 /// The system is like this now: the colours follow where the settings say so.
 pub fn App.system_is(mut a: App, now: SystemLook) needs { std.sys.Fs } {
     if now == a.look_watch.seen { return }
+    // The explorer's rows are merged only without a screen reader.
+    if now.reader != a.look_watch.seen.reader { a.told.tree = true }
     a.look_watch.seen = now
     a.stale = true
     let want = a.settings.chrome.theme_for(a.settings.chosen_theme, now)
@@ -157,15 +175,38 @@ pub fn App.system_is(mut a: App, now: SystemLook) needs { std.sys.Fs } {
 pub fn App.keep_look(a: App) needs { std.sys.Fs } {
     let s = a.look_watch.seen
     if a.shared().is_empty() || !s.known { return }
-    let _ = try std.sys.Fs.write_atomic(join(a.shared(), "system-look"), std.bytes.of_str("${if s.dark { "dark" } else { "light" }} ${s.contrast} ${s.still}\n"))
+    let _ = try std.sys.Fs.write_atomic(join(a.shared(), "system-look"), std.bytes.of_str("${if s.dark { "dark" } else { "light" }} ${s.contrast} ${s.still} ${s.reader}\n"))
 }
 
 pub fn App.recall_look(mut a: App) needs { std.sys.Fs } {
     if a.shared().is_empty() { return }
     let .Some(text) = (try std.sys.Fs.read_text(join(a.shared(), "system-look"))).ok() else { return }
     let w = [x.clone() for x in text.trim().split(" ")]
-    if w.len() != 3 { return }
-    a.look_watch.seen = SystemLook { known: true, dark: w[0] == "dark", contrast: w[1] == "true", still: w[2] == "true" }
+    if w.len() < 3 || w.len() > 4 { return }
+    a.look_watch.seen = SystemLook { known: true, dark: w[0] == "dark", contrast: w[1] == "true", still: w[2] == "true", reader: w.len() == 4 && w[3] == "true" }
+}
+
+/// `editor.accessibilitySupport` is always "auto" here: a screen reader counts when one is on.
+pub fn App.reader_on(a: App) -> bool { a.look_watch.seen.reader }
+
+/// Where a Mac and GNOME keep what's asked about above. Windows keeps it in the registry.
+pub fn look_files(os: std.os.Os, home: str, config: str) -> Vec<str> {
+    match os {
+        .MacOs => if home.is_empty() { [] } else { [join(home, "Library/Preferences/.GlobalPreferences.plist"), join(home, "Library/Preferences/com.apple.universalaccess.plist")] }
+        .Windows => []
+        _ => if !config.is_empty() { [join(config, "dconf/user")] } else if home.is_empty() { [] } else { [join(home, ".config/dconf/user")] }
+    }
+}
+
+/// Once a second: a change to one of those files is asked about at once, without waiting for the
+/// next round.
+pub fn App.watch_look_files(mut a: App, files: Vec<str>) needs { std.sys.Fs } {
+    if a.now < a.look_watch.stat_at { return }
+    a.look_watch.stat_at = a.now + 1000 * MS
+    let now: Vec<Option<Stamp>> = []
+    for f in files { now.push((try stamp_of(f)).ok()) }
+    if !a.look_watch.stamps.is_empty() && now != a.look_watch.stamps { a.look_watch.due = 0 }
+    a.look_watch.stamps = now
 }
 
 /// The window got the keyboard: whatever was changed elsewhere is looked at now.
@@ -194,7 +235,7 @@ pub fn App.take_system_look(mut a: App, d: Done) -> bool needs { std.sys.Fs } {
     if a.look_watch.asked.is_empty() {
         let now = a.look_watch.next
         // A system that couldn't be asked says nothing, and what was seen before stays.
-        if now.known || now.contrast || now.still {
+        if now.known || now.contrast || now.still || now.reader {
             let changed = now != a.look_watch.seen
             a.system_is(now)
             if changed { a.keep_look() }
