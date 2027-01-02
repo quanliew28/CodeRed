@@ -179,7 +179,7 @@ PARTLY = {
     'workbench.tree.indent': 'the explorer only; its folder marks take the room they always did',
     'window.title': '`${folderLocation}` is empty: upstream fills it from a label that a remote or an extension provides',
     'editor.guides.bracketPairs': "The five million past which there are no pair guides counts bytes, not upstream's UTF-16 units, so some long non-ASCII files go without.",
-    'editor.suggest.preview': "In a wrapped line, what is taken down to the suggestion's last line is not wrapped again, and neither are the suggestion's own lines.",
+    'editor.suggest.preview': 'Inlay hints, colour squares and other decorations after the cursor are not shown on text a suggestion has taken down in a wrapped line.',
     'editor.codeLens': "A lens can run the server's commands, CodeRed's own and going to places it names; not a command only the server's VS Code extension has.",
     'editor.peekWidgetDefaultFocus': "In a peek's code the keys that move, type, copy, undo and save work; suggestions, find and other editor commands don't.",
     'git.blame.editorDecoration.enabled': "The hover has no avatar and no link to the commit on the web, which upstream's GitHub extension adds.",
