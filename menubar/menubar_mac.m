@@ -5,6 +5,7 @@
 // Modifiers: 1 Command, 2 Shift, 4 Option, 8 Control. "=App" is the program's own menu. Items for a
 // menu that is there already go after what it holds.
 #import <AppKit/AppKit.h>
+#import <objc/runtime.h>
 #include <stdint.h>
 
 @interface CodeRedMenus : NSObject <NSMenuDelegate>
@@ -163,4 +164,53 @@ uint32_t codered_menubar_take(void) {
     uint32_t n = (uint32_t)g_menus.chosen.firstObject.unsignedIntValue;
     [g_menus.chosen removeObjectAtIndex:0];
     return n;
+}
+
+// The toolkit never asks for the arrow: where it should be one, the system keeps whatever was there
+// last, and the field that's typed in has an I-beam of its own. So its views ask here instead.
+static int g_shape = 0;
+
+static NSCursor *shape_cursor(void) {
+    switch (g_shape) {
+        case 1: return NSCursor.pointingHandCursor;
+        case 2: return NSCursor.IBeamCursor;
+        case 3: return NSCursor.resizeLeftRightCursor;
+        case 4: return NSCursor.resizeUpDownCursor;
+        default: return NSCursor.arrowCursor;
+    }
+}
+
+static void shape_rects(NSView *view, SEL _cmd) { if (!NSIsEmptyRect(view.bounds)) [view addCursorRect:view.bounds cursor:shape_cursor()]; }
+static void shape_update(NSView *view, SEL _cmd, NSEvent *e) { [shape_cursor() set]; }
+
+static Class g_views[2];
+
+static void invalidate_shape(NSView *view) {
+    for (int i = 0; i < 2; i++) if (g_views[i] && [view isKindOfClass:g_views[i]]) [view.window invalidateCursorRectsForView:view];
+    for (NSView *v in view.subviews) invalidate_shape(v);
+}
+
+// 0 arrow, 1 hand, 2 I-beam, 3 across, 4 up and down. 0 when the toolkit's views aren't known.
+int32_t codered_menubar_shape(int32_t shape) {
+    if (![NSThread isMainThread] || !NSApp) return 0;
+    if (!g_views[0]) {
+        const char *names[2] = { "UiMetalView", "UiOverlayMetalView" };
+        for (int i = 0; i < 2; i++) {
+            Class c = objc_getClass(names[i]);
+            if (!c) continue;
+            g_views[i] = c;
+            class_replaceMethod(c, @selector(resetCursorRects), (IMP)shape_rects, "v@:");
+            class_replaceMethod(c, @selector(cursorUpdate:), (IMP)shape_update, "v@:@");
+        }
+    }
+    if (!g_views[0]) return 0;
+    g_shape = shape;
+    for (NSWindow *w in NSApp.windows) {
+        NSView *all = w.contentView;
+        if (!all || !w.isVisible) continue;
+        invalidate_shape(all);
+        // At once as well, if the mouse is over this window and no other.
+        if ([NSWindow windowNumberAtPoint:NSEvent.mouseLocation belowWindowWithWindowNumber:0] == w.windowNumber && NSPointInRect([all convertPoint:w.mouseLocationOutsideOfEventStream fromView:nil], all.bounds)) [shape_cursor() set];
+    }
+    return 1;
 }
