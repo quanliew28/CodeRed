@@ -33,6 +33,7 @@ Blood 0.0.30, pinned in `workspace.blood`. `scripts/dev` lists every command; it
 - `app/src/pages.blood` pages that are tabs without a file (`File.page`): never dirty, nothing to save: Settings with `useModal` off, Welcome, and the page for a binary or very large file. `pref_toc.blood` the settings editor's table of contents.
 - `app/src/pref_menu.blood` the menu of a row in the settings editor, and Commonly Used. A message that says something failed goes through `App.say_error`, which do-not-disturb lets through.
 - `app/src/widths.blood` characters off the grid of columns: the window measures what painting notes (`App.want_widths`, `take_widths`), and `core/src/doc/advances.blood` counts places and wraps by them, as plain data, in units of `Advances.unit` to a column.
+- `app/src/lifts.blood` lines a token theme's `lineHeight` makes taller or shorter, noted as they're coloured.
 - `app/src/around.blood` what's drawn around the text: guides, rulers, marks for blanks, matching text.
 - `app/src/ruler.blood` marks for the whole file beside the scroll bar, and the waves under problems.
 - `app/src/minimap.blood` the file in small: laid out as upstream's `MinimapLayout`, coloured between frames by the window's loop.
