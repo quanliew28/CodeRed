@@ -13,7 +13,7 @@ priv const WARE_WAIT: u64 = 500_000_000
 pub enum WareAct { Row { at: u64 }, Take { at: u64 }, Drop { at: u64 }, Head { featured: bool }, Page { file: u64, what: WareDo }, Space }
 
 @derive(Copy, Eq, Show)
-pub enum WareDo { View, Here, Featured, Check, Take, Drop, CopyId, Page, Readme, Changelog }
+pub enum WareDo { View, Here, Featured, Check, Take, Drop, CopyId, Page, Readme, Changelog, Enable, Disable, EnableAll, DisableAll, Enabled, Disabled }
 
 pub struct WareView {
     pub typed: codered.core.Doc = field("")
@@ -55,6 +55,10 @@ pub fn ware_commands() -> Vec<Command> {
         ware_row(.View, "workbench.view.extensions", "View: Show Extensions", "cmd+shift+x")
         ware_row(.Here, "workbench.extensions.action.showInstalledExtensions", "Extensions: Show Installed Extensions", "")
         ware_row(.Featured, "extensions.filter.featured", "Extensions: Show Featured Extensions", "")
+        ware_row(.Enabled, "workbench.extensions.action.showEnabledExtensions", "Extensions: Show Enabled Extensions", "")
+        ware_row(.Disabled, "workbench.extensions.action.showDisabledExtensions", "Extensions: Show Disabled Extensions", "")
+        ware_row(.EnableAll, "workbench.extensions.action.enableAll", "Extensions: Enable All Extensions", "")
+        ware_row(.DisableAll, "workbench.extensions.action.disableAll", "Extensions: Disable All Installed Extensions", "")
         ware_row(.Check, "workbench.extensions.action.checkForUpdates", "Extensions: Check for Extension Updates", "")
     ]
 }
@@ -76,6 +80,7 @@ pub fn App.read_wares(mut a: App) needs { std.sys.Fs } {
     let was = std.mem.take(mut a.ware.here)
     if a.home.is_empty() { return }
     let dir = join(a.home, "extensions")
+    let off = exts_off(a.home)
     for e in (try std.sys.Fs.list(dir)).ok() ?? Vec.new<std.sys.DirEntry>() {
         if !(e.kind is .Dir) || e.name.starts_with(".") { continue }
         let at = join(dir, e.name)
@@ -85,6 +90,7 @@ pub fn App.read_wares(mut a: App) needs { std.sys.Fs } {
         let names = read(small_text(join(at, "package.nls.json")))
         let name = worded(json_s(v, "displayName"), names)
         let w = Ware { id: "$by.$short", name: if name.is_empty() { short.clone() } else { name }, about: worded(json_s(v, "description"), names), version: json_s(v, "version"), here: true, ours: (try std.sys.Fs.stat(join(at, ".codered-install.json"))).is_ok(), root: at.clone() }
+        w.off = ext_is_off(off, v)
         let icon = json_s(v, "icon")
         if !icon.is_empty() { w.icon = join(at, icon) }
         // An update that was found stays known until it's there.
@@ -123,18 +129,20 @@ fn App.ask_icons(mut a: App, list: Vec<Ware>) needs { std.sys.Fs } {
 
 priv fn App.ware_featured_only(a: App) -> bool { a.ware.typed.buf.all().contains("@featured") }
 
-/// What's typed, and the part of it that's words: `@installed` and `@updates` keep to what's here.
+/// What's typed, and the part of it that's words: `@installed`, `@updates`, `@enabled` and `@disabled` keep to what's here.
 priv fn App.ware_words(a: App) -> (str, bool, bool) {
     let text = a.ware.typed.buf.all().trim().clone()
     let (mine, old) = (text.contains("@installed"), text.contains("@updates") || text.contains("@outdated"))
     if text.contains("@featured") { return (text.replace("@featured", "").trim().clone(), true, false) }
-    (text.replace("@installed", "").replace("@updates", "").replace("@outdated", "").trim().clone(), mine || old, old)
+    let only = text.contains("@enabled") || text.contains("@disabled")
+    (text.replace("@installed", "").replace("@updates", "").replace("@outdated", "").replace("@enabled", "").replace("@disabled", "").trim().clone(), mine || old || only, old)
 }
 
 /// The rows there are now: what's installed and fits, then what was found.
 pub fn App.ware_rows(a: App) -> Vec<Ware> {
     let (words, mine, old) = a.ware_words()
     let low = std.text.ascii_lower_str(words)
+    let typed = a.ware.typed.buf.all()
     let out: Vec<Ware> = []
     if a.ware_featured_only() {
         for f in a.ware.featured {
@@ -146,7 +154,7 @@ pub fn App.ware_rows(a: App) -> Vec<Ware> {
         return out
     }
     for w in a.ware.here {
-        if old && w.update.is_empty() { continue }
+        if old && w.update.is_empty() || w.off && typed.contains("@enabled") || !w.off && typed.contains("@disabled") { continue }
         let hit = low.is_empty() || std.text.ascii_lower_str("${w.name} ${w.id} ${w.about}").contains(low)
         // One that Open VSX finds for these words is here too, whatever its manifest says.
         if hit || (!mine && a.ware.asked == words && a.ware.found.any({ (f: Ware) -> bool => same_id(f.id, w.id) })) { out.push(w.clone()) }
@@ -263,10 +271,15 @@ pub fn App.take_wares(mut a: App, d: Done) -> bool needs { std.sys.Fs } {
     true
 }
 
-pub fn App.ware_cmd(mut a: App, act: WareDo) needs { std.sys.Fs } {
+pub fn App.ware_cmd(mut a: App, act: WareDo) needs { std.sys.Fs, std.sys.Process } {
     match act {
         .View => a.open_wares()
         .Here => { a.open_wares(); a.ware.typed = field("@installed"); a.ware_typed() }
+        .Enabled => { a.open_wares(); a.ware.typed = field("@enabled"); a.ware_typed() }
+        .Disabled => { a.open_wares(); a.ware.typed = field("@disabled"); a.ware_typed() }
+        .Enable => if a.ware.menu is .Some(w) { a.turn_wares([w.id.clone()], false) }
+        .Disable => if a.ware.menu is .Some(w) { a.turn_wares([w.id.clone()], true) }
+        .EnableAll | .DisableAll => { a.read_wares(); let ids = [w.id.clone() for w in a.ware.here]; a.turn_wares(ids, act is .DisableAll) }
         .Featured => { a.open_wares(); a.ware.typed = field("@featured"); a.ware_typed() }
         .Check => {
             a.read_wares()
@@ -290,7 +303,7 @@ priv fn App.change_ware(mut a: App, w: Ware, take: bool) needs { std.sys.Fs } {
     a.stale = true
 }
 
-pub fn App.ware_press(mut a: App, act: WareAct, clicks: u64) needs { std.sys.Fs } {
+pub fn App.ware_press(mut a: App, act: WareAct, clicks: u64) needs { std.sys.Fs, std.sys.Process } {
     a.stale = true
     match act {
         .Space => a.focus = .Wares
@@ -326,13 +339,14 @@ pub fn App.ware_menu_items(mut a: App, act: WareAct) -> Vec<(str, Cmd)> {
         if !w.update.is_empty() { out.push(("Update to ${w.update}", .Ware { act: .Take })) }
         out.push(("Uninstall", .Ware { act: .Drop }))
     }
+    if w.here { out.push(if w.off { ("Enable", .Ware { act: .Enable }) } else { ("Disable", .Ware { act: .Disable }) }) }
     out.push(("Open on Open VSX", .Ware { act: .Page }))
     out.push(("Copy Extension ID", .Ware { act: .CopyId }))
     a.ware.menu = .Some(move w)
     out
 }
 
-pub fn App.ware_key(mut a: App, c: str) -> bool needs { std.sys.Fs } {
+pub fn App.ware_key(mut a: App, c: str) -> bool needs { std.sys.Fs, std.sys.Process } {
     // A key can come before the first paint.
     if a.ware.shown.is_empty() { let _ = a.list_wares() }
     let n = a.ware.shown.len()
@@ -383,7 +397,7 @@ pub fn App.ware_name(a: App, act: WareAct) -> str {
     let at = match act {
         .Row { at } | .Take { at } | .Drop { at } => at
         .Head { featured } => return "${if featured { "Featured" } else { "Installed" }}, ${if featured && a.ware.shut_featured || !featured && a.ware.shut_here { "closed" } else { "open" }}"
-        .Page { file, what } => return "${match what { .Take => "Install or update", .Drop => "Uninstall", .CopyId => "Copy the ID of", .Readme => "Details of", .Changelog => "Changelog of", _ => "Open on Open VSX:" }} ${match a.ware_page_of(file) { .Some(k) => a.ware.pages[k].ware.name.clone(), .None => "" }}"
+        .Page { file, what } => return "${match what { .Take => "Install or update", .Drop => "Uninstall", .Enable => "Enable", .Disable => "Disable", .CopyId => "Copy the ID of", .Readme => "Details of", .Changelog => "Changelog of", _ => "Open on Open VSX:" }} ${match a.ware_page_of(file) { .Some(k) => a.ware.pages[k].ware.name.clone(), .None => "" }}"
         .Space => return ""
     }
     if at >= a.ware.shown.len() { return "" }
@@ -391,7 +405,7 @@ pub fn App.ware_name(a: App, act: WareAct) -> str {
     match act {
         .Take { .. } => "${if w.here { "Update" } else { "Install" }} ${w.name}"
         .Drop { .. } => "Uninstall ${w.name}"
-        _ => "${w.name}, ${w.version}, ${ware_maker(w)}${if w.here { ", installed" } else { "" }}${if w.update.is_empty() { "" } else { ", update ${w.update}" }}. ${w.about}"
+        _ => "${w.name}, ${w.version}, ${ware_maker(w)}${if w.here { if w.off { ", disabled" } else { ", installed" } } else { "" }}${if w.update.is_empty() { "" } else { ", update ${w.update}" }}. ${w.about}"
     }
 }
 
@@ -484,8 +498,8 @@ pub fn App.paint_wares(mut a: App, at: ui.Rect) {
         let side = if w.here { w.version.clone() } else if w.pulls > 0 { pulls_said(w.pulls) } else { "" }
         let sw = a.canvas.width(side, T_SMALL)
         let _ = a.canvas.label(rect(x + wide - sw, y + 5.0, sw + 2.0, 18.0), side, T_SMALL, t.dim)
-        let _ = a.canvas.label(rect(x, y + 5.0, std.f32.max(wide - sw - 8.0, 20.0), 18.0), w.name, T_BOLD, t.text)
-        let _ = a.canvas.label(rect(x, y + 23.0, wide, 18.0), w.about, T_SMALL, t.text)
+        let _ = a.canvas.label(rect(x, y + 5.0, std.f32.max(wide - sw - 8.0, 20.0), 18.0), w.name, T_BOLD, if w.off { t.dim } else { t.text })
+        let _ = a.canvas.label(rect(x, y + 23.0, wide, 18.0), w.about, T_SMALL, if w.off { t.dim } else { t.text })
         // The buttons, from the right.
         let right = x + wide
         let busy = a.shop.job > 0 && same_id(a.shop.on, w.id)
@@ -499,7 +513,7 @@ pub fn App.paint_wares(mut a: App, at: ui.Rect) {
             a.button(rect(right - bw, y + 41.0, bw, 20.0), label, .Ware { act }, main)
             right -= bw + 6.0
         }
-        let who = if busy { if a.shop.doing == "remove" { "Uninstalling..." } else { "Installing..." } } else if w.here && !w.ours { "${ware_maker(w)}, added by hand" } else { ware_maker(w) }
+        let who = if busy { if a.shop.doing == "remove" { "Uninstalling..." } else { "Installing..." } } else if w.off { "${ware_maker(w)}, disabled" } else if w.here && !w.ours { "${ware_maker(w)}, added by hand" } else { ware_maker(w) }
         let _ = a.canvas.label(rect(x, y + 42.0, std.f32.max(right - x - 4.0, 10.0), 18.0), who, T_SMALL, t.dim)
     }
     a.list_bar(.Wares, list, a.list_high(.Wares))

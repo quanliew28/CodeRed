@@ -236,10 +236,12 @@ const host = (n: string): any => rpc!.getProxy((ExtHostContext as any)[n]);
 function readExtensions() {
 	const out: any[] = []; let names: string[] = [];
 	try { names = fs.readdirSync(extensionsDir).sort(); } catch { }
+	// Those turned off, as extension_off.blood keeps them.
+	let off: string[] = []; try { off = [JSON.parse(fs.readFileSync(path.join(extensionsDir, '.disabled.json'), 'utf8'))].flat().map(x => String(x).toLowerCase()); } catch { }
 	for (const n of names) {
 		const dir = path.join(extensionsDir, n);
 		try {
-			const p = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8')); if (!p.publisher || !p.name) { continue; }
+			const p = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8')); if (!p.publisher || !p.name || off.includes(`${p.publisher}.${p.name}`.toLowerCase())) { continue; }
 			addColors(p.contributes?.colors);
 			for (const l of p.contributes?.languages ?? []) { languages.add(l.id); for (const e of [...(l.extensions ?? []), ...(l.filenames ?? [])]) { endings.set(e.toLowerCase(), l.id); } }
 			const limited = p.capabilities?.untrustedWorkspaces?.supported;
