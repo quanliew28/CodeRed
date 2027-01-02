@@ -669,9 +669,10 @@ test "a rename can be looked over first, and changes only what's ticked once it'
                 a.preview_take(2, true)
                 a.keys("down down space")
                 assert a.lang_offered().ends_with("|[x] one a \u{2192} uno a|[ ] one b \u{2192} uno b")
-                // Opening a change shows where it is and changes nothing.
+                // Opening a change shows the difference and changes nothing.
                 a.preview_take(4, false)
-                assert a.files[0].doc.cursor().head == 6 && a.files[0].doc.buf.text(0, 5) == "one a"
+                let .Some(k) = a.multi_here() else { assert false; return }
+                assert a.multis[k].parts.len() == 1 && a.files[0].doc.buf.text(0, 5) == "one a"
                 a.paint()
                 assert a.canvas.words().contains("REFACTOR PREVIEW")
                 a.preview_take(0, false)
@@ -704,6 +705,59 @@ test "a rename can be looked over first, and changes only what's ticked once it'
                 assert a.proposed is .None
             }?
         }
+    }
+}
+
+priv fn lang_noted(line: u64, id: str) -> str { "{\"range\":{\"start\":{\"line\":$line,\"character\":0},\"end\":{\"line\":$line,\"character\":3}},\"newText\":\"uno\",\"annotationId\":\"$id\"}" }
+
+test "the Refactor Preview shows the difference, folds files and groups by the server's annotations" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        lang_at("{}", "one a\none b\n", ["renameProvider"]) { mut a, _ =>
+            // Asked for with plain Enter, and shown for the change that's to be confirmed.
+            a.lang_rename("enter")
+            a.answers("{\"documentChanges\":[{\"textDocument\":{\"uri\":\"${codered.lsp.to_uri(a.files[0].path)}\",\"version\":null},\"edits\":[${lang_noted(0, "code")},${lang_noted(1, "words")}]}],\"changeAnnotations\":{\"code\":{\"label\":\"Code\"},\"words\":{\"label\":\"Strings\",\"needsConfirmation\":true}}}")
+            assert a.proposed is .Some(_)
+            assert a.lang_offered() == "Apply Refactoring|Discard Refactoring|Group Changes By Type|[x] a.c|[x] one a \u{2192} uno a|[ ] one b \u{2192} uno b"
+            // The diff has the ticked change only.
+            a.preview_take(3, false)
+            let .Some(k) = a.multi_here() else { assert false; return }
+            let new: Vec<u8> = match a.multis[k].parts[0].got_new { .Some(x) => x.clone(), .None => [] }
+            assert std.text.from_utf8_lossy(new) == "uno a\none b\n" && a.multis[k].parts[0].ready
+            // Folding.
+            a.preview_press_fold(3)
+            assert a.preview_lines().len() == 4
+            a.preview_press_fold(3)
+            assert a.preview_lines().len() == 6
+            a.preview_take(2, false)
+            assert a.lang_offered() == "Apply Refactoring|Discard Refactoring|Group Changes By File|[x] Code|[x] a.c|[x] one a \u{2192} uno a|[ ] Strings|[ ] a.c|[ ] one b \u{2192} uno b"
+            a.preview_take(6, true)
+            assert a.lang_offered().ends_with("|[x] Strings|[x] a.c|[x] one b \u{2192} uno b")
+            a.preview_take(3, true)
+            a.preview_take(0, false)
+            assert a.proposed is .None && a.files[0].doc.buf.all() == "one a\nuno b\n"
+        }?
+    }
+}
+
+test "a file a rename deletes is confirmed, grouped and shown in the difference" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        lang_at("{}", "one a\n", ["renameProvider"]) { mut a, _ =>
+            let other = join(parent_of(a.files[0].path), "gone.txt")
+            assert (try std.sys.Fs.write(other, std.bytes.of_str("bye\n"))).is_ok()
+            a.lang_rename("enter")
+            a.answers("{\"documentChanges\":[{\"kind\":\"delete\",\"uri\":\"${codered.lsp.to_uri(other)}\",\"annotationId\":\"d\"}],\"changeAnnotations\":{\"d\":{\"label\":\"Files\",\"needsConfirmation\":true}}}")
+            assert a.lang_offered() == "Apply Refactoring|Discard Refactoring|Group Changes By Type|[ ] Delete gone.txt"
+            a.preview_take(3, true)
+            a.preview_take(3, false)
+            let .Some(k) = a.multi_here() else { assert false; return }
+            assert a.multis[k].parts.len() == 1 && a.multis[k].parts[0].letter == "D"
+            a.preview_take(2, false)
+            assert a.lang_offered().ends_with("Group Changes By File|[x] Files|[x] Delete gone.txt")
+            a.preview_take(3, true)
+            assert a.lang_offered().ends_with("|[ ] Files|[ ] Delete gone.txt")
+            a.preview_take(1, false)
+            assert (try std.sys.Fs.stat(other)) is .Ok(_)
+        }?
     }
 }
 
@@ -1008,6 +1062,35 @@ priv fn App.lang_down(a: App, starts: str) -> f32 {
     0.0
 }
 
+priv fn App.lang_across(a: App, starts: str) -> (f32, f32) {
+    for l in a.canvas.layers { for t in l.texts { if t.text.starts_with(starts) { return (t.x, t.y) } } }
+    (0.0, 0.0)
+}
+
+test "text after the cursor goes down to the end of a previewed suggestion" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        let long = "if x {\\n\\tone\\n}"
+        lang_at("{\"editor.suggest.preview\":true}", " tail\n", ["completionProvider"]) { mut a, _ =>
+            a.files[0].doc.set_cursor(0)
+            let _ = a.files[0].doc.type_text("i")
+            a.suggest(true)
+            a.answers(lang_items([long.clone()]))
+            a.paint()
+            let (x, y) = a.lang_across("tail")
+            let (bx, by) = a.lang_across("}")
+            assert y > by - 0.5 && y < by + 0.5 && x > bx
+        }?
+        lang_at("{}", " tail\n", ["completionProvider"]) { mut a, _ =>
+            a.files[0].doc.set_cursor(0)
+            let _ = a.files[0].doc.type_text("i")
+            a.suggest(true)
+            a.answers(lang_items([long.clone()]))
+            a.paint()
+            assert a.lang_drawn("    one") is .None
+        }?
+    }
+}
+
 test "a suggestion of several lines is shown ahead in rows of its own, which move no text" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
         let long = "if x {\\n\\tone\\n}" 
@@ -1039,6 +1122,38 @@ test "a suggestion of several lines is shown ahead in rows of its own, which mov
     }
 }
 
+test "an inlay hint waits for the hover delay, is resolved, and has a menu" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        lang_at("{\"editor.hover.delay\": 2000}", "let x = 1;\nstruct T;\n", ["inlayHintProvider", "inlayHintResolve"]) { mut a, _ =>
+            a.tick(a.now + 1000 * MS)
+            let there = codered.lsp.to_uri(a.files[0].path)
+            let zero = "{\"line\":0,\"character\":5}"
+            a.answers("[{\"position\":$zero,\"label\":[{\"value\":\"T\"}]}]")
+            a.paint()
+            let found = [s.at for s in a.canvas.spots if s.act is .InlayPart { .. }]
+            assert found.len() == 1
+            a.point_over(found[0].x + 1.0, found[0].y + 1.0, ui.Mods {})
+            a.tick(a.now + 900 * MS)
+            assert a.hint_wait is .None
+            a.tick(a.now + 200 * MS)
+            assert a.hint_wait is .Some(_)
+            a.answers("{\"position\":$zero,\"tooltip\":{\"kind\":\"markdown\",\"value\":\"**bold** words\"},\"label\":[{\"value\":\"T\",\"location\":{\"uri\":\"$there\",\"range\":{\"start\":{\"line\":1,\"character\":7},\"end\":{\"line\":1,\"character\":8}}},\"command\":{\"title\":\"Do it\",\"command\":\"x.y\"}}]}")
+            assert a.tip.is_empty()
+            a.tick(a.now + 1000 * MS)
+            // Markdown is drawn, not shown as written.
+            assert a.tip.contains("bold words") && !a.tip.contains("**")
+            a.paint()
+            let at = [s.at for s in a.canvas.spots if s.act is .InlayPart { .. }][0]
+            a.open_menu(at.x + 1.0, at.y + 1.0, .InlayPart { file: a.files[0].id, at: 0, part: 0 })
+            let .Some(m) = a.menu else { assert false; return }
+            assert m.items.len() == 6 && m.items[0].0 == "Go to Definition" && m.items[5].0 == "Do it"
+            a.menu = .None
+            a.run(.HintGo { what: 0 })
+            assert a.files[0].doc.cursor().head == 18
+        }?
+    }
+}
+
 test "an inlay hint's parts are pointed at and pressed, and a double click puts its text in" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
         lang_at("{}", "let x = 1;\nstruct T;\n", ["inlayHintProvider"]) { mut a, _ =>
@@ -1049,11 +1164,11 @@ test "an inlay hint's parts are pointed at and pressed, and a double click puts 
             a.paint()
             let found = [s.at for s in a.canvas.spots if s.act is .InlayPart { .. }]
             assert found.len() == 2
-            a.canvas.mouse_x = found[1].x + 1.0
-            a.canvas.mouse_y = found[1].y + 1.0
-            a.paint()
-            let said = match a.debug.value_tip { .Some(x) => x.0.clone(), .None => "" }
-            assert said.starts_with("Double-click to insert\nits type\nGo to Definition (")
+            a.point_over(found[1].x + 1.0, found[1].y + 1.0, ui.Mods {})
+            // The box comes after `editor.hover.delay`, as any hover does.
+            assert a.tip.is_empty()
+            a.tick(a.now + 400 * MS)
+            assert a.tip.contains("its type") && a.tip.contains("Double-click to insert") && a.tip.contains("Go to Definition (")
             // With the link key it goes to what the part names.
             let file = a.files[0].id
             a.press_hint(file, 0, 1, true, 1)

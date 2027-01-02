@@ -1,0 +1,124 @@
+/// `editor.pasteAs.enabled`, `.preferences`, `.showPasteSelector` and
+/// `editor.dropIntoEditor.showDropSelector`, with the kinds they choose among.
+namespace codered
+
+/// A Markdown or text file holding `text`, its first `pick` bytes selected, and `paste` pasted.
+priv fn pa_paste(mut a: App, dir: str, name: str, text: str, pick: u64, json: str, paste: str) -> str needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    assert (try write("$dir/$name", text)).is_ok()
+    a = App.new(a.home)
+    a.trust.all = true
+    a.open_folder(dir)
+    a.settings = Settings.parse(json)
+    assert a.open("$dir/$name")
+    a.paint()
+    let .Some(i) = a.here() else { return "no file" }
+    a.files[i].doc.set_sel(0, pick)
+    a.focus = .Editor
+    a.paint()
+    a.pasted(paste)
+    a.paint()
+    pa_text(a)
+}
+
+priv fn pa_pick(mut a: App) { if a.here() is .Some(i) { a.files[i].doc.set_sel(0, 4) } }
+
+priv fn pa_text(a: App) -> str { match a.here() { .Some(i) => a.files[i].doc.buf.all(), .None => "" } }
+
+priv fn pa_button(a: App) -> bool { a.canvas.spots_for_paste() }
+
+priv fn Canvas.spots_for_paste(c: Canvas) -> bool { c.spots.any({ (s: Spot) -> bool => s.act is .PasteButton }) }
+
+test "a URL pasted over a selection in Markdown makes a link, as pasteAs says" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            let url = "https://example.com/x"
+            assert pa_paste(mut a, dir, "a.md", "word\n", 4, "{}", url) == "[word]($url)\n"
+            assert pa_button(a)
+            // The other way, and back to one step of undo.
+            a.paste_choice(1)
+            a.paint()
+            assert pa_text(a) == "$url\n"
+            a.run(.Undo)
+            assert pa_text(a) == "word\n"
+            // With nothing selected the plain text comes first and the link is on offer.
+            assert pa_paste(mut a, dir, "a.md", "word\n", 0, "{}", url) == "${url}word\n"
+            assert pa_button(a)
+            // Not Markdown, or no URL: nothing to choose.
+            assert pa_paste(mut a, dir, "a.txt", "word\n", 4, "{}", url) == "$url\n"
+            assert !pa_button(a)
+            assert pa_paste(mut a, dir, "a.md", "word\n", 4, "{}", "plain") == "plain\n"
+            assert !pa_button(a)
+            // Inside code the link isn't the first choice.
+            assert pa_paste(mut a, dir, "a.md", "```\nword\n```\n", 0, "{}", url).starts_with(url)
+            assert pa_paste(mut a, dir, "a.md", "word\n", 4, "{ \"editor.pasteAs.enabled\": false }", url) == "$url\n"
+            assert !pa_button(a)
+            assert pa_paste(mut a, dir, "a.md", "word\n", 4, "{ \"editor.pasteAs.showPasteSelector\": \"never\" }", url) == "[word]($url)\n"
+            assert !pa_button(a)
+            assert pa_paste(mut a, dir, "a.md", "word\n", 4, "{ \"editor.pasteAs.showPasteSelector\": 7 }", url) == "[word]($url)\n"
+            assert pa_button(a)
+            assert pa_paste(mut a, dir, "a.md", "word\n", 4, "{ \"editor.pasteAs.preferences\": [\"text\"] }", url) == "$url\n"
+            assert pa_paste(mut a, dir, "a.md", "word\n", 0, "{ \"editor.pasteAs.preferences\": [\"markdown.link\"] }", url) == "[text]($url)word\n"
+            assert pa_paste(mut a, dir, "a.md", "word\n", 4, "{ \"editor.pasteAs.preferences\": [\"nothing\", 3] }", url) == "[word]($url)\n"
+        }?
+    }
+}
+
+test "Paste As asks how, even when pasteAs is off" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            let url = "http://a.b/c"
+            let _ = pa_paste(mut a, dir, "a.md", "word\n", 0, "{ \"editor.pasteAs.enabled\": false }", "")
+            pa_pick(mut a)
+            a.run(.PasteAs)
+            a.pasted(url)
+            let .Some(p) = a.picker else { assert false; return }
+            assert p.picks.len() == 2 && p.picks[0].label == "Insert Markdown Link" && p.picks[1].detail == "text.plain"
+            a.take_pick(0)
+            assert pa_text(a) == "[word]($url)\n"
+            a.run(.Undo)
+            pa_pick(mut a)
+            a.run(.PasteAsText)
+            a.pasted(url)
+            assert pa_text(a) == "$url\n"
+        }?
+    }
+}
+
+test "the drop selector shows as showDropSelector says, and Markdown gets a link" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        at_work { mut a, dir =>
+            assert pa_drop(mut a, dir, "a.txt", "{}") == "b.pnghere\n"
+            assert pa_button(a)
+            assert pa_drop(mut a, dir, "a.txt", "{ \"editor.dropIntoEditor.showDropSelector\": \"never\" }") == "b.pnghere\n"
+            assert !pa_button(a)
+            assert pa_drop(mut a, dir, "a.txt", "{ \"editor.dropIntoEditor.showDropSelector\": false }") == "b.pnghere\n"
+            assert pa_button(a)
+            assert pa_drop(mut a, dir, "a.md", "{}") == "![alt text](b.png)here\n"
+            a.paste_choice(1)
+            assert pa_text(a) == "b.pnghere\n"
+            assert pa_drop(mut a, dir, "a.md", "{ \"editor.dropIntoEditor.preferences\": [\"uri.path\"] }") == "b.pnghere\n"
+        }?
+    }
+}
+
+/// Drags the row of `b.png` onto the start of the text of `name` with Shift held.
+priv fn pa_drop(mut a: App, dir: str, name: str, json: str) -> str needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    assert (try write("$dir/b.png", "x\n")).is_ok()
+    let _ = pa_paste(mut a, dir, name, "here\n", 0, json, "")
+    let row: Option<u64> = .None
+    for k in 0..a.rows.len() { if a.rows[k].path.ends_with("b.png") { row = .Some(k) } }
+    let .Some(at) = row else { return "no row" }
+    a.lift = .Some(Drag { at, clicks: 1, x: 0.0, y: 0.0, on: true })
+    a.row = .Some(at)
+    let text = a.frame().groups[0].text
+    a.drop_rows(text.x + 1.0, text.y + 2.0, ui.Mods { shift: true })
+    a.paint()
+    pa_text(a)
+}
+
+test "the addresses pasted and dropped are written as upstream writes them" {
+    assert link_in(" https://a.b ") == .Some("https://a.b")
+    assert link_in("http:") == .None && link_in("c:\\abc") == .None && link_in("a https://a.b") == .None && link_in("value:foo") == .None
+    assert md_address("a b.md") == "<a b.md>" && md_address("a(1).md") == "a(1).md" && md_address("a).md") == "<a).md>"
+    assert path_from("/w/docs", "/w/img/x.png") == .Some("../img/x.png")
+}

@@ -40,6 +40,7 @@ Blood 0.0.30, pinned in `workspace.blood`. `scripts/dev` lists every command; it
 - `app/src/text_drag.blood` dragging selected text, by `editor.dragAndDrop`.
 - `app/src/tab_complete.blood` what Tab completes, by `editor.tabCompletion`.
 - `app/src/format_as.blood` formatting what was just pasted or typed.
+- `app/src/paste_as.blood` the ways to paste and drop (`editor.pasteAs.*`, `editor.dropIntoEditor.*`): the offers, Paste As, and the button that changes what was put in.
 - `app/src/sticky.blood` the lines kept above the text, from a server's symbols or the folds; `App.show_at` keeps the cursor clear of them.
 - `app/src/grid.blood` editors beside and below each other: `App.grid` is the tree, `App.groups` its leaves in order. Each tab has its own cursors, which wait in `Doc.asides`: whatever brings another tab or group to the front calls `App.to_group` or `App.take_view`.
 - `app/src/peek.blood` references and definitions among the lines: empty rows (`Rows.pad`) under a line, painted over. Its line is an aside of the document under the number `PEEK`.

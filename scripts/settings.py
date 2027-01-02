@@ -168,7 +168,7 @@ PARTLY = {
     'window.systemColorTheme': 'What the system is set to is looked up within a second or two of a change on a Mac and Linux, and within 30 seconds on Windows.',
     'workbench.reduceMotion': "On Windows the system's choice is not read; elsewhere a change is noticed within a second or two.",
     'editor.dropIntoEditor.enabled': 'Only files dragged from the explorer can be dropped into text, not ones from other programs.',
-    'editor.minimap.markSectionHeaderRegex': "The expression is run by PCRE, which refuses a lookbehind of no fixed length.",
+    'editor.minimap.markSectionHeaderRegex': 'The expression is run by PCRE, which refuses a lookbehind of no fixed length.',
     'editor.fontWeight': 'Only four weights (regular, medium, semibold and bold), so lighter ones are drawn regular, and one weight for every language.',
     'editor.fontLigatures': 'Only macOS turns ligatures and other font features on or off, and one setting holds for every language.',
     'editor.letterSpacing': 'One value for every language.',
@@ -181,10 +181,9 @@ PARTLY = {
     'workbench.tree.indent': 'the explorer only; its folder marks take the room they always did',
     'window.title': '`${folderLocation}` is empty: upstream fills it from a label that a remote or an extension provides',
     'debug.console.fontFamily': 'Rows with characters outside ASCII in a font of your own are wrapped by an estimate.',
-    'editor.rename.enablePreview': 'The Refactor Preview opens the file at a change instead of showing the difference, and has no folding or grouping of its list.',
     'editor.guides.bracketPairs': 'In files over 5 MB only pairs that open within 500 lines above the view are drawn.',
-    'editor.inlayHints.enabled': 'A hint\'s tooltip shows at once, not after `editor.hover.delay`, as plain text; hints are not resolved lazily and have no context menu.',
-    'editor.suggest.preview': 'Where text follows the cursor on its line, only the first line of a suggestion is shown ahead; upstream takes the text down with the rest.',
+    'editor.inlayHints.enabled': "A hint's menu opens the file a part names before looking for its declaration, type, implementations or references.",
+    'editor.suggest.preview': 'With the line wrapped and the cursor before its last row, only the first line of a suggestion is shown ahead, and text taken down is not wrapped again.',
     'editor.codeLens': 'A lens takes a whole line of its own; only server commands and showing references can be run from one.',
     'editor.codeLensFontSize': 'The row stays a line high, so large letters overlap the text.',
     'editor.peekWidgetDefaultFocus': 'The code in a peek has no cursor of its own: with "editor" the arrows scroll it.',
@@ -222,7 +221,8 @@ PARTLY = {
     'workbench.editor.preferHistoryBasedLanguageDetection': "The guesser is not upstream's model, and history is one list for all folders.",
     'workbench.editorAssociations': 'Only the text editor (`default`) and the notebook editor can be named.',
     'workbench.editor.defaultBinaryEditor': 'Only `default` and `jupyter-notebook` can open a binary file without asking.',
-    'git.mergeEditor': "Only conflicts have checkboxes (no Show Non-Conflicting Changes), the sides are not highlighted or scrolled together, and a file with unsaved changes is not reset to the base.",
+    'git.mergeEditor': 'Only conflicts have checkboxes (no Show Non-Conflicting Changes), the sides are not highlighted or scrolled together, and a file with unsaved changes is not reset to the base.',
+    'editor.pasteAs.enabled': 'Only text is read from the clipboard, so "Insert HTML" and pasting copied files or pictures as paths or links are not offered.',
 }
 # Where CodeRed has nothing for the setting to act on: a name or a prefix ending in a dot, and why.
 NA = [

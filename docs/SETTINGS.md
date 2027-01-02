@@ -10,7 +10,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 |---|---|---|---|---|
 | `breadcrumbs` | 33 | 1 | 0 | 0 |
 | `debug` | 32 | 3 | 0 | 0 |
-| `editor` | 228 | 17 | 11 | 40 |
+| `editor` | 232 | 17 | 7 | 40 |
 | `explorer` | 25 | 1 | 1 | 0 |
 | `files` | 26 | 3 | 0 | 0 |
 | `git` | 90 | 10 | 4 | 1 |
@@ -20,7 +20,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `window` | 18 | 6 | 5 | 4 |
 | `workbench` | 113 | 20 | 16 | 37 |
 | `zenMode` | 9 | 0 | 0 | 0 |
-| All | 637 | 64 | 39 | 87 |
+| All | 641 | 64 | 35 | 87 |
 
 ## Partly
 
@@ -38,14 +38,14 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.fontWeight` | normal | Only four weights (regular, medium, semibold and bold), so lighter ones are drawn regular, and one weight for every language. |
 | `editor.fullwidthCharacterWidth` | font | `font` still gives a full-width character two columns, and `twoCells` centres it as if its glyph were one em wide. |
 | `editor.guides.bracketPairs` | false | In files over 5 MB only pairs that open within 500 lines above the view are drawn. |
-| `editor.inlayHints.enabled` | on | A hint's tooltip shows at once, not after `editor.hover.delay`, as plain text; hints are not resolved lazily and have no context menu. |
+| `editor.inlayHints.enabled` | on | A hint's menu opens the file a part names before looking for its declaration, type, implementations or references. |
 | `editor.letterSpacing` | 0 on macOS, else 0 | One value for every language. |
 | `editor.minimap.markSectionHeaderRegex` | see source | The expression is run by PCRE, which refuses a lookbehind of no fixed length. |
+| `editor.pasteAs.enabled` | true | Only text is read from the clipboard, so "Insert HTML" and pasting copied files or pictures as paths or links are not offered. |
 | `editor.peekWidgetDefaultFocus` | tree | The code in a peek has no cursor of its own: with "editor" the arrows scroll it. |
-| `editor.rename.enablePreview` | true | The Refactor Preview opens the file at a change instead of showing the difference, and has no folding or grouping of its list. |
 | `editor.scrollOnMiddleClick` | false | The pointer keeps its shape: Blood's ui.PointerCursor has no all-scroll. |
 | `editor.selectionClipboard` | true | On Linux, as upstream, but what's selected is kept within CodeRed's window rather than in the system's primary selection. |
-| `editor.suggest.preview` | false | Where text follows the cursor on its line, only the first line of a suggestion is shown ahead; upstream takes the text down with the rest. |
+| `editor.suggest.preview` | false | With the line wrapped and the cursor before its last row, only the first line of a suggestion is shown ahead, and text taken down is not wrapped again. |
 | `editor.tabFocusMode` | false | Tab only goes to the side bar or the panel, not through every control. |
 | `explorer.compactFolders` | true | A screen reader turned on or off is noticed within a second or two on a Mac and Linux (not tried with a real one), and within 30 seconds on Windows. |
 | `files.autoGuessEncoding` | false | CodeRed guesses with its own detector, not upstream's jschardet, so the two can differ on short or unusual text. |
@@ -302,6 +302,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.doubleClickSelectsBlock` | true |
 | `editor.dragAndDrop` | true |
 | `editor.dropIntoEditor.preferences` | [] |
+| `editor.dropIntoEditor.showDropSelector` | afterDrop |
 | `editor.emptySelectionClipboard` | true |
 | `editor.fastScrollSensitivity` | 5 |
 | `editor.find.addExtraSpaceOnTop` | true |
@@ -395,8 +396,11 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.padding.top` | 0 |
 | `editor.parameterHints.cycle` | true |
 | `editor.parameterHints.enabled` | true |
+| `editor.pasteAs.preferences` | [] |
+| `editor.pasteAs.showPasteSelector` | afterPaste |
 | `editor.quickSuggestions` | defaults |
 | `editor.quickSuggestionsDelay` | 10 |
+| `editor.rename.enablePreview` | true |
 | `editor.renameOnType` | false |
 | `editor.renderControlCharacters` | true |
 | `editor.renderFinalNewline` | dimmed on Linux, else on |
@@ -892,11 +896,7 @@ Not covered: `terminal.integrated.*`, `task.*`, and settings of extensions other
 | `editor.allowVariableFontsInAccessibilityMode` | false |
 | `editor.allowVariableLineHeights` | true |
 | `editor.copyWithSyntaxHighlighting` | true |
-| `editor.dropIntoEditor.showDropSelector` | afterDrop |
 | `editor.fontVariations` | EditorFontVariations.OFF |
-| `editor.pasteAs.enabled` | true |
-| `editor.pasteAs.preferences` | [] |
-| `editor.pasteAs.showPasteSelector` | afterPaste |
 | `editor.wordSegmenterLocales` | defaults |
 | `editor.wrappingStrategy` | simple |
 

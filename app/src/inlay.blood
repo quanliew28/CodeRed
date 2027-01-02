@@ -129,9 +129,8 @@ pub fn App.hint_ghosts(a: App, i: u64, lo: u64, hi: u64, mut out: Vec<Ghost>) {
     }
 }
 
-/// Each part of a hint's label can be pointed at and pressed. What's shown is what upstream's
-/// inlayHintsHover.ts says of it, and a part that leads somewhere is underlined while the key that
-/// follows links is held.
+/// Each part of a hint's label can be pointed at and pressed, and a part that leads somewhere is
+/// underlined while the key that follows links is held. What's said of it is in the hover box.
 pub fn App.hint_spots(mut a: App, file: u64, n: u64, shown: str, ty: Type, at: ui.Rect, words_at: f32) {
     let .Some(k) = a.inlay_slot(file) else { return }
     if n >= a.inlays[k].items.len() { return }
@@ -153,24 +152,134 @@ pub fn App.hint_spots(mut a: App, file: u64, n: u64, shown: str, ty: Type, at: u
         if r.w <= 0.0 { continue }
         let leads = parts > 0 && (!hint.parts[p].places.is_empty() || !hint.parts[p].command.is_empty())
         let over = a.canvas.spot(r, .InlayPart { file, at: n, part: p }, if leads && linking { .Hand } else { .Arrow })
-        if !over { continue }
-        if leads && linking { a.canvas.fill(rect(r.x, r.y + r.h - 3.0, r.w, 1.0), a.theme.accent) }
-        let says: Vec<str> = []
-        if !hint.edits.is_empty() { says.push("Double-click to insert") }
-        let own = if parts > 0 { hint.parts[p].tip.clone() } else { "" }
-        if !hint.tip.is_empty() { says.push(hint.tip.clone()) }
-        if !own.is_empty() { says.push(own) }
-        if parts > 0 {
-            let key = if std.os.target() is .MacOs { "cmd + click" } else { "ctrl + click" }
-            if !hint.parts[p].places.is_empty() { says.push("Go to Definition ($key)") } else if !hint.parts[p].command.is_empty() { says.push("${hint.parts[p].title} ($key)") }
-        }
-        if !says.is_empty() { a.debug.value_tip = .Some((std.text.join(says, "\n"), r.x, r.y)) }
+        if over && leads && linking { a.canvas.fill(rect(r.x, r.y + r.h - 3.0, r.w, 1.0), a.theme.accent) }
     }
+}
+
+/// Where in the text hint `n` of `file` stands.
+pub fn App.hint_at(a: App, file: u64, n: u64) -> Option<u64> {
+    let .Some(k) = a.inlay_slot(file) else { return .None }
+    if n >= a.inlays[k].items.len() { return .None }
+    .Some(a.inlays[k].items[n].at)
+}
+
+priv fn App.hint_item(a: App, file: u64, n: u64) -> Option<codered.lsp.Hint> {
+    let .Some(k) = a.inlay_slot(file) else { return .None }
+    if n >= a.inlays[k].items.len() { return .None }
+    .Some(a.inlays[k].items[n].item.clone())
+}
+
+/// Where the part leads, if anywhere.
+pub fn App.hint_place(a: App, file: u64, n: u64, part: u64) -> Option<codered.lsp.Place> {
+    let .Some(h) = a.hint_item(file, n) else { return .None }
+    if part >= h.parts.len() || h.parts[part].places.is_empty() { return .None }
+    .Some(h.parts[part].places[0].clone())
+}
+
+/// Text that is to show as it is written, in Markdown.
+priv fn as_written(text: str) -> str {
+    let out = ""
+    for ch in text.chars() {
+        let one = std.text.from_scalar(ch)
+        if one == "\\" || one == "`" || one == "*" || one == "_" || one == "[" || one == "]" || one == "#" || one == "<" { out.push("\\") }
+        out.push(one)
+    }
+    out
+}
+
+/// What upstream's inlayHintsHover.ts says of a part: the hint's tooltip, what a double click does,
+/// the part's tooltip, and what following it does.
+pub fn App.inlay_says(a: App, file: u64, n: u64, part: u64) -> str {
+    let .Some(hint) = a.hint_item(file, n) else { return "" }
+    let says: Vec<str> = []
+    if !hint.tip.is_empty() { says.push(if hint.tip_md { hint.tip.clone() } else { as_written(hint.tip) }) }
+    if !hint.edits.is_empty() { says.push("Double-click to insert") }
+    if part < hint.parts.len() {
+        let p = hint.parts[part].clone()
+        if !p.tip.is_empty() { says.push(if p.tip_md { p.tip.clone() } else { as_written(p.tip) }) }
+        let key = if std.os.target() is .MacOs { "cmd + click" } else { "ctrl + click" }
+        if !p.places.is_empty() && !p.command.is_empty() { says.push("Go to Definition ($key), right click for more") }
+        else if !p.places.is_empty() { says.push("Go to Definition ($key)") }
+        else if !p.command.is_empty() { says.push("${as_written(p.title)} ($key)") }
+    }
+    std.text.join(says, "\n\n")
+}
+
+/// A hint waiting to be resolved: for the hover box (0), a double click (1), its menu (2) or a click that follows it (3).
+pub struct HintWait { pub id: u64, pub language: str, pub file: u64, pub n: u64, pub part: u64, pub then: u8, pub x: f32, pub y: f32 }
+
+/// Asks the server for the rest of hint `n`, when it has more to give. False when there's nothing
+/// to wait for.
+pub fn App.resolve_hint(mut a: App, i: u64, n: u64, part: u64, then: u8, x: f32, y: f32) -> bool {
+    let file = a.files[i].id
+    let .Some(hint) = a.hint_item(file, n) else { return false }
+    if hint.raw.is_empty() { return false }
+    let .Some(t) = a.talk_of(i) else { return false }
+    if !a.trusted() || !(a.talks[t].session.phase is .Ready) || !a.talks[t].session.can.contains("inlayHintResolve") { return false }
+    a.send_now()
+    let id = a.talks[t].session.resolve_hint(hint.raw)
+    a.hint_wait = .Some(HintWait { id, language: a.talks[t].language.clone(), file, n, part, then, x, y })
+    a.asked_at = a.now
+    true
+}
+
+/// The resolved hint. Its label stays as it was.
+pub fn App.take_hint(mut a: App, language: str, id: u64, item: codered.lsp.Hint) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    if !(a.hint_wait is .Some(w) && w.id == id && w.language == language) { return }
+    let held = std.mem.take(mut a.hint_wait)
+    let .Some(w) = move held else { return }
+    let .Some(k) = a.inlay_slot(w.file) else { return }
+    if w.n >= a.inlays[k].items.len() { return }
+    let full = item.clone()
+    full.raw = ""
+    full.label = a.inlays[k].items[w.n].item.label.clone()
+    a.inlays[k].items[w.n].item = move full
+    a.stale = true
+    if w.then == 3 { a.press_hint(w.file, w.n, w.part, true, 1) } else if w.then == 1 { a.insert_hint(w.file, w.n) } else if w.then == 2 { a.hint_menu(w.file, w.n, w.part, w.x, w.y) } else { a.hint_resolved(w.file, w.n, w.part) }
+}
+
+/// Puts a hint's text in, as a double click does.
+priv fn App.insert_hint(mut a: App, file: u64, n: u64) {
+    let .Some(k) = a.inlay_slot(file) else { return }
+    let .Some(i) = a.index(file) else { return }
+    let .Some(hint) = a.hint_item(file, n) else { return }
+    // The edits' places are those of the text the server was asked about.
+    if hint.edits.is_empty() || a.inlays[k].version != a.files[i].doc.version || a.files[i].doc.read_only || a.files[i].damaged { return }
+    let changes = a.files[i].changes(hint.edits)
+    for c in 1..changes.len() { if changes[c].from < changes[c - 1].to { return } }
+    a.files[i].doc.seal()
+    if a.files[i].doc.apply_keeping(changes, .Other) { a.edited(i) }
+    a.files[i].doc.seal()
+}
+
+/// The menu on a part that leads somewhere: what there is to do with the symbol it names, then the
+/// part's own command. As upstream's showGoToContextMenu.
+pub fn App.hint_menu(mut a: App, file: u64, n: u64, part: u64, x: f32, y: f32) needs { std.sys.Fs } {
+    let .Some(i) = a.index(file) else { return }
+    let .Some(hint) = a.hint_item(file, n) else { return }
+    if !hint.raw.is_empty() && a.resolve_hint(i, n, part, 2, x, y) { return }
+    if part >= hint.parts.len() || hint.parts[part].places.is_empty() { return }
+    let items: Vec<(str, Cmd)> = [("Go to Definition", .HintGo { what: 0 }), ("Go to Declaration", .HintGo { what: 5 }), ("Go to Type Definition", .HintGo { what: 1 }), ("Go to Implementations", .HintGo { what: 2 }), ("Go to References", .HintGo { what: 3 })]
+    let lines: Vec<u64> = []
+    if !hint.parts[part].command.is_empty() { lines.push(items.len()); items.push((hint.parts[part].title.clone(), .HintGo { what: 4 })) }
+    a.hint_chosen = .Some((file, n, part))
+    a.menu = .Some(Menu { x, y, items: move items, lines: move lines })
+    a.stale = true
+}
+
+/// What was taken from that menu.
+pub fn App.hint_go(mut a: App, what: u8) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let .Some((file, n, part)) = a.hint_chosen else { return }
+    if what == 4 { a.press_hint(file, n, part, true, 1, true); return }
+    let .Some(place) = a.hint_place(file, n, part) else { return }
+    if !a.peek(place.path) { return }
+    a.go_to(place.range.start.line, place.range.start.ch + 1)
+    if what == 5 { a.run(.Declaration) } else if what == 1 { a.run(.TypeDefinition) } else if what == 2 { a.run(.Implementation) } else if what == 3 { a.run(.References) }
 }
 
 /// A press on a part. With the link key it goes where the part leads or else runs its command, as a
 /// click does upstream; twice without it puts the hint's text in; once puts the cursor there.
-pub fn App.press_hint(mut a: App, file: u64, n: u64, part: u64, follow: bool, clicks: u64) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+pub fn App.press_hint(mut a: App, file: u64, n: u64, part: u64, follow: bool, clicks: u64, command: bool = false) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
     let .Some(k) = a.inlay_slot(file) else { return }
     let .Some(i) = a.index(file) else { return }
     if n >= a.inlays[k].items.len() { return }
@@ -179,9 +288,10 @@ pub fn App.press_hint(mut a: App, file: u64, n: u64, part: u64, follow: bool, cl
     a.focus = .Editor
     a.stale = true
     if follow {
+        if !hint.raw.is_empty() && a.resolve_hint(i, n, part, 3, 0.0, 0.0) { return }
         if part >= hint.parts.len() { return }
         let x = hint.parts[part].clone()
-        if !x.places.is_empty() {
+        if !x.places.is_empty() && !command {
             if a.peek(x.places[0].path) { a.go_to(x.places[0].range.start.line, x.places[0].range.start.ch + 1) }
         } else if !x.command.is_empty() {
             let .Some(t) = a.talk_of(i) else { return }
@@ -194,12 +304,7 @@ pub fn App.press_hint(mut a: App, file: u64, n: u64, part: u64, follow: bool, cl
         return
     }
     a.files[i].doc.set_cursor(std.num.min(at, a.files[i].doc.buf.len()))
-    if clicks != 2 || hint.edits.is_empty() { return }
-    // The edits' places are those of the text the server was asked about.
-    if a.inlays[k].version != a.files[i].doc.version || a.files[i].doc.read_only || a.files[i].damaged { return }
-    let changes = a.files[i].changes(hint.edits)
-    for c in 1..changes.len() { if changes[c].from < changes[c - 1].to { return } }
-    a.files[i].doc.seal()
-    if a.files[i].doc.apply_keeping(changes, .Other) { a.edited(i) }
-    a.files[i].doc.seal()
+    if clicks != 2 { return }
+    if hint.edits.is_empty() && a.resolve_hint(i, n, part, 1, 0.0, 0.0) { return }
+    a.insert_hint(file, n)
 }
